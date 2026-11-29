@@ -26,6 +26,7 @@ import {
   resolveEffectiveCommissionRate,
   roundToPence,
 } from "./rideFareCalculator.ts";
+import { capPaidWaitSecondsAuthoritative } from "./driverComplianceGuards.ts";
 import { sanitizeRedirectUrl } from "./paymentVerification.ts";
 import { ownsStripeWebhookClaim } from "./stripeWebhookIdempotency.ts";
 import {
@@ -106,7 +107,10 @@ export async function executeTransitionRideCommand(input: TransitionRideInput) {
       patch.status = "in_progress";
       patch.startedAt = ride.startedAt || admin.firestore.FieldValue.serverTimestamp();
       if (input.paidWaitSeconds !== undefined && Number.isFinite(Number(input.paidWaitSeconds))) {
-        patch.paidWaitSeconds = Math.max(0, Math.min(7200, Math.round(Number(input.paidWaitSeconds))));
+        patch.paidWaitSeconds = capPaidWaitSecondsAuthoritative({
+          requestedWaitSeconds: Number(input.paidWaitSeconds),
+          ride,
+        });
       }
     } else if (action === "stop_progress") {
       if (input.currentStopIndex === undefined || !Number.isInteger(Number(input.currentStopIndex)) || Number(input.currentStopIndex) < 0) {
@@ -142,7 +146,10 @@ export async function executeTransitionRideCommand(input: TransitionRideInput) {
       if (input.paidWaitSeconds === undefined || !Number.isFinite(Number(input.paidWaitSeconds))) {
         throw new BadRequestError("Valid paidWaitSeconds is required for sync_wait.");
       }
-      patch.paidWaitSeconds = Math.max(0, Math.min(7200, Math.round(Number(input.paidWaitSeconds))));
+      patch.paidWaitSeconds = capPaidWaitSecondsAuthoritative({
+        requestedWaitSeconds: Number(input.paidWaitSeconds),
+        ride,
+      });
     } else if (action === "cancel_cash_confirm") {
       if (currentStatus !== "awaiting_cash_confirm") {
         throw new ConflictError("Ride is not awaiting cash confirmation.");
@@ -347,6 +354,42 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
 
   // Real off-session Stripe Connect Destination Charge for auto_card when Stripe is wired
   if (action === "auto_card" && input.stripeClient) {
+    // Offline auto-retry idempotency guard: if the ride was already completed & paid
+    // (e.g. client dropped signal right after Stripe capture), return 200 OK instead of 409.
+    const preSnap = await db.collection("ride_requests").doc(rideId).get();
+    if (preSnap.exists) {
+      const preRide = preSnap.data() || {};
+      const preDriverId = preRide.assignedDriverId || preRide.driverId || null;
+      const isDriver = Boolean(preDriverId && preDriverId === caller.uid);
+      const isAdmin = caller.isAdmin === true;
+      if (
+        (isDriver || isAdmin) &&
+        preRide.status === "completed" &&
+        (preRide.paymentStatus === "paid" || preRide.paid === true || preRide.isPaid === true)
+      ) {
+        const preFinalFare = Number(preRide.finalFare ?? preRide.fareEstimate ?? 0);
+        const preTip = Number(preRide.tipAmount ?? 0);
+        return {
+          success: true,
+          idempotent: true,
+          rideId,
+          status: "completed",
+          paymentMethod: preRide.paymentMethod || "stripe_auto",
+          paymentStatus: "paid",
+          payoutTransferred: preRide.payoutTransferred !== false,
+          paymentIntentId: preRide.paymentIntentId || preRide.stripePaymentIntentId || null,
+          finalFare: preFinalFare,
+          tipAmount: preTip,
+          totalFarePaid: Number(preRide.totalFarePaid ?? preFinalFare + preTip),
+          driverEarnings: Number(preRide.driverEarnings ?? 0),
+          platformFee: Number(preRide.platformFee ?? 0),
+          cashFeesRecoveredGbp: Number(preRide.cashFeesRecoveredGbp ?? 0),
+          passengerId: preRide.passengerId || preRide.userId || null,
+          assignedDriverId: preDriverId,
+        };
+      }
+    }
+
     const chargeResult = await executeAutoCardRideChargeCommand({
       db,
       caller,
@@ -522,10 +565,15 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
       passengerSnap && (typeof passengerSnap.exists === "function" ? passengerSnap.exists() : passengerSnap.exists)
     );
 
-    const effectivePaidWaitSeconds =
+    const rawEffectivePaidWaitSeconds =
       input.paidWaitSeconds !== undefined && Number.isFinite(Number(input.paidWaitSeconds))
-        ? Math.max(Number(ride.paidWaitSeconds || 0), Math.min(7200, Math.round(Number(input.paidWaitSeconds))))
+        ? Math.max(Number(ride.paidWaitSeconds || 0), Math.round(Number(input.paidWaitSeconds)))
         : Number(ride.paidWaitSeconds || 0);
+    const effectivePaidWaitSeconds = capPaidWaitSecondsAuthoritative({
+      requestedWaitSeconds: rawEffectivePaidWaitSeconds,
+      ride,
+      freeWaitSeconds: (Number(ridesConfig.freeWaitMinutes) || 3) * 60,
+    });
 
     const isAbandonment = action === "abandonment" || ride.status === "rider_abandoned";
     const fareBreakdown = computeAuthoritativeRideFare({
@@ -758,6 +806,10 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
       );
     }
 
+    const isUnpaidZeroCash = isCashCompletion && discrepancy > 0 && cashCollectedRounded <= 0;
+    const cashPlatformFeeOwedGbp = isUnpaidZeroCash ? 0 : fareBreakdown.platformFeeGbp;
+    const cashDriverEarningsCreditedGbp = isUnpaidZeroCash ? 0 : fareBreakdown.driverEarningsGbp;
+
     const today = new Date().toISOString().split("T")[0];
     const mileage =
       (Number(ride.distanceToPickupMiles) || 0) + (Number(ride.distanceMiles) || 0);
@@ -770,9 +822,9 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
       totalFarePaid: fareBreakdown.totalCollectedGbp,
       fareContractVersion: "v2_excl_tip",
       paidWaitSeconds: fareBreakdown.paidWaitSeconds,
-      platformFee: fareBreakdown.platformFeeGbp,
+      platformFee: isCashCompletion ? cashPlatformFeeOwedGbp : fareBreakdown.platformFeeGbp,
       calculatedPlatformFee: fareBreakdown.platformFeeGbp,
-      driverEarnings: fareBreakdown.driverEarningsGbp,
+      driverEarnings: isCashCompletion ? cashDriverEarningsCreditedGbp : fareBreakdown.driverEarningsGbp,
       calculatedDriverEarnings: fareBreakdown.driverEarningsGbp,
       appliedCommissionRate: fareBreakdown.commissionRate,
       appliedDriverTier: fareBreakdown.driverTier,
@@ -784,14 +836,14 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
       completionPatch.earlyCompletionReason = String(input.earlyCompletionReason).trim().slice(0, 200);
     }
     if (isCashCompletion) {
-      completionPatch.paymentStatus = "cash_settled";
-      completionPatch.platformFeeOwed = fareBreakdown.platformFeeGbp;
+      completionPatch.paymentStatus = isUnpaidZeroCash ? "unpaid_logged" : "cash_settled";
+      completionPatch.platformFeeOwed = cashPlatformFeeOwedGbp;
       completionPatch.reportedCashCollected = cashCollectedRounded;
       completionPatch.reportedCashDiscrepancy = discrepancy;
       completionPatch.forceCompleteReason =
         input.forceCompleteReason ? String(input.forceCompleteReason).trim().slice(0, 200) : (ride.forceCompleteReason || null);
-      completionPatch.payoutTransferred = true;
-      completionPatch.payoutStatus = "cash_collected_direct";
+      completionPatch.payoutTransferred = !isUnpaidZeroCash;
+      completionPatch.payoutStatus = isUnpaidZeroCash ? "unpaid_balance_logged" : "cash_collected_direct";
     } else if (action === "auto_card") {
       // Only mark settled if already Stripe-verified; otherwise keep paymentStatus pending until Stripe capture/webhook
       if (!ride.paymentStatus) {
@@ -840,17 +892,21 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
     }
 
     // Credit driver profile & driver_metrics atomically (using NET driverEarnings, never gross!)
+    const earningsToCreditGbp = isCashCompletion
+      ? cashDriverEarningsCreditedGbp
+      : fareBreakdown.driverEarningsGbp;
+
     if (shouldCreditMetrics && assignedDriverId) {
       if (driverRef) {
         const driverProfilePatch: Record<string, any> = {
-          totalEarnings: admin.firestore.FieldValue.increment(fareBreakdown.driverEarningsGbp),
+          totalEarnings: admin.firestore.FieldValue.increment(earningsToCreditGbp),
           jobsCompleted: admin.firestore.FieldValue.increment(1),
           totalBusinessMileage: admin.firestore.FieldValue.increment(mileage),
           updatedAt: admin.firestore.FieldValue.serverTimestamp(),
         };
-        if (isCashCompletion && fareBreakdown.platformFeeGbp > 0) {
+        if (isCashCompletion && cashPlatformFeeOwedGbp > 0) {
           driverProfilePatch.pendingPlatformFees = admin.firestore.FieldValue.increment(
-            fareBreakdown.platformFeeGbp
+            cashPlatformFeeOwedGbp
           );
         }
         tx.update(driverRef, driverProfilePatch);
@@ -865,7 +921,7 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
           {
             driverId: assignedDriverId,
             date: today,
-            dailyEarnings: penceToGbp(roundToPence(baseDailyEarnings + fareBreakdown.driverEarningsGbp)),
+            dailyEarnings: penceToGbp(roundToPence(baseDailyEarnings + earningsToCreditGbp)),
             jobsDoneToday: baseJobsToday + 1,
             ridesToday: baseJobsToday + 1,
             ...(!isSameDay ? { onlineSecondsToday: 0, lastHeartbeatAtMs: null } : {}),
@@ -891,11 +947,13 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
       rideId,
       status: "completed",
       paymentMethod,
+      paymentStatus: completionPatch.paymentStatus || ride.paymentStatus || "pending",
       finalFare: fareBreakdown.baseFareGbp,
       tipAmount: fareBreakdown.tipGbp,
       totalFarePaid: fareBreakdown.totalCollectedGbp,
-      driverEarnings: fareBreakdown.driverEarningsGbp,
-      platformFee: fareBreakdown.platformFeeGbp,
+      driverEarnings: earningsToCreditGbp,
+      platformFee: isCashCompletion ? cashPlatformFeeOwedGbp : fareBreakdown.platformFeeGbp,
+      platformFeeOwed: isCashCompletion ? cashPlatformFeeOwedGbp : undefined,
       reportedCashCollected: isCashCompletion ? cashCollectedRounded : undefined,
       reportedCashDiscrepancy: isCashCompletion ? discrepancy : undefined,
       ...(passengerId ? { passengerId } : {}),

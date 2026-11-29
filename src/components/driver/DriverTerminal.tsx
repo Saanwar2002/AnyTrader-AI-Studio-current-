@@ -60,6 +60,10 @@ import {
   Share2,
   Copy,
   ShieldAlert,
+  WifiOff,
+  RefreshCw,
+  CheckCircle2,
+  QrCode,
 } from "lucide-react";
 import {
   GoogleMap,
@@ -527,12 +531,139 @@ export default function DriverTerminal() {
 
   // Android Driver App Parity: Cockpit Prefs, Coffee Cup Break, Live Speed, Shift Metrics, Wake Lock
   const [cockpitPrefs, setCockpitPrefs] = useState<DriverCockpitPrefs>(() => loadDriverCockpitPrefs());
+  const cockpitPrefsRef = useRef<DriverCockpitPrefs>(cockpitPrefs);
+  useEffect(() => {
+    cockpitPrefsRef.current = cockpitPrefs;
+  }, [cockpitPrefs]);
+
   const updateCockpitPrefs = useCallback((patch: Partial<DriverCockpitPrefs>) => {
     setCockpitPrefs((prev) => {
       const next = { ...prev, ...patch };
+      cockpitPrefsRef.current = next;
       saveDriverCockpitPrefs(next);
       return next;
     });
+  }, []);
+
+  // Android v3 Parity: Split Alert Chimes vs Voice Read-Out Helpers
+  const playDriverChime = useCallback((type: "alert" | "notification" | "success") => {
+    if (cockpitPrefsRef.current.alertChimesEnabled === false) return;
+    playSound(type);
+  }, []);
+
+  const speakDriverVoice = useCallback(
+    (channel: "ride" | "chat" | "nav", text: string, volume?: number) => {
+      if (!text || !text.trim()) return;
+      const prefs = cockpitPrefsRef.current;
+      if (channel === "nav") {
+        if (prefs.voiceNavigationEnabled === false) return;
+        if (profile?.muteHeadsUpVolume === true || profile?.voiceNavigationEnabled === false) return;
+        if (volume !== undefined && volume <= 0) return;
+      } else if (channel === "ride") {
+        if (prefs.voiceRideAlertsEnabled === false) return;
+      } else if (channel === "chat") {
+        if (prefs.voiceChatReadAloudEnabled === false) return;
+      }
+      speakText(text, volume);
+    },
+    [profile?.muteHeadsUpVolume, profile?.voiceNavigationEnabled]
+  );
+
+  // Android v3 Parity: Offline Signal Monitoring & Settlement Queue
+  const [isOnlineNetwork, setIsOnlineNetwork] = useState<boolean>(
+    typeof navigator !== "undefined" ? navigator.onLine : true
+  );
+  const [pendingOfflineSettlement, setPendingOfflineSettlement] = useState<{
+    rideId: string;
+    action: "auto_card" | "qr_generate" | "qr_manual_close" | "cash_report" | "cash_finalize";
+    paidWaitSeconds: number;
+    cashCollected?: number;
+    forceComplete?: boolean;
+    forceCompleteReason?: string | null;
+    queuedAtMs: number;
+  } | null>(null);
+  const [isRetryingOfflineSettlement, setIsRetryingOfflineSettlement] = useState(false);
+
+  // Android v3 Parity: 1-Tap "Unable to Pay / Log Unpaid Fare (£0)" Modal State
+  const [showUnpaidEscapeModal, setShowUnpaidEscapeModal] = useState(false);
+  const [unpaidEscapeReason, setUnpaidEscapeReason] = useState(
+    "Network / Stripe outage — no cash"
+  );
+  const [unpaidEscapeNote, setUnpaidEscapeNote] = useState("");
+
+  // Android v3 Parity: 5-Second White/Bright-Green Top Payment Confirmation Pop-Up Banner
+  const [paymentConfirmationBanner, setPaymentConfirmationBanner] = useState<{
+    id: string;
+    variant: "paid" | "unpaid";
+    title: string;
+    subtitle: string;
+    totalFare: number;
+    driverPayout: number;
+    tipAmount: number;
+  } | null>(null);
+  const paymentBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastPaymentBannerRideIdRef = useRef<string | null>(null);
+
+  const triggerPaymentConfirmationBanner = useCallback(
+    (payload: {
+      rideId: string;
+      variant: "paid" | "unpaid";
+      title: string;
+      subtitle: string;
+      totalFare: number;
+      driverPayout: number;
+      tipAmount: number;
+    }) => {
+      if (lastPaymentBannerRideIdRef.current === `${payload.rideId}_${payload.variant}`) {
+        return;
+      }
+      lastPaymentBannerRideIdRef.current = `${payload.rideId}_${payload.variant}`;
+      if (paymentBannerTimerRef.current) {
+        clearTimeout(paymentBannerTimerRef.current);
+      }
+      setPaymentConfirmationBanner({
+        id: `${payload.rideId}_${Date.now()}`,
+        variant: payload.variant,
+        title: payload.title,
+        subtitle: payload.subtitle,
+        totalFare: Number(payload.totalFare || 0),
+        driverPayout: Number(payload.driverPayout || 0),
+        tipAmount: Number(payload.tipAmount || 0),
+      });
+      playDriverChime("notification");
+      speakDriverVoice(
+        "ride",
+        payload.variant === "unpaid"
+          ? `Unpaid balance of ${Number(payload.totalFare || 0).toFixed(2)} pounds logged to passenger account.`
+          : `Payment received. You earned ${Number(payload.driverPayout || 0).toFixed(2)} pounds.`
+      );
+      paymentBannerTimerRef.current = setTimeout(() => {
+        setPaymentConfirmationBanner(null);
+        paymentBannerTimerRef.current = null;
+      }, 5000);
+    },
+    [playDriverChime, speakDriverVoice]
+  );
+
+  useEffect(() => {
+    const handleOnline = () => setIsOnlineNetwork(true);
+    const handleOffline = () => setIsOnlineNetwork(false);
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+      if (paymentBannerTimerRef.current) {
+        clearTimeout(paymentBannerTimerRef.current);
+      }
+    };
+  }, []);
+
+  const isLikelyNetworkError = useCallback((err: any) => {
+    if (typeof navigator !== "undefined" && !navigator.onLine) return true;
+    if (err instanceof TypeError) return true;
+    const msg = String(err?.message || "");
+    return /failed to fetch|network|offline|load failed|timed? out|abort/i.test(msg);
   }, []);
 
   const [isOnBreak, setIsOnBreak] = useState(false);
@@ -661,7 +792,7 @@ export default function DriverTerminal() {
         if (data.status === "cancelled" && data.cancelledBy === "passenger") {
           const fee = Number(data.cancellationFee || 0);
           setAcceptedStackedRideOffer(null);
-          playSound("alert");
+          playDriverChime("alert");
           if (navigator.vibrate) navigator.vibrate([250, 150, 250]);
           const msg =
             fee > 0
@@ -671,13 +802,12 @@ export default function DriverTerminal() {
             description: msg,
             duration: 6000,
           });
-          if (profile?.voiceNavigationEnabled !== false) {
-            speakText(
-              fee > 0
-                ? `Your next queued ride was cancelled by the passenger. A cancellation fee of ${fee.toFixed(2)} pounds has been credited.`
-                : "Your next queued ride was cancelled by the passenger."
-            );
-          }
+          speakDriverVoice(
+            "ride",
+            fee > 0
+              ? `Your next queued ride was cancelled by the passenger. A cancellation fee of ${fee.toFixed(2)} pounds has been credited.`
+              : "Your next queued ride was cancelled by the passenger."
+          );
           // Re-enable stacking on live_tracking so driver can receive another queued ride
           if (user && profile?.isStackingEnabled !== false) {
             updateDoc(doc(db, "live_tracking", user.uid), {
@@ -1448,8 +1578,8 @@ export default function DriverTerminal() {
         spokenDistancesRef.current.clear();
 
         if (navVoiceVolume > 0) {
-          // Speak the initial step instruction
-          speakText(initialSpokenText, navVoiceVolume);
+          // Speak the initial step instruction (respecting split Turn-by-Turn Navigation Voice toggle)
+          speakDriverVoice("nav", initialSpokenText, navVoiceVolume);
         }
       }
 
@@ -1480,7 +1610,7 @@ export default function DriverTerminal() {
 
             if (navVoiceVolume > 0) {
               const prepPhrase = `In ${distString}`;
-              speakText(`${prepPhrase}, ${nextPlain}${doubleTurnPlain}`, navVoiceVolume);
+              speakDriverVoice("nav", `${prepPhrase}, ${nextPlain}${doubleTurnPlain}`, navVoiceVolume);
             }
           }
         }
@@ -1528,7 +1658,7 @@ export default function DriverTerminal() {
             rideState === "en_route_pickup"
               ? "You have arrived at the pickup location."
               : "You have arrived at your destination.";
-          speakText(text, navVoiceVolume);
+          speakDriverVoice("nav", text, navVoiceVolume);
         }
         if (mapInstance && (mapInstance.getZoom() || 0) < 18) {
           mapInstance.setZoom(18);
@@ -2407,12 +2537,24 @@ export default function DriverTerminal() {
             data.status === "completed" &&
             rideState === "completed"
           ) {
+            const finalizedTotal = Number(
+              data.totalFarePaid ??
+                (Number(data.finalFare ?? data.fareEstimate ?? activeRide?.fareEstimate ?? 0) +
+                  Number(data.tipAmount ?? activeRide?.tipAmount ?? 0))
+            );
+            const finalizedTip = Number(data.tipAmount ?? activeRide?.tipAmount ?? 0);
+            const finalizedPayout = Number(
+              data.driverEarnings ?? activeRide?.driverEarnings ?? finalizedTotal
+            );
+            const isUnpaidLogged = data.paymentStatus === "unpaid_logged";
+
             setActiveRide((prev) =>
               prev
                 ? {
                     ...prev,
                     status: data.status,
                     paymentMethod: data.paymentMethod ?? prev.paymentMethod,
+                    paymentStatus: data.paymentStatus ?? prev.paymentStatus,
                     finalFare: data.finalFare ?? prev.finalFare,
                     tipAmount: data.tipAmount ?? prev.tipAmount,
                     totalFarePaid: data.totalFarePaid ?? prev.totalFarePaid,
@@ -2422,11 +2564,22 @@ export default function DriverTerminal() {
                   }
                 : prev
             );
-            toast.success("Trip Finalized", {
-              description: "The trip payment has been confirmed.",
-            });
+            setPendingOfflineSettlement(null);
             setPaymentUrl(null);
             setRideState("review");
+            triggerPaymentConfirmationBanner({
+              rideId: activeRide.id,
+              variant: isUnpaidLogged ? "unpaid" : "paid",
+              title: isUnpaidLogged ? "Unpaid Balance Logged" : "Payment Received",
+              subtitle: isUnpaidLogged
+                ? "Added to passenger account • £0 fee charged"
+                : data.paymentMethod === "cash"
+                  ? "Cash trip settled • Recorded"
+                  : "Deposited to Stripe • Settled",
+              totalFare: finalizedTotal,
+              driverPayout: finalizedPayout,
+              tipAmount: finalizedTip,
+            });
           } else {
             if (data.liveEtaSeconds !== undefined && data.liveEtaSeconds !== null) {
               setLiveEtaSeconds(data.liveEtaSeconds);
@@ -2440,8 +2593,8 @@ export default function DriverTerminal() {
             // Real-time passenger tip notification (no client write needed)
             if (incomingTip > lastSeenTipAmountRef.current + 0.009) {
               lastSeenTipAmountRef.current = incomingTip;
-              playSound("notification");
-              speakText(`Passenger added a ${incomingTip.toFixed(2)} pound tip`);
+              playDriverChime("notification");
+              speakDriverVoice("ride", `Passenger added a ${incomingTip.toFixed(2)} pound tip`);
               toast.success("Tip Received!", {
                 description: `Passenger added a £${incomingTip.toFixed(2)} tip (100% yours).`,
                 duration: 7000,
@@ -2534,8 +2687,8 @@ export default function DriverTerminal() {
               }
 
               // Play alert chime + TTS announcement + toast
-              playSound("notification");
-              speakText(`Journey updated by passenger. ${summaryText}`);
+              playDriverChime("notification");
+              speakDriverVoice("ride", `Journey updated by passenger. ${summaryText}`);
               toast.info(`Journey Updated${deltaLabel}`, {
                 description: summaryText,
                 duration: 9000,
@@ -2579,7 +2732,7 @@ export default function DriverTerminal() {
       interval = setInterval(() => setIncomingTimer((prev) => prev - 1), 1000);
       if (incomingTimer % 3 === 0) {
         if (!profile?.muteRideOfferAlerts) {
-          playSound("alert");
+          playDriverChime("alert");
         }
         if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
       }
@@ -2587,7 +2740,7 @@ export default function DriverTerminal() {
       handleDeclineRide();
     }
     return () => clearInterval(interval);
-  }, [rideState, incomingTimer, profile?.muteRideOfferAlerts]);
+  }, [rideState, incomingTimer, profile?.muteRideOfferAlerts, playDriverChime]);
 
   // Timer simulation for Stacked Incoming request
   useEffect(() => {
@@ -2603,7 +2756,7 @@ export default function DriverTerminal() {
       );
       if (stackedIncomingTimer % 3 === 0) {
         if (!profile?.muteRideOfferAlerts) {
-          playSound("alert");
+          playDriverChime("alert");
         }
         if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
       }
@@ -2799,7 +2952,7 @@ export default function DriverTerminal() {
             nowMs - lastSpeedAlertAtRef.current >= 20_000
           ) {
             lastSpeedAlertAtRef.current = nowMs;
-            playSound("alert");
+            playDriverChime("alert");
             toast.warning(`Speed Alert: ${mph} mph`, {
               description: `Above your ${cockpitPrefs.speedAlertMph} mph cockpit alert limit.`,
               duration: 4000,
@@ -3524,11 +3677,17 @@ export default function DriverTerminal() {
 
       if (latestMsg && latestMsg.id !== lastPopupMessageIdRef.current) {
         lastPopupMessageIdRef.current = latestMsg.id;
-        playSound("notification");
+        playDriverChime("notification");
         if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
-        
+
         if (!isChatOpen) {
           setIncomingPopupMessage({ id: latestMsg.id, text: latestMsg.text });
+          if (latestMsg.text) {
+            speakDriverVoice(
+              "chat",
+              `Message from passenger. ${String(latestMsg.text).trim().slice(0, 140)}`
+            );
+          }
         }
       }
 
@@ -4208,66 +4367,7 @@ export default function DriverTerminal() {
 
     // Generate the Direct-to-Driver QR Payment Link via authenticated server endpoint
     if (activeRide?.id && activeRide?.isReal && user) {
-      try {
-        const token = await user.getIdToken();
-        const response = await fetch("/api/rides/create-trip-payment", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            rideId: activeRide.id,
-            paidWaitSeconds: totalPaidWaitSeconds,
-            tipAmount: activeRide?.tipAmount || 0,
-          }),
-        });
-
-        const data = await response.json();
-        if (!response.ok) {
-          throw new Error(data?.error || "Failed to generate trip payment session");
-        }
-        if (data.url) {
-          setPaymentUrl(data.url);
-        }
-
-        const completeRes = await fetch("/api/rides/complete", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            rideId: activeRide.id,
-            action: "qr_pending",
-            paidWaitSeconds: totalPaidWaitSeconds,
-            earlyCompletionReason: isEarlyCompletion ? earlyCompletionReason : undefined,
-            paymentUrl: data.url,
-            checkoutSessionId: data.sessionId || null,
-          }),
-        });
-        const completeData = await completeRes.json();
-        if (completeRes.ok) {
-          setActiveRide((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  finalFare: completeData.finalFare ?? data.effectiveBaseFare ?? prev.finalFare,
-                  tipAmount: completeData.tipAmount ?? data.sanitizedTip ?? prev.tipAmount,
-                  totalFarePaid: completeData.totalFarePaid ?? data.totalAmount,
-                  driverEarnings: completeData.driverEarnings,
-                  platformFee: completeData.platformFee,
-                  fareContractVersion: "v2_excl_tip",
-                }
-              : null
-          );
-        }
-      } catch (err: any) {
-        console.error("Payment generation failed:", err);
-        toast.error(err?.message || "Payment link generation failed.");
-      } finally {
-        setIsGeneratingPayment(false);
-      }
+      await handleGenerateManualQr(totalPaidWaitSeconds);
     } else {
       setIsGeneratingPayment(false);
     }
@@ -4275,8 +4375,119 @@ export default function DriverTerminal() {
     if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
   };
 
-  const handleAutoPaymentCompletion = async () => {
+  const handleGenerateManualQr = async (lockedWaitSeconds?: number) => {
+    if (!activeRide?.id || !activeRide?.isReal || !user) return;
+    const waitSecs = lockedWaitSeconds !== undefined ? lockedWaitSeconds : totalPaidWaitSeconds;
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      setPendingOfflineSettlement({
+        rideId: activeRide.id,
+        action: "qr_generate",
+        paidWaitSeconds: waitSecs,
+        queuedAtMs: Date.now(),
+      });
+      setIsGeneratingPayment(false);
+      toast.warning("No Signal — Queued QR Request", {
+        description: "Will automatically generate the Stripe QR code once connection returns.",
+      });
+      return;
+    }
+
+    setIsGeneratingPayment(true);
+    try {
+      const token = await user.getIdToken();
+      const response = await fetch("/api/rides/create-trip-payment", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          rideId: activeRide.id,
+          paidWaitSeconds: waitSecs,
+          tipAmount: activeRide?.tipAmount || 0,
+        }),
+      });
+
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data?.error || "Failed to generate trip payment session");
+      }
+      if (data.url) {
+        setPaymentUrl(data.url);
+      }
+
+      const completeRes = await fetch("/api/rides/complete", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          rideId: activeRide.id,
+          action: "qr_pending",
+          paidWaitSeconds: waitSecs,
+          earlyCompletionReason: isEarlyCompletion ? earlyCompletionReason : undefined,
+          paymentUrl: data.url,
+          checkoutSessionId: data.sessionId || null,
+        }),
+      });
+      const completeData = await completeRes.json();
+      if (completeRes.ok) {
+        setPendingOfflineSettlement(null);
+        setActiveRide((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: "awaiting_payment",
+                hasCardOnFile: false,
+                paymentMethod: "stripe_qr",
+                finalFare: completeData.finalFare ?? data.effectiveBaseFare ?? prev.finalFare,
+                tipAmount: completeData.tipAmount ?? data.sanitizedTip ?? prev.tipAmount,
+                totalFarePaid: completeData.totalFarePaid ?? data.totalAmount,
+                driverEarnings: completeData.driverEarnings,
+                platformFee: completeData.platformFee,
+                fareContractVersion: "v2_excl_tip",
+              }
+            : null
+        );
+      }
+    } catch (err: any) {
+      console.error("Payment generation failed:", err);
+      if (isLikelyNetworkError(err)) {
+        setPendingOfflineSettlement({
+          rideId: activeRide.id,
+          action: "qr_generate",
+          paidWaitSeconds: waitSecs,
+          queuedAtMs: Date.now(),
+        });
+        toast.warning("No Signal — Queued for Auto-Retry", {
+          description: "Will generate the Stripe QR code automatically when back online.",
+        });
+      } else {
+        toast.error(err?.message || "Payment link generation failed.");
+      }
+    } finally {
+      setIsGeneratingPayment(false);
+    }
+  };
+
+  const handleAutoPaymentCompletion = async (lockedWaitSeconds?: number) => {
+    const waitSecs = lockedWaitSeconds !== undefined ? lockedWaitSeconds : totalPaidWaitSeconds;
     if (activeRide?.id && activeRide?.isReal && user) {
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setPendingOfflineSettlement({
+          rideId: activeRide.id,
+          action: "auto_card",
+          paidWaitSeconds: waitSecs,
+          queuedAtMs: Date.now(),
+        });
+        setIsGeneratingPayment(false);
+        toast.warning("No Signal — Auto-Charge Queued", {
+          description: "Will charge the saved card automatically once signal returns.",
+        });
+        return;
+      }
+
       try {
         const token = await user.getIdToken();
         const res = await fetch("/api/rides/complete", {
@@ -4288,7 +4499,7 @@ export default function DriverTerminal() {
           body: JSON.stringify({
             rideId: activeRide.id,
             action: "auto_card",
-            paidWaitSeconds: totalPaidWaitSeconds,
+            paidWaitSeconds: waitSecs,
             earlyCompletionReason: isEarlyCompletion ? earlyCompletionReason : undefined,
           }),
         });
@@ -4296,6 +4507,8 @@ export default function DriverTerminal() {
         if (!res.ok) {
           throw new Error(data?.error || "Failed to process auto payment");
         }
+
+        setPendingOfflineSettlement(null);
 
         // Seamless zero-money-loss fallback: card missing/declined/requires 3DS -> show live QR checkout
         if (data.fallbackToQr) {
@@ -4334,6 +4547,7 @@ export default function DriverTerminal() {
                 ...prev,
                 status: "completed",
                 paymentMethod: "stripe_auto",
+                paymentStatus: "paid",
                 finalFare: data.finalFare,
                 tipAmount: data.tipAmount,
                 totalFarePaid: data.totalFarePaid,
@@ -4343,24 +4557,120 @@ export default function DriverTerminal() {
               }
             : null
         );
+        setIsGeneratingPayment(false);
+        setRideState("review");
+        triggerPaymentConfirmationBanner({
+          rideId: activeRide.id,
+          variant: "paid",
+          title: "Payment Received",
+          subtitle: "Deposited to Stripe • Auto-Charged",
+          totalFare: Number(data.totalFarePaid ?? data.finalFare ?? activeRide.fareEstimate ?? 0),
+          driverPayout: Number(data.driverEarnings ?? 0),
+          tipAmount: Number(data.tipAmount ?? 0),
+        });
+        return;
       } catch (err: any) {
         console.error("Failed to process auto payment:", err);
-        toast.error(err?.message || "Failed to finalize auto payment.");
+        if (isLikelyNetworkError(err)) {
+          setPendingOfflineSettlement({
+            rideId: activeRide.id,
+            action: "auto_card",
+            paidWaitSeconds: waitSecs,
+            queuedAtMs: Date.now(),
+          });
+          toast.warning("No Signal — Queued for Auto-Retry", {
+            description: "Trip fare locked. Will retry auto-payment when connection returns.",
+          });
+        } else {
+          toast.error(err?.message || "Failed to finalize auto payment.");
+        }
         setIsGeneratingPayment(false);
         return;
       }
     }
     setIsGeneratingPayment(false);
     setRideState("review");
-    toast.success("Payment Confirmed via Stripe", {
-      description: "Passenger's saved card was charged automatically.",
+    triggerPaymentConfirmationBanner({
+      rideId: activeRide?.id || "demo_auto",
+      variant: "paid",
+      title: "Payment Received",
+      subtitle: "Deposited to Stripe • Auto-Charged",
+      totalFare: Number(activeRide?.totalFarePaid ?? activeRide?.fareEstimate ?? 38.5),
+      driverPayout: Number(activeRide?.driverEarnings ?? (activeRide?.fareEstimate || 38.5) * (1 - fareConfig.commissionRate)),
+      tipAmount: Number(activeRide?.tipAmount ?? 0),
     });
   };
 
-  const handleClosePayment = async () => {
+  const handleClosePayment = async (lockedWaitSeconds?: number) => {
+    const waitSecs = lockedWaitSeconds !== undefined ? lockedWaitSeconds : totalPaidWaitSeconds;
     if (activeRide?.id && activeRide?.isReal && user) {
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setPendingOfflineSettlement({
+          rideId: activeRide.id,
+          action: "qr_manual_close",
+          paidWaitSeconds: waitSecs,
+          queuedAtMs: Date.now(),
+        });
+        toast.warning("No Signal — Queued Payment Check", {
+          description: "Will verify & close payment automatically once back online.",
+        });
+        return;
+      }
+
       try {
         const token = await user.getIdToken();
+        // First actively verify with Stripe in case the webhook was delayed
+        const verifyRes = await fetch(`/api/rides/${encodeURIComponent(activeRide.id)}/verify-payment`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+        });
+        if (verifyRes.ok) {
+          const verifyData = await verifyRes.json();
+          if (verifyData?.paid === true || verifyData?.status === "completed") {
+            setPendingOfflineSettlement(null);
+            const totalFare = Number(
+              verifyData.totalFarePaid ??
+                verifyData.finalFare ??
+                activeRide.totalFarePaid ??
+                activeRide.fareEstimate ??
+                0
+            );
+            const driverPayout = Number(verifyData.driverEarnings ?? activeRide.driverEarnings ?? 0);
+            const tipAmt = Number(verifyData.tipAmount ?? activeRide.tipAmount ?? 0);
+            setActiveRide((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    status: "completed",
+                    paymentMethod: verifyData.paymentMethod || "stripe_qr",
+                    paymentStatus: "paid",
+                    finalFare: verifyData.finalFare ?? prev.finalFare,
+                    tipAmount: tipAmt,
+                    totalFarePaid: totalFare,
+                    driverEarnings: driverPayout,
+                    platformFee: verifyData.platformFee ?? prev.platformFee,
+                    fareContractVersion: "v2_excl_tip",
+                  }
+                : null
+            );
+            setRideState("review");
+            setPaymentUrl(null);
+            triggerPaymentConfirmationBanner({
+              rideId: activeRide.id,
+              variant: "paid",
+              title: "Payment Received",
+              subtitle: "Deposited to Stripe • QR Verified",
+              totalFare,
+              driverPayout,
+              tipAmount: tipAmt,
+            });
+            return;
+          }
+        }
+
         const res = await fetch("/api/rides/complete", {
           method: "POST",
           headers: {
@@ -4370,7 +4680,7 @@ export default function DriverTerminal() {
           body: JSON.stringify({
             rideId: activeRide.id,
             action: "qr_manual_close",
-            paidWaitSeconds: totalPaidWaitSeconds,
+            paidWaitSeconds: waitSecs,
             earlyCompletionReason: isEarlyCompletion ? earlyCompletionReason : undefined,
           }),
         });
@@ -4378,6 +4688,7 @@ export default function DriverTerminal() {
         if (!res.ok) {
           throw new Error(data?.error || "Failed to close QR payment");
         }
+        setPendingOfflineSettlement(null);
         setActiveRide((prev) =>
           prev
             ? {
@@ -4393,9 +4704,33 @@ export default function DriverTerminal() {
               }
             : null
         );
+        setRideState("review");
+        setPaymentUrl(null);
+        triggerPaymentConfirmationBanner({
+          rideId: activeRide.id,
+          variant: "paid",
+          title: "Payment Confirmed",
+          subtitle: "Stripe QR Settlement Closed",
+          totalFare: Number(data.totalFarePaid ?? data.finalFare ?? activeRide.fareEstimate ?? 0),
+          driverPayout: Number(data.driverEarnings ?? 0),
+          tipAmount: Number(data.tipAmount ?? 0),
+        });
+        return;
       } catch (err: any) {
         console.error("Failed to complete ride via QR:", err);
-        toast.error(err?.message || "Failed to finalize ride payment.");
+        if (isLikelyNetworkError(err)) {
+          setPendingOfflineSettlement({
+            rideId: activeRide.id,
+            action: "qr_manual_close",
+            paidWaitSeconds: waitSecs,
+            queuedAtMs: Date.now(),
+          });
+          toast.warning("No Signal — Queued for Auto-Retry", {
+            description: "Will retry confirming payment as soon as connection returns.",
+          });
+        } else {
+          toast.error(err?.message || "Failed to finalize ride payment.");
+        }
         return;
       }
     }
@@ -4403,17 +4738,51 @@ export default function DriverTerminal() {
     setPaymentUrl(null);
   };
 
-  const handleCashPayment = async (forceComplete: boolean = false) => {
+  const handleCashPayment = async (
+    forceComplete: boolean = false,
+    overrides?: {
+      cashOverride?: number;
+      reasonOverride?: string | null;
+      lockedWaitSeconds?: number;
+    }
+  ) => {
+    const waitSecs =
+      overrides?.lockedWaitSeconds !== undefined
+        ? overrides.lockedWaitSeconds
+        : totalPaidWaitSeconds;
+
     if (activeRide?.id && activeRide?.isReal && user) {
       try {
         const currentCashInput = cashCollectedInputRef.current || cashCollectedInput;
-        let cashValue: number | undefined;
-        if (!forceComplete && currentCashInput.trim() !== "") {
+        let cashValue: number | undefined = overrides?.cashOverride;
+        if (cashValue === undefined && !forceComplete && currentCashInput.trim() !== "") {
           cashValue = parseFloat(currentCashInput);
           if (isNaN(cashValue) || cashValue < 0) {
             toast.error("Please enter a valid cash amount");
             return;
           }
+        }
+        const resolvedReason =
+          overrides?.reasonOverride !== undefined
+            ? overrides.reasonOverride
+            : forceCompleteReasonRef.current || forceCompleteReason || null;
+
+        if (typeof navigator !== "undefined" && !navigator.onLine) {
+          setPendingOfflineSettlement({
+            rideId: activeRide.id,
+            action: forceComplete ? "cash_finalize" : "cash_report",
+            paidWaitSeconds: waitSecs,
+            cashCollected: cashValue,
+            forceComplete,
+            forceCompleteReason: resolvedReason,
+            queuedAtMs: Date.now(),
+          });
+          setShowCashConfirm(false);
+          setShowUnpaidEscapeModal(false);
+          toast.warning("No Signal — Cash Report Queued", {
+            description: "Saved locally and will auto-submit once signal returns.",
+          });
+          return;
         }
 
         const token = await user.getIdToken();
@@ -4426,10 +4795,10 @@ export default function DriverTerminal() {
           body: JSON.stringify({
             rideId: activeRide.id,
             action: forceComplete ? "cash_finalize" : "cash_report",
-            paidWaitSeconds: totalPaidWaitSeconds,
+            paidWaitSeconds: waitSecs,
             cashCollected: cashValue,
             forceComplete,
-            forceCompleteReason: forceCompleteReasonRef.current || forceCompleteReason || null,
+            forceCompleteReason: resolvedReason,
             earlyCompletionReason: isEarlyCompletion ? earlyCompletionReason : undefined,
           }),
         });
@@ -4437,6 +4806,9 @@ export default function DriverTerminal() {
         if (!res.ok) {
           throw new Error(data?.error || "Failed to record cash payment");
         }
+
+        setPendingOfflineSettlement(null);
+        setShowUnpaidEscapeModal(false);
 
         if (data.awaitingCashConfirm) {
           setShowCashConfirm(false);
@@ -4459,12 +4831,14 @@ export default function DriverTerminal() {
         }
 
         const platformFee = Number(data.platformFee || 0);
+        const isUnpaidLogged = data.paymentStatus === "unpaid_logged";
         setActiveRide((prev) =>
           prev
             ? {
                 ...prev,
                 status: "completed",
                 paymentMethod: "cash",
+                paymentStatus: data.paymentStatus || "cash_settled",
                 finalFare: data.finalFare,
                 tipAmount: data.tipAmount,
                 totalFarePaid: data.totalFarePaid,
@@ -4475,17 +4849,54 @@ export default function DriverTerminal() {
             : null
         );
 
-        toast.warning("Cash Trip Recorded", {
-          description: `£${platformFee.toFixed(2)} (${(fareConfig.commissionRate * 100).toFixed(0)}%${fareConfig.fixedTripFee ? ` + £${fareConfig.fixedTripFee.toFixed(2)}` : ''}) platform fee has been added to your pending account balance.`,
-          duration: 5000,
+        setRideState("review");
+        setPaymentUrl(null);
+        triggerPaymentConfirmationBanner({
+          rideId: activeRide.id,
+          variant: isUnpaidLogged ? "unpaid" : "paid",
+          title: isUnpaidLogged ? "Unpaid Balance Logged" : "Cash Trip Recorded",
+          subtitle: isUnpaidLogged
+            ? "Added to passenger account • £0 fee charged"
+            : `£${platformFee.toFixed(2)} commission logged to balance`,
+          totalFare: Number(data.totalFarePaid ?? data.finalFare ?? activeRide.fareEstimate ?? 0),
+          driverPayout: Number(data.driverEarnings ?? 0),
+          tipAmount: Number(data.tipAmount ?? 0),
         });
+        return;
       } catch (err: any) {
         console.error("Failed to record cash payment:", err);
-        toast.error(err?.message || "Failed to record cash payment.");
+        if (isLikelyNetworkError(err)) {
+          const currentCashInput = cashCollectedInputRef.current || cashCollectedInput;
+          const fallbackCashVal =
+            overrides?.cashOverride !== undefined
+              ? overrides.cashOverride
+              : !forceComplete && currentCashInput.trim() !== ""
+                ? parseFloat(currentCashInput)
+                : undefined;
+          setPendingOfflineSettlement({
+            rideId: activeRide.id,
+            action: forceComplete ? "cash_finalize" : "cash_report",
+            paidWaitSeconds: waitSecs,
+            cashCollected: Number.isFinite(fallbackCashVal as number) ? fallbackCashVal : undefined,
+            forceComplete,
+            forceCompleteReason:
+              overrides?.reasonOverride !== undefined
+                ? overrides.reasonOverride
+                : forceCompleteReasonRef.current || forceCompleteReason || null,
+            queuedAtMs: Date.now(),
+          });
+          setShowCashConfirm(false);
+          setShowUnpaidEscapeModal(false);
+          toast.warning("No Signal — Queued for Auto-Retry", {
+            description: "Will submit automatically when connection returns.",
+          });
+        } else {
+          toast.error(err?.message || "Failed to record cash payment.");
+        }
         return;
       }
     } else {
-      const waitFare = (totalPaidWaitSeconds / 60) * fareConfig.waitRatePerMinute;
+      const waitFare = (waitSecs / 60) * fareConfig.waitRatePerMinute;
       setActiveRide((prev) =>
         prev
           ? {
@@ -4505,6 +4916,118 @@ export default function DriverTerminal() {
     setRideState("review");
     setPaymentUrl(null);
   };
+
+  // Android v3 Parity: 10-Second Background Stripe QR Verification Polling
+  useEffect(() => {
+    if (
+      rideState !== "completed" ||
+      !activeRide?.isReal ||
+      !activeRide?.id ||
+      !paymentUrl ||
+      !isOnlineNetwork ||
+      !user
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const pollVerify = async () => {
+      try {
+        const token = await user.getIdToken();
+        const res = await fetch(
+          `/api/rides/${encodeURIComponent(activeRide.id)}/verify-payment`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+          }
+        );
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (cancelled) return;
+        if (data?.paid === true || data?.status === "completed") {
+          const totalFare = Number(
+            data.totalFarePaid ??
+              data.finalFare ??
+              activeRide.totalFarePaid ??
+              activeRide.fareEstimate ??
+              0
+          );
+          const driverPayout = Number(data.driverEarnings ?? activeRide.driverEarnings ?? 0);
+          const tipAmt = Number(data.tipAmount ?? activeRide.tipAmount ?? 0);
+          setActiveRide((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: "completed",
+                  paymentMethod: data.paymentMethod || "stripe_qr",
+                  paymentStatus: "paid",
+                  finalFare: data.finalFare ?? prev.finalFare,
+                  tipAmount: tipAmt,
+                  totalFarePaid: totalFare,
+                  driverEarnings: driverPayout,
+                  platformFee: data.platformFee ?? prev.platformFee,
+                  fareContractVersion: "v2_excl_tip",
+                }
+              : null
+          );
+          setPendingOfflineSettlement(null);
+          setPaymentUrl(null);
+          setRideState("review");
+          triggerPaymentConfirmationBanner({
+            rideId: activeRide.id,
+            variant: "paid",
+            title: "Payment Received",
+            subtitle: "Deposited to Stripe • Auto-Verified",
+            totalFare,
+            driverPayout,
+            tipAmount: tipAmt,
+          });
+        }
+      } catch {
+        // Silent retry on next 10s tick
+      }
+    };
+
+    const interval = setInterval(pollVerify, 10_000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [rideState, activeRide?.id, activeRide?.isReal, paymentUrl, isOnlineNetwork, user, triggerPaymentConfirmationBanner]);
+
+  // Android v3 Parity: Auto-Retry Queued Offline Settlement When Signal Returns
+  const replayQueuedOfflineSettlement = useCallback(async () => {
+    if (!pendingOfflineSettlement || isRetryingOfflineSettlement) return;
+    if (typeof navigator !== "undefined" && !navigator.onLine) return;
+    const item = pendingOfflineSettlement;
+    setIsRetryingOfflineSettlement(true);
+    try {
+      if (item.action === "auto_card") {
+        await handleAutoPaymentCompletion(item.paidWaitSeconds);
+      } else if (item.action === "qr_generate") {
+        await handleGenerateManualQr(item.paidWaitSeconds);
+      } else if (item.action === "qr_manual_close") {
+        await handleClosePayment(item.paidWaitSeconds);
+      } else if (item.action === "cash_report" || item.action === "cash_finalize") {
+        await handleCashPayment(Boolean(item.forceComplete), {
+          cashOverride: item.cashCollected,
+          reasonOverride: item.forceCompleteReason,
+          lockedWaitSeconds: item.paidWaitSeconds,
+        });
+      }
+    } finally {
+      setIsRetryingOfflineSettlement(false);
+    }
+  }, [pendingOfflineSettlement, isRetryingOfflineSettlement]);
+
+  useEffect(() => {
+    if (isOnlineNetwork && pendingOfflineSettlement && !isRetryingOfflineSettlement) {
+      replayQueuedOfflineSettlement();
+    }
+  }, [isOnlineNetwork, pendingOfflineSettlement, isRetryingOfflineSettlement, replayQueuedOfflineSettlement]);
 
   const maxDim = Math.max(windowSize.width, windowSize.height);
   const mapSize = maxDim * 1.45; // slightly larger than sqrt(2) diagonal
@@ -5359,15 +5882,53 @@ export default function DriverTerminal() {
                       </p>
                     )}
 
-                    <div className="relative mb-8 bg-white p-4 rounded-3xl inline-block shadow-[0_0_50px_rgba(255,255,255,0.05)] border-4 border-white/10 min-w-[212px] min-h-[212px]">
-                      {isGeneratingPayment || !paymentUrl ? (
+                    {/* Offline Signal Queue Banner (Android v3 Parity) */}
+                    {(!isOnlineNetwork || pendingOfflineSettlement) && (
+                      <div className="mb-5 bg-amber-500/15 border border-amber-400/50 rounded-2xl p-3 text-left flex items-start gap-2.5">
+                        <WifiOff className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                        <div className="flex-1 min-w-0">
+                          <p className="text-[11px] font-black uppercase tracking-wider text-amber-300">
+                            {!isOnlineNetwork
+                              ? "No Signal — Will Auto-Retry When Back Online"
+                              : "Retrying Queued Settlement..."}
+                          </p>
+                          <p className="text-[11px] text-amber-100/90 font-medium mt-0.5 leading-snug">
+                            Trip fare & wait time are locked safely. You can also switch to Cash or log an unpaid balance below.
+                          </p>
+                          {isOnlineNetwork && pendingOfflineSettlement && (
+                            <button
+                              onClick={() => replayQueuedOfflineSettlement()}
+                              disabled={isRetryingOfflineSettlement}
+                              className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-400 text-black text-[10px] font-black uppercase tracking-wider active:scale-95 transition-transform disabled:opacity-50"
+                            >
+                              <RefreshCw className={cn("w-3 h-3", isRetryingOfflineSettlement && "animate-spin")} />
+                              {isRetryingOfflineSettlement ? "Retrying..." : "Retry Now"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="relative mb-6 bg-white p-4 rounded-3xl inline-block shadow-[0_0_50px_rgba(255,255,255,0.05)] border-4 border-white/10 min-w-[212px] min-h-[212px]">
+                      {isGeneratingPayment ? (
                         <div className="w-[180px] h-[180px] flex flex-col items-center justify-center gap-4">
                           <div className="w-10 h-10 border-4 border-[#00D26A] border-t-transparent rounded-full animate-spin"></div>
                           <p className="text-[10px] font-black text-[#0D0D0F] uppercase tracking-widest">
-                            {isGeneratingPayment
-                              ? "Securing QR..."
-                              : "Finalizing..."}
+                            Securing Payment...
                           </p>
+                        </div>
+                      ) : !paymentUrl ? (
+                        <div className="w-[180px] h-[180px] flex flex-col items-center justify-center gap-3 px-2">
+                          <QrCode className="w-10 h-10 text-black/80" />
+                          <p className="text-[11px] font-black text-black uppercase tracking-wide leading-tight">
+                            No QR Link Ready Yet
+                          </p>
+                          <button
+                            onClick={() => handleGenerateManualQr()}
+                            className="w-full py-2 px-3 rounded-xl bg-[#00B85C] text-white border border-black text-[11px] font-black uppercase tracking-wider active:scale-95 transition-transform"
+                          >
+                            Generate Stripe QR Code
+                          </button>
                         </div>
                       ) : (
                         <div className="relative group">
@@ -5382,18 +5943,61 @@ export default function DriverTerminal() {
                       )}
                     </div>
 
-                    <div className="space-y-4 mb-10">
+                    {paymentUrl && (
+                      <div className="mb-6 flex items-center justify-center gap-2">
+                        <button
+                          onClick={async () => {
+                            try {
+                              if (navigator.share) {
+                                await navigator.share({
+                                  title: "AnyRoller Trip Payment",
+                                  text: "Tap to pay your AnyRoller trip fare securely via Stripe:",
+                                  url: paymentUrl,
+                                });
+                              } else {
+                                await navigator.clipboard?.writeText(paymentUrl);
+                                toast.success("Payment Link Copied", {
+                                  description: "Paste into SMS or WhatsApp for the passenger.",
+                                });
+                              }
+                            } catch {
+                              // User dismissed share sheet
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#252529] border border-white/20 text-white text-xs font-black uppercase tracking-wider hover:bg-[#333338] active:scale-95 transition-all"
+                        >
+                          <Share2 className="w-3.5 h-3.5 text-[#00D26A]" />
+                          Send Link
+                        </button>
+                        <button
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard?.writeText(paymentUrl);
+                              toast.success("Stripe Link Copied");
+                            } catch {
+                              toast.error("Could not copy payment link");
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#252529] border border-white/20 text-[#E4E4E7] text-xs font-black uppercase tracking-wider hover:bg-[#333338] active:scale-95 transition-all"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          Copy
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="space-y-3 mb-7">
                       <p className="text-sm text-white font-bold px-4">
                         "Please scan to pay directly to my account."
                       </p>
                       <div className="flex items-center justify-center gap-2 text-[10px] font-black text-[#E4E4E7] uppercase tracking-widest bg-[#252529] md:w-max mx-auto px-3 py-1.5 rounded-full border border-[#333338]">
                         <Zap className="w-3 h-3 text-emerald-500 fill-emerald-500" />
-                        Stripe Direct Handshake
+                        Stripe Direct • Auto-Checking Every 10s
                       </div>
                     </div>
 
                     <button
-                      onClick={handleClosePayment}
+                      onClick={() => handleClosePayment()}
                       className="w-full h-12 bg-[#00D26A] text-[#0D0D0F] rounded-2xl font-black text-sm shadow-[0_4px_25px_rgba(0,210,106,0.3)] active:scale-95 transition-transform"
                     >
                       CHECK / CONFIRM PAYMENT
@@ -5402,12 +6006,110 @@ export default function DriverTerminal() {
                       Closes automatically once Stripe confirms payment
                     </p>
 
-                    <button
-                      onClick={() => setShowCashConfirm(true)}
-                      className="mt-4 text-xs font-bold text-[#A1A1AA] uppercase tracking-widest hover:text-white transition-colors"
-                    >
-                      Skip / Cash Received
-                    </button>
+                    <div className="mt-4 flex flex-col gap-2.5">
+                      <button
+                        onClick={() => setShowCashConfirm(true)}
+                        className="w-full py-2.5 rounded-xl bg-[#252529] border border-white/20 text-xs font-black text-white uppercase tracking-widest hover:bg-[#333338] active:scale-95 transition-all"
+                      >
+                        Skip / Cash Received
+                      </button>
+                      <button
+                        onClick={() => {
+                          setUnpaidEscapeReason("Network / Stripe outage — no cash");
+                          setUnpaidEscapeNote("");
+                          setShowUnpaidEscapeModal(true);
+                        }}
+                        className="w-full py-2.5 rounded-xl bg-amber-500/10 border border-amber-400/40 text-[11px] font-black text-amber-300 uppercase tracking-wider hover:bg-amber-500/20 active:scale-95 transition-all"
+                      >
+                        Unable to Pay / Log Unpaid Fare (£0)
+                      </button>
+                    </div>
+
+                    <AnimatePresence>
+                      {showUnpaidEscapeModal && !isAwaitingCashConfirm && (
+                        <motion.div
+                          initial={{ opacity: 0, scale: 0.95 }}
+                          animate={{ opacity: 1, scale: 1 }}
+                          exit={{ opacity: 0, scale: 0.95 }}
+                          className="absolute inset-0 z-50 bg-[#1A1A1E]/95 backdrop-blur-md flex flex-col justify-start p-4 pb-28 text-center rounded-t-3xl border-t border-white/20 overflow-y-auto"
+                        >
+                          <button
+                            onClick={() => setShowUnpaidEscapeModal(false)}
+                            className="absolute top-4 right-4 flex items-center justify-center w-8 h-8 bg-[#2C2C30] hover:bg-white/10 rounded-full transition-colors z-50"
+                          >
+                            <X className="w-4 h-4 text-white" />
+                          </button>
+
+                          <div className="pt-4 text-left">
+                            <div className="w-12 h-12 rounded-full bg-amber-500/20 border border-white/20 flex items-center justify-center mx-auto mb-3">
+                              <AlertTriangle className="w-6 h-6 text-amber-400" />
+                            </div>
+                            <h3 className="text-white text-base font-black tracking-wide mb-1 uppercase text-center">
+                              Log Unpaid Fare (£0)
+                            </h3>
+                            <p className="text-[#E4E4E7] text-xs mb-4 leading-relaxed font-medium text-center">
+                              Records £0.00 collected and adds the unpaid fare to the passenger&apos;s account balance. <span className="text-[#00D26A] font-bold">£0.00 platform fee</span> will be deducted from you.
+                            </p>
+
+                            <div className="space-y-2 mb-4">
+                              {[
+                                "Network / Stripe outage — no cash",
+                                "Card declined & passenger has no cash",
+                                "Passenger left without paying",
+                              ].map((reasonOption) => (
+                                <button
+                                  key={reasonOption}
+                                  type="button"
+                                  onClick={() => setUnpaidEscapeReason(reasonOption)}
+                                  className={cn(
+                                    "w-full text-left px-3.5 py-2.5 rounded-xl border text-xs font-bold transition-all",
+                                    unpaidEscapeReason === reasonOption
+                                      ? "bg-amber-500/20 border-amber-400 text-white"
+                                      : "bg-[#252529] border-white/20 text-[#E4E4E7] hover:bg-[#2C2C30]"
+                                  )}
+                                >
+                                  {reasonOption}
+                                </button>
+                              ))}
+                            </div>
+
+                            <input
+                              type="text"
+                              value={unpaidEscapeNote}
+                              onChange={(e) => setUnpaidEscapeNote(e.target.value)}
+                              placeholder="Optional note (e.g. passenger promised bank transfer)"
+                              className="w-full bg-[#0D0D0F] text-white border border-white/20 rounded-xl px-3.5 py-2.5 text-xs mb-4 focus:outline-none focus:border-amber-400"
+                            />
+
+                            <button
+                              onClick={() => {
+                                const combinedReason = unpaidEscapeNote.trim()
+                                  ? `${unpaidEscapeReason}: ${unpaidEscapeNote.trim()}`
+                                  : unpaidEscapeReason;
+                                setCashCollectedInput("0");
+                                cashCollectedInputRef.current = "0";
+                                setForceCompleteReason(combinedReason);
+                                forceCompleteReasonRef.current = combinedReason;
+                                setShowUnpaidEscapeModal(false);
+                                handleCashPayment(false, {
+                                  cashOverride: 0,
+                                  reasonOverride: combinedReason,
+                                });
+                              }}
+                              className="w-full h-12 bg-amber-400 text-black rounded-2xl font-black text-xs uppercase tracking-wider active:scale-95 transition-transform mb-2.5"
+                            >
+                              LOG £0 UNPAID BALANCE
+                            </button>
+                            <button
+                              onClick={() => setShowUnpaidEscapeModal(false)}
+                              className="w-full h-11 bg-[#2C2C30] text-white border border-white/20 rounded-2xl font-black text-xs uppercase tracking-wider active:scale-95 transition-transform"
+                            >
+                              CANCEL
+                            </button>
+                          </div>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
 
                     <AnimatePresence>
                       {isAwaitingCashConfirm && (
@@ -7447,11 +8149,29 @@ export default function DriverTerminal() {
                           setActiveRide(acceptedStackedRideOffer);
                           setRideState("en_route_pickup");
                           setAcceptedStackedRideOffer(null);
+                          setPaymentUrl(null);
+                          setDirections(null);
+                          setAccumulatedPaidWaitSeconds(0);
+                          setCurrentStopWaitSeconds(0);
+                          setIsWaitingAtStop(false);
+                          setStopWaitStartTime(null);
+                          setElapsedWaitSeconds(0);
+                          setHasAutoResetOverview(false);
+                          setPendingOfflineSettlement(null);
+                          lastSeenJourneyRevisionRef.current = Number(
+                            acceptedStackedRideOffer.journeyRevision || 0
+                          );
+                          lastSeenTipAmountRef.current = Number(
+                            acceptedStackedRideOffer.tipAmount || 0
+                          );
                           setPassengerRating(5);
                           setRatingComment("");
                           setCashCollectedInput("");
                           setForceCompleteReason("");
                           setIsAwaitingCashConfirm(false);
+                          toast.success("Starting Next Queued Ride", {
+                            description: `Navigating to pick up ${acceptedStackedRideOffer.name || "next passenger"}.`,
+                          });
                           return;
                         }
 
@@ -7515,15 +8235,28 @@ export default function DriverTerminal() {
                         setCashCollectedInput("");
                         setForceCompleteReason("");
                         setIsAwaitingCashConfirm(false);
+                        setPendingOfflineSettlement(null);
                         setActiveRide(null);
                       }}
                       disabled={
                         passengerRating < 5 && ratingComment.trim() === ""
                       }
-                      className="disabled:opacity-50 disabled:active:scale-100 disabled:cursor-not-allowed w-full h-12 bg-white text-[#0D0D0F] rounded-2xl font-black text-sm flex items-center justify-center gap-2 uppercase tracking-widest active:scale-[0.98] transition-all shadow-xl shadow-white/5"
+                      className={cn(
+                        "disabled:opacity-50 disabled:active:scale-100 disabled:cursor-not-allowed w-full h-12 rounded-2xl font-black text-sm flex items-center justify-center gap-2 uppercase tracking-widest active:scale-[0.98] transition-all shadow-xl",
+                        acceptedStackedRideOffer
+                          ? "bg-[#00D26A] text-[#0D0D0F] shadow-emerald-500/20"
+                          : "bg-white text-[#0D0D0F] shadow-white/5"
+                      )}
                     >
-                      DONE — BACK TO MAP
+                      {acceptedStackedRideOffer
+                        ? "DONE — START NEXT QUEUED RIDE"
+                        : "DONE — BACK TO MAP"}
                     </button>
+                    {acceptedStackedRideOffer && (
+                      <p className="mt-2 text-[11px] font-bold text-[#00D26A]">
+                        Next up: {acceptedStackedRideOffer.name || "Passenger"} • {acceptedStackedRideOffer.pickupAddress || "Queued pickup"}
+                      </p>
+                    )}
                   </div>
                 </div>
               </motion.div>
@@ -8098,6 +8831,110 @@ export default function DriverTerminal() {
                     EMERGENCY SOS (999)
                   </span>
                 </button>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Android v3 Parity: 5-Second High-Contrast White/Bright-Green Top Payment Confirmation Banner */}
+      <AnimatePresence>
+        {paymentConfirmationBanner && (
+          <motion.div
+            key={paymentConfirmationBanner.id}
+            initial={{ opacity: 0, y: -40, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -32, scale: 0.96 }}
+            transition={{ type: "spring", stiffness: 420, damping: 28 }}
+            className="fixed top-3 left-3 right-3 z-[260] max-w-md mx-auto pointer-events-auto"
+          >
+            <div
+              className={cn(
+                "bg-white rounded-2xl shadow-2xl overflow-hidden border-2",
+                paymentConfirmationBanner.variant === "unpaid"
+                  ? "border-[#D97706]"
+                  : "border-[#00B85C]"
+              )}
+            >
+              <div className="p-3.5 flex items-start gap-3">
+                <div
+                  className={cn(
+                    "w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border border-black",
+                    paymentConfirmationBanner.variant === "unpaid"
+                      ? "bg-amber-100 text-[#D97706]"
+                      : "bg-[#00B85C]/15 text-[#00B85C]"
+                  )}
+                >
+                  {paymentConfirmationBanner.variant === "unpaid" ? (
+                    <AlertTriangle className="w-5 h-5 stroke-[2.5]" />
+                  ) : (
+                    <CheckCircle2 className="w-6 h-6 stroke-[2.5]" />
+                  )}
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4
+                      className={cn(
+                        "text-sm font-black uppercase tracking-tight leading-tight",
+                        paymentConfirmationBanner.variant === "unpaid"
+                          ? "text-[#D97706]"
+                          : "text-[#00B85C]"
+                      )}
+                    >
+                      {paymentConfirmationBanner.title}
+                    </h4>
+                    <button
+                      onClick={() => setPaymentConfirmationBanner(null)}
+                      className="p-1 rounded-lg text-black/60 hover:text-black active:scale-95 transition-transform"
+                      aria-label="Dismiss payment confirmation"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <p className="text-[11px] font-bold text-black mt-0.5 leading-snug">
+                    {paymentConfirmationBanner.subtitle}
+                  </p>
+                  <div className="mt-2 grid grid-cols-3 gap-1.5">
+                    <div className="bg-slate-50 border border-black rounded-lg px-2 py-1">
+                      <p className="text-[9px] font-bold uppercase text-black/70">Total</p>
+                      <p className="text-xs font-black text-black">
+                        £{paymentConfirmationBanner.totalFare.toFixed(2)}
+                      </p>
+                    </div>
+                    <div className="bg-slate-50 border border-black rounded-lg px-2 py-1">
+                      <p className="text-[9px] font-bold uppercase text-black/70">Your Payout</p>
+                      <p
+                        className={cn(
+                          "text-xs font-black",
+                          paymentConfirmationBanner.variant === "unpaid"
+                            ? "text-[#D97706]"
+                            : "text-[#00B85C]"
+                        )}
+                      >
+                        £{paymentConfirmationBanner.driverPayout.toFixed(2)}
+                      </p>
+                    </div>
+                    <div className="bg-slate-50 border border-black rounded-lg px-2 py-1">
+                      <p className="text-[9px] font-bold uppercase text-black/70">Tip</p>
+                      <p className="text-xs font-black text-black">
+                        £{paymentConfirmationBanner.tipAmount.toFixed(2)}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div className="h-1.5 w-full bg-slate-100">
+                <motion.div
+                  initial={{ width: "100%" }}
+                  animate={{ width: "0%" }}
+                  transition={{ duration: 5, ease: "linear" }}
+                  className={cn(
+                    "h-full",
+                    paymentConfirmationBanner.variant === "unpaid"
+                      ? "bg-[#D97706]"
+                      : "bg-[#00B85C]"
+                  )}
+                />
               </div>
             </div>
           </motion.div>

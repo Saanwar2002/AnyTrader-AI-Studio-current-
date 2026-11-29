@@ -8,6 +8,11 @@ export interface DriverCockpitPrefs {
   autoAcceptEnabled: boolean;
   autoAcceptMinFare: number;
   autoAcceptMaxPickupMiles: number;
+  // Android Driver App v3 Parity: Split Alert Chimes & Voice Read-Out Controls
+  alertChimesEnabled: boolean;
+  voiceRideAlertsEnabled: boolean;
+  voiceChatReadAloudEnabled: boolean;
+  voiceNavigationEnabled: boolean;
 }
 
 export const DEFAULT_DRIVER_COCKPIT_PREFS: DriverCockpitPrefs = {
@@ -18,6 +23,10 @@ export const DEFAULT_DRIVER_COCKPIT_PREFS: DriverCockpitPrefs = {
   autoAcceptEnabled: false,
   autoAcceptMinFare: 12,
   autoAcceptMaxPickupMiles: 3,
+  alertChimesEnabled: true,
+  voiceRideAlertsEnabled: true,
+  voiceChatReadAloudEnabled: true,
+  voiceNavigationEnabled: true,
 };
 
 const STORAGE_KEY = "anyroller_driver_cockpit_prefs_v1";
@@ -53,6 +62,22 @@ export function loadDriverCockpitPrefs(): DriverCockpitPrefs {
         Number.isFinite(Number(parsed?.autoAcceptMaxPickupMiles))
           ? Math.max(0.5, Math.min(20, Number(parsed.autoAcceptMaxPickupMiles)))
           : DEFAULT_DRIVER_COCKPIT_PREFS.autoAcceptMaxPickupMiles,
+      alertChimesEnabled:
+        typeof parsed?.alertChimesEnabled === "boolean"
+          ? parsed.alertChimesEnabled
+          : DEFAULT_DRIVER_COCKPIT_PREFS.alertChimesEnabled,
+      voiceRideAlertsEnabled:
+        typeof parsed?.voiceRideAlertsEnabled === "boolean"
+          ? parsed.voiceRideAlertsEnabled
+          : DEFAULT_DRIVER_COCKPIT_PREFS.voiceRideAlertsEnabled,
+      voiceChatReadAloudEnabled:
+        typeof parsed?.voiceChatReadAloudEnabled === "boolean"
+          ? parsed.voiceChatReadAloudEnabled
+          : DEFAULT_DRIVER_COCKPIT_PREFS.voiceChatReadAloudEnabled,
+      voiceNavigationEnabled:
+        typeof parsed?.voiceNavigationEnabled === "boolean"
+          ? parsed.voiceNavigationEnabled
+          : DEFAULT_DRIVER_COCKPIT_PREFS.voiceNavigationEnabled,
     };
   } catch {
     return { ...DEFAULT_DRIVER_COCKPIT_PREFS };

@@ -25,6 +25,9 @@ import {
   Edit2,
   Trash2,
   VolumeX,
+  Volume2,
+  Bell,
+  MessageSquare,
   Navigation,
   ToggleRight,
   Coffee,
@@ -326,6 +329,54 @@ export default function DriverMenu({
           bg: "bg-[#FACC15]/10",
           type: "action",
           action: "choose-fatigue-reminder",
+        },
+        {
+          icon: Bell,
+          label: "Alert Chimes & Beeps",
+          desc: cockpitPrefs.alertChimesEnabled
+            ? "New rides, tips, route updates & chat chimes ON"
+            : "All alert chimes muted",
+          color: "text-[#00D26A]",
+          bg: "bg-[#00D26A]/10",
+          type: "toggle",
+          action: "toggle-alert-chimes",
+          active: cockpitPrefs.alertChimesEnabled,
+        },
+        {
+          icon: Volume2,
+          label: "Ride & Payment Voice Alerts",
+          desc: cockpitPrefs.voiceRideAlertsEnabled
+            ? "Speak new offers, tips, route edits & payments"
+            : "Spoken ride & payment read-outs OFF",
+          color: "text-[#38BDF8]",
+          bg: "bg-[#38BDF8]/10",
+          type: "toggle",
+          action: "toggle-voice-ride-alerts",
+          active: cockpitPrefs.voiceRideAlertsEnabled,
+        },
+        {
+          icon: MessageSquare,
+          label: "Passenger Chat Read-Aloud",
+          desc: cockpitPrefs.voiceChatReadAloudEnabled
+            ? "Read incoming passenger messages aloud while driving"
+            : "Chat voice read-aloud OFF",
+          color: "text-[#AF52DE]",
+          bg: "bg-[#AF52DE]/10",
+          type: "toggle",
+          action: "toggle-voice-chat-read",
+          active: cockpitPrefs.voiceChatReadAloudEnabled,
+        },
+        {
+          icon: Navigation,
+          label: "Turn-by-Turn Navigation Voice",
+          desc: cockpitPrefs.voiceNavigationEnabled
+            ? "Spoken street turns & arrival callouts ON"
+            : "Navigation voice OFF (chimes unaffected)",
+          color: "text-[#007AFF]",
+          bg: "bg-[#007AFF]/10",
+          type: "toggle",
+          action: "toggle-voice-navigation",
+          active: cockpitPrefs.voiceNavigationEnabled,
         },
         {
           icon: VolumeX,
@@ -738,6 +789,39 @@ export default function DriverMenu({
                           toast.success(
                             `Keep Screen Awake turned ${!cockpitPrefs.keepScreenAwake ? "ON" : "OFF"}`
                           );
+                          return;
+                        }
+                        if (item.action === "toggle-alert-chimes") {
+                          const nextVal = !cockpitPrefs.alertChimesEnabled;
+                          onUpdateCockpitPrefs?.({ alertChimesEnabled: nextVal });
+                          toast.success(`Alert Chimes turned ${nextVal ? "ON" : "OFF"}`);
+                          return;
+                        }
+                        if (item.action === "toggle-voice-ride-alerts") {
+                          const nextVal = !cockpitPrefs.voiceRideAlertsEnabled;
+                          if (!nextVal && typeof window !== "undefined" && window.speechSynthesis) {
+                            window.speechSynthesis.cancel();
+                          }
+                          onUpdateCockpitPrefs?.({ voiceRideAlertsEnabled: nextVal });
+                          toast.success(`Ride & Payment Voice Alerts turned ${nextVal ? "ON" : "OFF"}`);
+                          return;
+                        }
+                        if (item.action === "toggle-voice-chat-read") {
+                          const nextVal = !cockpitPrefs.voiceChatReadAloudEnabled;
+                          if (!nextVal && typeof window !== "undefined" && window.speechSynthesis) {
+                            window.speechSynthesis.cancel();
+                          }
+                          onUpdateCockpitPrefs?.({ voiceChatReadAloudEnabled: nextVal });
+                          toast.success(`Passenger Chat Read-Aloud turned ${nextVal ? "ON" : "OFF"}`);
+                          return;
+                        }
+                        if (item.action === "toggle-voice-navigation") {
+                          const nextVal = !cockpitPrefs.voiceNavigationEnabled;
+                          if (!nextVal && typeof window !== "undefined" && window.speechSynthesis) {
+                            window.speechSynthesis.cancel();
+                          }
+                          onUpdateCockpitPrefs?.({ voiceNavigationEnabled: nextVal });
+                          toast.success(`Turn-by-Turn Navigation Voice turned ${nextVal ? "ON" : "OFF"}`);
                           return;
                         }
                         if (!user?.uid) return;

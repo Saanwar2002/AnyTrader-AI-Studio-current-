@@ -432,7 +432,7 @@ export default function PassengerBooking() {
         const q = query(
           collection(db, "ride_requests"),
           where("riderId", "==", user.uid),
-          where("status", "in", ["pending", "offered", "accepted", "arrived", "in_progress", "awaiting_payment", "awaiting_cash_confirm"]),
+          where("status", "in", ["pending", "offered", "accepted", "arrived", "in_progress", "awaiting_payment", "payment_pending", "awaiting_cash_confirm"]),
           orderBy("createdAt", "desc"),
           limit(1)
         );
@@ -2569,7 +2569,7 @@ export default function PassengerBooking() {
             hasTriggeredTipModalRef.current = true;
           }
         }
-        if (data.status === 'awaiting_payment') {
+        if (data.status === 'awaiting_payment' || data.status === 'payment_pending') {
           setAssignedDriverInfo(prev => {
             const base = prev || {
               uid: data.driverId,
@@ -4696,24 +4696,37 @@ export default function PassengerBooking() {
                          </div>
                          
                          <div className="text-center mb-6 w-full">
-                           <h3 className="text-[20px] font-black text-slate-900 leading-tight mb-2 tracking-tight">Confirm Cash Payment</h3>
+                           <h3 className="text-[20px] font-black text-slate-900 leading-tight mb-2 tracking-tight">
+                             {(assignedDriverInfo?.reportedCashCollected || 0) <= 0
+                               ? "Confirm Unpaid Fare"
+                               : "Confirm Cash Payment"}
+                           </h3>
                            <p className="text-[13.5px] text-slate-600 font-medium leading-snug">
-                             Your driver indicated that they received £{(assignedDriverInfo?.reportedCashCollected || 0).toFixed(2)} in cash.
+                             {(assignedDriverInfo?.reportedCashCollected || 0) <= 0
+                               ? "Your driver reported an unpaid fare (£0.00 received). Confirm to add the balance to your account for your next trip."
+                               : `Your driver indicated that they received £${(assignedDriverInfo?.reportedCashCollected || 0).toFixed(2)} in cash.`}
                            </p>
                          </div>
                          
                          <div className="w-full bg-slate-50 border border-slate-200 rounded-2xl p-4 mb-6">
                             <div className="flex justify-between items-center mb-3">
                                <span className="text-[13px] font-bold text-slate-500">Total Fare</span>
-                               <span className="text-[14.5px] font-black text-slate-800">£{(assignedDriverInfo?.fareEstimate || 0).toFixed(2)}</span>
+                               <span className="text-[14.5px] font-black text-slate-800">
+                                 £{(
+                                   (assignedDriverInfo?.reportedCashCollected || 0) +
+                                   (assignedDriverInfo?.reportedCashDiscrepancy || 0) ||
+                                   assignedDriverInfo?.fareEstimate ||
+                                   0
+                                 ).toFixed(2)}
+                               </span>
                             </div>
                             <div className="flex justify-between items-center mb-3">
-                               <span className="text-[13px] font-bold text-slate-500">Cash Checked</span>
+                               <span className="text-[13px] font-bold text-slate-500">Cash Received</span>
                                <span className="text-[14.5px] font-black text-orange-600">-£{(assignedDriverInfo?.reportedCashCollected || 0).toFixed(2)}</span>
                             </div>
                             <div className="h-px bg-slate-200 w-full mb-3" />
                             <div className="flex justify-between items-center">
-                               <span className="text-[13px] font-bold text-slate-700">Remainder</span>
+                               <span className="text-[13px] font-bold text-slate-700">Unpaid Remainder</span>
                                <span className="text-[16px] font-black text-slate-900">£{(assignedDriverInfo?.reportedCashDiscrepancy || 0).toFixed(2)}</span>
                             </div>
                          </div>

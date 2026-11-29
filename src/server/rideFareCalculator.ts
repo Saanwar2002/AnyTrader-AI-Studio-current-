@@ -11,6 +11,8 @@
  * - driverEarnings: (finalFare - platformFee) + tipAmount.
  */
 
+import { capPaidWaitSecondsAuthoritative } from "./driverComplianceGuards.ts";
+
 export const MAX_PASSENGER_TIP_GBP = 50;
 
 export const ALLOWED_VEHICLE_CATEGORIES = [
@@ -344,6 +346,7 @@ export function computeAuthoritativeRideFare(params: {
   paidWaitSecondsOverride?: number;
   tipAmountOverride?: unknown;
   isAbandonment?: boolean;
+  nowMs?: number;
 }): ComputedRideFareBreakdown {
   const ridesConfig = params.ridesConfig || DEFAULT_RIDES_FARE_CONFIG;
   const ride = params.rideData || {};
@@ -352,9 +355,12 @@ export function computeAuthoritativeRideFare(params: {
     params.paidWaitSecondsOverride !== undefined
       ? Number(params.paidWaitSecondsOverride)
       : Number(ride.paidWaitSeconds || 0);
-  const paidWaitSeconds = Number.isFinite(paidWaitSecondsRaw) && paidWaitSecondsRaw > 0
-    ? Math.min(7200, Math.round(paidWaitSecondsRaw))
-    : 0;
+  const paidWaitSeconds = capPaidWaitSecondsAuthoritative({
+    requestedWaitSeconds: paidWaitSecondsRaw,
+    ride,
+    freeWaitSeconds: (Number(ridesConfig.freeWaitMinutes) || 3) * 60,
+    nowMs: params.nowMs,
+  });
 
   const waitFarePence = roundToPence((paidWaitSeconds / 60) * ridesConfig.waitRatePerMinute);
   const waitFareGbp = penceToGbp(waitFarePence);

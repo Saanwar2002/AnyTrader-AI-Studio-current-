@@ -20,6 +20,11 @@ import {
   UnauthorizedError,
 } from "./httpErrors.ts";
 import { assertAuthoritativeDriverEligibility } from "./driverAuthorization.ts";
+import {
+  findExpiredDriverDocuments,
+  resolveAuthoritativeDriverCategories,
+  validateDriverGpsSignal,
+} from "./driverComplianceGuards.ts";
 import { dispatchAuthoritativeFcmPush } from "./notificationEngine.ts";
 import {
   ALLOWED_VEHICLE_CATEGORIES,
@@ -140,24 +145,11 @@ function normalizeCategory(value: any): string {
     .toLowerCase();
 }
 
-function extractDriverCategories(trackingData: Record<string, any>): string[] {
-  const cats = new Set<string>();
-  if (Array.isArray(trackingData.vehicleCategories)) {
-    for (const c of trackingData.vehicleCategories) {
-      const normalized = normalizeCategory(c);
-      if (normalized) cats.add(normalized);
-    }
-  }
-  if (trackingData.vehicleCategory) {
-    cats.add(normalizeCategory(trackingData.vehicleCategory));
-  }
-  if (trackingData.carCategory) {
-    cats.add(normalizeCategory(trackingData.carCategory));
-  }
-  if (cats.size === 0) {
-    cats.add("standard");
-  }
-  return Array.from(cats);
+function extractDriverCategories(
+  trackingData: Record<string, any>,
+  userData?: Record<string, any> | null
+): string[] {
+  return resolveAuthoritativeDriverCategories(userData, trackingData);
 }
 
 function isTrackingHeartbeatFresh(
@@ -426,6 +418,11 @@ export function evaluateDriverOfferCandidate(params: {
     return { eligible: false, distanceMiles: Infinity, reason: "stripe_onboarding_incomplete" };
   }
 
+  // Server-authoritative expired compliance documents check (blocks modded apps hiding expiry alerts)
+  if (userData && findExpiredDriverDocuments(userData, nowMs).length > 0) {
+    return { eligible: false, distanceMiles: Infinity, reason: "expired_documents" };
+  }
+
   // Max daily driving hours safety cap
   const onlineSecondsToday = Number(metricsData?.onlineSecondsToday ?? metricsData?.onlineSeconds ?? 0);
   if (
@@ -452,6 +449,19 @@ export function evaluateDriverOfferCandidate(params: {
     : [];
   if (declinedBy.includes(driverUid) || declinedDriverIds.includes(driverUid)) {
     return { eligible: false, distanceMiles: Infinity, reason: "declined" };
+  }
+
+  // Reject spoofed mock-location providers and Null-Island / out-of-range GPS coordinates
+  const gpsValidation = validateDriverGpsSignal(trackingData);
+  if (!gpsValidation.valid) {
+    return {
+      eligible: false,
+      distanceMiles: Infinity,
+      reason:
+        gpsValidation.reason === "mock_location_detected"
+          ? "mock_location_detected"
+          : "missing_coordinates",
+    };
   }
 
   const driverLat = Number(trackingData.lat);
@@ -524,12 +534,16 @@ export function evaluateDriverOfferCandidate(params: {
   }
 
   const requestedCategory = rideData.carCategory || rideData.vehicleCategory || "standard";
-  const driverCategories = extractDriverCategories(trackingData);
+  const driverCategories = extractDriverCategories(trackingData, userData);
   if (!matchesVehicleCategory(driverCategories, requestedCategory)) {
     return { eligible: false, distanceMiles, reason: "category_mismatch" };
   }
 
-  const driverPetFriendly = trackingData.isPetFriendly ?? trackingData.petFriendly;
+  const driverPetFriendly =
+    userData?.isPetFriendly ??
+    userData?.petFriendly ??
+    trackingData.isPetFriendly ??
+    trackingData.petFriendly;
   if (rideData.isPetFriendly === true && driverPetFriendly === false) {
     return { eligible: false, distanceMiles, reason: "not_pet_friendly" };
   }
@@ -652,6 +666,7 @@ export async function getSanitizedNearbyDrivers(
     if (data.isLastJob === true || data.lastJobMode === true) continue;
     if (data.onBreak === true) continue;
     if (!isTrackingHeartbeatFresh(data, nowMs)) continue;
+    if (!validateDriverGpsSignal(data).valid) continue;
 
     if (isPetFriendly === true && data.isPetFriendly !== true && data.petFriendly !== true) {
       continue;

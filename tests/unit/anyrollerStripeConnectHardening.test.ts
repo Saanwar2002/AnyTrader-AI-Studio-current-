@@ -572,4 +572,78 @@ describe("AnyRoller Stripe Connect Zero-Money-Loss Hardening", () => {
     expect(appSource).toContain('path="driver-return"');
     expect(appSource).toContain('path="driver-dashboard"');
   });
+
+  it("11. Offline auto_card retry returns 200 OK idempotent breakdown without double-charging or throwing 409", async () => {
+    const firstRes = await executeCompleteRideCommand({
+      db,
+      caller: { uid: "drv_ready" },
+      rideId: "ride_auto_ok",
+      action: "auto_card",
+      stripeClient: mockStripe,
+      appUrl: "https://anyroller.test",
+    });
+
+    expect(firstRes.success).toBe(true);
+    expect(firstRes.paymentStatus).toBe("paid");
+    expect(piCreateSpy).toHaveBeenCalledTimes(1);
+
+    // Simulate driver device losing signal mid-response and auto-retrying auto_card
+    const retryRes = await executeCompleteRideCommand({
+      db,
+      caller: { uid: "drv_ready" },
+      rideId: "ride_auto_ok",
+      action: "auto_card",
+      stripeClient: mockStripe,
+      appUrl: "https://anyroller.test",
+    });
+
+    expect(retryRes.success).toBe(true);
+    expect(retryRes.idempotent).toBe(true);
+    expect(retryRes.status).toBe("completed");
+    expect(retryRes.paymentStatus).toBe("paid");
+    expect(retryRes.finalFare).toBe(30);
+    // Stripe must NOT be called a second time
+    expect(piCreateSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("12. Unpaid £0 cash escape hatch logs full fare to passenger pendingCharges without penalizing driver pendingPlatformFees", async () => {
+    const startingDriverFees = Number(db._store["users/drv_ready"].pendingPlatformFees || 0);
+    const startingPassengerDebt = Number(db._store["users/pax_card"].pendingCharges || 0);
+
+    // Step 1: Driver reports £0 cash collected -> enters awaiting_cash_confirm
+    const reportRes = await executeCompleteRideCommand({
+      db,
+      caller: { uid: "drv_ready" },
+      rideId: "ride_auto_ok",
+      action: "cash_report",
+      cashCollected: 0,
+      forceCompleteReason: "Network / Stripe outage — no cash",
+    });
+    expect(reportRes.success).toBe(true);
+    expect(reportRes.awaitingCashConfirm).toBe(true);
+    expect(reportRes.reportedCashCollected).toBe(0);
+    expect(reportRes.reportedCashDiscrepancy).toBe(35);
+
+    // Step 2: 45s timer elapses -> driver finalizes £0 unpaid fare
+    const finalizeRes = await executeCompleteRideCommand({
+      db,
+      caller: { uid: "drv_ready" },
+      rideId: "ride_auto_ok",
+      action: "cash_finalize",
+      cashCollected: 0,
+      forceComplete: true,
+      forceCompleteReason: "Network / Stripe outage — no cash",
+    });
+
+    expect(finalizeRes.success).toBe(true);
+    expect(finalizeRes.status).toBe("completed");
+    expect(finalizeRes.paymentStatus).toBe("unpaid_logged");
+    expect(finalizeRes.platformFeeOwed).toBe(0);
+    expect(finalizeRes.driverEarnings).toBe(0);
+
+    // Passenger receives £35 debt (base £30 + tip £5) on pendingCharges
+    expect(db._store["users/pax_card"].pendingCharges).toBeCloseTo(startingPassengerDebt + 35, 2);
+    // Driver pendingPlatformFees MUST NOT increase when £0 cash was collected
+    expect(db._store["users/drv_ready"].pendingPlatformFees).toBeCloseTo(startingDriverFees, 2);
+  });
 });

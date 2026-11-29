@@ -444,7 +444,7 @@ service cloud.firestore {
       );
       allow update: if isAdmin() || (
         isSignedIn() && (
-          // Passenger updates:
+          // Passenger pre-accept / non-financial updates (all driver mutations are strictly server-authoritative via /api/rides/*):
           (
             (resource.data.get('passengerId', '') == request.auth.uid || resource.data.get('riderId', '') == request.auth.uid) &&
             !request.resource.data.diff(resource.data).affectedKeys().hasAny([
@@ -459,25 +459,6 @@ service cloud.firestore {
               !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status']) ||
               (request.resource.data.status in ['cancelled', 'draft'] && resource.data.status in ['pending', 'searching', 'offered', 'draft'])
             )
-          ) ||
-          // Assigned driver updates:
-          (
-            (resource.data.get('driverId', '') == request.auth.uid || resource.data.get('assignedDriverId', '') == request.auth.uid) &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'location', 'updatedAt']) &&
-            !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-              'paymentStatus', 'paid', 'isPaid', 'payoutTransferred', 'payoutTransferredAt', 'stripeTransferId', 
-              'stripePaymentIntentId', 'stripeSessionId', 'stripeCheckoutSessionId', 'finalFare', 
-              'driverEarnings', 'calculatedDriverEarnings', 'commissionAmount', 'assignedDriverId', 'driverId', 'settlementId', 
-              'settlementStatus', 'platformFee', 'calculatedPlatformFee', 'baseFare', 'payoutStatus',
-              'payoutLockedAt', 'payoutFailedAt', 'payoutRetryCount', 'payoutLastError', 'payoutError', 'paidAt'
-            ])
-          ) ||
-          // Driver accepting a pending ride:
-          (
-            isAnyRollerDriver() &&
-            resource.data.status in ["pending", "searching", "offered"] &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'driverId', 'assignedDriverId', 'updatedAt']) &&
-            (request.resource.data.get('driverId', '') == request.auth.uid || request.resource.data.get('assignedDriverId', '') == request.auth.uid)
           )
         )
       );

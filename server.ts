@@ -77,7 +77,10 @@ import * as geminiServer from "./src/services/geminiServer.ts";
 import { sendHttpError, BadRequestError, UnauthorizedError, ForbiddenError, NotFoundError, ConflictError, InternalServerError, ServiceUnavailableError } from "./src/server/httpErrors.ts";
 import { runProductionChecks } from "./src/server/productionChecks.ts";
 import { isMaintenanceModeActive, invalidateMaintenanceCache, createMaintenanceEmergencyStopMiddleware } from "./src/server/maintenanceGate.ts";
+import { createAppCheckMiddleware } from "./src/server/appCheckMiddleware.ts";
 import { verifyFirebaseIdTokenWithRevocation } from "./src/server/tokenVerification.ts";
+
+const requireAppCheck = createAppCheckMiddleware();
 import { buildClaimPropertyTransferUpdate } from "./src/server/propertyTransferCommand.ts";
 import {
   sanitizePropertyTenantContext,
@@ -1493,11 +1496,26 @@ const requireCronOrAdmin = (req: express.Request, res: express.Response, next: e
 };
 
 
+let activeServerStartPromise: Promise<any> | null = null;
+
 async function startServer() {
+  if (activeServerStartPromise) {
+    return activeServerStartPromise;
+  }
+  activeServerStartPromise = startServerInternal().catch((err) => {
+    activeServerStartPromise = null;
+    throw err;
+  });
+  return activeServerStartPromise;
+}
+
+async function startServerInternal() {
   const app = express();
   // Set trust proxy to 1 (trust single reverse proxy hop from Nginx / Cloud Run ingress)
   app.set("trust proxy", 1);
-  const PORT = Number(process.env.PORT) || 3000;
+  const portArgIdx = process.argv.indexOf("--port");
+  const cliPort = portArgIdx !== -1 ? Number(process.argv[portArgIdx + 1]) : NaN;
+  const PORT = Number(process.env.PORT) || (Number.isFinite(cliPort) && cliPort > 0 ? cliPort : 3000);
 
   const isProd = process.env.NODE_ENV === "production";
   const isAiStudioContainer = Boolean(
@@ -3141,7 +3159,7 @@ async function startServer() {
   });
 
   // Stripe Checkout Session (Server-Authoritative Pricing & Stripe Connect Routing)
-  app.post("/api/create-checkout-session", requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
+  app.post("/api/create-checkout-session", requireAppCheck, requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
     try {
       const authUid = (req as any).user.uid;
       const { successUrl, cancelUrl } = req.body;
@@ -3698,7 +3716,7 @@ async function startServer() {
   });
 
   // Set Real Stripe Default Payment Method
-  app.post("/api/payment-methods/:userId/:paymentMethodId/default", requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
+  app.post("/api/payment-methods/:userId/:paymentMethodId/default", requireAppCheck, requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
     try {
       const { userId, paymentMethodId } = req.params;
       if ((req as any).user.uid !== userId) {
@@ -3744,7 +3762,7 @@ async function startServer() {
   });
 
   // Delete Saved Card (with ownership verification and automatic default promotion)
-  app.delete("/api/payment-methods/:userId/:paymentMethodId", requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
+  app.delete("/api/payment-methods/:userId/:paymentMethodId", requireAppCheck, requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
     try {
       const { userId, paymentMethodId } = req.params;
       if ((req as any).user.uid !== userId) {
@@ -4556,7 +4574,7 @@ async function startServer() {
   });
 
   // Server-Authoritative Initial Ride Booking Creation (prevents client-side fare tampering)
-  app.post("/api/rides/create", requireAuth, generalLimiter, async (req, res) => {
+  app.post("/api/rides/create", requireAppCheck, requireAuth, generalLimiter, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -4582,7 +4600,7 @@ async function startServer() {
   });
 
   // Server-Authoritative Passenger Journey Update (pre-accept draft/pending/offered edits & post-accept route edits)
-  app.post("/api/rides/:rideId/passenger-update", requireAuth, generalLimiter, async (req, res) => {
+  app.post("/api/rides/:rideId/passenger-update", requireAppCheck, requireAuth, generalLimiter, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -4633,7 +4651,7 @@ async function startServer() {
   });
 
   // Server-Authoritative Passenger Tip Endpoint (enforces strict £50 max cap + instant driver push)
-  app.post("/api/rides/:rideId/tip", requireAuth, generalLimiter, async (req, res) => {
+  app.post("/api/rides/:rideId/tip", requireAppCheck, requireAuth, generalLimiter, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -4669,7 +4687,7 @@ async function startServer() {
   });
 
   // Server-Authoritative Reassign Delayed Driver ("Find Another" during accepted stacked delay)
-  app.post("/api/rides/:rideId/reassign", requireAuth, generalLimiter, async (req, res) => {
+  app.post("/api/rides/:rideId/reassign", requireAppCheck, requireAuth, generalLimiter, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -4710,6 +4728,7 @@ async function startServer() {
   // Server-Authoritative Unified Hybrid Ride Offer Dispatch (Waves 1-2 Exclusive Fairness -> Wave 3 Broadcast Fallback)
   app.post(
     "/api/rides/:rideId/dispatch-offers",
+    requireAppCheck,
     requireAuth,
     AbuseDefenseEngine.createMiddleware("NOTIFICATION_SEND"),
     async (req, res) => {
@@ -4778,7 +4797,7 @@ async function startServer() {
   );
 
   // Server-Authoritative Ride Acceptance (V8.3 Task 35-B Hardened against Driver Privilege Escalation & Impersonation)
-  app.post("/api/rides/accept", requireAuth, async (req, res) => {
+  app.post("/api/rides/accept", requireAppCheck, requireAuth, async (req, res) => {
     try {
       if (!db) throw new BadRequestError("Database not initialized");
       const caller = (req as any).user;
@@ -4811,7 +4830,7 @@ async function startServer() {
   });
 
   // Server-Authoritative Direct-to-Driver Taxi Payment (V8.3 Task 35-C Recipient Integrity)
-  app.post("/api/rides/create-trip-payment", requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
+  app.post("/api/rides/create-trip-payment", requireAppCheck, requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
     try {
       if (!db) {
         return res.status(503).json({ error: "Database backend unavailable" });
@@ -4857,7 +4876,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/rides/transition", requireAuth, generalLimiter, async (req, res) => {
+  app.post("/api/rides/transition", requireAppCheck, requireAuth, generalLimiter, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -4919,7 +4938,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/rides/complete", requireAuth, paymentLimiter, async (req, res) => {
+  app.post("/api/rides/complete", requireAppCheck, requireAuth, paymentLimiter, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -5025,7 +5044,7 @@ async function startServer() {
   });
 
   // Live Stripe Checkout Session verification & reconciliation for QR rides (driver/passenger/admin)
-  app.post("/api/rides/:rideId/verify-payment", requireAuth, paymentLimiter, async (req, res) => {
+  app.post("/api/rides/:rideId/verify-payment", requireAppCheck, requireAuth, paymentLimiter, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -5090,7 +5109,7 @@ async function startServer() {
   });
 
   // Authoritative Passenger Outstanding Balance Settlement Checkout (replaces broken Billing Portal redirect)
-  app.post("/api/passenger/settle-pending-charges", requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
+  app.post("/api/passenger/settle-pending-charges", requireAppCheck, requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
     try {
       if (!db) {
         return res.status(503).json({ error: "Database backend unavailable for balance settlement." });
@@ -5152,7 +5171,7 @@ async function startServer() {
   });
 
   // P1-2: Explicit server-authoritative ride offer decline (instant re-dispatch rollover)
-  app.post("/api/rides/decline", requireAuth, generalLimiter, async (req, res) => {
+  app.post("/api/rides/decline", requireAppCheck, requireAuth, generalLimiter, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -5180,7 +5199,7 @@ async function startServer() {
   });
 
   // P1-4: Server-authoritative driver-to-passenger rating after ride completion
-  app.post("/api/rides/rate-passenger", requireAuth, generalLimiter, async (req, res) => {
+  app.post("/api/rides/rate-passenger", requireAppCheck, requireAuth, generalLimiter, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -5199,7 +5218,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/rides/cancel", requireAuth, generalLimiter, async (req, res) => {
+  app.post("/api/rides/cancel", requireAppCheck, requireAuth, generalLimiter, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -5273,7 +5292,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/driver/metrics/heartbeat", requireAuth, generalLimiter, async (req, res) => {
+  app.post("/api/driver/metrics/heartbeat", requireAppCheck, requireAuth, generalLimiter, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -5285,7 +5304,7 @@ async function startServer() {
     }
   });
   
-  app.post("/api/driver/stripe-payout/:driverId", requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
+  app.post("/api/driver/stripe-payout/:driverId", requireAppCheck, requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
     try {
       const { driverId } = req.params;
       const { amount } = req.body; // Optional amount
@@ -6659,7 +6678,7 @@ async function startServer() {
   // =========================================================================
 
   // 1. Create or Resume Stripe Connect Express Onboarding (AT-PAY-19, AT-PAY-20, AT-STRIPE-CONNECT-01)
-  app.post("/api/stripe/create-connect-account", requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
+  app.post("/api/stripe/create-connect-account", requireAppCheck, requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
     try {
       const authUid = (req as any).user.uid;
       if (!db) throw new BadRequestError("Database not connected");
@@ -6826,7 +6845,7 @@ async function startServer() {
   });
 
   // 3. Create Login Link to Stripe Express Dashboard (AT-PAY-22, AT-PAY-23)
-  app.post("/api/stripe/create-login-link", requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
+  app.post("/api/stripe/create-login-link", requireAppCheck, requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
     try {
       const authUid = (req as any).user.uid;
       if (!db) throw new BadRequestError("Database not connected");
@@ -6918,7 +6937,7 @@ async function startServer() {
   });
 
   // 5. Unified Provider Payout Request (Traders & Drivers — AT-PAY-09 Idempotent + Locked)
-  app.post("/api/stripe/request-payout", requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
+  app.post("/api/stripe/request-payout", requireAppCheck, requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
     try {
       const authUid = (req as any).user.uid;
       const { amount, idempotencyKey: bodyIdempotencyKey } = req.body || {};
@@ -7012,7 +7031,7 @@ async function startServer() {
   });
 
   // Platform Fee Settlement Route (AT-RIDE-PAY-07: strict DB-authoritative balance & webhook ledger settlement)
-  app.post("/api/driver/settle-fees", requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
+  app.post("/api/driver/settle-fees", requireAppCheck, requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
     try {
       if (!db) {
         return res.status(503).json({ error: "Database backend unavailable for fee settlement." });
@@ -11609,13 +11628,33 @@ Limit your response to just the text of the tip. Do not use quotes.`;
     res.status(404).json({ error: `API endpoint not found: ${req.method} ${req.path}` });
   });
 
-  // Vite middleware for development
+  // Vite middleware for development (initialized asynchronously so port 3000 binds immediately for health probes)
+  let viteServerInstance: Awaited<ReturnType<typeof createViteServer>> | null = null;
   if (process.env.NODE_ENV !== "production") {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
+    const hmrDisabled = process.env.DISABLE_HMR === "true" || isAiStudioContainer;
+    const vitePromise = createViteServer({
+      server: {
+        middlewareMode: true,
+        ...(hmrDisabled ? { hmr: false } : {}),
+      },
       appType: "spa",
+    })
+      .then((v) => {
+        viteServerInstance = v;
+        return v;
+      })
+      .catch((err) => {
+        console.error("[Vite] Failed to initialize dev middleware:", err);
+        throw err;
+      });
+    app.use((req, res, next) => {
+      if (viteServerInstance) {
+        return viteServerInstance.middlewares(req, res, next);
+      }
+      vitePromise
+        .then((v) => v.middlewares(req, res, next))
+        .catch(next);
     });
-    app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), "dist");
     app.use((req, res, next) => {
@@ -11710,20 +11749,35 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         console.warn("[Shutdown] Error stopping intelligenceTaskQueue:", stopErr);
       }
       const forceExitTimer = setTimeout(() => {
-        console.warn("[Shutdown] Force-exiting after 10s drain timeout.");
-        process.exit(1);
-      }, 10_000);
+        console.warn("[Shutdown] Force-exiting after drain timeout.");
+        process.exit(0);
+      }, isProd ? 10_000 : 2_000);
       if (typeof forceExitTimer.unref === "function") {
         forceExitTimer.unref();
       }
-      serverInstance.close((closeErr) => {
-        clearTimeout(forceExitTimer);
-        if (closeErr) {
-          console.error("[Shutdown] HTTP server close error:", closeErr);
-          process.exit(1);
+      const closeVitePromise = viteServerInstance
+        ? viteServerInstance.close().catch((viteCloseErr) => {
+            console.warn("[Shutdown] Vite close notice:", viteCloseErr);
+          })
+        : Promise.resolve();
+
+      void closeVitePromise.finally(() => {
+        serverInstance.close((closeErr) => {
+          clearTimeout(forceExitTimer);
+          if (closeErr && (closeErr as any)?.code !== "ERR_SERVER_NOT_RUNNING") {
+            console.error("[Shutdown] HTTP server close error:", closeErr);
+            process.exit(1);
+          }
+          console.log("[Shutdown] Clean shutdown complete.");
+          process.exit(0);
+        });
+        // Immediately drop idle keep-alive sockets (and all sockets in dev) so port 3000 frees instantly on restart
+        if (typeof (serverInstance as any).closeIdleConnections === "function") {
+          (serverInstance as any).closeIdleConnections();
         }
-        console.log("[Shutdown] Clean shutdown complete.");
-        process.exit(0);
+        if (!isProd && typeof (serverInstance as any).closeAllConnections === "function") {
+          (serverInstance as any).closeAllConnections();
+        }
       });
     };
     process.once("SIGTERM", () => handleGracefulShutdown("SIGTERM"));
@@ -11736,7 +11790,8 @@ export async function bootstrap() {
     initFirebase: initializeFirebaseAdminAsync,
     verifyFirestore: async (firestoreDb) => {
       // Strictly fail-closed without swallowing errors
-      return verifyFirestoreReadiness(firestoreDb, 3000);
+      const timeoutMs = process.env.NODE_ENV === "production" ? 3000 : 1500;
+      return verifyFirestoreReadiness(firestoreDb, timeoutMs);
     },
     queue: intelligenceTaskQueue,
     registerHandlers: registerIntelligenceTaskHandlers,

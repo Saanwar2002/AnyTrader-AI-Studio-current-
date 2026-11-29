@@ -9,6 +9,10 @@
 import admin from "firebase-admin";
 import { UnauthorizedError, ForbiddenError, BadRequestError, ConflictError } from "./httpErrors.ts";
 import { domainEvents } from "./domainEvents.ts";
+import {
+  findExpiredDriverDocuments,
+  resolveAuthoritativeDriverCategories,
+} from "./driverComplianceGuards.ts";
 
 export interface AuthenticatedDriverUser {
   uid: string;
@@ -25,7 +29,8 @@ export interface AuthenticatedDriverUser {
  */
 export function assertAuthoritativeDriverEligibility(
   userData: Record<string, any> | null | undefined,
-  callerUid: string
+  callerUid: string,
+  nowMs: number = Date.now()
 ): void {
   if (!userData) {
     throw new ForbiddenError("User record not found or not authorized as a driver.");
@@ -72,6 +77,14 @@ export function assertAuthoritativeDriverEligibility(
   // 3. Fail-Closed Driver Approval Verification (PL-09)
   if (userData.driverApproved !== true) {
     throw new ForbiddenError("Driver account is awaiting verification and approval.");
+  }
+
+  // 4. Server-Authoritative Compliance Document Expiry Check
+  const expiredDocs = findExpiredDriverDocuments(userData, nowMs);
+  if (expiredDocs.length > 0) {
+    throw new ForbiddenError(
+      `One or more required driver compliance documents have expired (${expiredDocs.map((d) => d.type).join(", ")}). Please upload renewals to continue.`
+    );
   }
 }
 
@@ -199,6 +212,39 @@ export async function executeAcceptRideCommand(
       throw new BadRequestError("Passengers cannot accept their own ride requests as a driver.");
     }
     resolvedPassengerId = passengerId || undefined;
+
+    // 3. Anti-Mod Financial & Vehicle Category Eligibility Checks
+    if (userData && userData.chargesEnabled === false) {
+      throw new ForbiddenError(
+        "Complete Stripe payout verification before accepting rides."
+      );
+    }
+
+    const pendingPlatformFees = Number(userData?.pendingPlatformFees || 0);
+    const maxPendingFeesGbp = 50;
+    if (Number.isFinite(pendingPlatformFees) && pendingPlatformFees >= maxPendingFeesGbp) {
+      throw new ForbiddenError(
+        "Your pending cash commission balance has reached the platform limit. Please settle fees before accepting new rides."
+      );
+    }
+
+    const hasExplicitUserCategories = Boolean(
+      (Array.isArray(userData?.vehicleCategories) && userData.vehicleCategories.length > 0) ||
+        (typeof userData?.vehicleCategory === "string" && userData.vehicleCategory.trim()) ||
+        (typeof userData?.carCategory === "string" && userData.carCategory.trim())
+    );
+    const requestedCategoryRaw = rideData.carCategory || rideData.vehicleCategory;
+    if (hasExplicitUserCategories && requestedCategoryRaw) {
+      const normalizedReq = String(requestedCategoryRaw).trim().toLowerCase();
+      if (normalizedReq && normalizedReq !== "any" && normalizedReq !== "all") {
+        const approvedCategories = resolveAuthoritativeDriverCategories(userData);
+        if (!approvedCategories.includes(normalizedReq)) {
+          throw new ForbiddenError(
+            "Your approved vehicle category is not eligible for this ride tier."
+          );
+        }
+      }
+    }
 
     // P0-2: Derive authoritative driver identity metadata from users/{callerUid}
     const driverName =
