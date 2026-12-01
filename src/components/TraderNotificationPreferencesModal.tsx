@@ -1,7 +1,7 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { 
   Bell, Clock, ShieldAlert, Volume2, VolumeX, MapPin, 
-  Check, X, Sparkles, Sliders, Smartphone, AlertCircle, Info, Send
+  Check, X, Smartphone, Send
 } from "lucide-react";
 import { motion } from "motion/react";
 import { cn } from "@/src/lib/utils";
@@ -10,8 +10,8 @@ import {
   DEFAULT_NOTIFICATION_SETTINGS, 
   MatchNotificationSchedule,
   triggerDeviceNotification,
-  checkAndNotifyTraderMatches
 } from "@/src/services/traderNotificationEngine";
+import { extractTraderCategories } from "@/src/lib/unifiedJobMatching";
 import { db, doc, updateDoc } from "@/src/firebase";
 import { toast } from "sonner";
 
@@ -43,7 +43,25 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
     typeof window !== "undefined" && "Notification" in window ? Notification.permission : "default"
   );
 
+  // Sync local form state whenever modal opens or profile settings update remotely
+  useEffect(() => {
+    if (!isOpen) return;
+    const fresh: TraderMatchNotificationSettings = {
+      ...DEFAULT_NOTIFICATION_SETTINGS,
+      ...(traderProfile?.matchNotificationSettings || {}),
+    };
+    setSchedule(fresh.schedule);
+    setRadiusMiles(fresh.radiusMiles || 25);
+    setBypassEmergency(fresh.bypassEmergency ?? true);
+    setSoundEnabled(fresh.soundEnabled ?? true);
+    if (typeof window !== "undefined" && "Notification" in window) {
+      setPermissionStatus(Notification.permission);
+    }
+  }, [isOpen, traderProfile?.matchNotificationSettings]);
+
   if (!isOpen) return null;
+
+  const registeredCategories = extractTraderCategories(traderProfile || {});
 
   const requestPermissionIfNeeded = async () => {
     if (typeof window !== "undefined" && "Notification" in window) {
@@ -63,12 +81,19 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
 
   const handleSave = async () => {
     setSaving(true);
+    const existing = traderProfile?.matchNotificationSettings || {};
     const updated: TraderMatchNotificationSettings = {
+      ...existing,
       schedule,
       radiusMiles,
       bypassEmergency,
       soundEnabled: schedule === "silent_in_app_only" ? false : soundEnabled,
       lastCheckedAt: Date.now(),
+      // Preserve lastNotifiedAt & notifiedEmergencyJobIds so saving settings never triggers duplicate spam
+      ...(typeof existing.lastNotifiedAt === "number" ? { lastNotifiedAt: existing.lastNotifiedAt } : {}),
+      ...(Array.isArray(existing.notifiedEmergencyJobIds)
+        ? { notifiedEmergencyJobIds: existing.notifiedEmergencyJobIds }
+        : {}),
     };
 
     try {
@@ -92,17 +117,17 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
     setTesting(true);
     await requestPermissionIfNeeded();
 
-    const isSilent = schedule === "silent_in_app_only";
-    const sampleCategory = (traderProfile?.trades && traderProfile.trades[0]) || "Plumbing & Heating";
-    const title = `🔔 AnyTrader: 3 New Matched Jobs in Your Area (${radiusMiles}mi)`;
-    const body = `${sampleCategory} Emergency Leak Repair (£180) + 2 more in your postcode radius. Tap to view dashboard.`;
+    const isSilent = schedule === "silent_in_app_only" || !soundEnabled;
+    const sampleCategory = registeredCategories[0] || "Local Trade";
+    const title = `🔔 AnyTrader: Sample Match Alert (${radiusMiles}mi)`;
+    const body = `New ${sampleCategory} request posted within ${radiusMiles} miles of your coverage area. Tap to view Job Feed.`;
 
     const sent = await triggerDeviceNotification({
       title,
       body,
       tag: "test-match-notification",
-      silent: isSilent || !soundEnabled,
-      data: { url: "/trade-jobs" },
+      silent: isSilent,
+      data: { url: "/job-feed" },
     });
 
     if (sent) {
@@ -312,13 +337,52 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
                 />
               </button>
             </div>
+            {/* Notification Sound Toggle */}
+            <div className="flex items-center justify-between p-3.5 bg-slate-50 rounded-2xl border border-black">
+              <div className="flex items-center gap-3 pr-2">
+                <div className="w-9 h-9 rounded-xl bg-white text-black flex items-center justify-center border border-black shrink-0">
+                  {soundEnabled && schedule !== "silent_in_app_only" ? (
+                    <Volume2 className="w-4 h-4 text-blue-600" />
+                  ) : (
+                    <VolumeX className="w-4 h-4 text-slate-500" />
+                  )}
+                </div>
+                <div>
+                  <h4 className="text-xs font-black text-black">Alert Sound & Vibration</h4>
+                  <p className="text-[10px] text-black/80 font-medium leading-tight mt-0.5">
+                    {schedule === "silent_in_app_only"
+                      ? "Automatically muted while Silent Mode is selected."
+                      : "Play notification sound & vibration when matched job alerts arrive."}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                disabled={schedule === "silent_in_app_only"}
+                aria-checked={schedule !== "silent_in_app_only" && soundEnabled}
+                onClick={() => setSoundEnabled(!soundEnabled)}
+                className={cn(
+                  "relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border border-black transition-colors duration-200 ease-in-out focus:outline-none disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed",
+                  schedule !== "silent_in_app_only" && soundEnabled ? "bg-blue-600" : "bg-slate-200"
+                )}
+              >
+                <span
+                  className={cn(
+                    "pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-md border border-black transition duration-200 ease-in-out",
+                    schedule !== "silent_in_app_only" && soundEnabled ? "translate-x-6" : "translate-x-1"
+                  )}
+                />
+              </button>
+            </div>
           </div>
 
           {/* Section 4: Exact Trade Matching Assurance Note */}
-          <div className="p-3 bg-blue-50/80 rounded-xl border border-blue-200 flex items-start gap-2.5 text-xs text-blue-950 font-medium">
+          <div className="p-3 bg-blue-50/80 rounded-xl border border-black flex items-start gap-2.5 text-xs text-black font-medium">
             <ShieldAlert className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
             <p className="leading-snug">
-              <strong className="font-black text-black">Strict Trade Matching:</strong> Notifications only trigger for your registered trades ({traderProfile?.trades?.slice(0, 3).join(", ") || "General Trade"}). Middle-word partials (e.g. carpet for pet) are automatically filtered out.
+              <strong className="font-black text-black">Strict Trade Matching:</strong> Notifications only trigger for your registered trades ({registeredCategories.slice(0, 3).join(", ") || "General Trade"}) and never repeat alerts for jobs you already quoted or dismissed.
             </p>
           </div>
 

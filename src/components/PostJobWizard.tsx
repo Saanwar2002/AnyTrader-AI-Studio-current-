@@ -2030,7 +2030,7 @@ export default function PostJobWizard() {
         
         // Handle specific tradesperson invitation (only for first job if bulk)
         const invitedTraderId = targetTradespersonId || claimedDeal?.traderId || null;
-        if (invitedTraderId && asset === assetsToPost[0]) {
+        if (invitedTraderId && invitedTraderId !== user.uid && asset === assetsToPost[0]) {
           try {
             const conversationId = `${currentJobId}_${invitedTraderId}`;
             const conversationRef = doc(db, "conversations", conversationId);
@@ -2071,27 +2071,8 @@ export default function PostJobWizard() {
               createdAt: serverTimestamp()
             });
 
-            // If a flash deal was claimed, increment the deal claimedCount in canonical `flash_deals` collection
-            if (claimedDeal?.id) {
-              try {
-                const dealRef = doc(db, "flash_deals", claimedDeal.id);
-                const dealSnap = await getDoc(dealRef);
-                if (dealSnap.exists()) {
-                  const dData = dealSnap.data();
-                  const prevCount = Number(dData.claimedCount) || 0;
-                  const newCount = prevCount + 1;
-                  const maxL = typeof dData.maxClaims === "number" ? dData.maxClaims : null;
-                  const isSoldOut = maxL !== null && maxL > 0 && newCount >= maxL;
-                  await updateDoc(dealRef, {
-                    claimedCount: newCount,
-                    status: isSoldOut ? "sold_out" : (dData.status || "active"),
-                    updatedAt: new Date().toISOString()
-                  });
-                }
-              } catch (dErr) {
-                console.error("Error updating claimed flash deal count:", dErr);
-              }
-            }
+            // Flash Deal slot deduction, daily cap enforcement, and canonical rate verification
+            // are executed atomically on the server inside POST /api/jobs/create.
 
             await sendNotification(
               invitedTraderId,
@@ -2100,7 +2081,8 @@ export default function PostJobWizard() {
                 ? `${profile?.name || 'A homeowner'} claimed your Flash Deal (${claimedDeal.discountPercentage || 0}% OFF) for "${formData.title}"`
                 : `${profile?.name || 'A homeowner'} invited you to quote for "${formData.title}"`,
               "quote",
-              `/job/${currentJobId}`
+              `/job/${currentJobId}`,
+              { jobId: currentJobId }
             );
 
             if (assetsToPost.length === 1) {

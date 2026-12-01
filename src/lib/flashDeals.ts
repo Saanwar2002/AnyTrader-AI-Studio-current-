@@ -1,5 +1,5 @@
 /**
- * Flash Deals Capacity & Status Utilities
+ * Flash Deals Capacity, Daily Reset, Expiry & Status Utilities
  */
 
 export interface FlashDeal {
@@ -15,9 +15,14 @@ export interface FlashDeal {
   discountedPrice?: number | null;
   dayOfWeek: string;
   description?: string;
-  status: "active" | "sold_out" | "paused";
+  status: "active" | "sold_out" | "paused" | "paused_account_deleted" | "expired" | string;
+  isActive?: boolean;
+  active?: boolean;
+  revokedByAdmin?: boolean;
   maxClaims?: number | null; // null or undefined means unlimited
   claimedCount?: number; // default 0
+  claimResetDate?: string; // YYYY-MM-DD (UTC) for automatic daily capacity reset
+  expiresAt?: string | null;
   createdAt: string;
   updatedAt?: string;
   city?: string;
@@ -26,34 +31,90 @@ export interface FlashDeal {
   totalReviews?: number;
 }
 
-export const isDealSoldOut = (deal: any): boolean => {
+export const getUtcDateKey = (nowMs: number = Date.now()): string => {
+  return new Date(nowMs).toISOString().slice(0, 10);
+};
+
+export const parseDealTimestampMs = (raw: any): number | null => {
+  if (!raw) return null;
+  if (typeof raw?.toMillis === "function") return raw.toMillis();
+  if (typeof raw?.seconds === "number") return raw.seconds * 1000;
+  const ms = Date.parse(String(raw));
+  return Number.isFinite(ms) ? ms : null;
+};
+
+export const isDealExpired = (deal: any, nowMs: number = Date.now()): boolean => {
   if (!deal) return false;
-  if (deal.status === "sold_out") return true;
-  if (deal.maxClaims === null || deal.maxClaims === "unlimited") return false;
-  const max = typeof deal.maxClaims === "number" && deal.maxClaims > 0 ? deal.maxClaims : 5;
-  const claims = Number(deal.claimedCount) || 0;
-  return claims >= max;
+  if (deal.status === "expired") return true;
+  const expMs = parseDealTimestampMs(deal.expiresAt);
+  return expMs !== null && expMs <= nowMs;
+};
+
+/**
+ * Returns today's effective claim count, automatically rolling over to 0
+ * when the deal's stored claimResetDate is from a previous UTC day.
+ */
+export const getEffectiveDailyClaimCount = (deal: any, nowMs: number = Date.now()): number => {
+  if (!deal) return 0;
+  const rawCount = Number(deal.claimedCount);
+  if (!Number.isFinite(rawCount) || rawCount <= 0) return 0;
+  const todayUtc = getUtcDateKey(nowMs);
+  if (typeof deal.claimResetDate === "string" && deal.claimResetDate.trim().length === 10 && deal.claimResetDate !== todayUtc) {
+    return 0;
+  }
+  return Math.max(0, Math.floor(rawCount));
 };
 
 export const isDealPaused = (deal: any): boolean => {
   if (!deal) return false;
-  return deal.status === "paused";
+  if (deal.revokedByAdmin === true) {
+    return true;
+  }
+  const status = String(deal.status || "").toLowerCase();
+  if (status === "paused" || status === "paused_account_deleted" || status === "revoked" || status === "disabled") {
+    return true;
+  }
+  if (status === "sold_out") {
+    return false;
+  }
+  if (deal.isActive === false || deal.active === false) {
+    return true;
+  }
+  return false;
 };
 
-export const isDealActive = (deal: any): boolean => {
+export const isDealSoldOut = (deal: any, nowMs: number = Date.now()): boolean => {
+  if (!deal) return false;
+  const todayUtc = getUtcDateKey(nowMs);
+  const rolledOverToNewDay =
+    typeof deal.claimResetDate === "string" &&
+    deal.claimResetDate.trim().length === 10 &&
+    deal.claimResetDate !== todayUtc;
+
+  if (deal.status === "sold_out" && !rolledOverToNewDay) return true;
+  if (deal.maxClaims === null || deal.maxClaims === "unlimited" || deal.maxClaims === 0) return false;
+  const max = typeof deal.maxClaims === "number" && deal.maxClaims > 0 ? deal.maxClaims : 5;
+  const claims = getEffectiveDailyClaimCount(deal, nowMs);
+  return claims >= max;
+};
+
+export const isDealActive = (deal: any, nowMs: number = Date.now()): boolean => {
   if (!deal) return false;
   if (isDealPaused(deal)) return false;
-  if (isDealSoldOut(deal)) return false;
-  return true;
+  if (isDealExpired(deal, nowMs)) return false;
+  if (isDealSoldOut(deal, nowMs)) return false;
+  const status = String(deal.status || "active").toLowerCase();
+  // Allow sold_out only if it automatically rolled over to a fresh day (already verified !isDealSoldOut above)
+  return status === "active" || status === "sold_out";
 };
 
-export const getRemainingSlots = (deal: any): number | null => {
+export const getRemainingSlots = (deal: any, nowMs: number = Date.now()): number | null => {
   if (!deal) return 5;
   if (deal.maxClaims === null || deal.maxClaims === "unlimited" || deal.maxClaims === 0) {
     return null; // Unlimited
   }
   const max = typeof deal.maxClaims === "number" && deal.maxClaims > 0 ? deal.maxClaims : 5;
-  const claims = Number(deal.claimedCount) || 0;
+  const claims = getEffectiveDailyClaimCount(deal, nowMs);
   return Math.max(0, max - claims);
 };
 
@@ -63,12 +124,13 @@ export interface DealCapacityInfo {
   remaining: number | null;
   isUnlimited: boolean;
   isSoldOut: boolean;
+  isExpired: boolean;
   progressPct: number;
   badgeText: string;
   statusText: string;
 }
 
-export const getDealCapacityInfo = (deal: any): DealCapacityInfo => {
+export const getDealCapacityInfo = (deal: any, nowMs: number = Date.now()): DealCapacityInfo => {
   if (!deal) {
     return {
       max: 5,
@@ -76,42 +138,46 @@ export const getDealCapacityInfo = (deal: any): DealCapacityInfo => {
       remaining: 5,
       isUnlimited: false,
       isSoldOut: false,
+      isExpired: false,
       progressPct: 0,
       badgeText: "🔥 5 of 5 Left",
-      statusText: "5 bookings max per day"
+      statusText: "5 bookings max per day",
     };
   }
 
+  const expired = isDealExpired(deal, nowMs);
   const isExplicitUnlimited = deal.maxClaims === null || deal.maxClaims === "unlimited" || deal.maxClaims === 0;
+  const claimed = getEffectiveDailyClaimCount(deal, nowMs);
 
   if (isExplicitUnlimited) {
-    const claimed = Number(deal.claimedCount) || 0;
-    const isSoldOut = deal.status === "sold_out";
+    const soldOut = expired || isDealSoldOut(deal, nowMs);
     return {
       max: null,
       claimed,
       remaining: null,
       isUnlimited: true,
-      isSoldOut,
+      isSoldOut: soldOut,
+      isExpired: expired,
       progressPct: 0,
-      badgeText: isSoldOut ? "🔴 Sold Out" : "⚡ Unlimited Deals",
-      statusText: isSoldOut ? "Deal paused / closed" : "No booking limit today"
+      badgeText: expired ? "⏱️ Offer Ended" : soldOut ? "🔴 Sold Out" : "⚡ Unlimited Deals",
+      statusText: expired ? "Offer has expired" : soldOut ? "Deal paused / closed" : "No daily booking limit",
     };
   }
 
   const max = typeof deal.maxClaims === "number" && deal.maxClaims > 0 ? deal.maxClaims : 5;
-  const claimed = typeof deal.claimedCount === "number" ? Math.max(0, deal.claimedCount) : 0;
-  const remaining = Math.max(0, max - claimed);
-  const isSoldOut = deal.status === "sold_out" || remaining === 0;
+  const remaining = expired ? 0 : Math.max(0, max - claimed);
+  const soldOut = expired || isDealSoldOut(deal, nowMs) || remaining === 0;
   const progressPct = Math.min(100, Math.round((claimed / max) * 100));
 
   let badgeText = `🔥 ${remaining} of ${max} Left`;
-  if (isSoldOut) {
-    badgeText = `🔴 Sold Out (${max}/${max} Booked)`;
+  if (expired) {
+    badgeText = "⏱️ Offer Ended";
+  } else if (soldOut) {
+    badgeText = `🔴 Sold Out (${max}/${max} Today)`;
   } else if (remaining === 1) {
     badgeText = `🔥 Only 1 Left (Max ${max}/day)`;
   } else {
-    badgeText = `🔥 ${remaining} of ${max} Left (Cap: ${max})`;
+    badgeText = `🔥 ${remaining} of ${max} Left (Cap: ${max}/day)`;
   }
 
   return {
@@ -119,10 +185,15 @@ export const getDealCapacityInfo = (deal: any): DealCapacityInfo => {
     claimed,
     remaining,
     isUnlimited: false,
-    isSoldOut,
+    isSoldOut: soldOut,
+    isExpired: expired,
     progressPct,
     badgeText,
-    statusText: isSoldOut ? `Daily limit of ${max} reached` : `${remaining} of ${max} spots remaining today`
+    statusText: expired
+      ? "Offer has expired"
+      : soldOut
+      ? `Daily limit of ${max} reached (resets tomorrow)`
+      : `${remaining} of ${max} spots remaining today`,
   };
 };
 
@@ -145,9 +216,9 @@ export const isDealApplicableOnDay = (dealDayOfWeek: string | undefined | null, 
   const target = targetDayName.trim().toLowerCase();
 
   if (
-    d === "all week" || 
-    d === "every day" || 
-    d === "all week (mon - sun)" || 
+    d === "all week" ||
+    d === "every day" ||
+    d === "all week (mon - sun)" ||
     d === "all week (mon – sun)" ||
     d === "any day" ||
     d.includes("all week")
@@ -184,4 +255,3 @@ export const formatDealBadgeText = (dayOfWeek: string | undefined | null): strin
   if (d === "weekend" || d === "weekend only" || (d.includes("sat") && d.includes("sun"))) return "⚡ Weekend Only";
   return `⚡ Off-Peak ${dayOfWeek}`;
 };
-

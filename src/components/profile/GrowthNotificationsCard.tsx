@@ -1,11 +1,12 @@
 import React from "react";
 import { 
-  Zap, Moon, Bell, Mail, RefreshCw, ChevronDown, Loader2, 
-  CheckCircle, XCircle, Pause, Play, Trash2, Sliders, MapPin, Sparkles, Clock
+  Zap, Moon, Bell, Mail, ChevronDown, Sliders, Clock
 } from "lucide-react";
 import { Link } from "react-router-dom";
 import { cn } from "@/src/lib/utils";
 import { MatchNotificationSchedule } from "@/src/services/traderNotificationEngine";
+import { RecurringContractsCard } from "./RecurringContractsCard";
+import type { RecurringAction } from "@/src/lib/recurringContractsHelpers";
 
 const TIME_OPTIONS = Array.from({ length: 24 }, (_, i) => {
   const hour = i.toString().padStart(2, '0');
@@ -32,7 +33,8 @@ interface GrowthNotificationsCardProps {
   recurringSchedules: any[];
   currentUserId?: string;
   userRole?: string;
-  handleUpdateRecurringStatus: (scheduleId: string, status: string, otherPartyId: string, title: string) => void;
+  updatingRecurringId?: string | null;
+  handleUpdateRecurringStatus: (scheduleId: string, action: RecurringAction, title: string) => void;
 }
 
 export const GrowthNotificationsCard: React.FC<GrowthNotificationsCardProps> = ({
@@ -46,7 +48,7 @@ export const GrowthNotificationsCard: React.FC<GrowthNotificationsCardProps> = (
   loadingRecurring,
   recurringSchedules,
   currentUserId,
-  userRole,
+  updatingRecurringId,
   handleUpdateRecurringStatus,
 }) => {
   const matchSettings = traderProfile?.matchNotificationSettings || {
@@ -283,101 +285,14 @@ export const GrowthNotificationsCard: React.FC<GrowthNotificationsCardProps> = (
       </div>
 
       {/* 3. Scheduled & Recurring Services */}
-      <div className="pt-5 border-t border-black">
-        <div className="flex items-center gap-2 mb-4">
-          <div className="w-8 h-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center border border-black">
-            <RefreshCw className="w-4 h-4" />
-          </div>
-          <div>
-            <h3 className="text-base font-black text-black leading-tight">Recurring Service Contracts</h3>
-            <p className="text-[11px] text-black font-medium">Manage scheduled repeat visits with clients</p>
-          </div>
-        </div>
-
-        {loadingRecurring ? (
-          <div className="flex justify-center py-6">
-            <Loader2 className="w-5 h-5 animate-spin text-indigo-600" />
-          </div>
-        ) : recurringSchedules.length > 0 ? (
-          <div className="space-y-3">
-            {recurringSchedules.map((schedule) => {
-              const otherPartyId = userRole === "homeowner" ? schedule.tradespersonId : schedule.homeownerId;
-              const isProposer = schedule.proposedBy === currentUserId;
-              const needsApproval = schedule.status === "pending_approval" && !isProposer;
-
-              return (
-                <div key={schedule.id} className="p-3.5 rounded-2xl border border-black bg-slate-50/70 space-y-2.5">
-                  <div className="flex items-start justify-between">
-                    <div>
-                      <h4 className="font-black text-black text-xs">{schedule.title}</h4>
-                      <p className="text-[10px] text-black uppercase font-bold tracking-wider">
-                        {schedule.frequency} • £{schedule.amount}/visit
-                      </p>
-                    </div>
-                    <span className={cn(
-                      "text-[9px] font-black px-2 py-0.5 rounded-full uppercase tracking-wider border border-black",
-                      schedule.status === "active" ? "bg-green-100 text-black" :
-                      schedule.status === "pending_approval" ? "bg-amber-100 text-black" :
-                      schedule.status === "paused" ? "bg-slate-200 text-black" : "bg-red-100 text-black"
-                    )}>
-                      {schedule.status.replace("_", " ")}
-                    </span>
-                  </div>
-
-                  {needsApproval ? (
-                    <div className="flex gap-2 pt-1">
-                      <button 
-                        onClick={() => handleUpdateRecurringStatus(schedule.id, "active", otherPartyId, schedule.title)}
-                        className="flex-1 bg-green-600 text-white py-1.5 rounded-xl text-xs font-black hover:bg-green-700 transition-colors flex items-center justify-center gap-1 cursor-pointer border border-black"
-                      >
-                        <CheckCircle className="w-3.5 h-3.5" />
-                        Accept
-                      </button>
-                      <button 
-                        onClick={() => handleUpdateRecurringStatus(schedule.id, "cancelled", otherPartyId, schedule.title)}
-                        className="flex-1 bg-white border border-black text-red-600 py-1.5 rounded-xl text-xs font-black hover:bg-red-50 transition-colors flex items-center justify-center gap-1 cursor-pointer"
-                      >
-                        <XCircle className="w-3.5 h-3.5" />
-                        Decline
-                      </button>
-                    </div>
-                  ) : schedule.status === "active" ? (
-                    <div className="flex gap-2 pt-1">
-                      <button 
-                        onClick={() => handleUpdateRecurringStatus(schedule.id, "paused", otherPartyId, schedule.title)}
-                        className="flex-1 bg-white border border-black text-black py-1.5 rounded-xl text-xs font-black hover:bg-slate-50 transition-colors flex items-center justify-center gap-1 cursor-pointer"
-                      >
-                        <Pause className="w-3.5 h-3.5" />
-                        Pause
-                      </button>
-                      <button 
-                        onClick={() => handleUpdateRecurringStatus(schedule.id, "cancelled", otherPartyId, schedule.title)}
-                        className="flex-1 bg-white border border-black text-red-600 py-1.5 rounded-xl text-xs font-black hover:bg-red-50 transition-colors flex items-center justify-center gap-1 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        Cancel
-                      </button>
-                    </div>
-                  ) : schedule.status === "paused" ? (
-                    <button 
-                      onClick={() => handleUpdateRecurringStatus(schedule.id, "active", otherPartyId, schedule.title)}
-                      className="w-full bg-indigo-600 text-white py-1.5 rounded-xl text-xs font-black hover:bg-indigo-700 transition-colors flex items-center justify-center gap-1 cursor-pointer border border-black"
-                    >
-                      <Play className="w-3.5 h-3.5" />
-                      Resume Service
-                    </button>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="text-center py-6 bg-slate-50 rounded-2xl border border-dashed border-black">
-            <RefreshCw className="w-7 h-7 text-slate-300 mx-auto mb-1.5" />
-            <p className="text-xs text-black font-medium">No recurring services scheduled yet.</p>
-          </div>
-        )}
-      </div>
+      <RecurringContractsCard
+        embedded
+        loadingRecurring={loadingRecurring}
+        recurringSchedules={recurringSchedules}
+        currentUserId={currentUserId}
+        updatingScheduleId={updatingRecurringId}
+        onAction={handleUpdateRecurringStatus}
+      />
 
     </div>
   );

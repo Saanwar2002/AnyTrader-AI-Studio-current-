@@ -35,6 +35,15 @@ import { SEO } from "./SEO";
 import { isDealApplicableOnDay, formatDealScheduleText } from "@/src/lib/flashDeals";
 import { normalizeQuoteScope, isCompletePackageScope } from "@/src/lib/marketplaceContracts";
 import { isTradeProviderAccount } from "@/src/lib/accountRoles";
+import {
+  isTraderInvitedToJob,
+  isExclusiveDirectJob,
+  hasTraderDeclinedJob,
+  getDeclineReasonLabel,
+  DECLINE_INVITE_REASONS,
+  type DeclineInviteReasonCode,
+} from "@/src/lib/directRequests";
+import { getApiUrl } from "@/src/lib/apiUrl";
 import { 
   calculatePayoutBreakdown, 
   resolveClientCommissionConfig,
@@ -43,6 +52,7 @@ import {
 } from "@/src/services/stripeIntegrationService";
 import { createOrGetJobInvoice, downloadInvoicePDF, calculateInvoiceSummary } from "@/src/services/invoiceService";
 import { RECURRING_CATEGORIES } from "@/src/constants";
+import { isOpenRecurringStatus } from "@/src/lib/recurringContractsHelpers";
 import { format, addHours, parseISO } from 'date-fns';
 import { TrustPulse } from "./TrustPulse";
 import { ConfidenceGauge } from "./common/ConfidenceGauge";
@@ -50,6 +60,7 @@ import { toast } from "sonner";
 import { GoogleDocsContractModal } from "@/src/components/shared/GoogleDocsContractModal";
 import { BomOneClickOrderingModal } from "./BomOneClickOrderingModal";
 import { extractBillOfMaterials } from "@/src/services/bomMerchantService";
+import { formatBomStatusLabel, isLabourOnlyScope } from "@/src/lib/bomMaterialsHelpers";
 import { 
   createJobViaCommand, 
   updateJobViaCommand,
@@ -267,15 +278,57 @@ const libraries: any[] = ['places', 'geometry'];
     version: "quarterly"
   });
 
+  const [instantMatchSession, setInstantMatchSession] = useState<any>(null);
+
   useEffect(() => {
-    if (job?.status === "posted" && job?.boostTier === "instant_match") {
-      const interval = setInterval(() => {
-        const start = job.createdAt?.seconds ? job.createdAt.seconds * 1000 : Date.now();
-        setImElapsedSeconds(Math.floor((Date.now() - start) / 1000));
-      }, 1000);
+    if (!job?.instantMatchId || !user) {
+      setInstantMatchSession(null);
+      return;
+    }
+    const isOwnerOrMatched =
+      user.uid === job.homeownerId ||
+      user.uid === job.userId ||
+      user.uid === job.ownerId ||
+      user.uid === job.acceptedTradespersonId ||
+      profile?.role === "admin" ||
+      (profile as any)?.isAdmin;
+    if (!isOwnerOrMatched) return;
+
+    const unsubIm = onSnapshot(
+      doc(db, "instant_matches", job.instantMatchId),
+      (snap) => {
+        if (snap.exists()) {
+          setInstantMatchSession({ id: snap.id, ...snap.data() });
+        } else {
+          setInstantMatchSession(null);
+        }
+      },
+      () => {
+        setInstantMatchSession(null);
+      }
+    );
+    return () => unsubIm();
+  }, [job?.instantMatchId, job?.homeownerId, job?.userId, job?.ownerId, job?.acceptedTradespersonId, user?.uid, profile?.role]);
+
+  useEffect(() => {
+    const isOpenOrPosted = job?.status === "open" || job?.status === "posted";
+    const isImJob = job?.boostTier === "instant_match" || job?.isInstantMatch === true;
+    const isSearching = !instantMatchSession || instantMatchSession.status === "searching";
+    if (isOpenOrPosted && isImJob && isSearching) {
+      const resolveStartMs = () => {
+        const raw = instantMatchSession?.searchingAt || instantMatchSession?.createdAt || job.createdAt;
+        if (raw?.seconds) return raw.seconds * 1000;
+        if (typeof raw?.toMillis === "function") return raw.toMillis();
+        const parsed = Date.parse(String(raw || ""));
+        return Number.isFinite(parsed) ? parsed : Date.now();
+      };
+      const start = resolveStartMs();
+      const updateElapsed = () => setImElapsedSeconds(Math.max(0, Math.floor((Date.now() - start) / 1000)));
+      updateElapsed();
+      const interval = setInterval(updateElapsed, 1000);
       return () => clearInterval(interval);
     }
-  }, [job?.status, job?.boostTier, job?.createdAt]);
+  }, [job?.status, job?.boostTier, job?.isInstantMatch, job?.createdAt, instantMatchSession?.status, instantMatchSession?.searchingAt, instantMatchSession?.createdAt]);
 
   useEffect(() => {
     if (!id) return;
@@ -342,23 +395,28 @@ const libraries: any[] = ['places', 'geometry'];
             }
           }
 
-          // Check if recurring schedule already exists for this job once
+          // Check if an open recurring schedule already exists for this job once
           if (user?.uid && checkedRecurringIdRef.current !== `${id}_${user.uid}`) {
             checkedRecurringIdRef.current = `${id}_${user.uid}`;
-            const recurringQuery = query(
-              collection(db, "recurring_schedules"), 
-              and(
-                where("originalJobId", "==", id),
-                or(
-                  where("participants", "array-contains", user.uid),
-                  where("homeownerId", "==", user.uid),
-                  where("tradespersonId", "==", user.uid)
+            try {
+              const recurringQuery = query(
+                collection(db, "recurring_schedules"),
+                and(
+                  where("originalJobId", "==", id),
+                  or(
+                    where("participants", "array-contains", user.uid),
+                    where("homeownerId", "==", user.uid),
+                    where("tradespersonId", "==", user.uid)
+                  )
                 )
-              )
-            );
-            const recurringSnap = await getDocs(recurringQuery);
-            if (!recurringSnap.empty) {
-              setHasRecurringSchedule(true);
+              );
+              const recurringSnap = await getDocs(recurringQuery);
+              const hasOpen = recurringSnap.docs.some((docSnap) =>
+                isOpenRecurringStatus(docSnap.data()?.status)
+              );
+              setHasRecurringSchedule(hasOpen);
+            } catch (recErr) {
+              console.warn("Recurring schedule lookup skipped:", recErr);
             }
           }
         }
@@ -579,18 +637,32 @@ const libraries: any[] = ['places', 'geometry'];
     if (!job) return;
     setIsGeneratingMaterials(true);
     try {
-        const response = await fetch("/api/job/procure-materials", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ description: job.description })
-        });
-        const data = await response.json();
-        // Assuming materialList expects an array of strings, mapping the API response
-        setMaterialList(data.materials.map((m: any) => `${m.item} (${m.estimatedQuantity})`));
-    } catch (err) {
-        console.error("Material detection failed:", err);
+      const token = await user?.getIdToken?.();
+      const response = await fetch(getApiUrl("/api/job/procure-materials"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ description: job.description }),
+      });
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.error || `Material detection failed (${response.status})`);
+      }
+      const data = await response.json();
+      if (Array.isArray(data?.materials)) {
+        setMaterialList(
+          data.materials.map((m: any) => `${m.item || m.name} (${m.estimatedQuantity || m.quantity || 1})`)
+        );
+      } else {
+        toast.info("No materials could be inferred from this description yet.");
+      }
+    } catch (err: any) {
+      console.error("Material detection failed:", err);
+      toast.error(err?.message || "Failed to generate material list");
     } finally {
-        setIsGeneratingMaterials(false);
+      setIsGeneratingMaterials(false);
     }
   };
 
@@ -2099,41 +2171,26 @@ const libraries: any[] = ['places', 'geometry'];
     if (!id || !user || !job) return;
     setIsProposingRecurring(true);
     try {
-      const acceptedQuote = quotes.find(q => q.status === "accepted");
-      const tradespersonId = acceptedQuote?.tradespersonId || job.acceptedTradespersonId;
-      if (!tradespersonId) throw new Error("No accepted quote or tradesperson found");
-
-      const scheduleId = `recurring_${id}_${Date.now()}`;
-      const otherPartyId = isHomeowner ? tradespersonId : job.homeownerId;
-      
-      await setDoc(doc(db, "recurring_schedules", scheduleId), {
-        id: scheduleId,
-        originalJobId: id,
-        homeownerId: job.homeownerId,
-        tradespersonId: tradespersonId,
-        participants: [job.homeownerId, tradespersonId],
-        category: job.category,
-        title: job.title,
-        postcode: job.postcode,
-        paymentPreference: job.paymentPreference,
-        quoteScope: job.quoteScope,
-        frequency: recurringFrequency,
-        status: "pending_approval",
-        proposedBy: user.uid,
-        amount: acceptedQuote.amount,
-        createdAt: serverTimestamp()
+      const token = await user.getIdToken();
+      const res = await fetch(getApiUrl("/api/recurring-schedules"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          originalJobId: id,
+          frequency: recurringFrequency,
+          title: job.title,
+        }),
       });
 
-      // Notify the other party with authoritative jobId context
-      await sendNotification(
-        otherPartyId,
-        "Recurring Schedule Proposed",
-        `${isHomeowner ? "Homeowner" : "Tradesperson"} proposed a ${recurringFrequency} schedule for "${job.title}".`,
-        "status",
-        `/profile`,
-        { jobId: id }
-      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || "Failed to propose recurring schedule.");
+      }
 
+      setHasRecurringSchedule(true);
       setShowRecurringModal(false);
       toast.success("Recurring schedule proposal sent.");
       // Automatically dismiss the prompt for this user so they don't see it again
@@ -2153,7 +2210,74 @@ const libraries: any[] = ['places', 'geometry'];
   const isJobOpenForQuotes = ["posted", "open", "quoted", "quoting", "in_bidding"].includes(String(job?.status || "open"));
   const targetedTraderUid =
     job?.targetTradespersonId || job?.targetTraderId || job?.targetProId || job?.directTraderId || null;
-  const isExplicitlyInvitedTrader = Boolean(targetedTraderUid && user?.uid && targetedTraderUid === user.uid);
+  const isExplicitlyInvitedTrader = isTraderInvitedToJob(job, user?.uid);
+  const isPrivateDirectRequest = isExclusiveDirectJob(job);
+  const hasDeclinedDirectInvite = hasTraderDeclinedJob(job, user?.uid);
+  const declinedInviteEntries = React.useMemo(() => {
+    const map = job?.declinedInvites;
+    if (!map || typeof map !== "object") return [] as any[];
+    return Object.values(map).filter((entry: any) => entry && typeof entry === "object");
+  }, [job?.declinedInvites]);
+
+  const [showDeclineInviteForm, setShowDeclineInviteForm] = useState(false);
+  const [declineInviteReason, setDeclineInviteReason] = useState<DeclineInviteReasonCode>("fully_booked");
+  const [declineInviteNote, setDeclineInviteNote] = useState("");
+  const [isSubmittingDecline, setIsSubmittingDecline] = useState(false);
+  const [isOpeningJobToPublic, setIsOpeningJobToPublic] = useState(false);
+
+  const handleDeclineDirectInvite = async () => {
+    if (!user || !id) return;
+    setIsSubmittingDecline(true);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch(getApiUrl(`/api/jobs/${encodeURIComponent(id)}/decline-invite`), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          reason: declineInviteReason,
+          note: declineInviteNote.trim(),
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(body?.error || "Could not decline request.");
+      }
+      toast.success("Invitation declined. The homeowner has been notified.");
+      setShowDeclineInviteForm(false);
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to decline request.");
+    } finally {
+      setIsSubmittingDecline(false);
+    }
+  };
+
+  const handleOpenDirectJobToPublic = async () => {
+    if (!user || !id) return;
+    setIsOpeningJobToPublic(true);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch(getApiUrl(`/api/jobs/${encodeURIComponent(id)}/open-to-public`), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(body?.error || "Could not open job to public marketplace.");
+      }
+      toast.success("Job is now open to all local verified tradespeople!");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to open job to local tradespeople.");
+    } finally {
+      setIsOpeningJobToPublic(false);
+    }
+  };
+
   const myQuote = quotes.find(
     (q) => q.tradespersonId === user?.uid && !["withdrawn", "rejected"].includes(String(q.status || ""))
   );
@@ -2732,65 +2856,113 @@ const libraries: any[] = ['places', 'geometry'];
           </div>
         )}
 
-        {/* Instant Match Searching Banner */}
-        {isHomeowner && job.status === "posted" && job.boostTier === "instant_match" && (
-          <div className="bg-[#0f2c59] p-8 rounded-[2rem] space-y-6 shadow-2xl shadow-blue-900/40 relative overflow-hidden text-center flex flex-col items-center">
-             <div className="relative z-10 flex items-center justify-between w-full mb-2">
-                <h2 className="text-2xl font-bold text-white text-center w-full">Homeowner<br/>Matching Status</h2>
-             </div>
+        {/* Instant Match Live Status Banner (Searching / Expired Auto-Refund) */}
+        {isHomeowner &&
+          (job.status === "open" || job.status === "posted") &&
+          (job.boostTier === "instant_match" || job.isInstantMatch === true) && (
+            instantMatchSession?.status === "expired" || job.instantMatchStatus === "expired" ? (
+              <div className="bg-amber-50 p-6 rounded-2xl border border-black space-y-3 shadow-sm">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-amber-400 border border-black flex items-center justify-center shrink-0">
+                    <Zap className="w-5 h-5 text-black" />
+                  </div>
+                  <div className="space-y-1">
+                    <h3 className="text-base font-black text-black">
+                      Instant Match Window Completed — Automatic Refund Initiated
+                    </h3>
+                    <p className="text-xs font-medium text-black leading-relaxed">
+                      No emergency specialist was immediately free to accept within the live dispatch window. Your Instant Match dispatch fee is being automatically refunded
+                      {instantMatchSession?.refundStatus === "succeeded" ? " (Refund completed)" : ""}, and your job remains live below so local verified tradespeople can send you quotes.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="bg-[#0f2c59] p-8 rounded-[2rem] border border-white/20 space-y-6 shadow-2xl shadow-blue-900/40 relative overflow-hidden text-center flex flex-col items-center">
+                <div className="relative z-10 flex items-center justify-between w-full mb-2">
+                  <h2 className="text-2xl font-bold text-white text-center w-full">
+                    Homeowner<br />Matching Status
+                  </h2>
+                </div>
 
-             {/* Radar / Radio Waves Animation */}
-             <div className="relative w-64 h-64 flex items-center justify-center my-4 opacity-90">
-                <div className="absolute inset-0 border-2 border-orange-500/20 rounded-full animate-[ping_3s_linear_infinite]"></div>
-                <div className="absolute inset-4 border-2 border-orange-500/30 rounded-full animate-[ping_3s_linear_infinite]" style={{ animationDelay: '0.75s' }}></div>
-                <div className="absolute inset-8 border-2 border-orange-500/40 rounded-full animate-[ping_3s_linear_infinite]" style={{ animationDelay: '1.5s' }}></div>
-                <div className="absolute inset-12 border border-orange-500/40 rounded-full"></div>
-                <div className="absolute inset-20 border border-orange-500/60 rounded-full"></div>
-                {/* Radar Sweep */}
-                <div className="absolute inset-0 rounded-full bg-gradient-to-tr from-transparent via-orange-500/10 to-orange-500/30 animate-spin" style={{ clipPath: 'polygon(50% 50%, 100% 0, 100% 100%)', animationDuration: '4s' }}></div>
-                
-                <div className="relative z-10 flex flex-col items-center justify-center space-y-1">
-                   <div className="relative">
+                {/* Radar / Radio Waves Animation */}
+                <div className="relative w-64 h-64 flex items-center justify-center my-4 opacity-90">
+                  <div className="absolute inset-0 border-2 border-orange-500/20 rounded-full animate-[ping_3s_linear_infinite]"></div>
+                  <div className="absolute inset-4 border-2 border-orange-500/30 rounded-full animate-[ping_3s_linear_infinite]" style={{ animationDelay: '0.75s' }}></div>
+                  <div className="absolute inset-8 border-2 border-orange-500/40 rounded-full animate-[ping_3s_linear_infinite]" style={{ animationDelay: '1.5s' }}></div>
+                  <div className="absolute inset-12 border border-orange-500/40 rounded-full"></div>
+                  <div className="absolute inset-20 border border-orange-500/60 rounded-full"></div>
+                  <div className="absolute inset-0 rounded-full bg-gradient-to-tr from-transparent via-orange-500/10 to-orange-500/30 animate-spin" style={{ clipPath: 'polygon(50% 50%, 100% 0, 100% 100%)', animationDuration: '4s' }}></div>
+
+                  <div className="relative z-10 flex flex-col items-center justify-center space-y-1">
+                    <div className="relative">
                       <svg className="w-8 h-8 text-orange-500 opacity-80 mb-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                         <path d="M4 14a10 10 0 0 1 16 0"></path>
                         <path d="M8 17a4 4 0 0 1 8 0"></path>
                         <path d="M12 20v.01"></path>
                       </svg>
-                   </div>
-                   <span className="text-5xl font-black tracking-tighter text-white drop-shadow-md">
-                     <span className="text-orange-500">{Math.floor((imElapsedSeconds % 3600) / 60).toString().padStart(2, '0')}</span>:{Math.floor(imElapsedSeconds % 60).toString().padStart(2, '0')}
-                   </span>
-                </div>
-             </div>
-
-           <div className="relative z-10 w-full px-4">
-               <p className="text-blue-100 text-[15px] font-medium max-w-xs mx-auto mb-4">
-                 Contacting verified local {job.category || "trade"} specialists in sequence. You will be notified as soon as a tradesperson confirms dispatch.
-               </p>
-             </div>
-
-             <div className="w-full space-y-2 relative z-10">
-                <div className="bg-white rounded-[1.25rem] p-4 flex items-center justify-between shadow-lg border border-black">
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-full bg-blue-50 flex items-center justify-center shrink-0 border border-black">
-                      <Zap className="w-5 h-5 text-blue-600" />
                     </div>
-                    <div className="text-left">
-                      <p className="font-bold text-black text-sm">Live Instant Match Queue Active</p>
-                      <p className="text-slate-600 text-xs font-medium">
-                        Matching verified {job.category || "trade"} pros near {getOutwardPostcode(job.postcode) || job.city || "your area"}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="text-xs font-bold text-black">Searching</span>
-                    <div className="relative flex h-2.5 w-2.5">
-                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-orange-400 opacity-75"></span>
-                      <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-orange-500"></span>
-                    </div>
+                    <span className="text-5xl font-black tracking-tighter text-white drop-shadow-md">
+                      <span className="text-orange-500">{Math.floor((imElapsedSeconds % 3600) / 60).toString().padStart(2, '0')}</span>:{Math.floor(imElapsedSeconds % 60).toString().padStart(2, '0')}
+                    </span>
                   </div>
                 </div>
-             </div>
+
+                <div className="relative z-10 w-full px-4">
+                  <p className="text-blue-100 text-[15px] font-medium max-w-xs mx-auto mb-4">
+                    Contacting verified local {job.category || "trade"} specialists in sequence. You will be notified as soon as a tradesperson confirms dispatch.
+                  </p>
+                </div>
+
+                <div className="w-full space-y-2 relative z-10">
+                  <div className="bg-white rounded-[1.25rem] p-4 flex items-center justify-between shadow-lg border border-black">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-full bg-blue-50 flex items-center justify-center shrink-0 border border-black">
+                        <Zap className="w-5 h-5 text-blue-600" />
+                      </div>
+                      <div className="text-left">
+                        <p className="font-bold text-black text-sm">
+                          {Number(instantMatchSession?.currentAttempt || 0) > 0
+                            ? `Live Queue · Contacting Specialist #${instantMatchSession.currentAttempt}`
+                            : "Live Instant Match Queue Active"}
+                        </p>
+                        <p className="text-slate-600 text-xs font-medium">
+                          Matching verified {job.category || "trade"} pros near {getOutwardPostcode(job.postcode) || job.city || "your area"}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-xs font-bold text-black">Searching</span>
+                      <div className="relative flex h-2.5 w-2.5">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-orange-400 opacity-75"></span>
+                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-orange-500"></span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )
+          )}
+
+        {/* Agreed Instant Match Preset Rates Summary (Shown once matched) */}
+        {(job.isInstantMatchAccepted || job.instantMatchStatus === "matched") && job.instantMatchPricing && (
+          <div className="bg-emerald-50 border border-black rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white border border-black flex items-center justify-center shrink-0">
+                <Zap className="w-4 h-4 fill-current" />
+              </div>
+              <div>
+                <p className="text-xs font-black text-black uppercase tracking-wide">
+                  Instant Match Confirmed · Agreed Emergency Rates
+                </p>
+                <p className="text-xs font-bold text-black">
+                  Call-Out Fee: £{Number(job.instantMatchPricing.callOutFee || 0)} · Hourly Rate: £{Number(job.instantMatchPricing.hourlyRate || 0)}/hr
+                </p>
+                {job.instantMatchPricing.terms && (
+                  <p className="text-[11px] text-black mt-0.5">{job.instantMatchPricing.terms}</p>
+                )}
+              </div>
+            </div>
           </div>
         )}
 
@@ -3240,28 +3412,68 @@ const libraries: any[] = ['places', 'geometry'];
             )}
           </div>
         ) : (job.targetTradespersonName || job.targetTradespersonId) ? (
-          <div className="bg-gradient-to-r from-indigo-900 via-blue-900 to-indigo-950 text-white p-5 sm:p-6 rounded-3xl shadow-lg border border-indigo-950 flex items-center justify-between gap-4">
-            <div className="flex items-center gap-4">
-              <div className="w-12 h-12 rounded-2xl bg-white/20 text-white flex items-center justify-center font-black text-xl shrink-0 backdrop-blur-sm border border-white/20">
-                🎯
-              </div>
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h3 className="font-black text-white text-lg uppercase tracking-wide">
-                    Direct 1-on-1 Quote Request
-                  </h3>
-                  <span className="bg-white/20 text-blue-200 text-xs font-bold px-2.5 py-0.5 rounded-full uppercase border border-white/20">
-                    Private Request
-                  </span>
+          <div className="space-y-3">
+            <div className="bg-gradient-to-r from-indigo-900 via-blue-900 to-indigo-950 text-white p-5 sm:p-6 rounded-3xl shadow-lg border border-indigo-950 flex items-center justify-between gap-4">
+              <div className="flex items-center gap-4">
+                <div className="w-12 h-12 rounded-2xl bg-white/20 text-white flex items-center justify-center font-black text-xl shrink-0 backdrop-blur-sm border border-white/20">
+                  🎯
                 </div>
-                <p className="text-sm text-blue-100 font-medium mt-1 flex items-center gap-1.5 flex-wrap">
-                  <span>Sent exclusively to:</span>
-                  <span className="bg-amber-400 text-slate-950 font-black px-2.5 py-0.5 rounded-full text-xs uppercase tracking-tight shadow-xs border border-amber-300 inline-flex items-center gap-1">
-                    👤 {job.targetTradespersonName || "Individual Trader"}
-                  </span>
-                </p>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="font-black text-white text-lg uppercase tracking-wide">
+                      Direct 1-on-1 Quote Request
+                    </h3>
+                    <span className="bg-white/20 text-blue-200 text-xs font-bold px-2.5 py-0.5 rounded-full uppercase border border-white/20">
+                      Private Request
+                    </span>
+                  </div>
+                  <p className="text-sm text-blue-100 font-medium mt-1 flex items-center gap-1.5 flex-wrap">
+                    <span>Sent exclusively to:</span>
+                    <span className="bg-amber-400 text-slate-950 font-black px-2.5 py-0.5 rounded-full text-xs uppercase tracking-tight shadow-xs border border-amber-300 inline-flex items-center gap-1">
+                      👤 {job.targetTradespersonName || "Individual Trader"}
+                    </span>
+                  </p>
+                </div>
               </div>
             </div>
+
+            {isHomeowner && isJobOpenForQuotes && declinedInviteEntries.length > 0 && (
+              <div className="bg-amber-50 border border-black rounded-2xl p-4 sm:p-5 space-y-3 shadow-xs">
+                <div className="flex items-start gap-3">
+                  <AlertCircle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                  <div className="space-y-1 flex-1">
+                    <h4 className="font-black text-black text-sm">
+                      Invited Tradesperson Declined This Request
+                    </h4>
+                    {declinedInviteEntries.map((entry: any) => (
+                      <p key={entry.traderId || entry.declinedAt} className="text-xs text-black/80 font-medium">
+                        <span className="font-black text-black">{entry.traderName || "Tradesperson"}</span>{" "}
+                        could not quote: <span className="font-bold">{entry.reasonLabel || getDeclineReasonLabel(entry.reason)}</span>
+                        {entry.note ? ` — "${entry.note}"` : ""}
+                      </p>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleOpenDirectJobToPublic}
+                    disabled={isOpeningJobToPublic}
+                    className="px-4 py-2 bg-black hover:bg-zinc-800 text-white text-xs font-black rounded-xl border border-black flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  >
+                    {isOpeningJobToPublic && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>Open to All Local Traders</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate("/find-trades")}
+                    className="px-4 py-2 bg-white hover:bg-slate-50 text-black text-xs font-bold rounded-xl border border-black cursor-pointer"
+                  >
+                    Find Another Trader
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         ) : null}
 
@@ -4381,7 +4593,7 @@ const libraries: any[] = ['places', 'geometry'];
                               <span className="text-[9px] bg-amber-400 text-slate-950 font-black px-2 py-0.5 rounded-full uppercase shrink-0">
                                 TradeOS
                               </span>
-                              {quote.quoteScope === "labour_only" ? (
+                              {isLabourOnlyScope(quote.quoteScope) ? (
                                 <span className="text-[9px] bg-amber-500/20 text-amber-300 border border-amber-400/40 font-bold px-2 py-0.5 rounded-full uppercase shrink-0">
                                   Labour Only • Parts Extra
                                 </span>
@@ -4394,7 +4606,7 @@ const libraries: any[] = ['places', 'geometry'];
                             <p className="text-[11px] text-slate-300 leading-snug mt-0.5">
                               {job.hasBOMOrder 
                                 ? `Ordered via ${job.bomMerchant || 'Merchant'} • Ref: ${job.bomPickupRef || 'Ready'}`
-                                : quote.quoteScope === "labour_only"
+                                : isLabourOnlyScope(quote.quoteScope)
                                 ? (isHomeowner 
                                     ? "Labour-only quote: You can order parts at direct Trade Discounts with 1-Click collection or van delivery." 
                                     : "Labour-only quote: Client supplies parts. You can prepare the BOM basket for client approval or pickup.")
@@ -4408,7 +4620,7 @@ const libraries: any[] = ['places', 'geometry'];
                         <div className="shrink-0 self-start sm:self-auto pl-12 sm:pl-0">
                           {job.hasBOMOrder ? (
                             <span className="inline-flex items-center text-[10px] font-black bg-emerald-500 text-slate-950 px-2.5 py-1 rounded-full whitespace-nowrap shadow-sm">
-                              ✓ {job.bomStatus === 'ready_for_pickup' ? 'Ready for Counter Pick' : job.bomStatus === 'out_for_delivery' ? 'Out for Delivery' : 'Dispatched'}
+                              ✓ {formatBomStatusLabel(job.bomStatus)}
                             </span>
                           ) : (
                             <span className="inline-flex items-center text-[10px] font-black text-amber-300 bg-amber-400/20 px-2.5 py-1 rounded-full border border-amber-400/30 whitespace-nowrap">
@@ -4437,9 +4649,9 @@ const libraries: any[] = ['places', 'geometry'];
                           <span>
                             {job.hasBOMOrder 
                               ? "View Merchant Barcode & Status" 
-                              : quote.quoteScope === "labour_only" && isHomeowner
+                              : isLabourOnlyScope(quote.quoteScope) && isHomeowner
                               ? "⚡ 1-Click Order Materials"
-                              : quote.quoteScope === "complete_package" && isHomeowner
+                              : isCompletePackageScope(quote.quoteScope) && isHomeowner
                               ? "📦 View Material Specs & Parts"
                               : "⚡ 1-Click Order Materials"}
                           </span>
@@ -4944,7 +5156,31 @@ const libraries: any[] = ['places', 'geometry'];
 
         {/* Sidebar Actions (Tradesperson view) */}
         {!isHomeowner && isJobOpenForQuotes && (
-          (job.quoteCount || 0) >= 5 && !hasQuoted && !isExplicitlyInvitedTrader ? (
+          hasDeclinedDirectInvite ? (
+            <div className="bg-white p-6 rounded-2xl border border-black shadow-sm text-center space-y-3">
+              <div className="w-12 h-12 bg-slate-100 rounded-full flex items-center justify-center mx-auto border border-black">
+                <XCircle className="w-6 h-6 text-black" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-base font-black text-black">You Declined This Request</h3>
+                <p className="text-xs text-black/75">
+                  You let the homeowner know you are unavailable to quote for this direct request.
+                </p>
+              </div>
+            </div>
+          ) : isPrivateDirectRequest && !isExplicitlyInvitedTrader && !isAssignedTrader && !hasQuoted ? (
+            <div className="bg-white p-6 rounded-2xl border border-black shadow-sm text-center space-y-3">
+              <div className="w-12 h-12 bg-blue-50 rounded-full flex items-center justify-center mx-auto border border-black">
+                <ShieldCheck className="w-6 h-6 text-blue-700" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-base font-black text-black">Private Direct Request</h3>
+                <p className="text-xs text-black/75">
+                  This job was sent exclusively to an invited tradesperson and is not open for public quotes.
+                </p>
+              </div>
+            </div>
+          ) : (job.quoteCount || 0) >= 5 && !hasQuoted && !isExplicitlyInvitedTrader ? (
             <div className="bg-white p-8 rounded-3xl border border-black shadow-sm text-center space-y-4">
               <div className="w-16 h-16 bg-red-50 rounded-full flex items-center justify-center mx-auto">
                 <AlertCircle className="w-8 h-8 text-red-500" />
@@ -5046,19 +5282,70 @@ const libraries: any[] = ['places', 'geometry'];
                   </div>
                 </div>
               )}
-              <div className="flex items-center justify-between">
-                <h3 className="font-bold text-slate-900">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-bold text-black">
                   {needsRequote ? "Update Your Quote" : isEditingSubmittedQuote ? "Edit Your Quote" : "Submit a Quote"}
                 </h3>
-                {isEditingSubmittedQuote && (
-                  <button 
-                    onClick={() => setIsEditingSubmittedQuote(false)}
-                    className="text-[10px] font-bold text-slate-500 hover:text-slate-800 underline"
-                  >
-                    Cancel Editing
-                  </button>
-                )}
+                <div className="flex items-center gap-2">
+                  {isExplicitlyInvitedTrader && !hasQuoted && !isEditingSubmittedQuote && (
+                    <button
+                      type="button"
+                      onClick={() => setShowDeclineInviteForm((prev) => !prev)}
+                      className="text-[11px] font-bold text-red-700 hover:underline cursor-pointer"
+                    >
+                      {showDeclineInviteForm ? "Close Decline" : "Decline Request"}
+                    </button>
+                  )}
+                  {isEditingSubmittedQuote && (
+                    <button 
+                      onClick={() => setIsEditingSubmittedQuote(false)}
+                      className="text-[10px] font-bold text-slate-500 hover:text-slate-800 underline"
+                    >
+                      Cancel Editing
+                    </button>
+                  )}
+                </div>
               </div>
+              {showDeclineInviteForm && isExplicitlyInvitedTrader && !hasQuoted && (
+                <div className="bg-red-50/70 border border-black rounded-2xl p-3.5 space-y-2.5">
+                  <p className="text-xs font-black text-black">Can't take this request?</p>
+                  <select
+                    value={declineInviteReason}
+                    onChange={(e) => setDeclineInviteReason(e.target.value as DeclineInviteReasonCode)}
+                    className="w-full p-2 rounded-xl border border-black bg-white text-xs font-bold text-black"
+                  >
+                    {DECLINE_INVITE_REASONS.map((r) => (
+                      <option key={r.code} value={r.code}>{r.label}</option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={declineInviteNote}
+                    onChange={(e) => setDeclineInviteNote(e.target.value)}
+                    maxLength={300}
+                    placeholder="Optional short note to homeowner..."
+                    className="w-full p-2 rounded-xl border border-black bg-white text-xs text-black"
+                  />
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowDeclineInviteForm(false)}
+                      className="px-3 py-1.5 rounded-lg border border-black bg-white text-black text-xs font-bold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDeclineDirectInvite}
+                      disabled={isSubmittingDecline}
+                      className="px-3 py-1.5 rounded-lg border border-black bg-red-600 hover:bg-red-700 text-white text-xs font-black flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                    >
+                      {isSubmittingDecline && <Loader2 className="w-3 h-3 animate-spin" />}
+                      <span>Confirm Decline</span>
+                    </button>
+                  </div>
+                </div>
+              )}
               {needsRequote && (
                 <div className="bg-amber-50 border border-amber-100 p-3 rounded-xl space-y-1">
                   <p className="text-[10px] font-bold text-amber-600 uppercase tracking-wider">Homeowner Request</p>
@@ -6164,6 +6451,7 @@ const libraries: any[] = ['places', 'geometry'];
                       <option value="weekly">Weekly</option>
                       <option value="fortnightly">Fortnightly (Every 2 weeks)</option>
                       <option value="monthly">Monthly</option>
+                      <option value="quarterly">Quarterly (Every 3 months)</option>
                     </select>
                   </div>
                   <div className="bg-slate-50 p-4 rounded-2xl border border-black">
@@ -6792,6 +7080,9 @@ const libraries: any[] = ['places', 'geometry'];
             bomPickupRef: order.pickupReferenceCode,
             materialsCost: order.subtotalCost
           }));
+        }}
+        onOrderStatusUpdated={(newStatus) => {
+          setJob((prev: any) => (prev ? { ...prev, bomStatus: newStatus } : prev));
         }}
       />
 

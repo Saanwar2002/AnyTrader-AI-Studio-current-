@@ -1,8 +1,14 @@
 import React, { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "motion/react";
-import { 
-  X, PoundSterling, Calendar, Clock, Sparkles, Send, 
-  CheckCircle2, AlertCircle, Loader2, Info, FileText, ChevronRight, ShieldCheck, Zap
+import {
+  X,
+  Calendar,
+  Clock,
+  Sparkles,
+  Send,
+  AlertCircle,
+  Loader2,
+  FileText,
 } from "lucide-react";
 import { db, doc, getDoc, collection } from "@/src/firebase";
 import { generateQuoteDraft } from "@/src/services/gemini";
@@ -10,7 +16,8 @@ import { calculatePayoutBreakdown, resolveClientCommissionConfig } from "@/src/s
 import { toast } from "sonner";
 import { cn, formatJobLocation } from "@/src/lib/utils";
 import { normalizeQuoteScope } from "@/src/lib/marketplaceContracts";
-
+import { buildQuickQuoteMilestones, isActiveTraderQuote } from "@/src/lib/jobFeedHelpers";
+import { isTraderInvitedToJob } from "@/src/lib/directRequests";
 import { createQuoteViaCommand, updateQuoteViaCommand } from "../../services/quoteCommandService.ts";
 
 interface QuickQuoteModalProps {
@@ -30,13 +37,15 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
   profile,
   onQuoteSubmitted,
 }) => {
-  if (!isOpen || !job) return null;
+  const minEstimate = Number(job?.estimateMin || 0);
+  const maxEstimate = Number(job?.estimateMax || 0);
+  const avgEstimate =
+    minEstimate && maxEstimate
+      ? Math.round((minEstimate + maxEstimate) / 2)
+      : minEstimate || maxEstimate || 150;
 
-  const minEstimate = Number(job.estimateMin || 0);
-  const maxEstimate = Number(job.estimateMax || 0);
-  const avgEstimate = minEstimate && maxEstimate ? Math.round((minEstimate + maxEstimate) / 2) : (minEstimate || maxEstimate || 150);
-
-  const [quoteAmount, setQuoteAmount] = useState<string>(avgEstimate ? String(avgEstimate) : "");
+  // All hooks MUST stay strictly above any early return to uphold React Rules of Hooks
+  const [quoteAmount, setQuoteAmount] = useState<string>("");
   const [pricingType, setPricingType] = useState<"fixed" | "hourly" | "daily">("fixed");
   const [quoteMessage, setQuoteMessage] = useState<string>("");
   const [startDateType, setStartDateType] = useState<"immediate" | "tomorrow" | "3_days" | "next_week" | "custom">("immediate");
@@ -51,6 +60,7 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
     globalConfig: null,
   });
 
+  // Load dynamic commission config when opened
   useEffect(() => {
     if (!isOpen) return;
     let mounted = true;
@@ -64,40 +74,69 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
         globalConfig: globalSnap?.exists() ? globalSnap.data() : null,
       });
     });
-    return () => { mounted = false; };
+    return () => {
+      mounted = false;
+    };
   }, [isOpen]);
 
-  // Check if user has already submitted a quote for this job & prefill
+  // Reset form cleanly on job switch and prefill from any active (non-withdrawn/non-rejected) quote
   useEffect(() => {
-    if (!isOpen || !job || !user) return;
+    if (!isOpen || !job?.id || !user?.uid) return;
     let isMounted = true;
+
+    const defaultMsg = `Hello, I'm available to assist with your ${job.title || "job"}. I have extensive experience in ${job.category || "this trade"} and can ensure high-quality workmanship.`;
+    setExistingQuoteId(null);
+    setQuoteAmount(avgEstimate ? String(avgEstimate) : "");
+    setPricingType("fixed");
+    setQuoteScope("full_project");
+    setStartDateType("immediate");
+    setCustomStartDate("");
+    setEstimatedDuration("1_day");
+    setQuoteMessage(defaultMsg);
+
     const checkExistingQuote = async () => {
       try {
         const { getDocs, query, where } = await import("firebase/firestore");
         const q = query(collection(db, "jobs", job.id, "quotes"), where("tradespersonId", "==", user.uid));
         const snap = await getDocs(q);
-        if (isMounted && !snap.empty) {
-          const existingDoc = snap.docs[0];
-          const existing = existingDoc.data();
-          setExistingQuoteId(existingDoc.id);
-          setQuoteAmount(existing.amount?.toString() || String(avgEstimate));
-          setQuoteMessage(existing.message || "");
-          if (existing.quoteScope) setQuoteScope(existing.quoteScope);
-          if (existing.estimatedTimeline) setEstimatedDuration(existing.estimatedTimeline.replace(/ /g, "_"));
-        } else if (isMounted && !quoteMessage) {
-          const traderName = profile?.businessName || profile?.name || "Professional Trader";
-          const initialMessage = `Hello, I'm available to assist with your ${job.title || "job"}. I have extensive experience in ${job.category || "this trade"} and can ensure high-quality workmanship.`;
-          setQuoteMessage(initialMessage);
+        if (!isMounted || snap.empty) return;
+
+        // Only prefill an active quote; ignore withdrawn/rejected quotes so trader can re-quote cleanly
+        const activeDoc = snap.docs.find((d) => isActiveTraderQuote(d.data()));
+        if (!activeDoc) return;
+
+        const existing = activeDoc.data();
+        setExistingQuoteId(activeDoc.id);
+        setQuoteAmount(existing.amount != null ? String(existing.amount) : String(avgEstimate));
+        if (existing.message) setQuoteMessage(existing.message);
+        if (existing.quoteScope) setQuoteScope(existing.quoteScope);
+        if (existing.paymentPreference === "hourly") setPricingType("hourly");
+        else if (existing.paymentPreference === "daily") setPricingType("daily");
+        else setPricingType("fixed");
+        if (existing.estimatedDuration || existing.estimatedTimeline) {
+          setEstimatedDuration(
+            String(existing.estimatedDuration || existing.estimatedTimeline).replace(/ /g, "_")
+          );
         }
       } catch (err) {
         console.error("Error checking existing quote in modal:", err);
       }
     };
     checkExistingQuote();
-    return () => { isMounted = false; };
-  }, [isOpen, job?.id, user?.uid]);
+    return () => {
+      isMounted = false;
+    };
+  }, [isOpen, job?.id, user?.uid, avgEstimate]);
 
-  const numAmount = parseFloat(quoteAmount) || 0;
+  if (!isOpen || !job) return null;
+
+  const isPendingVerification = profile?.verificationStatus === "pending";
+  const isOwnJob = Boolean(
+    user?.uid &&
+      (job.homeownerId === user.uid || job.userId === user.uid || job.ownerId === user.uid)
+  );
+  const parsedAmount = parseFloat(quoteAmount);
+  const numAmount = Number.isFinite(parsedAmount) && parsedAmount > 0 ? Math.round(parsedAmount * 100) / 100 : 0;
   const traderTier = profile?.tierId || profile?.tier || "payg";
   const resolvedCommission = resolveClientCommissionConfig(
     traderTier,
@@ -159,13 +198,27 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
     e.preventDefault();
     if (!user || !job) return;
 
-    if (!quoteAmount || numAmount <= 0) {
-      toast.error("Please enter a valid quote amount.");
+    if (isPendingVerification) {
+      toast.error("Admin verification is required before you can submit quotes.");
       return;
     }
 
-    const isDirectlyRequested = job.targetTradespersonId === user?.uid || (job.invitedTraderIds && job.invitedTraderIds.includes(user?.uid));
+    if (isOwnJob) {
+      toast.error("You cannot submit a quote on your own job.");
+      return;
+    }
 
+    if (!quoteAmount || numAmount <= 0) {
+      toast.error("Please enter a valid quote amount greater than £0.");
+      return;
+    }
+
+    if (startDateType === "custom" && !customStartDate) {
+      toast.error("Please choose a custom start date.");
+      return;
+    }
+
+    const isDirectlyRequested = isTraderInvitedToJob(job, user?.uid);
     if (!existingQuoteId && (job.quoteCount || 0) >= 5 && !isDirectlyRequested) {
       toast.error("This job has reached the maximum limit of 5 quotes.");
       return;
@@ -174,21 +227,10 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
     setIsSubmitting(true);
     try {
       const isQuickTrack = numAmount < 400;
-
-      const milestones = !isQuickTrack
-        ? [
-            { id: "m1", title: "Commencement & Materials", amount: Math.floor(numAmount * 0.3), description: "Commencement and initial materials" },
-            { id: "m2", title: "Mid-way Progress", amount: Math.floor(numAmount * 0.4), description: "Mid-way milestone verification" },
-            { id: "m3", title: "Final Completion & Handover", amount: numAmount - Math.floor(numAmount * 0.3) - Math.floor(numAmount * 0.4), description: "Final delivery and customer sign-off" }
-          ]
-        : [
-            { id: "m1", title: "Service Delivery", amount: numAmount, description: "Full job service completion" }
-          ];
-
+      const milestones = buildQuickQuoteMilestones(numAmount);
       const resolvedStartDate = calculateActualStartDate();
       const mappedStartDateType: "immediate" | "flexible" | "specific" =
-        startDateType === "immediate" ? "immediate" : (startDateType === "custom" ? "specific" : "flexible");
-
+        startDateType === "immediate" ? "immediate" : startDateType === "custom" ? "specific" : "flexible";
       const mappedPaymentPreference: "fixed_price" | "hourly" | "daily" =
         pricingType === "hourly" ? "hourly" : pricingType === "daily" ? "daily" : "fixed_price";
 
@@ -225,10 +267,11 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
         });
       }
 
-      // Server quoteCommands.ts atomically dispatches authoritative homeowner notifications.
-      toast.success(existingQuoteId ? `Quote updated to £${numAmount}!` : `Quote of £${numAmount} submitted successfully!`);
+      toast.success(
+        existingQuoteId ? `Quote updated to £${numAmount}!` : `Quote of £${numAmount} submitted successfully!`
+      );
       if (onQuoteSubmitted) {
-        onQuoteSubmitted(job.id, commandResult.quote || { id: commandResult.quoteId, ...quotePayload });
+        onQuoteSubmitted(job.id, commandResult.quote || { id: commandResult.quoteId, status: "pending", ...quotePayload });
       }
       onClose();
     } catch (err: any) {
@@ -253,7 +296,7 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
             <div className="space-y-1">
               <div className="flex items-center gap-2">
                 <span className="px-2 py-0.5 rounded-md bg-orange-500 text-white text-[10px] font-black uppercase tracking-wider">
-                  Quick Quote
+                  {existingQuoteId ? "Update Quick Quote" : "Quick Quote"}
                 </span>
                 {job.jobNo && (
                   <span className="text-xs font-mono text-slate-400">#{job.jobNo}</span>
@@ -268,16 +311,30 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
               </p>
             </div>
             <button
+              type="button"
               onClick={onClose}
-              className="p-1.5 rounded-full bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-700 transition-colors"
+              className="p-1.5 rounded-full bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-700 transition-colors cursor-pointer"
+              aria-label="Close quick quote"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
 
-          <form onSubmit={handleSubmitQuote} className="p-5 space-y-5">
+          <form onSubmit={handleSubmitQuote} className="p-5 space-y-4">
+            {/* Hard Blocking Readiness Warnings */}
+            {(isPendingVerification || isOwnJob) && (
+              <div className="bg-red-50 border border-black rounded-2xl p-3 flex items-start gap-2 text-xs text-black">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <p className="font-bold">
+                  {isPendingVerification
+                    ? "Your trade documents are pending admin approval. Upload or verify your documents before submitting quotes."
+                    : "You cannot submit a quote on a job you posted yourself."}
+                </p>
+              </div>
+            )}
+
             {/* Upfront Trader Readiness Hints */}
-            {(profile?.verificationStatus === "provisional" || !profile?.stripeAccountId) && (
+            {!isPendingVerification && (profile?.verificationStatus === "provisional" || !profile?.stripeAccountId) && (
               <div className="bg-amber-50 border border-black rounded-2xl p-3 space-y-1 text-xs text-black">
                 {profile?.verificationStatus === "provisional" && (
                   <p className="font-bold">
@@ -285,7 +342,7 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
                   </p>
                 )}
                 {!profile?.stripeAccountId && (
-                  <p className="font-medium text-slate-800">
+                  <p className="font-medium text-black/80">
                     Tip: Connect your Stripe payout account in Billing before this job completes so payouts release smoothly.
                   </p>
                 )}
@@ -294,66 +351,95 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
 
             {/* AI Benchmark Budget Helper */}
             {(minEstimate > 0 || maxEstimate > 0) && (
-              <div className="bg-blue-50 border border-blue-200 rounded-2xl p-3.5 flex items-center justify-between">
+              <div className="bg-blue-50 border border-black rounded-2xl p-3.5 flex items-center justify-between gap-2 flex-wrap">
                 <div>
-                  <span className="text-[10px] font-black uppercase tracking-wider text-blue-700 block">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-blue-800 block">
                     AI Price Transparency Guide
                   </span>
-                  <span className="text-sm font-black text-slate-900">
-                    £{minEstimate} – £{maxEstimate}
+                  <span className="text-sm font-black text-black">
+                    {minEstimate > 0 && maxEstimate > 0
+                      ? `£${minEstimate} – £${maxEstimate}`
+                      : `£${avgEstimate}`}
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setQuoteAmount(String(minEstimate))}
-                    className="px-2.5 py-1 bg-white border border-blue-300 rounded-lg text-xs font-bold text-blue-900 hover:bg-blue-100 transition-colors"
-                  >
-                    Low £{minEstimate}
-                  </button>
+                  {minEstimate > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setQuoteAmount(String(minEstimate))}
+                      className="px-2.5 py-1 bg-white border border-black rounded-lg text-xs font-bold text-black hover:bg-blue-100 transition-colors cursor-pointer"
+                    >
+                      Low £{minEstimate}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setQuoteAmount(String(avgEstimate))}
-                    className="px-2.5 py-1 bg-blue-600 rounded-lg text-xs font-bold text-white hover:bg-blue-700 transition-colors shadow-xs"
+                    className="px-2.5 py-1 bg-blue-600 rounded-lg text-xs font-bold text-white hover:bg-blue-700 transition-colors shadow-xs cursor-pointer"
                   >
                     Target £{avgEstimate}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setQuoteAmount(String(maxEstimate))}
-                    className="px-2.5 py-1 bg-white border border-blue-300 rounded-lg text-xs font-bold text-blue-900 hover:bg-blue-100 transition-colors"
-                  >
-                    High £{maxEstimate}
-                  </button>
+                  {maxEstimate > 0 && maxEstimate !== minEstimate && (
+                    <button
+                      type="button"
+                      onClick={() => setQuoteAmount(String(maxEstimate))}
+                      className="px-2.5 py-1 bg-white border border-black rounded-lg text-xs font-bold text-black hover:bg-blue-100 transition-colors cursor-pointer"
+                    >
+                      High £{maxEstimate}
+                    </button>
+                  )}
                 </div>
               </div>
             )}
 
             {/* Quote Amount & Pricing Structure */}
             <div className="space-y-2">
-              <label className="text-xs font-black uppercase text-slate-700 flex items-center justify-between">
+              <label className="text-xs font-black uppercase text-black flex items-center justify-between">
                 <span>Quote Amount (£ GBP) *</span>
-                <span className="text-slate-500 font-normal">0% Lead Fee on AnyTrader</span>
+                <span className="text-black/70 font-semibold">0% Lead Fee on AnyTrader</span>
               </label>
               <div className="relative">
-                <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 font-black text-lg">
+                <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-black/60 font-black text-lg">
                   £
                 </div>
                 <input
                   type="number"
                   min="1"
-                  step="1"
+                  step="0.01"
                   required
                   placeholder="e.g. 250"
                   value={quoteAmount}
                   onChange={(e) => setQuoteAmount(e.target.value)}
-                  className="w-full pl-9 pr-4 py-3 rounded-2xl border border-black text-lg font-black text-slate-900 focus:outline-none focus:ring-4 focus:ring-orange-500/10 focus:border-orange-500"
+                  className="w-full pl-9 pr-4 py-3 rounded-2xl border border-black text-lg font-black text-black focus:outline-none focus:ring-4 focus:ring-orange-500/10 focus:border-orange-500"
                 />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <select
+                  value={pricingType}
+                  onChange={(e) => setPricingType(e.target.value as any)}
+                  aria-label="Pricing Type"
+                  className="px-3 py-2 rounded-xl border border-black text-xs font-bold text-black bg-white"
+                >
+                  <option value="fixed">Fixed Price</option>
+                  <option value="hourly">Hourly Rate</option>
+                  <option value="daily">Day Rate</option>
+                </select>
+                <select
+                  value={quoteScope}
+                  onChange={(e) => setQuoteScope(e.target.value)}
+                  aria-label="Quote Scope"
+                  className="px-3 py-2 rounded-xl border border-black text-xs font-bold text-black bg-white"
+                >
+                  <option value="full_project">Full Project</option>
+                  <option value="materials_included">Materials Included</option>
+                  <option value="labor_only">Labour Only</option>
+                </select>
               </div>
 
               {/* Net Payout Calculator Info */}
               {numAmount > 0 && (
-                <div className="flex items-center justify-between text-xs font-bold text-slate-600 bg-slate-50 px-3.5 py-2 rounded-xl border border-black/10">
+                <div className="flex items-center justify-between text-xs font-bold text-black bg-slate-50 px-3.5 py-2 rounded-xl border border-black">
                   <span>Estimated Net Take-Home:</span>
                   <span className="text-emerald-700 font-black text-sm">£{payout.netPayout.toFixed(2)}</span>
                 </div>
@@ -362,7 +448,7 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
 
             {/* Earliest Start Date */}
             <div className="space-y-2">
-              <label className="text-xs font-black uppercase text-slate-700 flex items-center gap-1.5">
+              <label className="text-xs font-black uppercase text-black flex items-center gap-1.5">
                 <Calendar className="w-3.5 h-3.5 text-blue-600" />
                 <span>When can you start?</span>
               </label>
@@ -379,10 +465,10 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
                     type="button"
                     onClick={() => setStartDateType(option.id as any)}
                     className={cn(
-                      "py-2 px-2.5 rounded-xl text-xs font-bold border transition-all text-center",
+                      "py-2 px-2.5 rounded-xl text-xs font-bold border transition-all text-center cursor-pointer",
                       startDateType === option.id
                         ? "bg-slate-900 text-white border-black shadow-xs"
-                        : "bg-white text-slate-700 border-black/20 hover:border-black"
+                        : "bg-white text-black border-black hover:bg-slate-50"
                     )}
                   >
                     {option.label}
@@ -393,24 +479,25 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
               {startDateType === "custom" && (
                 <input
                   type="date"
+                  required
                   min={new Date().toISOString().split("T")[0]}
                   value={customStartDate}
                   onChange={(e) => setCustomStartDate(e.target.value)}
-                  className="w-full mt-2 px-4 py-2.5 rounded-xl border border-black text-xs font-bold"
+                  className="w-full mt-2 px-4 py-2.5 rounded-xl border border-black text-xs font-bold text-black"
                 />
               )}
             </div>
 
             {/* Estimated Duration */}
             <div className="space-y-2">
-              <label className="text-xs font-black uppercase text-slate-700 flex items-center gap-1.5">
+              <label className="text-xs font-black uppercase text-black flex items-center gap-1.5">
                 <Clock className="w-3.5 h-3.5 text-blue-600" />
                 <span>Estimated Job Duration</span>
               </label>
               <select
                 value={estimatedDuration}
                 onChange={(e) => setEstimatedDuration(e.target.value)}
-                className="w-full px-4 py-2.5 rounded-xl border border-black text-xs font-bold text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                className="w-full px-4 py-2.5 rounded-xl border border-black text-xs font-bold text-black bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
               >
                 <option value="1_2_hours">1 - 2 Hours</option>
                 <option value="half_day">Half Day (3 - 4 Hours)</option>
@@ -424,7 +511,7 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
             {/* Quote Message with AI Assistant */}
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <label className="text-xs font-black uppercase text-slate-700 flex items-center gap-1.5">
+                <label className="text-xs font-black uppercase text-black flex items-center gap-1.5">
                   <FileText className="w-3.5 h-3.5 text-blue-600" />
                   <span>Message / Scope of Work</span>
                 </label>
@@ -432,7 +519,7 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
                   type="button"
                   onClick={handleGenerateAiDraft}
                   disabled={isGeneratingAiDraft}
-                  className="inline-flex items-center gap-1 text-[11px] font-black text-blue-600 hover:text-blue-800 disabled:opacity-50"
+                  className="inline-flex items-center gap-1 text-[11px] font-black text-blue-600 hover:text-blue-800 disabled:opacity-50 cursor-pointer"
                 >
                   {isGeneratingAiDraft ? (
                     <Loader2 className="w-3 h-3 animate-spin" />
@@ -448,7 +535,7 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
                 value={quoteMessage}
                 onChange={(e) => setQuoteMessage(e.target.value)}
                 placeholder="Introduce yourself, mention your availability and relevant qualifications..."
-                className="w-full p-3.5 rounded-2xl border border-black text-xs text-slate-900 leading-relaxed focus:outline-none focus:ring-4 focus:ring-orange-500/10 focus:border-orange-500 resize-none"
+                className="w-full p-3.5 rounded-2xl border border-black text-xs text-black leading-relaxed focus:outline-none focus:ring-4 focus:ring-orange-500/10 focus:border-orange-500 resize-none"
               />
             </div>
 
@@ -457,24 +544,24 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="w-1/3 py-3 rounded-2xl border border-black font-extrabold text-xs text-slate-700 hover:bg-slate-100 transition-colors"
+                className="w-1/3 py-3 rounded-2xl border border-black font-extrabold text-xs text-black hover:bg-slate-100 transition-colors cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                disabled={isSubmitting || !quoteAmount}
-                className="w-2/3 py-3 bg-orange-500 hover:bg-orange-600 text-white rounded-2xl font-black text-sm flex items-center justify-center gap-2 transition-all shadow-lg shadow-orange-500/20 disabled:opacity-50 active:scale-95"
+                disabled={isSubmitting || !quoteAmount || numAmount <= 0 || isPendingVerification || isOwnJob}
+                className="w-2/3 py-3 bg-orange-500 hover:bg-orange-600 text-white rounded-2xl font-black text-sm flex items-center justify-center gap-2 transition-all shadow-lg shadow-orange-500/20 disabled:opacity-50 active:scale-95 cursor-pointer"
               >
                 {isSubmitting ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Submitting Quote...</span>
+                    <span>{existingQuoteId ? "Updating Quote..." : "Submitting Quote..."}</span>
                   </>
                 ) : (
                   <>
                     <Send className="w-4 h-4" />
-                    <span>Send Quote (£{numAmount || 0})</span>
+                    <span>{existingQuoteId ? `Update Quote (£${numAmount || 0})` : `Send Quote (£${numAmount || 0})`}</span>
                   </>
                 )}
               </button>

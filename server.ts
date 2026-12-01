@@ -79,6 +79,11 @@ import { runProductionChecks } from "./src/server/productionChecks.ts";
 import { isMaintenanceModeActive, invalidateMaintenanceCache, createMaintenanceEmergencyStopMiddleware } from "./src/server/maintenanceGate.ts";
 import { createAppCheckMiddleware } from "./src/server/appCheckMiddleware.ts";
 import { verifyFirebaseIdTokenWithRevocation } from "./src/server/tokenVerification.ts";
+import {
+  createAppointmentCommand,
+  updateAppointmentStatusCommand,
+  updateAppointmentServicesCommand,
+} from "./src/server/appointmentsEngine.ts";
 
 const requireAppCheck = createAppCheckMiddleware();
 import { buildClaimPropertyTransferUpdate } from "./src/server/propertyTransferCommand.ts";
@@ -180,9 +185,16 @@ import { executeCreateTripPaymentCommand } from "./src/server/tripPaymentAuthori
 import { executeJobLifecycleCommand, executeJobScheduleActionCommand } from "./src/server/jobLifecycleCommands.ts";
 import {
   executeInviteTraderToJobCommand,
+  executeDeclineJobInviteCommand,
+  executeOpenDirectJobToPublicCommand,
   executeCreateBomOrderCommand,
   executeGenerateRecurringJobCommand,
 } from "./src/server/stage1Commands.ts";
+import {
+  proposeRecurringScheduleCommand,
+  updateRecurringScheduleStatusCommand,
+} from "./src/server/recurringContractsEngine.ts";
+import { updateBomOrderStatusCommand } from "./src/server/bomOrderLifecycle.ts";
 import { 
   startPublicJobCardsSync, 
   backfillPublicJobCards, 
@@ -272,16 +284,24 @@ import {
   distributeJobLeadsAuthoritative,
   expandLowQuoteJobsWave2,
 } from "./src/server/leadDistribution.ts";
-import { createManualInvoiceCommand, createOrGetJobInvoiceCommand } from "./src/server/invoiceCreation.ts";
+import {
+  createManualInvoiceCommand,
+  createOrGetJobInvoiceCommand,
+  updateManualInvoiceStatusCommand,
+  deleteManualInvoiceCommand,
+  getSanitizedSharedInvoiceCommand,
+} from "./src/server/invoiceCreation.ts";
 import {
   resolveInstantMatchPaymentIntentId,
   canReplaceLinkedSubscription,
   resolveSubscriptionPeriodEndIso,
 } from "./src/server/slice2MoneyFlowHelpers.ts";
-import { respondToInstantMatchAttempt } from "./src/server/instantMatchEligibility.ts";
+import { respondToInstantMatchAttempt, updateInstantMatchSettingsCommand } from "./src/server/instantMatchEligibility.ts";
+import { hasExclusiveLeadAccess } from "./src/lib/unifiedJobMatching.ts";
 import {
   createBannerAdCommand,
   createCpcCampaignCommand,
+  deleteAdCommand,
   editAdCreativeCommand,
   moderateAdCommand,
   processAdAutoTopUpCommand,
@@ -290,6 +310,11 @@ import {
   trackSponsoredAdEventCommand,
   updateAdAutoTopUpSettingsCommand,
 } from "./src/server/adEngine.ts";
+import {
+  createFlashDealCommand,
+  updateFlashDealCommand,
+  deleteFlashDealCommand,
+} from "./src/server/flashDealsEngine.ts";
 import { executeProviderPayoutCommand } from "./src/server/providerPayoutCommand.ts";
 
 dotenv.config();
@@ -2048,6 +2073,7 @@ async function startServerInternal() {
             const subscriptionId = session.subscription;
             const periodEndIso = await resolveSubscriptionPeriodEndIso(stripeClient, subscriptionId);
             const userRef = db.collection("users").doc(userId);
+            const pubRef = db.collection("public_profiles").doc(userId);
             const markerRef = db.collection("stripe_fulfillments").doc(`appointments_${session.id}`);
             await db.runTransaction(async (tx: any) => {
               const claimSnap = await tx.get(eventRef);
@@ -2055,7 +2081,7 @@ async function startServerInternal() {
               if (!ownsStripeWebhookClaim(claimData, claimToken)) {
                 throw new Error('Webhook claim lost before checkout fulfillment mutation.');
               }
-              const [userSnap, markerSnap] = await Promise.all([tx.get(userRef), tx.get(markerRef)]);
+              const [userSnap, markerSnap, pubSnap] = await Promise.all([tx.get(userRef), tx.get(markerRef), tx.get(pubRef)]);
               if (!userSnap.exists) throw new Error("Appointments subscription user does not exist.");
               if (markerSnap.exists) return;
               const current = userSnap.data() || {};
@@ -2067,6 +2093,10 @@ async function startServerInternal() {
               })) {
                 throw new Error("A different Appointments subscription is already linked; manual reconciliation required.");
               }
+              const nextApptSettings = {
+                ...(current.appointmentSettings || {}),
+                enabled: true,
+              };
               tx.update(userRef, {
                 hasAppointmentsAddon: true,
                 appointmentsSubscriptionId: subscriptionId,
@@ -2074,12 +2104,15 @@ async function startServerInternal() {
                 appointmentsCancelAtPeriodEnd: false,
                 appointmentsSubscribedAt: current.appointmentsSubscribedAt || new Date().toISOString(),
                 ...(periodEndIso ? { appointmentsCurrentPeriodEnd: periodEndIso } : {}),
-                appointmentSettings: {
-                  ...(current.appointmentSettings || {}),
-                  enabled: true,
-                },
+                appointmentSettings: nextApptSettings,
                 updatedAt: admin.firestore.FieldValue.serverTimestamp()
               });
+              if (pubSnap.exists) {
+                tx.update(pubRef, {
+                  appointmentSettings: nextApptSettings,
+                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                });
+              }
               tx.create(markerRef, { eventId: event.id, sessionId: session.id, subscriptionId, userId, type: "appointments", createdAt: admin.firestore.FieldValue.serverTimestamp() });
             });
           }
@@ -2428,7 +2461,7 @@ async function startServerInternal() {
                       searchingAt: admin.firestore.FieldValue.serverTimestamp()
                     });
                   }
-                  tx.set(jobRef, { instantMatchId: matchId, matchedViaInstantMatch: true }, { merge: true });
+                  tx.set(jobRef, { instantMatchId: matchId, instantMatchStatus: "searching", isInstantMatch: true }, { merge: true });
                   tx.create(instantMatchFulfillmentRef, {
                     eventId: event.id, sessionId: session.id,
                     intentId: session.metadata?.intentId || null,
@@ -2842,10 +2875,12 @@ async function startServerInternal() {
                 updatedAt: admin.firestore.FieldValue.serverTimestamp()
               };
               if (product.key === "appointments" && typeof lifecyclePatch.hasAppointmentsAddon === "boolean") {
-                patch.appointmentSettings = {
+                const nextApptSettings = {
                   ...(current.appointmentSettings || {}),
                   enabled: lifecyclePatch.hasAppointmentsAddon,
                 };
+                patch.appointmentSettings = nextApptSettings;
+                publicSyncPatch = { appointmentSettings: nextApptSettings };
               }
               if (product.key === "membership" && lifecyclePatch.tierId) {
                 publicSyncPatch = { tierId: lifecyclePatch.tierId, tier: lifecyclePatch.tier || "payg" };
@@ -3230,6 +3265,7 @@ async function startServerInternal() {
           } else if (meta.type === 'appointments' || meta.subscriptionType === 'appointments') {
             const existingSnap = await db.collection("users").doc(userId).get();
             const existingApptSettings = existingSnap.exists ? (existingSnap.data()?.appointmentSettings || {}) : {};
+            const nextApptSettings = { ...existingApptSettings, enabled: true };
             await db.collection("users").doc(userId).set({
               hasAppointmentsAddon: true,
               appointmentsSubscriptionStatus: "active",
@@ -3237,9 +3273,17 @@ async function startServerInternal() {
               appointmentsSubscribedAt: new Date().toISOString(),
               appointmentsSubscriptionId: "mock_sub_appt_" + Math.random().toString(36).substring(7),
               appointmentsCurrentPeriodEnd: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-              appointmentSettings: { ...existingApptSettings, enabled: true },
+              appointmentSettings: nextApptSettings,
               updatedAt: admin.firestore.FieldValue.serverTimestamp()
             }, { merge: true });
+            const pubRef = db.collection("public_profiles").doc(userId);
+            const pubSnap = await pubRef.get();
+            if (pubSnap.exists) {
+              await pubRef.update({
+                appointmentSettings: nextApptSettings,
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              });
+            }
           } else if (meta.subscriptionType === 'gotham_saas' || meta.type === 'gotham_saas') {
             const mockGothamSubscriptionId = "mock_sub_gotham_" + Math.random().toString(36).substring(7);
             const mockGothamPeriodEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -3438,7 +3482,8 @@ async function startServerInternal() {
                 });
                 await db.collection("jobs").doc(meta.jobId).set({
                   instantMatchId: matchRef.id,
-                  matchedViaInstantMatch: true
+                  instantMatchStatus: "searching",
+                  isInstantMatch: true
                 }, { merge: true });
               }
             }
@@ -4322,6 +4367,136 @@ async function startServerInternal() {
     }
   });
 
+  // Server-Authoritative Campaign Deletion (atomically removes advertisements & retracts public_ads)
+  app.delete("/api/ads/:id", requireAuth, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { id } = req.params;
+      const authUid = (req as any).user.uid;
+      const isAdminUser = await checkIsAdmin((req as any).user);
+      const result = await deleteAdCommand({
+        db,
+        authUid,
+        isAdminUser,
+        adId: id,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      console.error("Delete ad campaign error:", err);
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  // Server-Authoritative Quiet Period Off-Peak Flash Deals CRUD (Phase A1)
+  app.post("/api/flash-deals", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const authUid = (req as any).user.uid;
+      const isAdminUser = await checkIsAdmin((req as any).user);
+      const result = await createFlashDealCommand({
+        db,
+        authUid,
+        isAdminUser,
+        payload: req.body || {},
+      });
+      return res.status(201).json(result);
+    } catch (err: any) {
+      console.error("Create Flash Deal error:", err);
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.patch("/api/flash-deals/:dealId", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const authUid = (req as any).user.uid;
+      const isAdminUser = await checkIsAdmin((req as any).user);
+      const result = await updateFlashDealCommand({
+        db,
+        authUid,
+        isAdminUser,
+        dealId: req.params.dealId,
+        payload: req.body || {},
+      });
+      return res.json(result);
+    } catch (err: any) {
+      console.error("Update Flash Deal error:", err);
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.delete("/api/flash-deals/:dealId", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const authUid = (req as any).user.uid;
+      const isAdminUser = await checkIsAdmin((req as any).user);
+      const result = await deleteFlashDealCommand({
+        db,
+        authUid,
+        isAdminUser,
+        dealId: req.params.dealId,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      console.error("Delete Flash Deal error:", err);
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  // Server-Authoritative Appointments & Bookable Services API (Phase B9)
+  app.post("/api/appointments", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const authUid = (req as any).user.uid;
+      const result = await createAppointmentCommand({
+        db,
+        authUid,
+        payload: req.body || {},
+      });
+      return res.status(201).json(result);
+    } catch (err: any) {
+      console.error("Create appointment error:", err);
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.patch("/api/appointments/:appointmentId/status", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const authUid = (req as any).user.uid;
+      const isAdminUser = await checkIsAdmin((req as any).user);
+      const result = await updateAppointmentStatusCommand({
+        db,
+        authUid,
+        isAdminUser,
+        appointmentId: req.params.appointmentId,
+        payload: req.body || {},
+      });
+      return res.json(result);
+    } catch (err: any) {
+      console.error("Update appointment status error:", err);
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.put("/api/appointments/settings", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const authUid = (req as any).user.uid;
+      const isAdminUser = await checkIsAdmin((req as any).user);
+      const result = await updateAppointmentServicesCommand({
+        db,
+        authUid,
+        isAdminUser,
+        payload: req.body || {},
+      });
+      return res.json(result);
+    } catch (err: any) {
+      console.error("Update appointment settings error:", err);
+      return sendHttpError(res, err, req);
+    }
+  });
+
   // Server-Authoritative Sponsored CPC Click & Impression Tracker (AT-ADS-11)
   app.post("/api/ads/:id/track", generalLimiter, async (req, res) => {
     try {
@@ -4349,6 +4524,18 @@ async function startServerInternal() {
         viewerUid,
         viewerFingerprint,
       });
+      if (result.shouldTriggerAutoTopUp) {
+        void (async () => {
+          try {
+            const stripeClient = getStripe();
+            if (stripeClient) {
+              await processAdAutoTopUpCommand({ db, adId: id, stripeClient });
+            }
+          } catch (autoErr) {
+            console.warn("[Ads] Background Smart Auto Top-Up skipped:", (autoErr as any)?.message || autoErr);
+          }
+        })();
+      }
       return res.json(result);
     } catch (err: any) {
       console.error("Track ad event error:", err);
@@ -8132,6 +8319,7 @@ async function startServerInternal() {
         identity,
         jobId: req.params.jobId,
         traderId: req.body?.traderId,
+        claimedDealId: req.body?.claimedDealId || null,
       });
       res.status(200).json(result);
     } catch (error: any) {
@@ -8140,7 +8328,49 @@ async function startServerInternal() {
     }
   });
 
-  // Server-Authoritative BOM Material Order Placement (Stage 1B)
+  // Server-Authoritative Decline Direct Job Invite (Phase A6)
+  app.post("/api/jobs/:jobId/decline-invite", requireAuth, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeDeclineJobInviteCommand({
+        db,
+        identity,
+        jobId: req.params.jobId,
+        reason: req.body?.reason,
+        note: req.body?.note,
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("Decline Job Invite Command Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Server-Authoritative Open Direct Job to Public Marketplace (Phase A6)
+  app.post("/api/jobs/:jobId/open-to-public", requireAuth, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeOpenDirectJobToPublicCommand({
+        db,
+        identity,
+        jobId: req.params.jobId,
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("Open Direct Job To Public Command Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Server-Authoritative BOM Material Order Placement (Stage 1B / Phase B11)
   app.post("/api/bom/orders", requireAuth, async (req, res) => {
     try {
       if (!db) throw new BadRequestError("Database service is not initialized");
@@ -8160,7 +8390,69 @@ async function startServerInternal() {
     }
   });
 
-  // Server-Authoritative Recurring Job & Accepted Quote Generation (Stage 1B)
+  // Server-Authoritative BOM Order Fulfillment Status Update (Phase B11)
+  app.patch("/api/bom/orders/:orderId/status", requireAuth, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await updateBomOrderStatusCommand({
+        db,
+        identity,
+        orderId: req.params.orderId,
+        input: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("BOM Order Status Update Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Server-Authoritative Recurring Service Contract Proposal (Phase B10)
+  app.post("/api/recurring-schedules", requireAuth, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await proposeRecurringScheduleCommand({
+        db,
+        identity,
+        input: req.body || {},
+      });
+      res.status(201).json(result);
+    } catch (error: any) {
+      console.error("Recurring Schedule Proposal Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Server-Authoritative Recurring Service Contract Lifecycle Update (Phase B10)
+  app.patch("/api/recurring-schedules/:scheduleId/status", requireAuth, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await updateRecurringScheduleStatusCommand({
+        db,
+        identity,
+        scheduleId: req.params.scheduleId,
+        input: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("Recurring Schedule Status Update Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Server-Authoritative Recurring Job & Accepted Quote Generation (Stage 1B / Phase B10)
   app.post("/api/recurring-schedules/:scheduleId/generate-job", requireAuth, async (req, res) => {
     try {
       if (!db) throw new BadRequestError("Database service is not initialized");
@@ -8317,32 +8609,39 @@ async function startServerInternal() {
       
       // 1. Check Exclusive Job Constraints First
       let isJobExclusive = false;
-      if (jobId && platformConfig?.paywallEnabled !== false) {
+      if (
+        jobId &&
+        platformConfig?.paywallEnabled !== false &&
+        platformConfig?.paidAddons?.exclusiveLeads?.enabled !== false
+      ) {
         const jobDoc = await db.collection("jobs").doc(jobId).get();
         if (jobDoc.exists) {
           const jobData = jobDoc.data() || {};
           const exclusiveUntil = jobData.exclusiveUntil?.toDate ? jobData.exclusiveUntil.toDate() : (jobData.exclusiveUntil ? new Date(jobData.exclusiveUntil) : null);
           
-          if (exclusiveUntil && exclusiveUntil > new Date()) {
+          if (exclusiveUntil && !Number.isNaN(exclusiveUntil.getTime()) && exclusiveUntil > new Date()) {
             isJobExclusive = true;
             
-            if (!userData.hasExclusiveAddon) {
-              return res.json({ allowed: false, error: "This job is currently exclusive to Fast Pass members. Please wait or upgrade." });
+            if (!hasExclusiveLeadAccess(userData)) {
+              return res.json({ allowed: false, error: "This job is currently exclusive to active Priority Offers members. Please wait or enable Priority Offers." });
             }
 
-            // Check if midnight reset is needed
+            // Check if UTC midnight reset is needed (aligned with quoteCommands.ts)
             const lastQuoteDate = userData.lastExclusiveQuoteDate?.toDate ? userData.lastExclusiveQuoteDate.toDate() : (userData.lastExclusiveQuoteDate ? new Date(userData.lastExclusiveQuoteDate) : new Date(0));
             const today = new Date();
-            const isSameDay = lastQuoteDate.getDate() === today.getDate() && lastQuoteDate.getMonth() === today.getMonth() && lastQuoteDate.getFullYear() === today.getFullYear();
+            const isSameDay =
+              lastQuoteDate.getUTCDate() === today.getUTCDate() &&
+              lastQuoteDate.getUTCMonth() === today.getUTCMonth() &&
+              lastQuoteDate.getUTCFullYear() === today.getUTCFullYear();
             
             const usedToday = isSameDay ? (userData.exclusiveSlotsUsedToday || 0) : 0;
             if (usedToday >= 3) {
-              return res.json({ allowed: false, error: "You have used your 3 exclusive quotes for today. You can quote on this job when it goes public." });
+              return res.json({ allowed: false, error: "You have used your 3 daily exclusive quotes. You can quote on this job when it enters the public feed." });
             }
 
             const cooldownUntil = userData.exclusiveCooldownUntil?.toDate ? userData.exclusiveCooldownUntil.toDate() : (userData.exclusiveCooldownUntil ? new Date(userData.exclusiveCooldownUntil) : new Date(0));
             if (cooldownUntil > new Date()) {
-              return res.json({ allowed: false, error: "You must wait 2 hours between exclusive quotes to ensure fairness. You can quote on this job when it goes public." });
+              return res.json({ allowed: false, error: "You must wait 2 hours between exclusive quotes to ensure fairness. You can quote on this job when it enters the public feed." });
             }
           }
         }
@@ -9817,6 +10116,61 @@ Limit your response to just the text of the tip. Do not use quotes.`;
     }
   });
 
+  // Server-Authoritative Manual Invoice Status Update (Phase A4: Paid / Unpaid / Void)
+  app.patch("/api/invoices/:invoiceId/status", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized.");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await updateManualInvoiceStatusCommand({
+        db,
+        identity,
+        invoiceId: req.params.invoiceId,
+        rawBody: req.body,
+      });
+      res.json({ success: true, id: result.id, invoice: result.invoice });
+    } catch (error: any) {
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Server-Authoritative Manual Invoice Deletion (Phase A4: Unpaid/Void Manual Only)
+  app.delete("/api/invoices/:invoiceId", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized.");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await deleteManualInvoiceCommand({
+        db,
+        identity,
+        invoiceId: req.params.invoiceId,
+      });
+      res.json({ success: true, ...result });
+    } catch (error: any) {
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Capability-Token Sanitized Public Invoice Read (Phase A4: Strategy 1 WhatsApp Share Link)
+  app.get("/api/invoices/shared/:invoiceId", generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized.");
+      const token = String(req.query.token || "").trim();
+      const invoice = await getSanitizedSharedInvoiceCommand({
+        db,
+        invoiceId: req.params.invoiceId,
+        token,
+      });
+      res.json({ success: true, invoice });
+    } catch (error: any) {
+      sendHttpError(res, error, req);
+    }
+  });
+
   // Server-Authoritative Instant Match Accept / Decline Command (AT-MATCH-08 / AT-CJ-SEC-START-01)
   app.post("/api/instant-match/respond", requireAuth, async (req, res) => {
     try {
@@ -9845,6 +10199,24 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       }
 
       res.json({ success: true, ...result });
+    } catch (error: any) {
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Server-Authoritative Instant Match Availability & Emergency Rates Endpoint (Phase A2)
+  app.post("/api/instant-match/settings", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      const callerUid = (req as any).user?.uid;
+      if (!callerUid) throw new UnauthorizedError("Authentication token is missing.");
+      if (!db) throw new BadRequestError("Database service is not initialized.");
+
+      const result = await updateInstantMatchSettingsCommand({
+        db,
+        authUid: callerUid,
+        payload: req.body || {},
+      });
+      res.json(result);
     } catch (error: any) {
       sendHttpError(res, error, req);
     }

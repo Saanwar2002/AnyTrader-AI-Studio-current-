@@ -130,37 +130,63 @@ export default function AdReport() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="bg-slate-50 rounded-2xl p-4 border border-black flex items-center gap-4">
-              <div className="w-12 h-12 bg-blue-100 text-blue-600 rounded-xl flex items-center justify-center shrink-0">
-                <MousePointerClick className="w-6 h-6" />
-              </div>
-              <div>
-                <p className="text-xs font-bold text-slate-500 uppercase">Total Clicks</p>
-                <p className="text-2xl font-black text-slate-900">{ad.clicks || 0}</p>
-              </div>
-            </div>
+          {(() => {
+            const impressions = Number(ad.impressions || 0);
+            const clicks = Number(ad.clicks || 0);
+            const ctrPct = impressions > 0 ? ((clicks / impressions) * 100).toFixed(1) : "0.0";
+            const totalSpend = Number(ad.totalSpend ?? ad.paidAmountGbp ?? ad.totalCost ?? 0);
+            return (
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                <div className="bg-slate-50 rounded-2xl p-4 border border-black flex items-center gap-3">
+                  <div className="w-10 h-10 bg-purple-100 text-purple-700 rounded-xl flex items-center justify-center shrink-0">
+                    <Zap className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-bold text-black/60 uppercase">Total Views</p>
+                    <p className="text-2xl font-black text-black">{impressions}</p>
+                    {ad.searchFeedImpressions > 0 && (
+                      <p className="text-[10px] font-bold text-black/60">Search: {ad.searchFeedImpressions}</p>
+                    )}
+                  </div>
+                </div>
 
-            <div className="bg-slate-50 rounded-2xl p-4 border border-black flex items-center gap-4">
-              <div className="w-12 h-12 bg-slate-200 text-slate-600 rounded-xl flex items-center justify-center shrink-0">
-                <Calendar className="w-6 h-6" />
-              </div>
-              <div>
-                <p className="text-xs font-bold text-slate-500 uppercase">Billing Cycle</p>
-                <p className="text-lg font-black text-slate-900 capitalize">{ad.billingCycle || "N/A"}</p>
-              </div>
-            </div>
+                <div className="bg-slate-50 rounded-2xl p-4 border border-black flex items-center gap-3">
+                  <div className="w-10 h-10 bg-blue-100 text-blue-600 rounded-xl flex items-center justify-center shrink-0">
+                    <MousePointerClick className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-bold text-black/60 uppercase">Total Clicks</p>
+                    <p className="text-2xl font-black text-black">{clicks}</p>
+                    <p className="text-[10px] font-bold text-black/60">
+                      Search: {ad.searchFeedClicks || 0} · Banner: {ad.bannerClicks || 0}
+                    </p>
+                  </div>
+                </div>
 
-            <div className="bg-slate-50 rounded-2xl p-4 border border-black flex items-center gap-4">
-              <div className="w-12 h-12 bg-emerald-100 text-emerald-600 rounded-xl flex items-center justify-center shrink-0">
-                <Zap className="w-6 h-6" />
+                <div className="bg-slate-50 rounded-2xl p-4 border border-black flex items-center gap-3">
+                  <div className="w-10 h-10 bg-emerald-100 text-emerald-700 rounded-xl flex items-center justify-center shrink-0">
+                    <CheckCircle2 className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-bold text-black/60 uppercase">CTR %</p>
+                    <p className="text-2xl font-black text-black">{ctrPct}%</p>
+                    <p className="text-[10px] font-bold text-black/60 capitalize">{ad.billingCycle || "N/A"}</p>
+                  </div>
+                </div>
+
+                <div className="bg-slate-50 rounded-2xl p-4 border border-black flex items-center gap-3">
+                  <div className="w-10 h-10 bg-slate-200 text-black rounded-xl flex items-center justify-center shrink-0">
+                    <Calendar className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-bold text-black/60 uppercase">Spend / Start</p>
+                    <p className="text-xl font-black text-black">£{totalSpend.toFixed(2)}</p>
+                    <p className="text-[10px] font-bold text-black/60">{startDate}</p>
+                  </div>
+                </div>
               </div>
-              <div>
-                <p className="text-xs font-bold text-slate-500 uppercase">Start Date</p>
-                <p className="text-lg font-black text-slate-900">{startDate}</p>
-              </div>
-            </div>
-          </div>
+            );
+          })()}
         </div>
 
         {/* Live Preview */}

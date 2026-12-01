@@ -475,7 +475,7 @@ export default function App() {
                 <Route path="ad-studio" element={<RoleRoute allowed="trader"><TraderAdStudio /></RoleRoute>} />
                 <Route path="post-job" element={<PostJobWizard />} />
                 <Route path="post-emergency-job" element={<EmergencyJobWizard />} />
-                <Route path="my-quotes" element={<MyQuotes />} />
+                <Route path="my-quotes" element={<RoleRoute allowed="trader"><MyQuotes /></RoleRoute>} />
                 <Route path="messages" element={<Conversations />} />
                 <Route path="notifications" element={<Notifications />} />
                 <Route path="chat/:conversationId" element={<Chat />} />

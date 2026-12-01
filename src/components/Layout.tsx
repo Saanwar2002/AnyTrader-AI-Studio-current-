@@ -22,6 +22,7 @@ import { ScrollToTopButton } from "./shared/ScrollToTopButton";
 import { HeaderAccountSearch } from "./HeaderAccountSearch";
 import { TaxiComingSoonModal } from "./shared/TaxiComingSoonModal";
 import { EmailVerificationBanner } from "./shared/EmailVerificationBanner";
+import { GlobalInstantMatchOverlay } from "./GlobalInstantMatchOverlay";
 import {
   getAllowedBusinessLayers,
   getDefaultBusinessTab,
@@ -964,7 +965,11 @@ export default function Layout() {
                                </Link>
                                <Link onClick={() => setShowQuickActions(false)} to="/trader/banner-ads" className="flex items-center gap-3 px-4 py-3 hover:bg-slate-50 transition-colors">
                                  <div className="w-8 h-8 rounded-full bg-amber-100 flex items-center justify-center text-amber-600 shrink-0"><Star className="w-4 h-4"/></div>
-                                 <span className="text-sm font-bold text-slate-800">Advertise</span>
+                                 <span className="text-sm font-bold text-slate-800">Banner Ads (£2/day)</span>
+                               </Link>
+                               <Link onClick={() => setShowQuickActions(false)} to="/ad-studio" className="flex items-center gap-3 px-4 py-3 hover:bg-slate-50 transition-colors">
+                                 <div className="w-8 h-8 rounded-full bg-blue-100 flex items-center justify-center text-blue-600 shrink-0"><Search className="w-4 h-4"/></div>
+                                 <span className="text-sm font-bold text-slate-800">Promote in Search Feed</span>
                                </Link>
                              </>
                            )}
@@ -1573,6 +1578,9 @@ export default function Layout() {
           </div>
         </div>
       )}
+
+      {/* App-Wide AnyTrader Instant Match Emergency Dispatch Alert */}
+      <GlobalInstantMatchOverlay />
     </div>
   );
 }

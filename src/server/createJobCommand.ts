@@ -17,6 +17,8 @@ import { validateJobTransition, JobStatus } from "./stateMachine.ts";
 import { domainEvents } from "./domainEvents.ts";
 import { sanitizeJobToPublicCard, isDirectJob } from "./projectionSync.ts";
 import { normalizeJobUrgency, normalizeQuoteScope } from "../lib/marketplaceContracts.ts";
+import { computeExclusiveUntilIso } from "../lib/unifiedJobMatching.ts";
+import { prepareFlashDealClaimInTx, PreparedFlashDealClaim } from "./flashDealsEngine.ts";
 
 /**
  * Server-owned & privileged fields that clients are strictly forbidden from supplying.
@@ -327,6 +329,17 @@ export async function executeCreateJobCommand(
   const hash = crypto.createHash("sha256").update(`${identity.uid}:${normalizedIdempotencyKey}`).digest("hex");
   const idempotencyRef = db.collection("job_creation_idempotency").doc(hash);
 
+  // 7b. Resolve platform_config/global for Priority Offers early-access window (non-blocking if absent in minimal test DBs)
+  let globalPlatformConfig: Record<string, any> | null = null;
+  try {
+    const cfgSnap = await db.collection("platform_config").doc("global").get();
+    if (cfgSnap?.exists) {
+      globalPlatformConfig = cfgSnap.data() || null;
+    }
+  } catch {
+    globalPlatformConfig = null;
+  }
+
   // 8. Atomic transaction for Authorization + Idempotency + Quota + Job Write + Public Projection
   let transactionResult: {
     replayed: boolean;
@@ -404,6 +417,28 @@ export async function executeCreateJobCommand(
       targetHomeownerId = scheduleHomeownerId || identity.uid;
     }
 
+    // B2. Server-Authoritative Flash Deal Verification & Atomic Slot Claim (reads BEFORE writes!)
+    let preparedFlashDeal: PreparedFlashDealClaim | null = null;
+    if (validatedInput.claimedDeal && typeof validatedInput.claimedDeal === "object") {
+      const requestedDealId = String((validatedInput.claimedDeal as any).id || "").trim();
+      if (!requestedDealId) {
+        throw new BadRequestError("A valid Flash Deal ID is required when claiming a deal.");
+      }
+      const requestedTraderId =
+        validatedInput.targetTradespersonId ||
+        validatedInput.targetTraderId ||
+        validatedInput.directTraderId ||
+        (validatedInput.claimedDeal as any).traderId ||
+        null;
+      preparedFlashDeal = await prepareFlashDealClaimInTx({
+        tx: transaction,
+        db,
+        dealId: requestedDealId,
+        homeownerUid: targetHomeownerId,
+        expectedTraderId: requestedTraderId ? String(requestedTraderId) : null,
+      });
+    }
+
     // C. Atomic Quota Enforcement (Skipped for emergencies and derived system jobs)
     if (!isEmergency && !isDerivedSystemJob && quota && quota.enabled && !quota.isUnlimited) {
       const quotaRef = db.collection("user_job_quotas").doc(`${identity.uid}_${quota.periodKey}`);
@@ -441,10 +476,14 @@ export async function executeCreateJobCommand(
     // E. Assemble Server-Owned Job Record
     const nowIso = new Date().toISOString();
     const resolvedTargetTraderId =
+      preparedFlashDeal?.traderId ||
       validatedInput.targetTradespersonId ||
       validatedInput.targetTraderId ||
       validatedInput.directTraderId ||
       null;
+    if (resolvedTargetTraderId && resolvedTargetTraderId === targetHomeownerId && identity.accountType !== "admin") {
+      throw new BadRequestError("You cannot send a direct quote request to yourself.");
+    }
     const isDirect = Boolean(
       resolvedTargetTraderId ||
       validatedInput.isDirectQuote ||
@@ -452,6 +491,10 @@ export async function executeCreateJobCommand(
       validatedInput.visibility === "private" ||
       validatedInput.visibility === "direct"
     );
+    const computedExclusiveUntil =
+      !isDirect && !isEmergency && !isDerivedSystemJob
+        ? computeExclusiveUntilIso(globalPlatformConfig)
+        : null;
     const jobDocData: Record<string, any> = {
       ...validatedInput,
       id: jobId,
@@ -459,14 +502,25 @@ export async function executeCreateJobCommand(
       homeownerId: targetHomeownerId,
       createdByUid: identity.uid,
       status: initialStatus,
+      exclusiveUntil: computedExclusiveUntil,
       urgencyLabel: validatedInput.urgencyLabel || (typeof rawPayload?.urgency === "string" ? rawPayload.urgency : validatedInput.urgency),
       preferredDate: validatedInput.preferredDate || validatedInput.jobDate || null,
       jobDate: validatedInput.jobDate || validatedInput.preferredDate || null,
+      ...(preparedFlashDeal
+        ? {
+            claimedDeal: preparedFlashDeal.canonicalClaimedDeal,
+            targetTradespersonName:
+              validatedInput.targetTradespersonName || preparedFlashDeal.traderName,
+          }
+        : {
+            claimedDeal: null,
+          }),
       ...(resolvedTargetTraderId
         ? {
             targetTradespersonId: resolvedTargetTraderId,
             targetTraderId: resolvedTargetTraderId,
             directTraderId: resolvedTargetTraderId,
+            invitedTraderIds: [resolvedTargetTraderId],
             isDirectQuote: true,
             isDirectJob: true,
             visibility: validatedInput.visibility || "direct",
@@ -487,6 +541,11 @@ export async function executeCreateJobCommand(
     };
 
     transaction.set(jobRef, jobDocData);
+
+    // Commit atomic Flash Deal slot deduction + daily homeowner claim receipt
+    if (preparedFlashDeal) {
+      preparedFlashDeal.commitClaim(jobId);
+    }
 
     // F. Create Public Card Projection Atomically for Standard/Broadcast Jobs
     if (!isDirectJob(jobDocData)) {

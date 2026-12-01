@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { 
-  collection, query, where, limit, onSnapshot, doc 
+  collection, query, where, limit, onSnapshot, doc, getDoc 
 } from "firebase/firestore";
 import { db, auth } from "../../firebase";
 import { cn, getOutwardPostcode } from "../../lib/utils";
@@ -17,12 +17,39 @@ import { useAuth } from "../AuthProvider";
 import { Link, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import type { Tradesperson } from "../../services/seedService";
-import { IllustratedAdTicker } from "./IllustratedAdTicker";
+import { IllustratedAdTicker, type TickerPromotedAd } from "./IllustratedAdTicker";
 
 const iconMap: Record<string, any> = {
   Zap, Briefcase, ShieldCheck, Star, Gift, ShieldAlert, Award, 
   FileText, Tag, Percent, Wrench, Flame, ShoppingBag, CreditCard, UserCheck, Sparkles
 };
+
+function haversineMiles(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 3958.8;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function isSafeAdNavigationUrl(url?: string): boolean {
+  if (!url) return true;
+  const trimmed = url.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true;
+  return /^https?:\/\//i.test(trimmed);
+}
+
+function parseEndDateMillis(raw: any): number | null {
+  if (!raw) return null;
+  if (typeof raw?.toMillis === "function") return raw.toMillis();
+  if (typeof raw?.seconds === "number") return raw.seconds * 1000;
+  const parsed = Date.parse(String(raw));
+  return Number.isFinite(parsed) ? parsed : null;
+}
 
 export interface PartnerAdItem {
   id: string;
@@ -36,6 +63,7 @@ export interface PartnerAdItem {
   targetCategories?: string[];
   type?: "partner" | "trader_promo" | "voucher" | "financing" | "verified_pro" | "business";
   isTraderAd?: boolean;
+  isVerifiedAdvertiser?: boolean;
   voucherCode?: string;
   badgeLabel?: string;
   perkText?: string;
@@ -44,6 +72,18 @@ export interface PartnerAdItem {
   advertiserUid?: string;
   targetProfileId?: string;
   imageUrl?: string;
+  avatarUrl?: string;
+  businessName?: string;
+  displayNamePreference?: string;
+  primaryTrade?: string;
+  rating?: number;
+  totalReviews?: number;
+  callOutFee?: number;
+  isAvailableForEmergency?: boolean;
+  postcodeArea?: string;
+  lat?: number;
+  lng?: number;
+  promotionRadius?: string | number;
   clicks?: number;
   bannerClicks?: number;
   costPerDisplay?: number;
@@ -56,7 +96,10 @@ export interface PartnerAdItem {
   placement?: string;
   isActive?: boolean;
   approvalStatus?: string;
+  hasAvailableBudget?: boolean;
+  paymentVerified?: boolean;
   endDate?: any;
+  _distanceMiles?: number | null;
 }
 
 // First-party fallback cards shown only when no live paid campaigns match (zero fictional profiles or fake promo codes)
@@ -175,23 +218,30 @@ export default function PartnerAdvertisement({
   role = "tradesperson", 
   category,
   activeCategories = [],
+  showTicker = true,
   className
 }: { 
   role?: string; 
   category?: string; 
   activeCategories?: string[];
+  showTicker?: boolean;
   className?: string;
 }) {
   const { profile } = useAuth();
   const navigate = useNavigate();
   const [adverts, setAdverts] = useState<PartnerAdItem[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);
-  const [rotationSpeed, setRotationSpeed] = useState(7000); // 7s comfortable read time
+  const [rotationSpeed, setRotationSpeed] = useState(5000); // 5s brisk rotation maximizes multi-trader exposure
   const [isBannerAdsEnabled, setIsBannerAdsEnabled] = useState(true);
   const [flexiPayMode, setFlexiPayMode] = useState<FlexiPayMode>("coming_soon");
   const [isPaused, setIsPaused] = useState(false);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [tradersMap, setTradersMap] = useState<Record<string, Tradesperson>>({});
+
+  // Fair randomized initial seed per session so slide #0 doesn't monopolize short visits
+  const initialRandomOffsetRef = useRef<number>(Math.floor(Math.random() * 1000));
+  const hasAppliedInitialOffsetRef = useRef<boolean>(false);
+  const trackedImpressionsRef = useRef<Set<string>>(new Set());
 
   // Touch Swipe Handling
   const touchStartXRef = useRef<number | null>(null);
@@ -200,25 +250,13 @@ export default function PartnerAdvertisement({
   useEffect(() => {
     let isMounted = true;
 
-    // 0. Fetch bounded set of live tradespeople to enrich promoted trader profiles
-    const unsubTraders = onSnapshot(query(collection(db, "public_profiles"), limit(150)), (snapshot) => {
-      if (!isMounted) return;
-      const map: Record<string, Tradesperson> = {};
-      snapshot.docs.forEach(d => {
-        map[d.id] = { uid: d.id, ...d.data() } as Tradesperson;
-      });
-      setTradersMap(map);
-    }, (error) => {
-      console.warn("Tradespeople query notice:", error);
-    });
-
     // 1. Global config (ad rotation speed & launch flags)
     const unsubConfig = onSnapshot(doc(db, "platform_config", "global"), (docSnapshot) => {
       if (!isMounted) return;
       if (docSnapshot.exists()) {
         const config = docSnapshot.data();
         if (config.adRotationSpeedSeconds) {
-          setRotationSpeed(Math.max(5, config.adRotationSpeedSeconds) * 1000);
+          setRotationSpeed(Math.max(4, Number(config.adRotationSpeedSeconds)) * 1000);
         }
         setFlexiPayMode(resolveFlexiPayMode(config));
       }
@@ -244,30 +282,35 @@ export default function PartnerAdvertisement({
     );
     const unsubs = onSnapshot(adsQuery, (snapshot) => {
       if (!isMounted) return;
+      const nowMs = Date.now();
       const activeAds: PartnerAdItem[] = snapshot.docs
         .map(d => {
           const data = d.data() as any;
           return { id: d.id, ...data } as PartnerAdItem;
         })
-        .filter(ad => ad.isActive !== false)
+        // Fail-closed active payment, approval, expiry & URL safety verification
+        .filter(ad => ad.isActive === true)
+        .filter(ad => !ad.approvalStatus || ad.approvalStatus === "approved")
+        .filter(ad => ad.hasAvailableBudget !== false)
+        .filter(ad => ad.paymentVerified !== false)
+        .filter(ad => isSafeAdNavigationUrl(ad.url))
         // Placement check: banner_ad, both, or backward-compatible undefined
         .filter(ad => !ad.placement || ad.placement === "banner_ad" || ad.placement === "both")
-        // Expiration check for day-based campaigns
+        // Expiration check for day-based and scheduled campaigns
         .filter(ad => {
-           if (ad.type === "trader_promo" && ad.endDate) {
-              const endMillis = ad.endDate.toMillis ? ad.endDate.toMillis() : (ad.endDate.seconds ? ad.endDate.seconds * 1000 : new Date(ad.endDate).getTime());
-              if (Date.now() > endMillis) return false;
-           }
-           return true;
+          const endMillis = parseEndDateMillis(ad.endDate);
+          if (endMillis !== null && nowMs >= endMillis) return false;
+          return true;
         })
-        // Sanitized budget availability flag from public_ads projection
-        .filter(ad => (ad as any).hasAvailableBudget !== false)
         // Target role filtering
         .filter(ad => !ad.targetRole || ad.targetRole === "all" || ad.targetRole === role)
         // Specific category filter when browsing a single trade category
         .filter(ad => {
-            if (!category || !ad.targetCategories || ad.targetCategories.length === 0) return true;
-            return ad.targetCategories.includes(category) || ad.targetCategories.includes("all");
+          if (!category || !ad.targetCategories || ad.targetCategories.length === 0) return true;
+          const catLower = category.toLowerCase();
+          return ad.targetCategories.some(
+            (c) => c.toLowerCase() === "all" || c.toLowerCase() === catLower || c.toLowerCase().includes(catLower) || catLower.includes(c.toLowerCase())
+          );
         });
       
       setAdverts(activeAds);
@@ -277,43 +320,130 @@ export default function PartnerAdvertisement({
 
     return () => {
       isMounted = false;
-      unsubTraders();
       unsubConfig();
       unsubAdConfig();
       unsubs();
     };
   }, [role, category]);
 
-  // Combine live database ads with honest first-party defaults (respecting FlexiPay launch control)
+  // Targeted profile hydration ONLY for active targetProfileIds present in live ads (eliminates limit(150) scaling bug)
+  useEffect(() => {
+    const missingProfileIds = Array.from(
+      new Set(
+        adverts
+          .map((ad) => ad.targetProfileId || ad.advertiserUid || ad.advertiserId)
+          .filter((uid): uid is string => typeof uid === "string" && uid.trim().length > 0 && !tradersMap[uid])
+      )
+    );
+    if (missingProfileIds.length === 0) return;
+
+    let cancelled = false;
+    (async () => {
+      const results = await Promise.all(
+        missingProfileIds.slice(0, 20).map(async (uid) => {
+          try {
+            const snap = await getDoc(doc(db, "public_profiles", uid));
+            if (snap.exists()) {
+              return [uid, { uid: snap.id, ...snap.data() } as Tradesperson] as const;
+            }
+          } catch {
+            // Non-fatal: public_ads already carries embedded display snapshot
+          }
+          return null;
+        })
+      );
+      if (cancelled) return;
+      const updates: Record<string, Tradesperson> = {};
+      for (const entry of results) {
+        if (entry) updates[entry[0]] = entry[1];
+      }
+      if (Object.keys(updates).length > 0) {
+        setTradersMap((prev) => ({ ...prev, ...updates }));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [adverts, tradersMap]);
+
+  // First-party fallback slides shown ONLY when zero live paid ads match (100% paid share-of-voice when paid ads are live)
   const defaultList = (role === "homeowner" ? DEFAULT_HOMEOWNER_ADVERTS : DEFAULT_TRADESPERSON_ADVERTS).filter(
     (ad) => ad.type !== "financing" || flexiPayMode === "live"
   );
-  
-  // Intelligent Job-Status & Category Targeting Engine:
-  // Sorts ads so that offers matching the homeowner's active posted jobs or viewed categories appear first!
+
+  const viewerLat = typeof (profile as any)?.lat === "number" && Number.isFinite((profile as any).lat) ? (profile as any).lat : null;
+  const viewerLng = typeof (profile as any)?.lng === "number" && Number.isFinite((profile as any).lng) ? (profile as any).lng : null;
+  const viewerOutwardPostcode = getOutwardPostcode(profile?.postcode || (profile as any)?.postcodeArea || "").toUpperCase();
+
   const targetCategorySet = new Set(
     [category, ...(activeCategories || [])].filter(Boolean).map(c => (c || "").toLowerCase())
   );
 
-  const rawCombinedList = [...adverts, ...defaultList];
+  // Enrich live paid ads with distance & enforce radius targeting when coordinates exist
+  const geoQualifiedLiveAds: PartnerAdItem[] = adverts
+    .map((ad) => {
+      const linkedUid = ad.targetProfileId || ad.advertiserUid || ad.advertiserId;
+      const linked = linkedUid ? tradersMap[linkedUid] : undefined;
+      const adLat = typeof ad.lat === "number" ? ad.lat : typeof (linked as any)?.lat === "number" ? (linked as any).lat : null;
+      const adLng = typeof ad.lng === "number" ? ad.lng : typeof (linked as any)?.lng === "number" ? (linked as any).lng : null;
+      const distanceMiles =
+        viewerLat !== null && viewerLng !== null && adLat !== null && adLng !== null
+          ? Number(haversineMiles(viewerLat, viewerLng, adLat, adLng).toFixed(1))
+          : null;
+      return { ...ad, _distanceMiles: distanceMiles };
+    })
+    .filter((ad) => {
+      if (ad._distanceMiles === null) return true;
+      const radiusRaw = ad.promotionRadius;
+      if (!radiusRaw || String(radiusRaw).toLowerCase() === "nationwide") return true;
+      const maxMiles = Number(radiusRaw);
+      if (!Number.isFinite(maxMiles) || maxMiles <= 0) return true;
+      return ad._distanceMiles <= maxMiles;
+    });
 
-  const sortedAdverts = [...rawCombinedList].sort((a, b) => {
-    // 1. Prioritize live paid campaigns from traders & trade partners over defaults
-    const aIsLiveDb = a.id && !String(a.id).startsWith("homeowner-") && !String(a.id).startsWith("trade-");
-    const bIsLiveDb = b.id && !String(b.id).startsWith("homeowner-") && !String(b.id).startsWith("trade-");
+  // 100% Share-of-Voice for paying advertisers: show ONLY live paid ads when available; fall back to defaults only if empty
+  const sourceList = geoQualifiedLiveAds.length > 0 ? geoQualifiedLiveAds : defaultList;
 
-    // 2. Check category relevance against homeowner's active posted jobs
-    const aMatchesJob = (a.targetCategories || []).some(cat => 
-      targetCategorySet.has(cat.toLowerCase()) || 
-      Array.from(targetCategorySet).some(tc => cat.toLowerCase().includes(tc) || tc.includes(cat.toLowerCase()))
+  const sortedAdverts = [...sourceList].sort((a, b) => {
+    const aIsLiveDb = Boolean(a.id && !String(a.id).startsWith("homeowner-") && !String(a.id).startsWith("trade-"));
+    const bIsLiveDb = Boolean(b.id && !String(b.id).startsWith("homeowner-") && !String(b.id).startsWith("trade-"));
+
+    const aMatchesJob = (a.targetCategories || []).some(cat =>
+      cat.toLowerCase() !== "all" && (
+        targetCategorySet.has(cat.toLowerCase()) ||
+        Array.from(targetCategorySet).some(tc => cat.toLowerCase().includes(tc) || tc.includes(cat.toLowerCase()))
+      )
     );
-    const bMatchesJob = (b.targetCategories || []).some(cat => 
-      targetCategorySet.has(cat.toLowerCase()) || 
-      Array.from(targetCategorySet).some(tc => cat.toLowerCase().includes(tc) || tc.includes(cat.toLowerCase()))
+    const bMatchesJob = (b.targetCategories || []).some(cat =>
+      cat.toLowerCase() !== "all" && (
+        targetCategorySet.has(cat.toLowerCase()) ||
+        Array.from(targetCategorySet).some(tc => cat.toLowerCase().includes(tc) || tc.includes(cat.toLowerCase()))
+      )
     );
 
     if (aMatchesJob && !bMatchesJob) return -1;
     if (!aMatchesJob && bMatchesJob) return 1;
+
+    // Geo-proximity priority: nearest verified local trader first
+    const aDist = typeof a._distanceMiles === "number" ? a._distanceMiles : null;
+    const bDist = typeof b._distanceMiles === "number" ? b._distanceMiles : null;
+    if (aDist !== null && bDist !== null && Math.abs(aDist - bDist) >= 1) {
+      return aDist - bDist;
+    }
+    if (aDist !== null && bDist === null) return -1;
+    if (aDist === null && bDist !== null) return 1;
+
+    // Outward postcode match fallback when lat/lng absent
+    if (viewerOutwardPostcode) {
+      const aPostcode = (a.postcodeArea || "").toUpperCase();
+      const bPostcode = (b.postcodeArea || "").toUpperCase();
+      const aExactArea = Boolean(aPostcode && aPostcode === viewerOutwardPostcode);
+      const bExactArea = Boolean(bPostcode && bPostcode === viewerOutwardPostcode);
+      if (aExactArea && !bExactArea) return -1;
+      if (!aExactArea && bExactArea) return 1;
+    }
+
     if (aIsLiveDb && !bIsLiveDb) return -1;
     if (!aIsLiveDb && bIsLiveDb) return 1;
     return 0;
@@ -321,6 +451,14 @@ export default function PartnerAdvertisement({
 
   // Deduplicate by ID
   const displayAdverts = Array.from(new Map(sortedAdverts.map(item => [item.id, item])).values());
+
+  // Apply fair randomized starting slide once live paid ads arrive (prevents first-slide monopoly)
+  useEffect(() => {
+    if (geoQualifiedLiveAds.length > 1 && !hasAppliedInitialOffsetRef.current) {
+      hasAppliedInitialOffsetRef.current = true;
+      setCurrentIndex(initialRandomOffsetRef.current % geoQualifiedLiveAds.length);
+    }
+  }, [geoQualifiedLiveAds.length]);
 
   // Auto rotation timer with pause on hover/touch
   useEffect(() => {
@@ -333,6 +471,52 @@ export default function PartnerAdvertisement({
     return () => clearInterval(timer);
   }, [displayAdverts.length, rotationSpeed, isPaused]);
 
+  const activeAdForEffects = displayAdverts.length > 0 ? displayAdverts[currentIndex % displayAdverts.length] : null;
+
+  // Real Banner Impression Tracking (once per live paid ad per session when tab is visible)
+  useEffect(() => {
+    if (!isBannerAdsEnabled || !activeAdForEffects) return;
+    const adId = activeAdForEffects.id;
+    if (
+      !adId ||
+      String(adId).startsWith("homeowner-") ||
+      String(adId).startsWith("trade-") ||
+      String(adId).startsWith("default-") ||
+      String(adId).startsWith("seed-")
+    ) {
+      return;
+    }
+    const ownerId = activeAdForEffects.targetProfileId || activeAdForEffects.advertiserUid || activeAdForEffects.advertiserId;
+    if (profile?.uid && ownerId && profile.uid === ownerId) return;
+    if (trackedImpressionsRef.current.has(adId)) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+
+    const timer = setTimeout(() => {
+      if (trackedImpressionsRef.current.has(adId)) return;
+      trackedImpressionsRef.current.add(adId);
+      void (async () => {
+        try {
+          const token = await auth.currentUser?.getIdToken().catch(() => null);
+          await fetch(`/api/ads/${encodeURIComponent(adId)}/track`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify({
+              eventType: "impression",
+              placement: "banner_ad",
+            }),
+          });
+        } catch {
+          // Non-blocking analytics
+        }
+      })();
+    }, 900);
+
+    return () => clearTimeout(timer);
+  }, [activeAdForEffects?.id, isBannerAdsEnabled, profile?.uid]);
+
   if (!isBannerAdsEnabled || displayAdverts.length === 0) return null;
 
   const currentAd = displayAdverts[currentIndex % displayAdverts.length];
@@ -340,16 +524,22 @@ export default function PartnerAdvertisement({
   const linkedTrader = linkedTraderUid ? tradersMap[linkedTraderUid] : undefined;
   const isPromotedTrader = !!linkedTrader || currentAd.isTraderAd || !!currentAd.targetProfileId || !!currentAd.advertiserUid;
 
-  const displayTitle = currentAd.title || linkedTrader?.businessName || linkedTrader?.name || "Verified Trade Specialist";
+  const displayTitle = currentAd.title || linkedTrader?.businessName || currentAd.businessName || linkedTrader?.name || "Verified Trade Specialist";
   const displayTagline = currentAd.description || (currentAd as any).tagline || linkedTrader?.bio || (linkedTrader as any)?.miniProfileSettings?.extraInfo || "Top-rated local verified trade professional with upfront pricing and guaranteed workmanship.";
-  const displayAvatar = linkedTrader?.avatarUrl || currentAd.imageUrl;
-  const displayRating = linkedTrader?.rating || (currentAd as any).rating;
-  const displayReviews = linkedTrader?.totalReviews || (currentAd as any).totalReviews;
-  const displayPerk = currentAd.perkText || (linkedTrader?.isAvailableForEmergency ? "⚡ 24/7 Response Guaranteed" : linkedTrader?.trades?.[0] ? `${linkedTrader.trades[0]} Specialist` : undefined);
+  const displayAvatar = linkedTrader?.avatarUrl || currentAd.avatarUrl || currentAd.imageUrl;
+  const displayRating = linkedTrader?.rating || currentAd.rating;
+  const displayReviews = linkedTrader?.totalReviews || currentAd.totalReviews;
+  const displayEmergency = Boolean(linkedTrader?.isAvailableForEmergency || currentAd.isAvailableForEmergency);
+  const displayPerk = currentAd.perkText || (displayEmergency ? "⚡ 24/7 Response Guaranteed" : (linkedTrader?.trades?.[0] || currentAd.primaryTrade) ? `${linkedTrader?.trades?.[0] || currentAd.primaryTrade} Specialist` : undefined);
+  const displayPostcode = linkedTrader?.postcode ? getOutwardPostcode(linkedTrader.postcode) : (currentAd.postcodeArea || "");
+  const displayCalloutFee = (linkedTrader as any)?.miniProfileSettings?.callOutFee ?? (linkedTrader as any)?.callOutFee ?? currentAd.callOutFee;
+  const displayDistance = typeof currentAd._distanceMiles === "number" ? currentAd._distanceMiles : null;
 
   const mainTradeCategory = 
+    (linkedTrader as any)?.primaryTrade ||
     (linkedTrader as any)?.trade || 
     linkedTrader?.trades?.[0] || 
+    currentAd.primaryTrade ||
     (linkedTrader as any)?.tradeCategory ||
     (currentAd.targetCategories?.find((c: string) => c && c.toLowerCase() !== "all") || (currentAd.targetCategories?.[0] !== "all" ? currentAd.targetCategories?.[0] : undefined)) ||
     (currentAd as any).tradeCategory ||
@@ -357,16 +547,12 @@ export default function PartnerAdvertisement({
 
   const AdIcon = iconMap[currentAd.iconName || ""] || (isPromotedTrader ? Star : Zap);
 
-  // Handle ad clicks (external vs internal routes with billing deductions)
-  const handleAdClick = (clickedAd: PartnerAdItem, e?: React.MouseEvent) => {
-    if (e) e.preventDefault();
-
-    // Track engagement & transactional CPC billing via server endpoint (non-blocking)
-    if (clickedAd.id && !String(clickedAd.id).startsWith("homeowner-") && !String(clickedAd.id).startsWith("trade-") && !String(clickedAd.id).startsWith("default-") && !String(clickedAd.id).startsWith("seed-")) {
-      (async () => {
+  const trackLiveAdClick = (adId: string) => {
+    if (adId && !String(adId).startsWith("homeowner-") && !String(adId).startsWith("trade-") && !String(adId).startsWith("default-") && !String(adId).startsWith("seed-")) {
+      void (async () => {
         try {
           const token = await auth.currentUser?.getIdToken().catch(() => null);
-          await fetch(`/api/ads/${encodeURIComponent(clickedAd.id)}/track`, {
+          await fetch(`/api/ads/${encodeURIComponent(adId)}/track`, {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
@@ -382,6 +568,12 @@ export default function PartnerAdvertisement({
         }
       })();
     }
+  };
+
+  // Handle ad clicks (external vs internal routes with billing deductions)
+  const handleAdClick = (clickedAd: PartnerAdItem, e?: React.MouseEvent) => {
+    if (e) e.preventDefault();
+    trackLiveAdClick(clickedAd.id);
 
     // Instant zero-latency navigation logic: internal app routes vs external websites
     const traderUid = clickedAd.targetProfileId || clickedAd.advertiserUid || (clickedAd as any).advertiserId;
@@ -395,6 +587,10 @@ export default function PartnerAdvertisement({
     }
 
     let targetUrl = clickedAd.url || "";
+    if (!isSafeAdNavigationUrl(targetUrl)) {
+      navigate("/find-trades");
+      return;
+    }
     if (targetUrl.includes("/profile/")) {
       const profilePart = targetUrl.substring(targetUrl.indexOf("/profile/"));
       const extractedUid = profilePart.replace("/profile/", "").split("?")[0].split("#")[0];
@@ -413,6 +609,33 @@ export default function PartnerAdvertisement({
       openSafeExternalUrl(targetUrl);
     }
   };
+
+  // Direct 1-tap "Get Quote" CTA for promoted traders (keeps exact card size while maximizing lead conversion)
+  const handleDirectQuoteClick = (clickedAd: PartnerAdItem, traderUid: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    trackLiveAdClick(clickedAd.id);
+    navigate("/post-job", {
+      state: {
+        targetTradespersonId: traderUid,
+        targetTradespersonName: displayTitle,
+        category: mainTradeCategory || "",
+      },
+    });
+  };
+
+  // Verified paid trader spotlights passed to top marquee ticker
+  const tickerPromotedAds: TickerPromotedAd[] = geoQualifiedLiveAds
+    .filter((ad) => ad.isTraderAd || ad.type === "trader_promo" || Boolean(ad.targetProfileId))
+    .slice(0, 3)
+    .map((ad) => ({
+      id: ad.id,
+      title: ad.advertiserName || ad.title,
+      trade: ad.primaryTrade || ad.targetCategories?.find((c) => c && c.toLowerCase() !== "all"),
+      postcodeArea: ad.postcodeArea,
+      targetProfileId: ad.targetProfileId || ad.advertiserUid || ad.advertiserId,
+      distanceMiles: ad._distanceMiles,
+    }));
 
   // Copy promo/voucher code
   const handleCopyCode = (code: string, e: React.MouseEvent) => {
@@ -466,13 +689,26 @@ export default function PartnerAdvertisement({
   };
 
   return (
-    <div className={cn("-mt-5 sm:-mt-4 mb-5 select-none", className)}>
+    <div className={cn(showTicker ? "-mt-5 sm:-mt-4 mb-5 select-none" : "mb-4 select-none", className)}>
       {/* Illustrated Marquee Ticker directly above advertising container - No boxes or containers */}
-      <IllustratedAdTicker role={role} />
+      {showTicker && (
+        <IllustratedAdTicker
+          role={role}
+          promotedAds={tickerPromotedAds}
+          onPromotedAdClick={(adId, profileId) => {
+            trackLiveAdClick(adId);
+            if (profileId) {
+              navigate(`/profile/${profileId}`, { state: { initialProfile: tradersMap[profileId] } });
+            } else {
+              navigate("/find-trades");
+            }
+          }}
+        />
+      )}
 
       {/* Main Banner Card Container with Natural Height & High-Contrast Black Border */}
       <div 
-        className="mt-1.5 relative group/banner select-none"
+        className={cn(showTicker ? "mt-1.5" : "mt-0", "relative group/banner select-none")}
         onMouseEnter={() => setIsPaused(true)}
         onMouseLeave={() => setIsPaused(false)}
         onTouchStart={handleTouchStart}
@@ -551,15 +787,15 @@ export default function PartnerAdvertisement({
                     <>
                       {/* 1. Personal Name (or Business name if business-only) */}
                       <h4 className="text-xs sm:text-sm font-black text-white leading-tight truncate">
-                        {(linkedTrader as any)?.displayNamePreference === "business_only" 
-                          ? (linkedTrader?.businessName || currentAd.title || "Verified Business")
+                        {((linkedTrader as any)?.displayNamePreference || currentAd.displayNamePreference) === "business_only" 
+                          ? (linkedTrader?.businessName || currentAd.businessName || currentAd.title || "Verified Business")
                           : (linkedTrader?.name || currentAd.advertiserName || displayTitle)}
                       </h4>
 
                       {/* 2. Business Name */}
                       {(() => {
-                        const bName = linkedTrader?.businessName || (currentAd.title !== linkedTrader?.name ? currentAd.title : "");
-                        if (bName && (linkedTrader as any)?.displayNamePreference !== "business_only") {
+                        const bName = linkedTrader?.businessName || currentAd.businessName || (currentAd.title !== linkedTrader?.name ? currentAd.title : "");
+                        if (bName && ((linkedTrader as any)?.displayNamePreference || currentAd.displayNamePreference) !== "business_only") {
                           return (
                             <p className="text-[10px] sm:text-[11px] font-bold text-slate-300 truncate mt-0.5">
                               {bName}
@@ -657,9 +893,10 @@ export default function PartnerAdvertisement({
                   <span className="text-[10px] sm:text-xs font-bold text-slate-300 flex items-center gap-1 truncate">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" /> 
                     <span className="truncate">
-                      Verified Pro
-                      {linkedTrader?.postcode ? ` · ${getOutwardPostcode(linkedTrader.postcode)}` : ""}
-                      {(linkedTrader as any)?.miniProfileSettings?.callOutFee ? ` · £${(linkedTrader as any).miniProfileSettings.callOutFee} Callout` : " · Free Quote"}
+                      {currentAd.isVerifiedAdvertiser !== false ? "Verified Pro" : "Sponsored Pro"}
+                      {displayDistance !== null ? ` · ${displayDistance < 1 ? "<1" : displayDistance.toFixed(1)} mi` : ""}
+                      {displayPostcode ? ` · ${displayPostcode}` : ""}
+                      {displayCalloutFee ? ` · £${displayCalloutFee} Callout` : " · Free Quote"}
                     </span>
                   </span>
                 ) : (
@@ -670,16 +907,27 @@ export default function PartnerAdvertisement({
                 )}
               </div>
 
-              {/* Action Button CTA */}
-              <div className="flex items-center gap-1 text-white group-hover:text-amber-300 transition-colors shrink-0 bg-white/10 hover:bg-white/20 border border-white/20 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-md text-[10px] sm:text-xs font-bold">
-                <span>
-                  {isPromotedTrader ? "View Profile" : currentAd.url?.startsWith("http") ? "Claim Deal" : "Explore"}
-                </span>
-                {currentAd.url?.startsWith("http") ? (
-                  <ExternalLink className="w-3 h-3 group-hover:translate-x-0.5 transition-transform" />
-                ) : (
-                  <ChevronRight className="w-3.5 h-3.5 stroke-[2.5] group-hover:translate-x-0.5 transition-transform" />
+              {/* Action Button CTA(s) — Keeps exact bottom bar height */}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {isPromotedTrader && role === "homeowner" && linkedTraderUid && (
+                  <button
+                    type="button"
+                    onClick={(e) => handleDirectQuoteClick(currentAd, linkedTraderUid, e)}
+                    className="flex items-center gap-1 bg-amber-400 hover:bg-amber-300 text-black border border-amber-200 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-md text-[10px] sm:text-xs font-black transition-colors cursor-pointer shrink-0 shadow-xs"
+                  >
+                    <span>Get Quote</span>
+                  </button>
                 )}
+                <div className="flex items-center gap-1 text-white group-hover:text-amber-300 transition-colors shrink-0 bg-white/10 hover:bg-white/20 border border-white/20 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-md text-[10px] sm:text-xs font-bold">
+                  <span>
+                    {isPromotedTrader ? (role === "homeowner" && linkedTraderUid ? "Profile" : "View Profile") : currentAd.url?.startsWith("http") ? "Claim Deal" : "Explore"}
+                  </span>
+                  {currentAd.url?.startsWith("http") ? (
+                    <ExternalLink className="w-3 h-3 group-hover:translate-x-0.5 transition-transform" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 stroke-[2.5] group-hover:translate-x-0.5 transition-transform" />
+                  )}
+                </div>
               </div>
             </div>
 
@@ -717,28 +965,42 @@ export default function PartnerAdvertisement({
         )}
       </div>
 
-      {/* Sleek, Micro 3px Pagination Indicators (Placed cleanly underneath container) */}
+      {/* Sleek, Micro 3px Pagination Indicators with active progress bar (Placed cleanly underneath container) */}
       {displayAdverts.length > 1 && (
         <div className="flex items-center justify-center gap-1.5 mt-2 select-none">
-          {displayAdverts.map((_, idx) => (
-            <div
-              key={idx}
-              onClick={(e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                setCurrentIndex(idx);
-              }}
-              role="button"
-              tabIndex={0}
-              aria-label={`Go to slide ${idx + 1}`}
-              className={cn(
-                "h-[3px] rounded-full transition-all duration-300 cursor-pointer p-0 m-0 border-0 outline-none block min-w-0 min-h-0",
-                idx === currentIndex % displayAdverts.length 
-                  ? "w-6 bg-amber-500 shadow-xs" 
-                  : "w-2 bg-slate-300 hover:bg-slate-400"
-              )}
-            />
-          ))}
+          {displayAdverts.map((adItem, idx) => {
+            const isActiveSlide = idx === currentIndex % displayAdverts.length;
+            return (
+              <div
+                key={adItem.id || idx}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  setCurrentIndex(idx);
+                }}
+                role="button"
+                tabIndex={0}
+                aria-label={`Go to slide ${idx + 1}`}
+                className={cn(
+                  "h-[3px] rounded-full transition-all duration-300 cursor-pointer p-0 m-0 border-0 outline-none block min-w-0 min-h-0 relative overflow-hidden",
+                  isActiveSlide
+                    ? "w-7 bg-slate-300 shadow-xs"
+                    : "w-2 bg-slate-300 hover:bg-slate-400"
+                )}
+              >
+                {isActiveSlide && (
+                  <motion.div
+                    key={`${adItem.id}-${currentIndex}-${isPaused ? "paused" : "play"}`}
+                    initial={{ scaleX: 0 }}
+                    animate={{ scaleX: isPaused ? 0.5 : 1 }}
+                    transition={{ duration: isPaused ? 0.2 : rotationSpeed / 1000, ease: "linear" }}
+                    style={{ transformOrigin: "left" }}
+                    className="absolute inset-0 bg-amber-500 rounded-full"
+                  />
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 

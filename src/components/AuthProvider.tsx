@@ -231,8 +231,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (!lastHeartbeatAt || now - lastHeartbeatAt > 60 * 1000) {
           performHeartbeatCheck(false);
         }
-        // Check trader matches if trader/business profile is loaded
-        if (profile && (profile.role === "tradesperson" || profile.role === "business")) {
+        // Check trader matches if active trade-provider profile is loaded (throttled & deduplicated in engine)
+        if (
+          profile &&
+          (profile.role === "tradesperson" ||
+            profile.role === "business" ||
+            (Array.isArray(profile.capabilities) && profile.capabilities.includes("tradesperson")))
+        ) {
           checkAndNotifyTraderMatches(profile).catch(() => {});
         }
       }

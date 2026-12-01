@@ -1,10 +1,12 @@
-import { auth, db, collection, query, where, or, and, getDocs, handleFirestoreError, OperationType } from "@/src/firebase";
+import { auth, db, collection, query, where, or, and, getDocs } from "@/src/firebase";
 import { getApiUrl } from "@/src/lib/apiUrl";
+import { isRecurringScheduleDue } from "@/src/lib/recurringContractsHelpers";
 
-export async function processRecurringSchedules(userId: string) {
+const inFlightByUid = new Map<string, Promise<void>>();
+
+async function fetchActiveParticipantSchedules(userId: string) {
   try {
-    // Query active recurring schedules where the signed-in user is a participant
-    const q = query(
+    const compoundQuery = query(
       collection(db, "recurring_schedules"),
       and(
         where("status", "==", "active"),
@@ -15,32 +17,78 @@ export async function processRecurringSchedules(userId: string) {
         )
       )
     );
+    const snapshot = await getDocs(compoundQuery);
+    return snapshot.docs.map((docSnap) => ({ id: docSnap.id, ...(docSnap.data() as Record<string, any>) }));
+  } catch (compoundErr) {
+    console.warn("Recurring schedules compound query fallback triggered:", compoundErr);
+    // Fallback to simple single-field queries merged client-side (zero composite index risk)
+    const [asParticipant, asHomeowner, asTrader] = await Promise.allSettled([
+      getDocs(
+        query(
+          collection(db, "recurring_schedules"),
+          where("participants", "array-contains", userId)
+        )
+      ),
+      getDocs(
+        query(
+          collection(db, "recurring_schedules"),
+          where("homeownerId", "==", userId)
+        )
+      ),
+      getDocs(
+        query(
+          collection(db, "recurring_schedules"),
+          where("tradespersonId", "==", userId)
+        )
+      ),
+    ]);
 
-    const snapshot = await getDocs(q);
-    const now = new Date();
+    const byId = new Map<string, Record<string, any>>();
+    for (const res of [asParticipant, asHomeowner, asTrader]) {
+      if (res.status !== "fulfilled") continue;
+      for (const docSnap of res.value.docs) {
+        const data = docSnap.data() as Record<string, any>;
+        if (String(data?.status || "").toLowerCase() === "active") {
+          byId.set(docSnap.id, { id: docSnap.id, ...data });
+        }
+      }
+    }
+    return Array.from(byId.values());
+  }
+}
 
-    for (const scheduleDoc of snapshot.docs) {
-      const schedule = scheduleDoc.data();
+export async function processRecurringSchedules(userId: string): Promise<void> {
+  if (!userId || !auth.currentUser) return;
 
-      const lastGenerated = schedule.lastJobGeneratedAt?.toDate?.() || schedule.createdAt?.toDate?.() || now;
-      const frequencyDays = schedule.frequency === "weekly" ? 7 : schedule.frequency === "fortnightly" ? 14 : 30;
+  // Prevent overlapping background polls for the same user (e.g. React strict mode / remounts)
+  const existingRun = inFlightByUid.get(userId);
+  if (existingRun) {
+    return existingRun;
+  }
 
-      const nextJobDate = new Date(lastGenerated);
-      nextJobDate.setDate(nextJobDate.getDate() + frequencyDays);
+  const runPromise = (async () => {
+    try {
+      const activeSchedules = await fetchActiveParticipantSchedules(userId);
+      if (activeSchedules.length === 0) return;
 
-      // If the next job is within 3 days and we haven't generated it yet
-      const threeDaysFromNow = new Date();
-      threeDaysFromNow.setDate(threeDaysFromNow.getDate() + 3);
+      const now = new Date();
+      let cachedToken: string | null = null;
 
-      if (nextJobDate <= threeDaysFromNow && auth.currentUser) {
-        const token = await auth.currentUser.getIdToken();
+      for (const schedule of activeSchedules) {
+        const { due } = isRecurringScheduleDue(schedule, now, 3);
+        if (!due || !auth.currentUser) continue;
+
+        if (!cachedToken) {
+          cachedToken = await auth.currentUser.getIdToken();
+        }
+
         const res = await fetch(
-          getApiUrl(`/api/recurring-schedules/${encodeURIComponent(scheduleDoc.id)}/generate-job`),
+          getApiUrl(`/api/recurring-schedules/${encodeURIComponent(schedule.id)}/generate-job`),
           {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`,
+              Authorization: `Bearer ${cachedToken}`,
             },
           }
         );
@@ -48,14 +96,19 @@ export async function processRecurringSchedules(userId: string) {
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
           console.warn(
-            `Recurring schedule ${scheduleDoc.id} generation returned ${res.status}:`,
+            `Recurring schedule ${schedule.id} generation returned ${res.status}:`,
             errData?.error || "Unknown error"
           );
         }
       }
+    } catch (err) {
+      // Background scheduler must never throw fatal UI errors on transient network / offline failures
+      console.warn("Background recurring schedule check skipped:", err);
+    } finally {
+      inFlightByUid.delete(userId);
     }
-  } catch (err) {
-    console.error("Error processing recurring schedules:", err);
-    handleFirestoreError(err, OperationType.LIST, "recurring_schedules/processing");
-  }
+  })();
+
+  inFlightByUid.set(userId, runPromise);
+  return runPromise;
 }

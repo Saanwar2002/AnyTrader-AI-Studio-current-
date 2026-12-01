@@ -1406,9 +1406,20 @@ export async function getRecommendedJobs(
     
     Available Jobs to Match:
     ${trimmedJobs.length > 0 ? trimmedJobs.map(j => {
-      const isEmergency = j.urgency === 'emergency';
-      const isExpired = isEmergency && (j.boostExpiresAt ? new Date().getTime() > new Date(j.boostExpiresAt).getTime() : (new Date().getTime() - (j.createdAt?.seconds ? j.createdAt.seconds * 1000 : new Date(j.createdAt).getTime()) > 2 * 60 * 60 * 1000));
-      return `- ID: ${j.id}, Title: ${j.title}, Category: ${j.category}, Postcode: ${j.postcode}, Urgency: ${j.urgency || "Routine"}${isExpired ? " (Status: Emergency Expired)" : ""}, Description: ${j.description?.slice(0, 120)}`;
+      const isEmergency = j.urgency === 'emergency' || j.isEmergency === true;
+      const parseTs = (v: any): number => {
+        if (!v) return 0;
+        if (typeof v === 'number') return v;
+        if (typeof v?.seconds === 'number') return v.seconds * 1000;
+        const p = Date.parse(String(v));
+        return Number.isFinite(p) ? p : 0;
+      };
+      const boostMs = parseTs(j.boostExpiresAt);
+      const createdMs = parseTs(j.createdAt ?? j.postedDate);
+      const isExpired = isEmergency && (boostMs > 0 ? Date.now() > boostMs : (createdMs > 0 && Date.now() - createdMs > 2 * 60 * 60 * 1000));
+      const areaLabel = j.postcodeArea || j.postcode || j.city || j.area || "UK";
+      const distLabel = typeof j.distanceMiles === "number" && Number.isFinite(j.distanceMiles) ? ` (~${j.distanceMiles.toFixed(1)} mi)` : "";
+      return `- ID: ${j.id}, Title: ${j.title}, Category: ${j.category}, Area: ${areaLabel}${distLabel}, Urgency: ${j.urgency || "Routine"}${isExpired ? " (Status: Emergency Expired)" : ""}, Description: ${String(j.description || "").slice(0, 140)}`;
     }).join("\n") : "No jobs currently available."}
     
     Task:

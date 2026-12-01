@@ -93,9 +93,19 @@ export interface PublicAdProjection {
   postcodeArea?: string;
   lat?: number;
   lng?: number;
+  avatarUrl?: string;
+  businessName?: string;
+  displayNamePreference?: string;
+  primaryTrade?: string;
+  rating?: number;
+  totalReviews?: number;
+  callOutFee?: number;
+  isAvailableForEmergency?: boolean;
   isActive: boolean;
   approvalStatus: "approved";
   hasAvailableBudget: boolean;
+  paymentVerified: boolean;
+  deliveryCount?: number;
   endDate?: string | null;
   updatedAt?: any;
 }
@@ -581,6 +591,96 @@ export async function backfillPublicProperties(
   return { total: propSnap.size, synced, retracted, batchesCommitted };
 }
 
+const BLOCKED_AD_PAYMENT_STATUSES = new Set([
+  "unpaid",
+  "refunded",
+  "failed",
+  "disputed",
+  "chargeback",
+  "cancelled",
+]);
+
+function parseAdTimestampMs(raw: any): number | null {
+  if (!raw) return null;
+  if (typeof raw?.toMillis === "function") return raw.toMillis();
+  if (typeof raw?.seconds === "number") return raw.seconds * 1000;
+  const parsed = Date.parse(String(raw));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function resolveRequiredCpcGbp(adData: Record<string, any>): number {
+  const raw = Number(adData.costPerDisplay ?? adData.costPerClick);
+  if (Number.isFinite(raw) && raw >= 0.1) {
+    return Number(Math.min(50, raw).toFixed(2));
+  }
+  return 1.0;
+}
+
+/**
+ * Evaluates whether an advertisement has active, verified payment funding/coverage.
+ * Prevents free exposure via zero-balance, sub-CPC dust balance, refunded, unpaid,
+ * or dateless trader campaigns.
+ */
+export function hasActiveAdPaymentCoverage(adData: Record<string, any>, nowMs: number = Date.now()): boolean {
+  if (!adData) return false;
+
+  const paymentStatus = String(adData.paymentStatus || "").toLowerCase();
+  if (paymentStatus && BLOCKED_AD_PAYMENT_STATUSES.has(paymentStatus)) {
+    return false;
+  }
+
+  const endMs = parseAdTimestampMs(adData.endDate);
+  if (endMs !== null && endMs <= nowMs) {
+    return false;
+  }
+
+  const isTraderPromo = Boolean(
+    adData.isTraderAd || adData.type === "trader_promo"
+  );
+  const billingCycle = String(adData.billingCycle || "").toLowerCase();
+
+  if (billingCycle === "prepaid") {
+    const requiredCpc = resolveRequiredCpcGbp(adData);
+    const prepaidBalance = Number(adData.prepaidBalance || 0);
+    if (!Number.isFinite(prepaidBalance) || prepaidBalance < requiredCpc) {
+      return false;
+    }
+    const totalBudget = Number(adData.totalBudget || 0);
+    const totalSpend = Number(adData.totalSpend || 0);
+    if (totalBudget > 0 && Number((totalSpend + requiredCpc).toFixed(2)) > totalBudget) {
+      return false;
+    }
+    return true;
+  }
+
+  if (billingCycle === "fixed_banner" || isTraderPromo) {
+    const paidAmount = Number(adData.paidAmountGbp ?? adData.totalCost ?? 0);
+    if (!Number.isFinite(paidAmount) || paidAmount <= 0) {
+      return false;
+    }
+    // Trader fixed-duration ads MUST have an explicit future endDate so they cannot run forever
+    if (endMs === null || endMs <= nowMs) {
+      return false;
+    }
+    return true;
+  }
+
+  return true;
+}
+
+/**
+ * Checks whether a campaign has hit its dailyDisplayLimit for today (UTC).
+ * Prevents capped ads from remaining in /public_ads and receiving free exposure.
+ */
+export function hasReachedDailyAdCap(adData: Record<string, any>, nowMs: number = Date.now()): boolean {
+  if (!adData) return false;
+  const limit = Number(adData.dailyDisplayLimit || 0);
+  if (!Number.isFinite(limit) || limit <= 0) return false;
+  const todayUtc = new Date(nowMs).toISOString().slice(0, 10);
+  if (adData.dailyResetDate !== todayUtc) return false;
+  return Number(adData.dailyClicks || 0) >= limit;
+}
+
 /**
  * AT-ADS-13:
  * Evaluates whether an /advertisements document is eligible for public projection into /public_ads.
@@ -589,21 +689,20 @@ export function isAdEligibleForPublicProjection(adData: Record<string, any>, now
   if (!adData) return false;
   if (adData.approvalStatus !== "approved") return false;
   if (adData.isActive !== true) return false;
-  if (adData.status === "paused" || adData.status === "paused_by_freeze" || adData.status === "rejected" || adData.status === "expired") {
+  if (
+    adData.status === "paused" ||
+    adData.status === "paused_by_freeze" ||
+    adData.status === "rejected" ||
+    adData.status === "expired" ||
+    adData.status === "refunded" ||
+    adData.status === "cancelled"
+  ) {
     return false;
   }
-  if (adData.endDate) {
-    const endMs =
-      typeof adData.endDate?.toMillis === "function"
-        ? adData.endDate.toMillis()
-        : typeof adData.endDate?.seconds === "number"
-        ? adData.endDate.seconds * 1000
-        : Date.parse(String(adData.endDate));
-    if (Number.isFinite(endMs) && endMs <= nowMs) {
-      return false;
-    }
+  if (!hasActiveAdPaymentCoverage(adData, nowMs)) {
+    return false;
   }
-  if (adData.billingCycle === "prepaid" && Number(adData.prepaidBalance || 0) <= 0) {
+  if (hasReachedDailyAdCap(adData, nowMs)) {
     return false;
   }
   return true;
@@ -637,6 +736,11 @@ export function sanitizeAdToPublicAd(adId: string, adData: Record<string, any>):
     : null;
 
   const outwardPostcode = extractOutwardPostcode(adData.postcode || adData.postcodeArea);
+  const hasCoverage = hasActiveAdPaymentCoverage(adData);
+  const parsedRating = Number(adData.rating);
+  const parsedReviews = Number(adData.totalReviews ?? adData.reviewCount);
+  const parsedCallout = Number(adData.callOutFee);
+
   const projection: PublicAdProjection = {
     id: adId,
     type: String(adData.type || (isTraderAd ? "trader_promo" : "partner_banner")),
@@ -647,7 +751,7 @@ export function sanitizeAdToPublicAd(adId: string, adData: Record<string, any>):
     bgColor: typeof adData.bgColor === "string" ? adData.bgColor : undefined,
     gradient: typeof adData.gradient === "string" ? adData.gradient : undefined,
     iconName: typeof adData.iconName === "string" ? adData.iconName : undefined,
-    imageUrl: typeof adData.imageUrl === "string" ? adData.imageUrl : undefined,
+    imageUrl: typeof adData.imageUrl === "string" && adData.imageUrl.trim() ? adData.imageUrl.trim().slice(0, 500) : undefined,
     placement: typeof adData.placement === "string" ? adData.placement : "banner_ad",
     targetRole: typeof adData.targetRole === "string" ? adData.targetRole : "all",
     targetCategories: Array.isArray(adData.targetCategories)
@@ -664,9 +768,19 @@ export function sanitizeAdToPublicAd(adId: string, adData: Record<string, any>):
     postcodeArea: outwardPostcode || undefined,
     lat: typeof adData.lat === "number" && Number.isFinite(adData.lat) ? adData.lat : undefined,
     lng: typeof adData.lng === "number" && Number.isFinite(adData.lng) ? adData.lng : undefined,
+    avatarUrl: typeof adData.avatarUrl === "string" && adData.avatarUrl.trim() ? adData.avatarUrl.trim().slice(0, 500) : undefined,
+    businessName: typeof adData.businessName === "string" && adData.businessName.trim() ? adData.businessName.trim().slice(0, 120) : undefined,
+    displayNamePreference: typeof adData.displayNamePreference === "string" ? adData.displayNamePreference : undefined,
+    primaryTrade: typeof adData.primaryTrade === "string" && adData.primaryTrade.trim() ? adData.primaryTrade.trim().slice(0, 80) : undefined,
+    rating: Number.isFinite(parsedRating) && parsedRating > 0 ? Number(parsedRating.toFixed(1)) : undefined,
+    totalReviews: Number.isFinite(parsedReviews) && parsedReviews > 0 ? Math.floor(parsedReviews) : undefined,
+    callOutFee: Number.isFinite(parsedCallout) && parsedCallout > 0 ? parsedCallout : undefined,
+    isAvailableForEmergency: adData.isAvailableForEmergency === true ? true : undefined,
     isActive: true,
     approvalStatus: "approved",
-    hasAvailableBudget: adData.billingCycle === "prepaid" ? Number(adData.prepaidBalance || 0) > 0 : true,
+    hasAvailableBudget: hasCoverage,
+    paymentVerified: hasCoverage,
+    deliveryCount: Math.max(0, Math.floor(Number(adData.impressions || 0) + Number(adData.clicks || 0))),
     endDate: rawEndDate,
     updatedAt: adData.updatedAt || new Date().toISOString(),
   };

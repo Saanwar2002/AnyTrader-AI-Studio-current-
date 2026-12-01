@@ -23,6 +23,7 @@ import { SERVER_OWNED_PROTECTED_KEYS } from "./authorization.ts";
 import { validateQuoteTransition, validateJobTransition, QuoteStatus, JobStatus } from "./stateMachine.ts";
 import { domainEvents } from "./domainEvents.ts";
 import { getDynamicFirestoreConfigs, resolveAnyTraderCommission } from "./pricingCatalog.ts";
+import { hasExclusiveLeadAccess } from "../lib/unifiedJobMatching.ts";
 import {
   DEFAULT_DOCUMENT_GRACE_PERIOD_DAYS,
   DEFAULT_PROVISIONAL_MAX_QUOTES,
@@ -633,18 +634,30 @@ export async function executeQuoteCommand(
           throw new ForbiddenError(`Job is not currently accepting quotes (status: ${jobData.status}).`);
         }
 
-        // Validation: Direct 1-to-1 Quote Request Targeting
+        // Validation: Direct 1-to-1 / Multi-Invite Quote Request Targeting
         const targetedTrader =
           jobData.targetTradespersonId ||
           jobData.targetTraderId ||
           jobData.targetProId ||
           jobData.directTraderId;
-        if (targetedTrader && identity.uid !== targetedTrader && !identity.accountType?.includes("admin")) {
+        const invitedList: string[] = Array.isArray(jobData.invitedTraderIds)
+          ? jobData.invitedTraderIds.filter((id: any) => typeof id === "string")
+          : [];
+        const declinedList: string[] = Array.isArray(jobData.declinedTraderIds)
+          ? jobData.declinedTraderIds.filter((id: any) => typeof id === "string")
+          : [];
+        const isExplicitlyInvitedTrader = Boolean(
+          (targetedTrader && identity.uid === targetedTrader) ||
+            invitedList.includes(identity.uid)
+        );
+        if (declinedList.includes(identity.uid) && !identity.accountType?.includes("admin")) {
+          throw new ForbiddenError("You previously declined this job invitation.");
+        }
+        if (targetedTrader && !isExplicitlyInvitedTrader && !identity.accountType?.includes("admin")) {
           throw new ForbiddenError("This direct quote request was sent exclusively to another tradesperson.");
         }
 
-        // Validation: Maximum 5 quotes per job limit (allow explicit 1-to-1 direct invitation to respond)
-        const isExplicitlyInvitedTrader = Boolean(targetedTrader && identity.uid === targetedTrader);
+        // Validation: Maximum 5 quotes per job limit (allow explicit 1-to-1 / invited trader to respond)
         const currentQuoteCount = Number(jobData.quoteCount || jobData.quotesCount || 0);
         if (currentQuoteCount >= 5 && !isExplicitlyInvitedTrader) {
           throw new ForbiddenError("This job has reached the maximum limit of 5 quotes.");
@@ -663,12 +676,13 @@ export async function executeQuoteCommand(
             exclusiveUntilDate.getTime() > Date.now() &&
             !isExplicitlyInvitedTrader &&
             !identity.accountType?.includes("admin") &&
-            globalConfig?.paywallEnabled !== false
+            globalConfig?.paywallEnabled !== false &&
+            globalConfig?.paidAddons?.exclusiveLeads?.enabled !== false
         );
         let exclusiveUsedToday = 0;
         if (isWithinExclusiveWindow) {
-          if (!quotingTraderData?.hasExclusiveAddon) {
-            throw new ForbiddenError("This job is currently exclusive to Priority Offers members. Please wait or upgrade.");
+          if (!hasExclusiveLeadAccess(quotingTraderData)) {
+            throw new ForbiddenError("This job is currently exclusive to active Priority Offers members. Please wait or enable Priority Offers.");
           }
           const lastExclRaw = quotingTraderData?.lastExclusiveQuoteDate;
           const lastExclDate = lastExclRaw?.toDate
@@ -773,6 +787,8 @@ export async function executeQuoteCommand(
           id: resultingQuoteId,
           jobId,
           jobNo: jobData.jobNo ?? null,
+          jobTitle: jobData.title ?? null,
+          jobCategory: jobData.category ?? null,
           tradespersonId: identity.uid,
           traderId: identity.uid,
           proId: identity.uid,
@@ -1023,6 +1039,10 @@ export async function executeQuoteCommand(
           updatedAt: nowIso,
         };
 
+        // Read public card before writes so quoteCount and status stay synchronized in Job Feed
+        const withdrawPublicCardRef = db.collection("public_job_cards").doc(jobId);
+        const withdrawPublicCardSnap = await transaction.get(withdrawPublicCardRef);
+
         transaction.set(targetQuoteRef, resultingQuoteDoc, { merge: true });
 
         // Update Trader Lock on Withdraw
@@ -1033,15 +1053,29 @@ export async function executeQuoteCommand(
           { merge: true }
         );
 
-        // Decrement parent job quote count if previously active
-        const currentQuoteCount = Number(jobData.quoteCount || jobData.quotesCount || 1);
+        // Decrement parent job quote count if previously active and reopen quoted -> open when count reaches 0
+        const currentQuoteCount = Number(jobData.quoteCount ?? jobData.quotesCount ?? 1);
         const decrementedCount = Math.max(0, currentQuoteCount - 1);
-        transaction.update(jobRef, {
+        const nextJobStatusOnWithdraw =
+          jobData.status === "quoted" && decrementedCount === 0 ? "open" : jobData.status;
+        const withdrawJobUpdate: Record<string, any> = {
           quoteCount: decrementedCount,
           quotesCount: decrementedCount,
           hasQuotes: decrementedCount > 0,
           updatedAt: nowIso,
-        });
+        };
+        if (nextJobStatusOnWithdraw !== jobData.status) {
+          withdrawJobUpdate.status = nextJobStatusOnWithdraw;
+        }
+        transaction.update(jobRef, withdrawJobUpdate);
+
+        if (withdrawPublicCardSnap?.exists) {
+          transaction.update(withdrawPublicCardRef, {
+            quoteCount: decrementedCount,
+            status: nextJobStatusOnWithdraw,
+            updatedAt: nowIso,
+          });
+        }
 
         break;
       }
@@ -1078,6 +1112,10 @@ export async function executeQuoteCommand(
           deleteReason: validatedInput.reason || "Deleted by tradesperson",
         };
 
+        const wasActiveQuote = ["pending", "submitted", "requoted", "requote_requested"].includes(existingQuoteStatus);
+        const deletePublicCardRef = db.collection("public_job_cards").doc(jobId);
+        const deletePublicCardSnap = wasActiveQuote ? await transaction.get(deletePublicCardRef) : null;
+
         // Permanently delete the non-accepted quote document inside the authoritative server transaction
         transaction.delete(targetQuoteRef);
 
@@ -1092,16 +1130,29 @@ export async function executeQuoteCommand(
         }
 
         // Decrement parent job quote count only if this quote was still counted as active
-        const wasActiveQuote = ["pending", "submitted", "requoted", "requote_requested"].includes(existingQuoteStatus);
         if (wasActiveQuote) {
-          const currentQuoteCount = Number(jobData.quoteCount || jobData.quotesCount || 1);
+          const currentQuoteCount = Number(jobData.quoteCount ?? jobData.quotesCount ?? 1);
           const decrementedCount = Math.max(0, currentQuoteCount - 1);
-          transaction.update(jobRef, {
+          const nextJobStatusOnDelete =
+            jobData.status === "quoted" && decrementedCount === 0 ? "open" : jobData.status;
+          const deleteJobUpdate: Record<string, any> = {
             quoteCount: decrementedCount,
             quotesCount: decrementedCount,
             hasQuotes: decrementedCount > 0,
             updatedAt: nowIso,
-          });
+          };
+          if (nextJobStatusOnDelete !== jobData.status) {
+            deleteJobUpdate.status = nextJobStatusOnDelete;
+          }
+          transaction.update(jobRef, deleteJobUpdate);
+
+          if (deletePublicCardSnap?.exists) {
+            transaction.update(deletePublicCardRef, {
+              quoteCount: decrementedCount,
+              status: nextJobStatusOnDelete,
+              updatedAt: nowIso,
+            });
+          }
         }
 
         break;
@@ -1137,6 +1188,12 @@ export async function executeQuoteCommand(
           updatedAt: nowIso,
         };
 
+        const wasActiveQuote = ["pending", "requoted", "requote_requested", "submitted"].includes(
+          String(existingQuoteData?.status || "")
+        );
+        const rejectPublicCardRef = db.collection("public_job_cards").doc(jobId);
+        const rejectPublicCardSnap = wasActiveQuote ? await transaction.get(rejectPublicCardRef) : null;
+
         transaction.set(targetQuoteRef, resultingQuoteDoc, { merge: true });
 
         // Update Trader Lock on Reject
@@ -1148,23 +1205,30 @@ export async function executeQuoteCommand(
           { merge: true }
         );
 
-        // Decrement active quote counter on parent job if rejecting an active quote (AT-QUOTE-05)
-        const wasActiveQuote = ["pending", "requoted", "requote_requested", "submitted"].includes(
-          String(existingQuoteData?.status || "")
-        );
+        // Decrement active quote counter on parent job & public card if rejecting an active quote (AT-QUOTE-05)
         if (wasActiveQuote) {
           const currentQuoteCount = Number(jobData.quoteCount ?? jobData.quotesCount ?? 1);
           const decrementedCount = Math.max(0, currentQuoteCount - 1);
+          const nextJobStatusOnReject =
+            jobData.status === "quoted" && decrementedCount === 0 ? "open" : jobData.status;
           const jobUpdateOnReject: Record<string, any> = {
             quoteCount: decrementedCount,
             quotesCount: decrementedCount,
             hasQuotes: decrementedCount > 0,
             updatedAt: nowIso,
           };
-          if (jobData.status === "quoted" && decrementedCount === 0) {
-            jobUpdateOnReject.status = "open";
+          if (nextJobStatusOnReject !== jobData.status) {
+            jobUpdateOnReject.status = nextJobStatusOnReject;
           }
           transaction.update(jobRef, jobUpdateOnReject);
+
+          if (rejectPublicCardSnap?.exists) {
+            transaction.update(rejectPublicCardRef, {
+              quoteCount: decrementedCount,
+              status: nextJobStatusOnReject,
+              updatedAt: nowIso,
+            });
+          }
         }
         break;
       }
@@ -1352,8 +1416,8 @@ export async function executeQuoteCommand(
           throw new BadRequestError(`Target quote '${quoteId}' has an invalid amount (${numAmount}).`);
         }
 
-        // 6. Server-Generated Acceptance Values
-        const pin = Math.floor(1000 + Math.random() * 9000).toString();
+        // 6. Server-Generated Acceptance Values (CSPRNG arrival PIN)
+        const pin = crypto.randomInt(1000, 10000).toString();
         const scheduledDate = existingQuoteData?.startDate || nowIso.split("T")[0];
         const isConfirmedByTradesperson = false;
 

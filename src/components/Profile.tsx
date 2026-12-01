@@ -25,8 +25,11 @@ import { TrustVerificationCard } from "./profile/TrustVerificationCard";
 import { BioOfferingsCard } from "./profile/BioOfferingsCard";
 import { RatesFaqsCard, FAQ_PRESETS } from "./profile/RatesFaqsCard";
 import { GrowthNotificationsCard } from "./profile/GrowthNotificationsCard";
+import { RecurringContractsCard } from "./profile/RecurringContractsCard";
 import { HomeownerIdentityCard } from "./profile/HomeownerIdentityCard";
 import { SafetyEmergencyCard } from "./profile/SafetyEmergencyCard";
+import { getApiUrl } from "@/src/lib/apiUrl";
+import type { RecurringAction } from "@/src/lib/recurringContractsHelpers";
 import TraderNotificationPreferencesModal from "./TraderNotificationPreferencesModal";
 import { OfflineAlertsCard } from "./shared/OfflineAlertsCard";
 import SavedPaymentCardsPanel from "./shared/SavedPaymentCardsPanel";
@@ -1232,31 +1235,63 @@ export default function Profile() {
   const [loadingJobs, setLoadingJobs] = useState(false);
   const [recurringSchedules, setRecurringSchedules] = useState<any[]>([]);
   const [loadingRecurring, setLoadingRecurring] = useState(false);
+  const [updatingRecurringId, setUpdatingRecurringId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (user?.uid) {
-      setLoadingRecurring(true);
-      const q = query(
-        collection(db, "recurring_schedules"),
-        or(
-          where("participants", "array-contains", user.uid),
-          where("homeownerId", "==", user.uid),
-          where("tradespersonId", "==", user.uid)
-        )
-      );
-      
-      const unsubscribe = onSnapshot(q, (snapshot) => {
-        const schedules = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    if (!user?.uid) {
+      setRecurringSchedules([]);
+      setLoadingRecurring(false);
+      return;
+    }
+
+    setLoadingRecurring(true);
+    const primaryQuery = query(
+      collection(db, "recurring_schedules"),
+      or(
+        where("participants", "array-contains", user.uid),
+        where("homeownerId", "==", user.uid),
+        where("tradespersonId", "==", user.uid)
+      )
+    );
+    const fallbackQuery = query(
+      collection(db, "recurring_schedules"),
+      where("participants", "array-contains", user.uid)
+    );
+
+    let activeUnsubscribe = onSnapshot(
+      primaryQuery,
+      (snapshot) => {
+        const schedules = snapshot.docs.map((docSnap) => ({
+          id: docSnap.id,
+          ...docSnap.data(),
+        }));
         setRecurringSchedules(schedules);
         setLoadingRecurring(false);
-      }, (err) => {
-        console.error("Error fetching recurring schedules:", err);
-        setLoadingRecurring(false);
-      });
+      },
+      (err) => {
+        console.warn("Primary recurring schedules query failed, falling back:", err);
+        activeUnsubscribe = onSnapshot(
+          fallbackQuery,
+          (snapshot) => {
+            const schedules = snapshot.docs.map((docSnap) => ({
+              id: docSnap.id,
+              ...docSnap.data(),
+            }));
+            setRecurringSchedules(schedules);
+            setLoadingRecurring(false);
+          },
+          (fallbackErr) => {
+            console.error("Error fetching recurring schedules:", fallbackErr);
+            setLoadingRecurring(false);
+          }
+        );
+      }
+    );
 
-      return () => unsubscribe();
-    }
-  }, [user?.uid, profile?.role]);
+    return () => {
+      activeUnsubscribe();
+    };
+  }, [user?.uid]);
 
   // Dual-role support: load jobs posted by ANY authenticated user (Homeowner, Tradesperson, Business, or Driver)
   useEffect(() => {
@@ -1593,10 +1628,6 @@ export default function Profile() {
         if ((editData as any).instantMatchPricing.callOutFee !== undefined) finalData.emergencyCallOutFee = (editData as any).instantMatchPricing.callOutFee;
         if ((editData as any).instantMatchPricing.hourlyRate !== undefined) finalData.emergencyHourlyRate = (editData as any).instantMatchPricing.hourlyRate;
         if ((editData as any).instantMatchPricing.terms !== undefined) finalData.emergencyTerms = (editData as any).instantMatchPricing.terms;
-        if ((editData as any).instantMatchPricing.enabled !== undefined) {
-          finalData.isAvailableForEmergency = (editData as any).instantMatchPricing.enabled;
-          finalData.isAvailableForInstantMatch = (editData as any).instantMatchPricing.enabled;
-        }
       }
       
       await updateDoc(doc(db, "users", user.uid), finalData);
@@ -1815,35 +1846,46 @@ export default function Profile() {
     }
   };
 
-  const handleUpdateRecurringStatus = async (scheduleId: string, newStatus: string, otherPartyId: string, title: string) => {
-    if (!user) return;
+  const handleUpdateRecurringStatus = async (
+    scheduleId: string,
+    action: RecurringAction,
+    title: string
+  ) => {
+    if (!user || !auth.currentUser || updatingRecurringId) return;
+    setUpdatingRecurringId(scheduleId);
     try {
-      const schedRef = doc(db, "recurring_schedules", scheduleId);
-      const schedSnap = await getDoc(schedRef);
-      const schedData = schedSnap.exists() ? schedSnap.data() : null;
-      const linkedJobId = schedData?.originalJobId || schedData?.jobId || undefined;
+      const token = await auth.currentUser.getIdToken();
+      const res = await fetch(
+        getApiUrl(`/api/recurring-schedules/${encodeURIComponent(scheduleId)}/status`),
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ action }),
+        }
+      );
 
-      await updateDoc(schedRef, {
-        status: newStatus
-      });
-      
-      let notificationMessage = "";
-      if (newStatus === "active") notificationMessage = `Your recurring schedule for "${title}" was accepted.`;
-      else if (newStatus === "cancelled") notificationMessage = `The recurring schedule for "${title}" was cancelled.`;
-      else if (newStatus === "paused") notificationMessage = `The recurring schedule for "${title}" was paused.`;
-      
-      if (notificationMessage) {
-        await sendNotification(
-          otherPartyId,
-          "Schedule Update",
-          notificationMessage,
-          "status",
-          "/profile",
-          linkedJobId ? { jobId: linkedJobId } : undefined
-        );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || "Unable to update recurring schedule.");
       }
-    } catch (err) {
+
+      const feedbackByAction: Record<RecurringAction, string> = {
+        accept: `Recurring schedule for "${title}" is now active.`,
+        decline: `Recurring proposal for "${title}" was declined.`,
+        withdraw: `Recurring proposal for "${title}" was withdrawn.`,
+        pause: `Recurring schedule for "${title}" has been paused.`,
+        resume: `Recurring schedule for "${title}" has been resumed.`,
+        cancel: `Recurring schedule for "${title}" has been cancelled.`,
+      };
+      toast.success(feedbackByAction[action] || "Recurring schedule updated.");
+    } catch (err: any) {
       console.error("Error updating recurring schedule:", err);
+      toast.error(err?.message || "Failed to update recurring schedule.");
+    } finally {
+      setUpdatingRecurringId(null);
     }
   };
 
@@ -2113,7 +2155,10 @@ export default function Profile() {
         { icon: Calendar, label: "Availability Calendar", path: "/availability" },
         { icon: CalendarClock, label: "Booking Appointments", path: "#appointments" },
         { icon: HelpCircle, label: "Profile FAQs", path: "#faqs" },
-        ...(isBannerAdsEnabled ? [{ icon: Zap, label: "Traders Banner Ad Studio", path: "/trader/banner-ads" }] : []),
+        ...(isBannerAdsEnabled ? [
+          { icon: Zap, label: "Traders Banner Ad Studio", path: "/trader/banner-ads" },
+          { icon: Search, label: "Promote Profile in Search Feed", path: "/ad-studio" },
+        ] : []),
       ]
     },
     {
@@ -3138,7 +3183,19 @@ export default function Profile() {
           recurringSchedules={recurringSchedules}
           currentUserId={user?.uid}
           userRole={profile.role}
+          updatingRecurringId={updatingRecurringId}
           handleUpdateRecurringStatus={handleUpdateRecurringStatus}
+        />
+      )}
+
+      {/* Homeowner Recurring Service Contracts Card (so homeowners can accept/manage trader proposals) */}
+      {!isBusinessProfile && (recurringSchedules.length > 0 || loadingRecurring || location.hash === "#recurring") && (
+        <RecurringContractsCard
+          loadingRecurring={loadingRecurring}
+          recurringSchedules={recurringSchedules}
+          currentUserId={user?.uid}
+          updatingScheduleId={updatingRecurringId}
+          onAction={handleUpdateRecurringStatus}
         />
       )}
 
@@ -4556,10 +4613,13 @@ export default function Profile() {
                       <input 
                         type="number"
                         className="w-full p-3 rounded-xl border border-black focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all text-sm font-bold"
-                        value={(editData as any).instantMatchPricing?.callOutFee || ''}
+                        value={(editData as any).instantMatchPricing?.callOutFee ?? ''}
                         onChange={(e) => setEditData({ 
                           ...editData, 
-                          instantMatchPricing: { ...((editData as any).instantMatchPricing || {}), callOutFee: Number(e.target.value) } 
+                          instantMatchPricing: {
+                            ...((editData as any).instantMatchPricing || {}),
+                            callOutFee: e.target.value === '' ? '' : Number(e.target.value)
+                          } 
                         } as any)}
                         placeholder="e.g. 50"
                       />
@@ -4603,11 +4663,53 @@ export default function Profile() {
                 </button>
                 <button 
                   onClick={async () => {
-                    await handleSave();
-                    setIsEditingIM(false);
+                    if (!user) return;
+                    setIsSaving(true);
+                    try {
+                      const token = await user.getIdToken();
+                      const imPricing = (editData as any).instantMatchPricing || {};
+                      const enabled = Boolean((editData as any).isAvailableForInstantMatch);
+                      const res = await fetch("/api/instant-match/settings", {
+                        method: "POST",
+                        headers: {
+                          "Content-Type": "application/json",
+                          Authorization: `Bearer ${token}`,
+                        },
+                        body: JSON.stringify({
+                          enabled,
+                          ...(imPricing.callOutFee !== undefined && imPricing.callOutFee !== ""
+                            ? { callOutFee: Number(imPricing.callOutFee) }
+                            : {}),
+                          ...(imPricing.hourlyRate !== undefined && imPricing.hourlyRate !== ""
+                            ? { hourlyRate: Number(imPricing.hourlyRate) }
+                            : {}),
+                          ...(imPricing.terms !== undefined ? { terms: imPricing.terms } : {}),
+                        }),
+                      });
+                      const data = await res.json().catch(() => ({}));
+                      if (!res.ok) {
+                        throw new Error(data.error || "Failed to save Instant Match settings.");
+                      }
+                      setProfile((prev: any) => ({
+                        ...prev,
+                        isAvailableForInstantMatch: data.isAvailableForInstantMatch,
+                        ...(data.instantMatchPricing
+                          ? {
+                              instantMatchPricing: data.instantMatchPricing,
+                              instantMatchSettings: data.instantMatchPricing,
+                            }
+                          : {}),
+                      }));
+                      toast.success("Instant Match settings saved.");
+                      setIsEditingIM(false);
+                    } catch (err: any) {
+                      toast.error(err?.message || "Failed to save Instant Match settings.");
+                    } finally {
+                      setIsSaving(false);
+                    }
                   }}
                   disabled={isSaving}
-                  className="flex-1 p-4 rounded-2xl font-bold text-white bg-blue-600 hover:bg-blue-700 transition-colors disabled:opacity-50 flex items-center justify-center gap-2 shadow-lg shadow-blue-600/20"
+                  className="flex-1 p-4 rounded-2xl font-bold text-white bg-blue-600 hover:bg-blue-700 transition-colors disabled:opacity-50 flex items-center justify-center gap-2 shadow-lg shadow-blue-600/20 cursor-pointer"
                 >
                   {isSaving && <Loader2 className="w-5 h-5 animate-spin" />}
                   Save Settings

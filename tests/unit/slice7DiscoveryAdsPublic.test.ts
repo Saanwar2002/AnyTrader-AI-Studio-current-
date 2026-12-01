@@ -272,14 +272,15 @@ describe("Slice 7 — Discovery, Ads, Search & Public Pages Hardening", () => {
       expect(adSection).toContain("resource.data.get('approvalStatus', '') != 'approved'");
     });
 
-    it("enforces flash_deals claim status transition integrity in firestore.rules", () => {
+    it("locks flash_deals mutations to server-authoritative endpoints/admin in firestore.rules", () => {
       const rules = read("firestore.rules");
       const dealSection = rules.slice(
         rules.indexOf("match /flash_deals/{dealId}"),
-        rules.indexOf("match /flash_deals/{dealId}") + 2500
+        rules.indexOf("match /flash_deals/{dealId}") + 600
       );
-      expect(dealSection).toContain("resource.data.get('status', 'active') == 'active'");
-      expect(dealSection).toContain("request.resource.data.claimedCount >= resource.data.get('maxBookings', 0)");
+      expect(dealSection).toContain("allow read: if true;");
+      expect(dealSection).toContain("allow create, update, delete: if isAdmin();");
+      expect(dealSection).not.toContain("maxBookings");
     });
 
     it("removes placeholder links, fake seed traders, and broken routes across Slice 7 surfaces", () => {

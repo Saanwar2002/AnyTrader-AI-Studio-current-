@@ -282,13 +282,23 @@ export default function TradesBannerAdStudio() {
   };
 
   const executeDeleteAd = async () => {
-    if (!pendingDeleteAdId) return;
+    if (!pendingDeleteAdId || !user) return;
     try {
-      await deleteDoc(doc(db, "advertisements", pendingDeleteAdId));
-      toast.success("Campaign record removed.");
-    } catch (err) {
+      const token = await user.getIdToken();
+      const response = await fetch(`/api/ads/${encodeURIComponent(pendingDeleteAdId)}`, {
+        method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.error || "Failed to delete campaign.");
+      }
+      toast.success("Campaign removed and retracted from public banners.");
+    } catch (err: any) {
       console.error(err);
-      toast.error("Failed to delete campaign.");
+      toast.error(err?.message || "Failed to delete campaign.");
     } finally {
       setPendingDeleteAdId(null);
     }
@@ -378,17 +388,27 @@ export default function TradesBannerAdStudio() {
           </p>
         </div>
 
-        <button 
-          onClick={() => {
-            setHeadline("");
-            setDurationDays(7);
-            setShowModal(true);
-          }} 
-          className="w-full sm:w-auto bg-amber-400 hover:bg-amber-300 text-slate-950 px-6 py-3.5 rounded-2xl font-black text-sm transition flex items-center justify-center gap-2 shrink-0 shadow-md active:scale-95 cursor-pointer"
-        >
-          <Plus className="w-4 h-4 stroke-[3]" />
-          Launch New Promotion
-        </button>
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full sm:w-auto shrink-0">
+          <button
+            type="button"
+            onClick={() => navigate("/ad-studio")}
+            className="bg-white/10 hover:bg-white/20 text-white border border-white/20 px-4 py-3.5 rounded-2xl font-bold text-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <Zap className="w-3.5 h-3.5 text-amber-400" />
+            Search Top-3 CPC →
+          </button>
+          <button 
+            onClick={() => {
+              setHeadline("");
+              setDurationDays(7);
+              setShowModal(true);
+            }} 
+            className="w-full sm:w-auto bg-amber-400 hover:bg-amber-300 text-slate-950 px-6 py-3.5 rounded-2xl font-black text-sm transition flex items-center justify-center gap-2 shrink-0 shadow-md active:scale-95 cursor-pointer"
+          >
+            <Plus className="w-4 h-4 stroke-[3]" />
+            Launch New Promotion
+          </button>
+        </div>
       </div>
 
       {/* Ad Wallet & Pricing Cards */}
@@ -569,24 +589,38 @@ export default function TradesBannerAdStudio() {
                     {ad.description || "Expert services & quality guaranteed."}
                   </p>
                   
-                  {/* Metadata Matrix */}
-                  <div className="mt-3 pt-3 border-t border-slate-100 grid grid-cols-3 gap-2 text-center bg-slate-50 p-2.5 rounded-xl">
-                    <div>
-                      <p className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider">Duration</p>
-                      <p className="text-xs font-black text-slate-900">{ad.durationDays || 7} Days</p>
-                    </div>
-                    <div>
-                      <p className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider">Cost</p>
-                      <p className="text-xs font-black text-slate-900">£{(ad.totalCost || 0).toFixed(2)}</p>
-                    </div>
-                    <div>
-                      <p className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider">Clicks</p>
-                      <p className="text-xs font-black text-blue-600 flex items-center justify-center gap-0.5">
-                        <MousePointerClick className="w-3 h-3" />
-                        {ad.clicks || ad.bannerClicks || 0}
-                      </p>
-                    </div>
-                  </div>
+                  {/* Metadata Matrix: Real Views, Clicks, CTR & Cost */}
+                  {(() => {
+                    const views = Number(ad.impressions || 0);
+                    const clicks = Number(ad.clicks || ad.bannerClicks || 0);
+                    const ctr = views > 0 ? ((clicks / views) * 100).toFixed(1) : "0.0";
+                    return (
+                      <div className="mt-3 pt-3 border-t border-slate-100 grid grid-cols-4 gap-1.5 text-center bg-slate-50 p-2.5 rounded-xl">
+                        <div>
+                          <p className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider">Views</p>
+                          <p className="text-xs font-black text-slate-900 flex items-center justify-center gap-0.5">
+                            <Eye className="w-3 h-3 text-slate-500" />
+                            {views}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider">Clicks</p>
+                          <p className="text-xs font-black text-blue-600 flex items-center justify-center gap-0.5">
+                            <MousePointerClick className="w-3 h-3" />
+                            {clicks}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider">CTR</p>
+                          <p className="text-xs font-black text-emerald-700">{ctr}%</p>
+                        </div>
+                        <div>
+                          <p className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider">Cost</p>
+                          <p className="text-xs font-black text-slate-900">£{(ad.totalCost || ad.paidAmountGbp || 0).toFixed(0)}</p>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Actions Row */}

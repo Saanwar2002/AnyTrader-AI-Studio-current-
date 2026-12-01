@@ -19,10 +19,83 @@ import {
   resolveCpcRateForTier,
   sanitizeBannerDurationDays,
 } from "../lib/adPricing.ts";
-import { isAdEligibleForPublicProjection, sanitizeAdToPublicAd } from "./projectionSync.ts";
+import {
+  extractOutwardPostcode,
+  hasActiveAdPaymentCoverage,
+  isAdEligibleForPublicProjection,
+  sanitizeAdToPublicAd,
+} from "./projectionSync.ts";
 
 const recentAdEventsCache = new Map<string, number>();
 const AD_EVENT_DEDUP_WINDOW_MS = 10_000;
+const AD_CLICK_DEDUP_WINDOW_MS = 15 * 60 * 1000; // 15-minute persistent click-fraud cooldown per viewer/ad
+const AD_IMPRESSION_DEDUP_WINDOW_MS = 60_000;
+
+function extractTraderRegisteredTradeSet(userData: Record<string, any> = {}): Set<string> {
+  const registered = new Set<string>();
+  const scalars = [userData.primaryTrade, userData.trade, userData.category, userData.businessCategory];
+  for (const s of scalars) {
+    if (typeof s === "string" && s.trim()) registered.add(s.trim().toLowerCase());
+  }
+  const arrays = [
+    userData.trades,
+    userData.categories,
+    userData.subcategories,
+    userData.services,
+    userData.skills,
+  ];
+  for (const arr of arrays) {
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        if (typeof item === "string" && item.trim()) registered.add(item.trim().toLowerCase());
+      }
+    }
+  }
+  return registered;
+}
+
+function buildClickDedupDocId(adId: string, actorKey: string): string {
+  const safeAd = String(adId).replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+  const safeActor = String(actorKey).replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+  return `${safeAd}__${safeActor}`;
+}
+
+function extractTraderDisplaySnapshot(userData: Record<string, any> = {}): Record<string, any> {
+  const snapshot: Record<string, any> = {};
+  const outwardPostcode = extractOutwardPostcode(userData.postcode || userData.postcodeArea);
+  if (outwardPostcode) snapshot.postcodeArea = outwardPostcode;
+  if (typeof userData.lat === "number" && Number.isFinite(userData.lat)) snapshot.lat = userData.lat;
+  if (typeof userData.lng === "number" && Number.isFinite(userData.lng)) snapshot.lng = userData.lng;
+  const avatarUrl = String(userData.avatarUrl || userData.photoURL || "").trim();
+  if (avatarUrl) snapshot.avatarUrl = avatarUrl.slice(0, 500);
+  const businessName = String(userData.businessName || userData.companyName || "").trim();
+  if (businessName) snapshot.businessName = businessName.slice(0, 120);
+  if (typeof userData.displayNamePreference === "string" && userData.displayNamePreference.trim()) {
+    snapshot.displayNamePreference = userData.displayNamePreference.trim();
+  }
+  const primaryTrade = String(
+    userData.primaryTrade || userData.trade || (Array.isArray(userData.trades) ? userData.trades[0] : "") || ""
+  ).trim();
+  if (primaryTrade) snapshot.primaryTrade = primaryTrade.slice(0, 80);
+  const rating = Number(userData.rating);
+  if (Number.isFinite(rating) && rating > 0) snapshot.rating = Number(rating.toFixed(1));
+  const totalReviews = Number(userData.totalReviews ?? userData.reviewCount);
+  if (Number.isFinite(totalReviews) && totalReviews > 0) snapshot.totalReviews = Math.floor(totalReviews);
+  const callOutFee = Number(userData.callOutFee ?? userData.miniProfileSettings?.callOutFee);
+  if (Number.isFinite(callOutFee) && callOutFee > 0) snapshot.callOutFee = callOutFee;
+  if (userData.isAvailableForEmergency === true || userData.emergencyAvailable === true) {
+    snapshot.isAvailableForEmergency = true;
+  }
+  return snapshot;
+}
+
+function resolveEffectiveAdCpc(adData: Record<string, any>): number {
+  const raw = Number(adData.costPerDisplay ?? adData.costPerClick);
+  if (Number.isFinite(raw) && raw >= MIN_CPC_RATE_GBP) {
+    return Math.min(MAX_CPC_RATE_GBP, Number(raw.toFixed(2)));
+  }
+  return 1.0;
+}
 
 function syncPublicAdInTransaction(tx: any, db: any, adId: string, mergedAdData: Record<string, any>): void {
   const publicRef = db.collection("public_ads").doc(adId);
@@ -171,6 +244,13 @@ export async function createBannerAdCommand({
         : "⭐ Verified Pro"
       : `${userData.trade || "Trade"} Promotion`;
 
+    const traderSnapshot = extractTraderDisplaySnapshot(userData);
+    const serviceRadiusRaw = Number(userData.serviceRadius ?? userData.coverageRadiusMiles);
+    const bannerRadius =
+      Number.isFinite(serviceRadiusRaw) && serviceRadiusRaw >= 5 && serviceRadiusRaw <= 250
+        ? String(Math.round(serviceRadiusRaw))
+        : "nationwide";
+
     transaction.set(newAdRef, {
       type: "trader_promo",
       title: businessTitle,
@@ -178,12 +258,16 @@ export async function createBannerAdCommand({
       bgColor: "bg-slate-900",
       iconName: "Star",
       url: `/profile/${authUid}`,
+      targetProfileId: authUid,
+      placement: "banner_ad",
+      promotionRadius: bannerRadius,
       targetRole: "homeowner",
       targetCategories: normalizedCategories.length > 0 ? normalizedCategories : ["all"],
       advertiserId: authUid,
       advertiserUid: authUid,
       advertiserName: businessTitle,
       imageUrl: String(userData.avatarUrl || ""),
+      ...traderSnapshot,
       isTraderAd: true,
       isVerifiedAdvertiser: isVerifiedBadgeApplied,
       badgeLabel,
@@ -191,6 +275,10 @@ export async function createBannerAdCommand({
       dailyRate,
       durationDays: days,
       totalCost,
+      paidAmountGbp: totalCost,
+      paymentStatus: "paid",
+      paymentSource: "ad_wallet",
+      paymentVerifiedAt: now.toISOString(),
       totalBudget: totalCost,
       billingCycle: "fixed_banner",
       isActive: false,
@@ -209,6 +297,18 @@ export async function createBannerAdCommand({
       endDate: endDate.toISOString(),
       createdAt: serverTimestampOrNow(),
       updatedAt: serverTimestampOrNow(),
+    });
+
+    const ledgerRef = db.collection("ad_billing_events").doc();
+    transaction.set(ledgerRef, {
+      adId: createdAdId,
+      advertiserUid: authUid,
+      eventType: "banner_purchase",
+      amount: totalCost,
+      currency: "gbp",
+      durationDays: days,
+      walletBalanceAfter: nextWalletBalance,
+      createdAt: serverTimestampOrNow(),
     });
   });
 
@@ -304,13 +404,15 @@ export async function topUpAdCampaignCommand({
       const endMs = parseTimestampMs(adData.endDate);
       return endMs !== null && endMs <= Date.now();
     })();
+    const requiredCpc = resolveEffectiveAdCpc(adData);
+    const hasEnoughForClick = finalBalance >= requiredCpc;
     const wasExplicitlyPaused =
       adData.status === "paused" || adData.pausedByAdvertiser === true || adData.isActive === false;
 
-    if (isApproved && !isExpired && resumeAfterTopup === true && finalBalance > 0) {
+    if (isApproved && !isExpired && resumeAfterTopup === true && hasEnoughForClick) {
       finalIsActive = true;
       finalStatus = "active";
-    } else if (isApproved && !isExpired && adData.isActive === true && !wasExplicitlyPaused) {
+    } else if (isApproved && !isExpired && adData.isActive === true && !wasExplicitlyPaused && hasEnoughForClick) {
       finalIsActive = true;
       finalStatus = "active";
     } else {
@@ -327,9 +429,14 @@ export async function topUpAdCampaignCommand({
       updatedAt: serverTimestampOrNow(),
     });
 
+    const nextPaidTotal = Number((Number(adData.paidAmountGbp || 0) + topupAmount).toFixed(2));
     const adUpdate: Record<string, any> = {
       prepaidBalance: finalBalance,
       totalBudget: nextTotalBudget,
+      paidAmountGbp: nextPaidTotal,
+      paymentStatus: "paid",
+      paymentSource: "ad_wallet",
+      paymentVerifiedAt: new Date().toISOString(),
       isActive: finalIsActive,
       status: finalStatus,
       updatedAt: serverTimestampOrNow(),
@@ -341,6 +448,18 @@ export async function topUpAdCampaignCommand({
 
     transaction.update(adRef, adUpdate);
     syncPublicAdInTransaction(transaction, db, adId, { ...adData, ...adUpdate });
+
+    const ledgerRef = db.collection("ad_billing_events").doc();
+    transaction.set(ledgerRef, {
+      adId,
+      advertiserUid: authUid,
+      eventType: "campaign_topup",
+      amount: topupAmount,
+      currency: "gbp",
+      balanceAfter: finalBalance,
+      walletBalanceAfter: nextWalletBalance,
+      createdAt: serverTimestampOrNow(),
+    });
   });
 
   return {
@@ -405,8 +524,28 @@ export async function toggleAdActiveCommand({
       if (endMs !== null && endMs <= Date.now()) {
         throw new BadRequestError("Cannot activate an expired campaign");
       }
-      if (adData.billingCycle === "prepaid" && Number(adData.prepaidBalance || 0) <= 0) {
-        throw new BadRequestError("Cannot activate campaign with zero prepaid balance. Please top up first.");
+      const paymentStatus = String(adData.paymentStatus || "").toLowerCase();
+      if (["unpaid", "refunded", "failed", "disputed", "chargeback"].includes(paymentStatus)) {
+        throw new BadRequestError("Cannot activate a campaign without active verified payment.");
+      }
+      if (adData.billingCycle === "prepaid") {
+        const requiredCpc = resolveEffectiveAdCpc(adData);
+        const balance = Number(adData.prepaidBalance || 0);
+        if (balance < requiredCpc) {
+          throw new BadRequestError(
+            `Cannot activate campaign with insufficient balance (£${balance.toFixed(2)} < £${requiredCpc.toFixed(2)} CPC). Please top up first.`
+          );
+        }
+        const totalBudget = Number(adData.totalBudget || 0);
+        const totalSpend = Number(adData.totalSpend || 0);
+        if (totalBudget > 0 && Number((totalSpend + requiredCpc).toFixed(2)) > totalBudget) {
+          throw new BadRequestError("Campaign budget cap has been reached. Please top up to resume.");
+        }
+      } else if (adData.isTraderAd || adData.type === "trader_promo" || adData.billingCycle === "fixed_banner") {
+        const paidAmount = Number(adData.paidAmountGbp ?? adData.totalCost ?? 0);
+        if (paidAmount <= 0 || endMs === null) {
+          throw new BadRequestError("Cannot activate a trader promotion without verified active payment.");
+        }
       }
     }
 
@@ -464,35 +603,68 @@ export async function moderateAdCommand({
     const adData = adSnap.data() || {};
     const advertiserUid = adData.advertiserUid || adData.advertiserId;
     let isVerified = false;
+    let traderUserData: Record<string, any> | null = null;
     if (advertiserUid) {
       const userSnap = await tx.get(db.collection("users").doc(advertiserUid));
       if (userSnap.exists) {
-        isVerified = isAuthoritativelyVerifiedAdvertiser(userSnap.data() || {});
+        traderUserData = userSnap.data() || {};
+        isVerified = isAuthoritativelyVerifiedAdvertiser(traderUserData);
       }
     }
 
     if (decision === "approve") {
-      const isPrepaidZero = adData.billingCycle === "prepaid" && Number(adData.prepaidBalance || 0) <= 0;
-      const shouldActivate = !isPrepaidZero && adData.pausedByAdvertiser !== true;
+      const now = new Date();
+      const nowMs = now.getTime();
+      const refreshedSnapshot = traderUserData ? extractTraderDisplaySnapshot(traderUserData) : {};
+
+      // For paid fixed_banner ads approved for the first time, grant full paid duration starting from approval
+      let nextStartDate = adData.startDate;
+      let nextEndDate = adData.endDate;
+      if (
+        adData.billingCycle === "fixed_banner" &&
+        !adData.activatedAt &&
+        Number(adData.totalCost || adData.paidAmountGbp || 0) > 0 &&
+        String(adData.paymentStatus || "").toLowerCase() !== "refunded"
+      ) {
+        const days = sanitizeBannerDurationDays(adData.durationDays);
+        nextStartDate = now.toISOString();
+        nextEndDate = new Date(nowMs + days * 24 * 60 * 60 * 1000).toISOString();
+      }
+
+      const candidateForPaymentCheck = {
+        ...adData,
+        startDate: nextStartDate,
+        endDate: nextEndDate,
+      };
+      const hasPaidCoverage = hasActiveAdPaymentCoverage(candidateForPaymentCheck, nowMs);
+      const shouldActivate = hasPaidCoverage && adData.pausedByAdvertiser !== true;
       resultStatus = "approved";
       resultActive = shouldActivate;
 
-      const approveUpdate = {
+      const approveUpdate: Record<string, any> = {
+        ...refreshedSnapshot,
         approvalStatus: "approved",
         status: shouldActivate ? "active" : "paused",
         isActive: shouldActivate,
+        pauseReason: shouldActivate ? null : hasPaidCoverage ? (adData.pauseReason || "paused_by_advertiser") : "awaiting_payment",
         isVerifiedAdvertiser: isVerified,
         badgeLabel: isVerified ? "FEATURED PRO" : "SPONSORED",
         moderatedBy: adminUid,
         moderatedAt: serverTimestampOrNow(),
         updatedAt: serverTimestampOrNow(),
       };
+      if (nextStartDate) approveUpdate.startDate = nextStartDate;
+      if (nextEndDate) approveUpdate.endDate = nextEndDate;
+      if (shouldActivate && !adData.activatedAt) {
+        approveUpdate.activatedAt = now.toISOString();
+      }
+
       tx.update(adRef, approveUpdate);
       syncPublicAdInTransaction(tx, db, adId, { ...adData, ...approveUpdate });
     } else {
       resultStatus = "rejected";
       resultActive = false;
-      const rejectUpdate = {
+      const rejectUpdate: Record<string, any> = {
         approvalStatus: "rejected",
         status: "rejected",
         isActive: false,
@@ -501,6 +673,50 @@ export async function moderateAdCommand({
         moderatedAt: serverTimestampOrNow(),
         updatedAt: serverTimestampOrNow(),
       };
+
+      // Idempotent automatic wallet refund for paid fixed_banner OR upfront-funded prepaid CPC campaigns rejected during review
+      const paidFixedCost = Number(adData.paidAmountGbp ?? adData.totalCost ?? 0);
+      const prepaidRefundable = adData.billingCycle === "prepaid" ? Number(adData.prepaidBalance || 0) : 0;
+      const refundAmount =
+        adData.billingCycle === "fixed_banner"
+          ? paidFixedCost
+          : adData.billingCycle === "prepaid"
+          ? prepaidRefundable
+          : 0;
+
+      if (
+        refundAmount > 0 &&
+        adData.refundedOnRejection !== true &&
+        String(adData.paymentStatus || "").toLowerCase() !== "refunded" &&
+        advertiserUid &&
+        traderUserData
+      ) {
+        const currentWallet = Number(traderUserData.adWalletBalance || 0);
+        const refundedWallet = Number((currentWallet + refundAmount).toFixed(2));
+        tx.update(db.collection("users").doc(advertiserUid), {
+          adWalletBalance: refundedWallet,
+          updatedAt: serverTimestampOrNow(),
+        });
+        rejectUpdate.paymentStatus = "refunded";
+        rejectUpdate.refundedOnRejection = true;
+        rejectUpdate.refundedAt = new Date().toISOString();
+        if (adData.billingCycle === "prepaid") {
+          rejectUpdate.prepaidBalance = 0;
+        }
+
+        const refundLedgerRef = db.collection("ad_billing_events").doc();
+        tx.set(refundLedgerRef, {
+          adId,
+          advertiserUid,
+          eventType: "rejection_refund",
+          amount: refundAmount,
+          currency: "gbp",
+          walletBalanceAfter: refundedWallet,
+          moderatedBy: adminUid,
+          createdAt: serverTimestampOrNow(),
+        });
+      }
+
       tx.update(adRef, rejectUpdate);
       syncPublicAdInTransaction(tx, db, adId, { ...adData, ...rejectUpdate });
     }
@@ -511,6 +727,56 @@ export async function moderateAdCommand({
     adId,
     approvalStatus: resultStatus,
     isActive: resultActive,
+  };
+}
+
+export interface DeleteAdInput {
+  db: any;
+  authUid: string;
+  isAdminUser?: boolean;
+  adId: string;
+}
+
+/**
+ * Server-authoritative campaign deletion that atomically deletes /advertisements/{adId}
+ * AND retracts /public_ads/{adId} so deleted campaigns never remain orphaned in the carousel.
+ */
+export async function deleteAdCommand({
+  db,
+  authUid,
+  isAdminUser = false,
+  adId,
+}: DeleteAdInput): Promise<{ success: true; adId: string; deleted: true }> {
+  if (!db) throw new BadRequestError("Database service unavailable");
+  if (!authUid) throw new ForbiddenError("Authentication required");
+  if (!adId) throw new BadRequestError("Advertisement ID is required");
+
+  const adRef = db.collection("advertisements").doc(adId);
+  const publicRef = db.collection("public_ads").doc(adId);
+
+  await db.runTransaction(async (tx: any) => {
+    const adSnap = await tx.get(adRef);
+    if (!adSnap.exists) {
+      throw new NotFoundError("Advertisement not found");
+    }
+    const adData = adSnap.data() || {};
+    const isOwner = adData.advertiserUid === authUid || adData.advertiserId === authUid;
+    if (!isOwner && !isAdminUser) {
+      throw new ForbiddenError("Unauthorized: You do not own this advertisement");
+    }
+
+    if (typeof tx.delete === "function") {
+      tx.delete(adRef);
+      tx.delete(publicRef);
+    } else {
+      tx.update(adRef, { isActive: false, status: "deleted", deletedAt: serverTimestampOrNow() });
+    }
+  });
+
+  return {
+    success: true,
+    adId,
+    deleted: true,
   };
 }
 
@@ -610,16 +876,17 @@ export interface TrackSponsoredAdEventResult {
   remainingBalance: number | null;
   pausedByCap: boolean;
   lowBalanceAlertTriggered?: boolean;
+  shouldTriggerAutoTopUp?: boolean;
   reason?: string;
 }
 
 /**
  * AT-ADS-01, AT-ADS-11, AT-ADS-13:
  * Transactional CPC click & impression billing engine enforcing:
- * - approval + active + non-expired campaign validation
- * - per-viewer/IP dedup throttle to prevent rapid repeat drain
+ * - approval + active + verified payment + non-expired campaign validation
+ * - per-viewer/IP dedup throttle to prevent rapid repeat drain or impression inflation
  * - daily reset & strict dailyDisplayLimit cap
- * - campaign totalBudget & prepaidBalance checks (no negative balances)
+ * - campaign totalBudget & prepaidBalance checks (no negative balances or sub-CPC dust exposure)
  * - automatic pause + public_ads retraction + low-balance alerts + immutable ad_billing_events ledger logging
  */
 export async function trackSponsoredAdEventCommand({
@@ -637,12 +904,13 @@ export async function trackSponsoredAdEventCommand({
     throw new BadRequestError("Invalid ad tracking event type");
   }
 
+  const dedupWindowMs = eventType === "impression" ? AD_IMPRESSION_DEDUP_WINDOW_MS : AD_CLICK_DEDUP_WINDOW_MS;
   const dedupActor = viewerUid || viewerFingerprint;
+  const nowMs = now.getTime();
   if (dedupActor) {
     const dedupKey = `${adId}:${eventType}:${placement}:${dedupActor}`;
     const lastSeen = recentAdEventsCache.get(dedupKey);
-    const nowMs = now.getTime();
-    if (lastSeen && nowMs - lastSeen < AD_EVENT_DEDUP_WINDOW_MS) {
+    if (lastSeen && nowMs - lastSeen < dedupWindowMs) {
       return {
         success: true,
         adId,
@@ -655,15 +923,18 @@ export async function trackSponsoredAdEventCommand({
         reason: "duplicate_throttled",
       };
     }
-    recentAdEventsCache.set(dedupKey, nowMs);
     if (recentAdEventsCache.size > 5000) {
       for (const [k, ts] of recentAdEventsCache.entries()) {
-        if (nowMs - ts > AD_EVENT_DEDUP_WINDOW_MS * 2) recentAdEventsCache.delete(k);
+        if (nowMs - ts > AD_CLICK_DEDUP_WINDOW_MS) recentAdEventsCache.delete(k);
       }
     }
   }
 
   const adRef = db.collection("advertisements").doc(adId);
+  const clickDedupRef =
+    eventType === "click" && dedupActor
+      ? db.collection("ad_click_dedup").doc(buildClickDedupDocId(adId, dedupActor))
+      : null;
   const todayUtc = now.toISOString().slice(0, 10);
 
   let result: TrackSponsoredAdEventResult = {
@@ -681,6 +952,24 @@ export async function trackSponsoredAdEventCommand({
     const adDoc = await tx.get(adRef);
     if (!adDoc.exists) {
       throw new NotFoundError("Advertisement not found");
+    }
+
+    // Persistent click-fraud deduplication read (must execute BEFORE any writes in Firestore tx)
+    if (clickDedupRef) {
+      const dedupSnap = await tx.get(clickDedupRef);
+      if (dedupSnap.exists) {
+        const prevMs = Number(dedupSnap.data()?.lastClickedAtMs || 0);
+        if (Number.isFinite(prevMs) && nowMs - prevMs < AD_CLICK_DEDUP_WINDOW_MS) {
+          result = {
+            ...result,
+            tracked: false,
+            billed: false,
+            chargeAmount: 0,
+            reason: "duplicate_throttled",
+          };
+          return;
+        }
+      }
     }
 
     const adData = adDoc.data() || {};
@@ -705,7 +994,7 @@ export async function trackSponsoredAdEventCommand({
     }
 
     const endMs = parseTimestampMs(adData.endDate);
-    if (endMs !== null && endMs <= now.getTime()) {
+    if (endMs !== null && endMs <= nowMs) {
       const expireUpdate = {
         isActive: false,
         status: "expired",
@@ -729,11 +1018,17 @@ export async function trackSponsoredAdEventCommand({
     const currentDailySpend = isSameDay ? Number(adData.dailySpend || 0) : 0;
     const dailyDisplayLimit = Number(adData.dailyDisplayLimit || 0);
 
-    // Enforce dailyDisplayLimit strictly
+    // Enforce dailyDisplayLimit strictly AND retract public_ads so capped ads never get free top-3 exposure
     if (dailyDisplayLimit > 0 && currentDailyClicks >= dailyDisplayLimit) {
+      syncPublicAdInTransaction(tx, db, adId, {
+        ...adData,
+        dailyClicks: currentDailyClicks,
+        dailyResetDate: todayUtc,
+      });
       result = {
         ...result,
         tracked: false,
+        pausedByCap: true,
         reason: "daily_limit_reached",
       };
       return;
@@ -744,12 +1039,12 @@ export async function trackSponsoredAdEventCommand({
     const totalSpend = Number(adData.totalSpend || 0);
     const totalBudget = Number(adData.totalBudget || 0);
 
-    // If campaign is prepaid CPC and has depleted balance or exceeded budget, pause cleanly
-    if (isPrepaidCpc && currentBalance <= 0) {
+    // Fail-closed payment verification on every event: retract unpaid/refunded/sub-CPC ads immediately
+    if (!hasActiveAdPaymentCoverage(adData, nowMs)) {
       const pauseUpdate = {
         isActive: false,
         status: "paused",
-        pauseReason: "insufficient_balance",
+        pauseReason: isPrepaidCpc ? "insufficient_balance" : "payment_unverified",
         updatedAt: serverTimestampOrNow(),
       };
       tx.update(adRef, pauseUpdate);
@@ -757,22 +1052,32 @@ export async function trackSponsoredAdEventCommand({
       result = {
         ...result,
         tracked: false,
-        remainingBalance: 0,
+        remainingBalance: isPrepaidCpc ? currentBalance : null,
         pausedByCap: true,
-        reason: "insufficient_balance",
+        reason: isPrepaidCpc ? "insufficient_balance" : "payment_unverified",
       };
       return;
     }
 
     if (eventType === "impression") {
-      tx.update(adRef, {
-        impressions: Number(adData.impressions || 0) + 1,
+      const nextImpressions = Number(adData.impressions || 0) + 1;
+      const impressionUpdate: Record<string, any> = {
+        impressions: nextImpressions,
         dailyImpressions: currentDailyImpressions + 1,
         dailyClicks: currentDailyClicks,
         dailySpend: currentDailySpend,
         dailyResetDate: todayUtc,
         updatedAt: serverTimestampOrNow(),
-      });
+      };
+      if (placement === "search_feed") {
+        impressionUpdate.searchFeedImpressions = Number(adData.searchFeedImpressions || 0) + 1;
+      } else {
+        impressionUpdate.bannerImpressions = Number(adData.bannerImpressions || 0) + 1;
+      }
+      tx.update(adRef, impressionUpdate);
+      if (dedupActor) {
+        recentAdEventsCache.set(`${adId}:${eventType}:${placement}:${dedupActor}`, nowMs);
+      }
       result = {
         ...result,
         tracked: true,
@@ -828,9 +1133,9 @@ export async function trackSponsoredAdEventCommand({
 
       chargeAmount = boundedCpc;
       remainingBalance = Number((currentBalance - chargeAmount).toFixed(2));
-      // Auto-pause if remaining balance cannot fund one more click
+      // Auto-pause immediately if remaining balance cannot fund one more click (prevents free sub-CPC dust exposure)
       if (remainingBalance < boundedCpc || (totalBudget > 0 && Number((totalSpend + chargeAmount + boundedCpc).toFixed(2)) > totalBudget)) {
-        pausedByCap = remainingBalance <= 0;
+        pausedByCap = true;
       }
 
       const lowThreshold = Number(adData.autoTopUpThreshold || 10);
@@ -873,9 +1178,22 @@ export async function trackSponsoredAdEventCommand({
       }
     }
 
+    const hitDailyCapOnThisClick = dailyDisplayLimit > 0 && nextDailyClicks >= dailyDisplayLimit;
     tx.update(adRef, adUpdate);
-    if (pausedByCap) {
+    if (pausedByCap || hitDailyCapOnThisClick) {
       syncPublicAdInTransaction(tx, db, adId, { ...adData, ...adUpdate });
+    }
+
+    if (clickDedupRef && dedupActor) {
+      tx.set(clickDedupRef, {
+        adId,
+        actorKey: dedupActor,
+        placement,
+        lastClickedAtMs: nowMs,
+        expiresAtMs: nowMs + AD_CLICK_DEDUP_WINDOW_MS,
+        updatedAt: serverTimestampOrNow(),
+      });
+      recentAdEventsCache.set(`${adId}:${eventType}:${placement}:${dedupActor}`, nowMs);
     }
 
     if (lowBalanceAlertTriggered && (adData.advertiserUid || adData.advertiserId)) {
@@ -908,6 +1226,13 @@ export async function trackSponsoredAdEventCommand({
       });
     }
 
+    const lowThresholdForAuto = Number(adData.autoTopUpThreshold || 10);
+    const shouldTriggerAutoTopUp =
+      isPrepaidCpc &&
+      adData.autoTopUpEnabled === true &&
+      remainingBalance !== null &&
+      remainingBalance <= lowThresholdForAuto;
+
     result = {
       success: true,
       adId,
@@ -916,8 +1241,9 @@ export async function trackSponsoredAdEventCommand({
       billed: chargeAmount > 0,
       chargeAmount,
       remainingBalance,
-      pausedByCap,
+      pausedByCap: pausedByCap || hitDailyCapOnThisClick,
       lowBalanceAlertTriggered,
+      shouldTriggerAutoTopUp,
     };
   });
 
@@ -934,6 +1260,8 @@ export interface CreateCpcCampaignInput {
   targetRole?: unknown;
   targetCategories?: unknown;
   totalBudget?: unknown;
+  budget?: unknown;
+  fundFromWallet?: unknown;
   autoTopUpEnabled?: unknown;
   autoTopUpThreshold?: unknown;
   autoTopUpAmount?: unknown;
@@ -944,7 +1272,8 @@ export interface CreateCpcCampaignInput {
 
 /**
  * Server-authoritative CPC campaign creation (replaces direct client writes in TraderAdStudio).
- * Derives CPC rate, verification badge, and saved payment method readiness server-side.
+ * Derives CPC rate, verification badge, category ownership, optional upfront wallet funding,
+ * and saved payment method readiness server-side.
  */
 export async function createCpcCampaignCommand({
   db,
@@ -955,7 +1284,9 @@ export async function createCpcCampaignCommand({
   promotionRadius = "20",
   targetRole = "homeowner",
   targetCategories = [],
-  totalBudget = 50,
+  totalBudget,
+  budget,
+  fundFromWallet = false,
   autoTopUpEnabled = false,
   autoTopUpThreshold = 10,
   autoTopUpAmount = 50,
@@ -972,7 +1303,8 @@ export async function createCpcCampaignCommand({
     throw new BadRequestError("Campaign title and description are required.");
   }
 
-  const parsedBudget = Math.max(10, Math.min(10_000, Number(totalBudget) || 50));
+  const rawBudget = totalBudget !== undefined && totalBudget !== null ? totalBudget : budget;
+  const parsedBudget = Math.max(10, Math.min(10_000, Number(rawBudget) || 50));
   const allowedPlacements = new Set(["search_feed", "banner_ad", "both"]);
   const safePlacement = allowedPlacements.has(String(placement)) ? String(placement) : "both";
   const safeRole = ["homeowner", "tradesperson", "all"].includes(String(targetRole)) ? String(targetRole) : "homeowner";
@@ -1004,15 +1336,56 @@ export async function createCpcCampaignCommand({
     const isVerified = isAuthoritativelyVerifiedAdvertiser(userData);
     const serverCpcRate = resolveCpcRateForTier(userData.subscriptionType);
     const normalizedCategories = Array.isArray(targetCategories)
-      ? targetCategories.filter((c): c is string => typeof c === "string" && c.trim().length > 0).slice(0, 10)
+      ? targetCategories.filter((c): c is string => typeof c === "string" && c.trim().length > 0 && c.trim().toLowerCase() !== "all").slice(0, 10)
       : [];
+
+    // Anti-category-hijacking: when a trader has registered trades on their profile,
+    // reject explicit targeting of unrelated trade categories they are not registered for.
+    const registeredTrades = extractTraderRegisteredTradeSet(userData);
+    if (registeredTrades.size > 0 && normalizedCategories.length > 0) {
+      const unauthorized = normalizedCategories.find((cat) => !registeredTrades.has(cat.trim().toLowerCase()));
+      if (unauthorized) {
+        throw new BadRequestError(
+          `You can only target trade categories registered on your profile. "${unauthorized}" is not listed under your trades.`
+        );
+      }
+    }
+
+    // Optional upfront wallet funding so campaign goes live immediately upon admin approval
+    let initialPrepaidBalance = 0;
+    let initialPaymentStatus: "unpaid" | "paid" = "unpaid";
+    let initialPaidAmount = 0;
+    let paymentSource: string | undefined = undefined;
+    let paymentVerifiedAt: string | undefined = undefined;
+    let nextWalletBalance: number | undefined = undefined;
+
+    if (fundFromWallet === true) {
+      const currentWallet = Number(userData.adWalletBalance || 0);
+      if (currentWallet < parsedBudget) {
+        throw new BadRequestError(
+          `Insufficient Ad Wallet balance (£${currentWallet.toFixed(2)}). Top up at least £${(parsedBudget - currentWallet).toFixed(2)} or uncheck immediate wallet funding.`
+        );
+      }
+      nextWalletBalance = Number((currentWallet - parsedBudget).toFixed(2));
+      initialPrepaidBalance = parsedBudget;
+      initialPaymentStatus = "paid";
+      initialPaidAmount = parsedBudget;
+      paymentSource = "ad_wallet";
+      paymentVerifiedAt = now.toISOString();
+
+      tx.update(userRef, {
+        adWalletBalance: nextWalletBalance,
+        updatedAt: serverTimestampOrNow(),
+      });
+    }
 
     const endDate = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
     const safeThreshold = Math.max(5, Math.min(500, Number(autoTopUpThreshold) || 10));
     const safeTopUpAmount = Math.max(MIN_AD_WALLET_TOPUP_GBP, Math.min(MAX_AD_WALLET_TOPUP_GBP, Number(autoTopUpAmount) || 50));
     const safeMonthlyCap = Math.max(safeTopUpAmount, Math.min(5000, Number(autoTopUpMaxMonthlyCapGbp) || 250));
 
-    const docPayload = {
+    const traderSnapshot = extractTraderDisplaySnapshot(userData);
+    const docPayload: Record<string, any> = {
       type: "trader_promo",
       advertiserUid: authUid,
       advertiserId: authUid,
@@ -1025,9 +1398,8 @@ export async function createCpcCampaignCommand({
       iconName: "Zap",
       placement: safePlacement,
       promotionRadius: safeRadius,
-      postcodeArea: typeof userData.postcode === "string" ? userData.postcode.trim().split(/\s+/)[0].toUpperCase() : undefined,
-      lat: typeof userData.lat === "number" ? userData.lat : undefined,
-      lng: typeof userData.lng === "number" ? userData.lng : undefined,
+      imageUrl: String(userData.avatarUrl || ""),
+      ...traderSnapshot,
       isTraderAd: true,
       isVerifiedAdvertiser: isVerified,
       badgeLabel: isVerified ? "FEATURED PRO" : "SPONSORED",
@@ -1047,12 +1419,18 @@ export async function createCpcCampaignCommand({
       status: "pending_review",
       approvalStatus: "pending_review",
       billingCycle: "prepaid",
+      paymentStatus: initialPaymentStatus,
+      paidAmountGbp: initialPaidAmount,
+      paymentSource,
+      paymentVerifiedAt,
       totalBudget: parsedBudget,
-      prepaidBalance: 0,
+      prepaidBalance: initialPrepaidBalance,
       clicks: 0,
       searchFeedClicks: 0,
       bannerClicks: 0,
       impressions: 0,
+      searchFeedImpressions: 0,
+      bannerImpressions: 0,
       dailyClicks: 0,
       dailyImpressions: 0,
       dailySpend: 0,
@@ -1064,15 +1442,34 @@ export async function createCpcCampaignCommand({
       updatedAt: serverTimestampOrNow(),
     };
 
-    for (const key of Object.keys(docPayload) as Array<keyof typeof docPayload>) {
+    for (const key of Object.keys(docPayload)) {
       if (docPayload[key] === undefined) delete docPayload[key];
     }
 
     tx.set(adRef, docPayload);
+
+    if (fundFromWallet === true && nextWalletBalance !== undefined) {
+      const ledgerRef = db.collection("ad_billing_events").doc();
+      tx.set(ledgerRef, {
+        adId: adRef.id,
+        advertiserUid: authUid,
+        eventType: "cpc_campaign_purchase",
+        amount: parsedBudget,
+        currency: "gbp",
+        balanceAfter: initialPrepaidBalance,
+        walletBalanceAfter: nextWalletBalance,
+        createdAt: serverTimestampOrNow(),
+      });
+    }
+
     createdSummary = {
       success: true,
       adId: adRef.id,
       costPerDisplay: serverCpcRate,
+      totalBudget: parsedBudget,
+      prepaidBalance: initialPrepaidBalance,
+      paymentStatus: initialPaymentStatus,
+      fundedUpfront: fundFromWallet === true,
       approvalStatus: "pending_review",
       autoTopUpEnabled: wantsAutoTopUp,
       hasSavedPaymentMethod,
@@ -1355,13 +1752,17 @@ export async function processAdAutoTopUpCommand({
     const updatePayload: Record<string, any> = {
       prepaidBalance: newPrepaidBalance,
       totalBudget: Number((prevTotalBudget + topUpAmount).toFixed(2)),
+      paidAmountGbp: Number((Number(fresh.paidAmountGbp || 0) + topUpAmount).toFixed(2)),
+      paymentStatus: "paid",
+      paymentSource: "stripe_auto_topup",
+      paymentVerifiedAt: now.toISOString(),
       autoTopUpMonthKey: monthKey,
       autoTopUpMonthlySpentGbp: nextMonthlySpent,
       lastAutoTopUpAt: now.toISOString(),
       lastAutoTopUpPaymentIntentId: pi.id,
       updatedAt: serverTimestampOrNow(),
     };
-    if (shouldReactivate) {
+    if (shouldReactivate && newPrepaidBalance >= resolveEffectiveAdCpc(fresh)) {
       updatePayload.isActive = true;
       updatePayload.status = "active";
       updatePayload.pauseReason = null;

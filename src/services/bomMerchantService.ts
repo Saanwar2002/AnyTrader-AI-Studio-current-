@@ -96,9 +96,10 @@ export interface BOMOrderRecord {
   courierDetails?: CourierDispatchDetails;
   vatInvoiceNumber: string;
   paymentSource: "homeowner_materials_escrow" | "trader_trade_credit" | "stripe_card";
-  status: "draft" | "ordered" | "ready_for_pickup" | "out_for_delivery" | "delivered" | "collected";
+  status: "draft" | "ordered" | "ready_for_pickup" | "out_for_delivery" | "delivered" | "collected" | "cancelled";
   propertyPassportSynced: boolean;
   syncedComponentsCount?: number;
+  courierDispatchWarning?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -208,9 +209,14 @@ export async function extractBillOfMaterials(params: {
   };
 }): Promise<BOMItem[]> {
   try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (auth.currentUser) {
+      const token = await auth.currentUser.getIdToken();
+      headers.Authorization = `Bearer ${token}`;
+    }
     const response = await fetch(getApiUrl("/api/job/extract-bom"), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(params)
     });
 
@@ -497,8 +503,9 @@ export function compareMerchantsForBOM(
     const discountMultiplier = 1 - merchant.discountRate;
     const basketTotal = Math.round(baseTradeSubtotal * discountMultiplier * 100) / 100;
     const retailTotal = Math.round(baseRetailSubtotal * 100) / 100;
-    const tradeSavingsAmount = Math.round((retailTotal - basketTotal) * 100) / 100;
-    const tradeSavingsPercent = Math.round((tradeSavingsAmount / retailTotal) * 100);
+    const tradeSavingsAmount = Math.max(0, Math.round((retailTotal - basketTotal) * 100) / 100);
+    const tradeSavingsPercent =
+      retailTotal > 0 ? Math.round((tradeSavingsAmount / retailTotal) * 100) : 0;
 
     const affiliateBreakdown = calculateMaterialMerchantAffiliateCommission(
       basketTotal,
@@ -508,7 +515,7 @@ export function compareMerchantsForBOM(
 
     // Calculate specialist match
     const primaryCategory = items[0]?.category;
-    const isSpecialist = merchant.specialistFor.includes(primaryCategory);
+    const isSpecialist = Boolean(primaryCategory && merchant.specialistFor.includes(primaryCategory));
 
     // Distance calculation simulation
     const distanceMiles = Math.round((merchant.defaultDistance + (idx * 0.3)) * 10) / 10;
@@ -525,7 +532,7 @@ export function compareMerchantsForBOM(
       retailTotal,
       tradeSavingsAmount,
       tradeSavingsPercent,
-      inStockCount: Math.min(items.length, items.length - (idx === 3 ? 1 : 0)), // High in-stock simulation
+      inStockCount: Math.max(0, Math.min(items.length, items.length - (idx === 3 && items.length > 1 ? 1 : 0))),
       totalItems: items.length,
       pickSpeed: merchant.pickSpeed,
       affiliateBreakdown,
@@ -534,15 +541,16 @@ export function compareMerchantsForBOM(
     };
   });
 
-  // Sort and flag best prices & closest
+  // Sort and flag best prices & closest safely
   const sorted = [...comparisons].sort((a, b) => a.basketTotal - b.basketTotal);
-  const lowestPrice = sorted[0].basketTotal;
-  const closestDistance = Math.min(...comparisons.map(c => c.distanceMiles));
+  const lowestPrice = sorted[0]?.basketTotal ?? 0;
+  const closestDistance =
+    comparisons.length > 0 ? Math.min(...comparisons.map(c => c.distanceMiles)) : 0;
 
   return comparisons.map(c => ({
     ...c,
-    isBestPrice: c.basketTotal === lowestPrice,
-    isClosest: c.distanceMiles === closestDistance
+    isBestPrice: comparisons.length > 0 && c.basketTotal === lowestPrice,
+    isClosest: comparisons.length > 0 && c.distanceMiles === closestDistance
   }));
 }
 
@@ -593,7 +601,7 @@ export function calculateCourierDispatchQuote(params: {
  * Step 4: Persist BOM Order Record & Sync with TradeOS Financials + Property Passport
  */
 export async function createBOMOrder(params: {
-  jobId: string;
+  jobId?: string;
   jobTitle: string;
   tradespersonId: string;
   tradespersonName?: string;
@@ -605,53 +613,18 @@ export async function createBOMOrder(params: {
   fulfillmentType: "click_and_collect" | "courier_dispatch";
   courierDetails?: CourierDispatchDetails;
   paymentSource: "homeowner_materials_escrow" | "trader_trade_credit" | "stripe_card";
+  idempotencyKey?: string;
 }): Promise<BOMOrderRecord> {
-  const orderId = `bom_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
-  const pickupReferenceCode = `AT-${params.selectedMerchant.brand.slice(0, 3).toUpperCase()}-${Math.floor(100000 + Math.random() * 900000)}`;
-  const vatInvoiceNumber = `VAT-BOM-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`;
-  
-  const subtotalCost = params.selectedMerchant.basketTotal;
-  const vatAmount = Math.round(subtotalCost * 0.20 * 100) / 100;
-  const totalAmount = Math.round((subtotalCost + vatAmount) * 100) / 100;
-  const tradeDiscountAmount = params.selectedMerchant.tradeSavingsAmount;
-  const affiliateCommissionEarned = params.selectedMerchant.affiliateBreakdown.affiliateCommissionAmount;
-
-  const orderRecord: BOMOrderRecord = {
-    id: orderId,
-    jobId: params.jobId,
-    jobTitle: params.jobTitle,
-    tradespersonId: params.tradespersonId,
-    tradespersonName: params.tradespersonName || "Verified Tradesperson",
-    homeownerId: params.homeownerId,
-    homeownerName: params.homeownerName || "Homeowner",
-    propertyId: params.propertyId,
-    items: params.items,
-    itemCount: params.items.length,
-    selectedMerchant: params.selectedMerchant.merchantName,
-    merchantBranch: params.selectedMerchant.branchAddress,
-    subtotalCost,
-    tradeDiscountAmount,
-    vatAmount,
-    totalAmount,
-    affiliateCommissionEarned,
-    fulfillmentType: params.fulfillmentType,
-    pickupReferenceCode,
-    pickupBarcode: `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(pickupReferenceCode)}`,
-    courierDetails: params.courierDetails,
-    vatInvoiceNumber,
-    paymentSource: params.paymentSource,
-    status: params.fulfillmentType === "click_and_collect" ? "ready_for_pickup" : "ordered",
-    propertyPassportSynced: false,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString()
-  };
-
   if (!auth.currentUser) {
     throw new Error("Authentication required to place a TradeOS materials order.");
   }
 
+  const idempotencyKey =
+    params.idempotencyKey ||
+    `bom_${(params.jobId || "standalone").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32)}_${Date.now()}`;
+
   try {
-    // 1 & 2. Persist BOM order and link parent Job atomically via server-authoritative API
+    // 1. Persist BOM order, link parent Job, and sync Property Passport atomically on the server
     const token = await auth.currentUser.getIdToken();
     const orderRes = await fetch(getApiUrl("/api/bom/orders"), {
       method: "POST",
@@ -660,11 +633,11 @@ export async function createBOMOrder(params: {
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({
-        jobId: params.jobId,
+        ...(params.jobId ? { jobId: params.jobId } : {}),
         jobTitle: params.jobTitle,
-        homeownerId: params.homeownerId,
+        ...(params.homeownerId ? { homeownerId: params.homeownerId } : {}),
         homeownerName: params.homeownerName,
-        propertyId: params.propertyId,
+        ...(params.propertyId ? { propertyId: params.propertyId } : {}),
         items: params.items,
         selectedMerchant: {
           brand: params.selectedMerchant.brand,
@@ -679,6 +652,7 @@ export async function createBOMOrder(params: {
         fulfillmentType: params.fulfillmentType,
         courierDetails: params.courierDetails,
         paymentSource: params.paymentSource,
+        idempotencyKey,
       }),
     });
     const orderJson = await orderRes.json().catch(() => ({}));
@@ -687,44 +661,45 @@ export async function createBOMOrder(params: {
     }
     const persistedOrder: BOMOrderRecord = orderJson.order;
 
-    // 3. Sync to Property Passport if propertyId exists
-    if (params.propertyId) {
-      await syncBOMToPropertyPassport(params.propertyId, params.items, persistedOrder.id);
-      persistedOrder.propertyPassportSynced = true;
-    }
-
-    // 4. If Courier Dispatch selected, create Category 84 dispatch as an AnyTrader Job
+    // 2. If Courier Dispatch selected, create Category 84 dispatch job cleanly without failing the already-saved BOM order
     if (params.fulfillmentType === "courier_dispatch" && params.courierDetails && auth.currentUser) {
-      await createJobViaCommand({
-        user: auth.currentUser,
-        payload: {
-          title: `Express Materials Delivery: ${params.selectedMerchant.merchantName} to Site`,
-          description: `Pick up pre-ordered TradeOS materials basket from ${params.selectedMerchant.merchantName} (${params.courierDetails.pickupAddress}) and deliver to site (${params.courierDetails.deliveryAddress}). Collection Code: ${persistedOrder.pickupReferenceCode}. Items: ${params.items.length} parts. Van requirement: ${params.courierDetails.vanTypeLabel}.${params.courierDetails.notes ? ` Special notes: ${params.courierDetails.notes}` : ''}`,
-          category: "Courier, Parcel & Express Delivery",
-          subCategory: "Bulky Item & Heavy Appliance Transport (Washing Machines, Fridges, Dishwashers)",
-          postcode: params.courierDetails.deliveryAddress?.match(/[A-Z]{1,2}[0-9][A-Z0-9]?\s?[0-9][A-Z]{2}/i)?.[0]?.toUpperCase() || "SW1A 1AA",
-          urgency: params.courierDetails.deliveryWindow === "asap_90min" ? "emergency" : "standard",
-          budget: params.courierDetails.courierFee,
-          bomOrderId: persistedOrder.id,
-          parentJobId: params.jobId || null,
-          isBOMDeliveryJob: true,
-          propertyId: params.propertyId || null,
-          address: params.courierDetails.deliveryAddress,
-          metadata: {
-            categoryCode: "84",
-            pickupAddress: params.courierDetails.pickupAddress,
-            deliveryAddress: params.courierDetails.deliveryAddress,
-            scheduledDeliveryTime: params.courierDetails.scheduledTime,
-            vanType: params.courierDetails.vanType,
-            vanTypeLabel: params.courierDetails.vanTypeLabel,
-            fixedPrice: params.courierDetails.courierFee,
-            platformFee: params.courierDetails.platformCommission,
-            driverPayout: params.courierDetails.driverPayout,
-            pickupReferenceCode: persistedOrder.pickupReferenceCode,
-            merchantName: params.selectedMerchant.merchantName,
+      try {
+        await createJobViaCommand({
+          user: auth.currentUser,
+          payload: {
+            title: `Express Materials Delivery: ${params.selectedMerchant.merchantName} to Site`,
+            description: `Pick up pre-ordered TradeOS materials basket from ${params.selectedMerchant.merchantName} (${params.courierDetails.pickupAddress}) and deliver to site (${params.courierDetails.deliveryAddress}). Collection Code: ${persistedOrder.pickupReferenceCode}. Items: ${params.items.length} parts. Van requirement: ${params.courierDetails.vanTypeLabel}.${params.courierDetails.notes ? ` Special notes: ${params.courierDetails.notes}` : ''}`,
+            category: "Courier, Parcel & Express Delivery",
+            subCategory: "Bulky Item & Heavy Appliance Transport (Washing Machines, Fridges, Dishwashers)",
+            postcode: params.courierDetails.deliveryAddress?.match(/[A-Z]{1,2}[0-9][A-Z0-9]?\s?[0-9][A-Z]{2}/i)?.[0]?.toUpperCase() || "SW1A 1AA",
+            urgency: params.courierDetails.deliveryWindow === "asap_90min" ? "emergency" : "standard",
+            budget: params.courierDetails.courierFee,
+            bomOrderId: persistedOrder.id,
+            parentJobId: params.jobId || null,
+            isBOMDeliveryJob: true,
+            propertyId: params.propertyId || null,
+            address: params.courierDetails.deliveryAddress,
+            metadata: {
+              categoryCode: "84",
+              pickupAddress: params.courierDetails.pickupAddress,
+              deliveryAddress: params.courierDetails.deliveryAddress,
+              scheduledDeliveryTime: params.courierDetails.scheduledTime,
+              vanType: params.courierDetails.vanType,
+              vanTypeLabel: params.courierDetails.vanTypeLabel,
+              fixedPrice: params.courierDetails.courierFee,
+              platformFee: params.courierDetails.platformCommission,
+              driverPayout: params.courierDetails.driverPayout,
+              pickupReferenceCode: persistedOrder.pickupReferenceCode,
+              merchantName: params.selectedMerchant.merchantName,
+            },
           },
-        },
-      });
+        });
+      } catch (courierErr: any) {
+        console.warn("BOM order persisted, but Category 84 courier job creation failed:", courierErr);
+        persistedOrder.courierDispatchWarning =
+          courierErr?.message ||
+          "Materials order was saved, but automatic courier job dispatch could not be created right now.";
+      }
     }
 
     return persistedOrder;
@@ -732,6 +707,56 @@ export async function createBOMOrder(params: {
     console.error("Failed to place BOM order:", err);
     throw err;
   }
+}
+
+/**
+ * Fetches an existing persisted BOM Order record from Firestore (participant-scoped read).
+ */
+export async function fetchBOMOrderById(orderId: string): Promise<BOMOrderRecord | null> {
+  if (!orderId) return null;
+  try {
+    const snap = await getDoc(doc(db, "bom_orders", orderId));
+    if (!snap.exists()) return null;
+    return { id: snap.id, ...(snap.data() as Omit<BOMOrderRecord, "id">) };
+  } catch (err) {
+    console.warn("Unable to load persisted BOM order:", err);
+    return null;
+  }
+}
+
+/**
+ * Persists a forward fulfillment status transition via server-authoritative API
+ * and synchronizes the parent Job's `bomStatus` atomically.
+ */
+export async function updateBOMOrderStatus(
+  orderId: string,
+  status: BOMOrderRecord["status"],
+  note?: string
+): Promise<{ success: boolean; status: BOMOrderRecord["status"]; updatedAt: string }> {
+  if (!auth.currentUser) {
+    throw new Error("Authentication required to update materials order status.");
+  }
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(`/api/bom/orders/${encodeURIComponent(orderId)}/status`),
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ status, ...(note ? { note } : {}) }),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to update materials order status.");
+  }
+  return {
+    success: true,
+    status: data.status,
+    updatedAt: data.updatedAt,
+  };
 }
 
 /**

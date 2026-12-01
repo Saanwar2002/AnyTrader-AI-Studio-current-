@@ -9,6 +9,7 @@
  * - Transactional Accept (off-job arrival PIN) & Decline (updates parent `instant_matches` so worker advances immediately!)
  */
 
+import crypto from "crypto";
 import {
   computeBehavioralAndFairnessScore,
   evaluateCategoryAlignment,
@@ -18,6 +19,8 @@ import {
   isTraderVideoVerified,
   parseTimestampToMs,
 } from "../lib/unifiedJobMatching.ts";
+import { isTradeProviderAccount } from "../lib/accountRoles.ts";
+import { BadRequestError, ForbiddenError, NotFoundError } from "./httpErrors.ts";
 
 export interface InstantMatchJobContext {
   jobCategory?: string | null;
@@ -33,6 +36,7 @@ export interface InstantMatchJobContext {
   lng?: number | null;
   requiredCertifications?: string[];
   triedTraderIds?: string[];
+  homeownerId?: string | null;
 }
 
 export interface InstantMatchScoreResult {
@@ -60,6 +64,10 @@ export function evaluateInstantMatchCandidate(
   const tried = jobContext.triedTraderIds || [];
   if (tried.includes(traderId)) {
     return { eligible: false, score: 0, scheduleSignalApplied: false, rejectionReason: "already_tried" };
+  }
+
+  if (jobContext.homeownerId && jobContext.homeownerId === traderId) {
+    return { eligible: false, score: 0, scheduleSignalApplied: false, rejectionReason: "self_job_owner" };
   }
 
   if (!userData || typeof userData !== "object") {
@@ -127,6 +135,10 @@ export function evaluateInstantMatchCandidate(
     }
   } else if (options?.requirePublicProjection) {
     return { eligible: false, score: 0, scheduleSignalApplied: false, rejectionReason: "public_projection_retracted" };
+  }
+
+  if (config?.imRequireOptIn === true && userData.isAvailableForInstantMatch !== true) {
+    return { eligible: false, score: 0, scheduleSignalApplied: false, rejectionReason: "instant_match_opt_in_required" };
   }
 
   if (config?.imRequireEmergencyToggle && !userData.isAvailableForEmergency) {
@@ -388,13 +400,30 @@ export async function respondToInstantMatchAttempt(options: {
     const jobSnap = jobRef ? await tx.get(jobRef) : null;
     const jobData = jobSnap && jobSnap.exists ? jobSnap.data() || {} : null;
 
-    if (jobData && ["accepted", "in_progress", "completed", "cancelled", "disputed"].includes(String(jobData.status || ""))) {
-      const err: any = new Error(`Job is already '${jobData.status}' and can no longer be accepted.`);
-      err.statusCode = 409;
-      throw err;
+    if (jobData) {
+      const ownerId = jobData.homeownerId || jobData.userId || jobData.ownerId || null;
+      if (ownerId && ownerId === uid) {
+        const err: any = new Error("You cannot accept your own Instant Match job.");
+        err.statusCode = 403;
+        throw err;
+      }
+      if (["accepted", "in_progress", "completed", "cancelled", "disputed"].includes(String(jobData.status || ""))) {
+        const err: any = new Error(`Job is already '${jobData.status}' and can no longer be accepted.`);
+        err.statusCode = 409;
+        throw err;
+      }
     }
 
     const traderName = userData.businessName || userData.fullName || userData.name || "Verified Tradesperson";
+    const rawPricing = userData.instantMatchPricing || userData.instantMatchSettings || null;
+    const agreedPricing =
+      rawPricing && (Number.isFinite(Number(rawPricing.callOutFee)) || Number.isFinite(Number(rawPricing.hourlyRate)))
+        ? {
+            callOutFee: Number.isFinite(Number(rawPricing.callOutFee)) ? Math.max(0, Math.round(Number(rawPricing.callOutFee) * 100) / 100) : 0,
+            hourlyRate: Number.isFinite(Number(rawPricing.hourlyRate)) ? Math.max(0, Math.round(Number(rawPricing.hourlyRate) * 100) / 100) : 0,
+            terms: typeof rawPricing.terms === "string" ? rawPricing.terms.trim().slice(0, 500) : "",
+          }
+        : null;
 
     tx.update(attemptRef, {
       status: "accepted",
@@ -404,6 +433,8 @@ export async function respondToInstantMatchAttempt(options: {
     tx.update(matchRef, {
       status: "matched",
       matchedTraderId: uid,
+      matchedTraderName: traderName,
+      ...(agreedPricing ? { matchedTraderPricing: agreedPricing } : {}),
       matchedAt: nowIso,
       updatedAt: nowIso,
     });
@@ -412,7 +443,7 @@ export async function respondToInstantMatchAttempt(options: {
     if (jobRef && jobData) {
       homeownerId = jobData.homeownerId || jobData.userId || jobData.ownerId || null;
       const pinRef = db.collection("job_arrival_pins").doc(jobId);
-      const arrivalPin = String(Math.floor(1000 + Math.random() * 9000));
+      const arrivalPin = String(crypto.randomInt(1000, 10000));
 
       tx.update(jobRef, {
         status: "accepted",
@@ -420,7 +451,10 @@ export async function respondToInstantMatchAttempt(options: {
         acceptedTraderId: uid,
         acceptedTradespersonName: traderName,
         matchedViaInstantMatch: true,
+        isInstantMatchAccepted: true,
+        instantMatchStatus: "matched",
         instantMatchId: matchRef.id,
+        ...(agreedPricing ? { instantMatchPricing: agreedPricing } : {}),
         hasVerificationPin: true,
         updatedAt: nowIso,
       });
@@ -446,17 +480,21 @@ export async function respondToInstantMatchAttempt(options: {
       homeownerId,
       traderName,
       jobTitle: jobData?.title || "Emergency Job",
+      agreedPricing,
     };
   });
 
   if (txResult.status === "accepted" && txResult.homeownerId && txResult.jobId) {
     try {
       const notifRef = db.collection("notifications").doc();
+      const rateSnippet = txResult.agreedPricing
+        ? ` (Call-out: £${txResult.agreedPricing.callOutFee}, Hourly: £${txResult.agreedPricing.hourlyRate}/hr)`
+        : "";
       await notifRef.set({
         userId: txResult.homeownerId,
         type: "instant_match_accepted",
         title: "Instant Match Confirmed!",
-        message: `${txResult.traderName} has accepted your Instant Match request for "${txResult.jobTitle}".`,
+        message: `${txResult.traderName} has accepted your Instant Match request for "${txResult.jobTitle}"${rateSnippet}.`,
         jobId: txResult.jobId,
         link: `/job/${txResult.jobId}`,
         actionPath: `/job/${txResult.jobId}`,
@@ -474,5 +512,128 @@ export async function respondToInstantMatchAttempt(options: {
     jobId: txResult.jobId,
     instantMatchId: txResult.instantMatchId,
     attemptNumber: (txResult as any).attemptNumber,
+  };
+}
+
+export const MAX_INSTANT_MATCH_FEE_GBP = 500;
+
+export async function updateInstantMatchSettingsCommand({
+  db,
+  authUid,
+  payload,
+}: {
+  db: any;
+  authUid: string;
+  payload: Record<string, any>;
+}) {
+  if (!db) throw new BadRequestError("Database service unavailable.");
+  if (!authUid) throw new ForbiddenError("Authentication required.");
+
+  const userRef = db.collection("users").doc(authUid);
+  const publicProfileRef = db.collection("public_profiles").doc(authUid);
+
+  const result = await db.runTransaction(async (tx: any) => {
+    const [userSnap, publicSnap] = await Promise.all([tx.get(userRef), tx.get(publicProfileRef)]);
+    if (!userSnap.exists) {
+      throw new NotFoundError("User account not found.");
+    }
+    const userData = userSnap.data() || {};
+    if (!isTradeProviderAccount(userData)) {
+      throw new ForbiddenError("Only active tradesperson accounts can configure Instant Match.");
+    }
+    const accountStatus = String(userData.status || "").trim().toLowerCase();
+    if (
+      userData.isDisabled === true ||
+      userData.isSuspended === true ||
+      userData.isBanned === true ||
+      ["suspended", "frozen", "banned", "deleted", "disabled"].includes(accountStatus)
+    ) {
+      throw new ForbiddenError("Your account must be active to configure Instant Match.");
+    }
+
+    const enabled =
+      typeof payload?.enabled === "boolean"
+        ? payload.enabled
+        : typeof payload?.isAvailableForInstantMatch === "boolean"
+        ? payload.isAvailableForInstantMatch
+        : Boolean(userData.isAvailableForInstantMatch);
+
+    const existingPricing = userData.instantMatchPricing || userData.instantMatchSettings || {};
+    const hasPricingInput =
+      payload?.callOutFee !== undefined ||
+      payload?.hourlyRate !== undefined ||
+      payload?.terms !== undefined;
+
+    let callOutFee = existingPricing.callOutFee !== undefined ? Number(existingPricing.callOutFee) : NaN;
+    let hourlyRate = existingPricing.hourlyRate !== undefined ? Number(existingPricing.hourlyRate) : NaN;
+    let terms = typeof existingPricing.terms === "string" ? existingPricing.terms : "";
+
+    if (payload?.callOutFee !== undefined && payload?.callOutFee !== "") {
+      callOutFee = Number(payload.callOutFee);
+    }
+    if (payload?.hourlyRate !== undefined && payload?.hourlyRate !== "") {
+      hourlyRate = Number(payload.hourlyRate);
+    }
+    if (payload?.terms !== undefined) {
+      terms = String(payload.terms || "").trim().slice(0, 500);
+    }
+
+    if (enabled || hasPricingInput) {
+      if (!Number.isFinite(callOutFee) || callOutFee < 0 || callOutFee > MAX_INSTANT_MATCH_FEE_GBP) {
+        throw new BadRequestError(`Call-out fee must be between £0 and £${MAX_INSTANT_MATCH_FEE_GBP}.`);
+      }
+      if (!Number.isFinite(hourlyRate) || hourlyRate <= 0 || hourlyRate > MAX_INSTANT_MATCH_FEE_GBP) {
+        throw new BadRequestError(`Hourly rate must be greater than £0 and up to £${MAX_INSTANT_MATCH_FEE_GBP}.`);
+      }
+    }
+
+    const normalizedPricing =
+      Number.isFinite(callOutFee) && Number.isFinite(hourlyRate) && hourlyRate > 0
+        ? {
+            callOutFee: Math.round(callOutFee * 100) / 100,
+            hourlyRate: Math.round(hourlyRate * 100) / 100,
+            terms,
+          }
+        : null;
+
+    if (enabled && !normalizedPricing) {
+      throw new BadRequestError("Please set your emergency call-out fee and hourly rate before enabling Instant Match.");
+    }
+
+    const nowIso = new Date().toISOString();
+    const userUpdates: Record<string, any> = {
+      isAvailableForInstantMatch: enabled,
+      updatedAt: nowIso,
+    };
+    if (normalizedPricing) {
+      userUpdates.instantMatchPricing = normalizedPricing;
+      userUpdates.instantMatchSettings = normalizedPricing;
+      userUpdates.emergencyCallOutFee = normalizedPricing.callOutFee;
+      userUpdates.emergencyHourlyRate = normalizedPricing.hourlyRate;
+      userUpdates.emergencyTerms = normalizedPricing.terms;
+    }
+
+    tx.update(userRef, userUpdates);
+    if (publicSnap.exists) {
+      tx.set(
+        publicProfileRef,
+        {
+          isAvailableForInstantMatch: enabled,
+          ...(normalizedPricing ? { instantMatchPricing: normalizedPricing } : {}),
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+    }
+
+    return {
+      isAvailableForInstantMatch: enabled,
+      instantMatchPricing: normalizedPricing,
+    };
+  });
+
+  return {
+    success: true,
+    ...result,
   };
 }

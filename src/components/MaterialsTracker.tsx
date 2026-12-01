@@ -1,10 +1,25 @@
-import React, { useState } from "react";
-import { Plus, Trash2, Wrench, Sparkles, CheckCircle2, ShoppingBag, DollarSign, ExternalLink, Loader2, Store, Tag, ShieldCheck, ArrowUpRight, Truck, QrCode } from "lucide-react";
+import React, { useState, useEffect } from "react";
+import {
+  Plus,
+  Trash2,
+  Sparkles,
+  ShoppingBag,
+  Loader2,
+  Store,
+  Truck,
+} from "lucide-react";
 import { toast } from "sonner";
+import { auth } from "@/src/firebase";
+import { getApiUrl } from "@/src/lib/apiUrl";
 import { calculateMaterialMerchantAffiliateCommission } from "@/src/services/stripeIntegrationService";
 import { BomOneClickOrderingModal } from "./BomOneClickOrderingModal";
 import { BomOrderStatusTracker } from "./BomOrderStatusTracker";
-import { BOMOrderRecord } from "@/src/services/bomMerchantService";
+import { BOMOrderRecord, fetchBOMOrderById } from "@/src/services/bomMerchantService";
+import {
+  computeItemsSubtotal,
+  formatBomStatusLabel,
+  sanitizeMaterialItemInput,
+} from "@/src/lib/bomMaterialsHelpers";
 
 export interface MaterialItem {
   id: string;
@@ -33,7 +48,7 @@ export function MaterialsTracker({
   materials,
   onUpdateMaterials,
   readOnly = false,
-  job
+  job,
 }: MaterialsTrackerProps) {
   const [newItemName, setNewItemName] = useState("");
   const [newItemQty, setNewItemQty] = useState(1);
@@ -43,53 +58,38 @@ export function MaterialsTracker({
   const [isGenerating, setIsGenerating] = useState(false);
   const [showBomModal, setShowBomModal] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [activeBomOrder, setActiveBomOrder] = useState<BOMOrderRecord | null>(() => {
-    if (job?.hasBOMOrder) {
-      return {
-        id: job.bomOrderId || "bom_tracked",
-        jobId: job.id || "job_demo",
-        jobTitle: job.title || "Renovation Project",
-        tradespersonId: job.traderId || "trader_1",
-        tradespersonName: job.traderName || "Tradesperson",
-        homeownerId: job.userId,
-        homeownerName: job.homeownerName || "Homeowner",
-        propertyId: job.propertyId,
-        items: materials.map((m, i) => ({
-          id: m.id,
-          name: m.name,
-          category: "Plumbing & Heating",
-          quantity: m.quantity,
-          unitCost: m.unitCost,
-          totalCost: m.totalCost,
-          retailCost: m.unitCost * 1.2,
-          unit: "unit",
-          stockStatus: "in_stock_today" as const,
-          suggestedSupplier: m.supplier || job.bomMerchant || "Screwfix Trade"
-        })),
-        itemCount: materials.length,
-        selectedMerchant: job.bomMerchant || "Screwfix Trade",
-        subtotalCost: job.materialsCost || totalMaterialsCost,
-        tradeDiscountAmount: 18.50,
-        vatAmount: (job.materialsCost || totalMaterialsCost) * 0.20,
-        totalAmount: (job.materialsCost || totalMaterialsCost) * 1.20,
-        affiliateCommissionEarned: 4.50,
-        fulfillmentType: "click_and_collect",
-        pickupReferenceCode: job.bomPickupRef || "AT-SCR-829104",
-        pickupBarcode: "https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=AT-SCR-829104",
-        vatInvoiceNumber: "VAT-BOM-2026-49102",
-        paymentSource: "homeowner_materials_escrow",
-        status: (job.bomStatus as any) || "ready_for_pickup",
-        propertyPassportSynced: true,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      };
-    }
-    return null;
-  });
+  const [activeBomOrder, setActiveBomOrder] = useState<BOMOrderRecord | null>(null);
+  const [loadingBomOrder, setLoadingBomOrder] = useState(false);
   const [showOrderTracker, setShowOrderTracker] = useState(false);
 
-  const totalMaterialsCost = materials.reduce((sum, m) => sum + (m.totalCost || m.quantity * m.unitCost), 0);
-  
+  // Load real persisted BOM order from Firestore when linked to job (eliminates TDZ crash & fake hardcoded data)
+  useEffect(() => {
+    let cancelled = false;
+    const bomOrderId = job?.bomOrderId;
+    if (!job?.hasBOMOrder || !bomOrderId) {
+      setActiveBomOrder(null);
+      return;
+    }
+    setLoadingBomOrder(true);
+    fetchBOMOrderById(bomOrderId)
+      .then((order) => {
+        if (!cancelled) {
+          setActiveBomOrder(order);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingBomOrder(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [job?.hasBOMOrder, job?.bomOrderId]);
+
+  const totalMaterialsCost = computeItemsSubtotal(materials);
+
   // Calculate 3% - 5% Merchant Affiliate Commission Breakdown
   const merchantAffiliate = calculateMaterialMerchantAffiliateCommission(
     totalMaterialsCost,
@@ -97,33 +97,27 @@ export function MaterialsTracker({
     materials.length
   );
 
-  const handleFulfillViaMerchantAffiliate = () => {
-    if (materials.length === 0) {
-      toast.error("Add materials to your cart before ordering via merchant");
+  const handleAddItem = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const sanitized = sanitizeMaterialItemInput({
+      name: newItemName,
+      quantity: newItemQty,
+      unitCost: parseFloat(newItemCost) || 0,
+      supplier: newItemSupplier,
+    });
+    if (!sanitized) {
+      toast.error("Please enter a material name");
       return;
     }
 
-    const updated = materials.map(m => m.status === "needed" ? { ...m, status: "ordered" as const, supplier: selectedMerchant } : m);
-    onUpdateMaterials(updated);
-
-    toast.success(
-      `🛒 Order dispatched to ${selectedMerchant}! TradeOS 5% discount code (${merchantAffiliate.traderDiscountCode}) applied. Platform affiliate fee (+£${merchantAffiliate.affiliateCommissionAmount.toFixed(2)}) logged.`
-    );
-  };
-
-  const handleAddItem = (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!newItemName.trim()) return;
-
-    const unitCost = parseFloat(newItemCost) || 0;
     const item: MaterialItem = {
-      id: "mat_" + Math.random().toString(36).substr(2, 9),
-      name: newItemName.trim(),
-      quantity: Math.max(1, newItemQty),
-      unitCost,
-      totalCost: Math.max(1, newItemQty) * unitCost,
-      supplier: newItemSupplier.trim() || undefined,
-      status: "needed"
+      id: "mat_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+      name: sanitized.name,
+      quantity: sanitized.quantity,
+      unitCost: sanitized.unitCost,
+      totalCost: sanitized.totalCost,
+      supplier: sanitized.supplier,
+      status: "needed",
     };
 
     onUpdateMaterials([...materials, item]);
@@ -135,12 +129,12 @@ export function MaterialsTracker({
   };
 
   const handleRemoveItem = (id: string) => {
-    onUpdateMaterials(materials.filter(m => m.id !== id));
+    onUpdateMaterials(materials.filter((m) => m.id !== id));
   };
 
   const handleStatusChange = (id: string, status: MaterialItem["status"]) => {
     onUpdateMaterials(
-      materials.map(m => (m.id === id ? { ...m, status } : m))
+      materials.map((m) => (m.id === id ? { ...m, status } : m))
     );
   };
 
@@ -151,48 +145,58 @@ export function MaterialsTracker({
     }
     setIsGenerating(true);
     try {
-      const response = await fetch("/api/job/procure-materials", {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (auth.currentUser) {
+        const token = await auth.currentUser.getIdToken();
+        headers.Authorization = `Bearer ${token}`;
+      }
+
+      const response = await fetch(getApiUrl("/api/job/procure-materials"), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           title: jobTitle,
           category,
-          description
-        })
+          description: description || jobTitle,
+        }),
       });
 
-      if (!response.ok) throw new Error("API call failed");
+      if (!response.ok) throw new Error(`API returned ${response.status}`);
 
       const data = await response.json();
-      if (Array.isArray(data.materials)) {
-        const generated: MaterialItem[] = data.materials.map((m: any, idx: number) => {
-          const qty = parseInt(m.estimatedQuantity) || 1;
-          const cost = parseFloat(m.estimatedUnitCost) || 15;
-          return {
-            id: "ai_mat_" + idx + "_" + Date.now(),
-            name: m.item || m.name || "Material",
-            quantity: qty,
-            unitCost: cost,
-            totalCost: qty * cost,
-            supplier: m.suggestedSupplier || "Screwfix / Travis Perkins",
-            status: "needed"
-          };
-        });
+      if (Array.isArray(data.materials) && data.materials.length > 0) {
+        const generated: MaterialItem[] = data.materials
+          .map((m: any, idx: number) => {
+            const sanitized = sanitizeMaterialItemInput({
+              name: m.item || m.name || "Material",
+              quantity: parseInt(m.estimatedQuantity, 10) || 1,
+              unitCost: parseFloat(m.estimatedUnitCost) || 15,
+              supplier: m.suggestedSupplier || selectedMerchant,
+            });
+            if (!sanitized) return null;
+            return {
+              id: `ai_mat_${idx}_${Date.now()}`,
+              name: sanitized.name,
+              quantity: sanitized.quantity,
+              unitCost: sanitized.unitCost,
+              totalCost: sanitized.totalCost,
+              supplier: sanitized.supplier,
+              status: "needed" as const,
+            };
+          })
+          .filter(Boolean) as MaterialItem[];
 
-        onUpdateMaterials([...materials, ...generated]);
-        toast.success(`AI generated ${generated.length} required materials!`);
-      } else {
-        toast.error("Could not generate materials automatically");
+        if (generated.length > 0) {
+          onUpdateMaterials([...materials, ...generated]);
+          toast.success(`AI suggested ${generated.length} required materials!`);
+          return;
+        }
       }
+
+      toast.info("No additional AI materials detected for this job description.");
     } catch (err) {
       console.error("AI Material sourcing error:", err);
-      // Fallback smart materials if backend endpoint is unavailable
-      const fallback: MaterialItem[] = [
-        { id: "f1", name: "Standard Fixtures & Fittings Pack", quantity: 1, unitCost: 35, totalCost: 35, supplier: "Screwfix", status: "needed" },
-        { id: "f2", name: "High-Grade Adhesive & Sealant", quantity: 2, unitCost: 12, totalCost: 24, supplier: "Toolstation", status: "needed" }
-      ];
-      onUpdateMaterials([...materials, ...fallback]);
-      toast.success("Added standard trade materials checklist!");
+      toast.error("Could not fetch AI materials right now. You can add items manually below.");
     } finally {
       setIsGenerating(false);
     }
@@ -200,22 +204,23 @@ export function MaterialsTracker({
 
   return (
     <div className="p-5 bg-white rounded-3xl border border-black shadow-sm space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-2.5">
-          <div className="p-2.5 bg-blue-50 text-blue-600 rounded-xl border border-blue-200">
+          <div className="p-2.5 bg-blue-50 text-blue-700 rounded-xl border border-black">
             <ShoppingBag className="w-5 h-5" />
           </div>
           <div>
-            <h4 className="font-extrabold text-slate-900 text-sm">Materials & Procurement Tracker</h4>
-            <p className="text-xs text-slate-500">Track job materials, supplier costs, and status</p>
+            <h4 className="font-extrabold text-black text-sm">Materials & Procurement Tracker</h4>
+            <p className="text-xs text-black/75">Track job materials, supplier costs, and fulfillment status</p>
           </div>
         </div>
 
         {!readOnly && (
           <button
+            type="button"
             onClick={handleAISourceMaterials}
             disabled={isGenerating}
-            className="py-2 px-3 bg-purple-600 hover:bg-purple-700 text-white font-extrabold text-xs rounded-xl border border-black shadow-sm flex items-center gap-1.5 transition active:scale-95 disabled:opacity-50"
+            className="py-2 px-3 bg-purple-600 hover:bg-purple-700 text-white font-extrabold text-xs rounded-xl border border-black shadow-sm flex items-center gap-1.5 transition active:scale-95 disabled:opacity-50 cursor-pointer"
           >
             {isGenerating ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -230,104 +235,109 @@ export function MaterialsTracker({
       {/* Total Cost Summary Banner */}
       <div className="p-3.5 bg-slate-50 border border-black rounded-2xl flex items-center justify-between">
         <div>
-          <p className="text-[10px] font-extrabold uppercase text-slate-500">Total Material Expenses</p>
-          <p className="text-lg font-black text-slate-900">£{totalMaterialsCost.toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p>
+          <p className="text-[10px] font-extrabold uppercase text-black/70">Total Material Expenses</p>
+          <p className="text-lg font-black text-black">
+            £{totalMaterialsCost.toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          </p>
         </div>
         <div className="text-right">
-          <p className="text-[10px] font-extrabold uppercase text-slate-500">Items Tracked</p>
-          <p className="text-sm font-black text-blue-600">{materials.length} Items</p>
+          <p className="text-[10px] font-extrabold uppercase text-black/70">Items Tracked</p>
+          <p className="text-sm font-black text-blue-700">{materials.length} Items</p>
         </div>
       </div>
 
-      {/* Merchant Partner Procurement & 3%-5% Affiliate Commission Card */}
+      {/* Merchant Partner Procurement Card */}
       {!readOnly && (
         <div className="p-4 bg-gradient-to-r from-amber-50 via-amber-100/50 to-orange-50 border border-black rounded-2xl space-y-3 shadow-sm">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <div className="p-2 bg-amber-500 text-slate-950 rounded-xl font-bold">
+              <div className="p-2 bg-amber-400 text-black rounded-xl border border-black font-bold">
                 <Store className="w-4 h-4" />
               </div>
               <div>
-                <div className="flex items-center gap-2">
-                  <h5 className="font-black text-slate-900 text-xs">TradeOS Merchant Partner Sourcing</h5>
-                  <span className="bg-amber-300 text-slate-950 font-black text-[9px] px-1.5 py-0.5 rounded border border-black">
-                    3.0% – 5.0% Affiliate Fee
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h5 className="font-black text-black text-xs">TradeOS Merchant Partner Sourcing</h5>
+                  <span className="bg-amber-300 text-black font-black text-[9px] px-1.5 py-0.5 rounded border border-black">
+                    Trade Counter & Courier
                   </span>
                 </div>
-                <p className="text-[10px] text-slate-600">Fulfill material lists with local trade merchants and earn platform referral commissions.</p>
+                <p className="text-[10px] text-black/75">
+                  Compare UK trade merchants and place a tracked Click & Collect or Category 84 Van delivery order.
+                </p>
               </div>
             </div>
 
             <select
               value={selectedMerchant}
               onChange={(e) => setSelectedMerchant(e.target.value)}
-              className="p-2 rounded-xl border border-black text-xs font-bold bg-white text-slate-900 shadow-xs cursor-pointer"
+              className="p-2 rounded-xl border border-black text-xs font-bold bg-white text-black shadow-xs cursor-pointer"
             >
-              <option value="Screwfix Trade">Screwfix Trade (4.0% Fee)</option>
-              <option value="Travis Perkins">Travis Perkins (5.0% Fee)</option>
-              <option value="B&Q TradePoint">B&Q TradePoint (3.5% Fee)</option>
-              <option value="Toolstation">Toolstation (4.5% Fee)</option>
-              <option value="Jewson">Jewson (5.0% Fee)</option>
-              <option value="Selco Hygiene">Selco (4.5% Fee)</option>
-              <option value="Wickes Trade">Wickes Trade (3.5% Fee)</option>
+              <option value="Screwfix Trade">Screwfix Trade</option>
+              <option value="Travis Perkins">Travis Perkins</option>
+              <option value="B&Q TradePoint">B&Q TradePoint</option>
+              <option value="Toolstation">Toolstation</option>
+              <option value="Jewson">Jewson</option>
+              <option value="Wickes Trade">Wickes Trade</option>
             </select>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs pt-1">
             <div className="p-2.5 bg-white rounded-xl border border-black">
-              <p className="text-[9px] font-extrabold uppercase text-slate-400">Selected Merchant</p>
-              <p className="font-extrabold text-slate-900 text-xs mt-0.5">{merchantAffiliate.merchantName}</p>
+              <p className="text-[9px] font-extrabold uppercase text-black/60">Preferred Merchant</p>
+              <p className="font-extrabold text-black text-xs mt-0.5">{merchantAffiliate.merchantName}</p>
             </div>
             <div className="p-2.5 bg-white rounded-xl border border-black">
-              <p className="text-[9px] font-extrabold uppercase text-slate-400">Trader Trade Perk</p>
-              <p className="font-extrabold text-emerald-700 text-xs mt-0.5">
-                5% Trade Off <span className="text-[9px] text-slate-500 font-mono">({merchantAffiliate.traderDiscountCode})</span>
+              <p className="text-[9px] font-extrabold uppercase text-black/60">Trade Discount Ref</p>
+              <p className="font-extrabold text-emerald-800 text-xs mt-0.5">
+                5% Trade Off <span className="text-[9px] text-black/70 font-mono">({merchantAffiliate.traderDiscountCode})</span>
               </p>
             </div>
             <div className="p-2.5 bg-white rounded-xl border border-black">
-              <p className="text-[9px] font-extrabold uppercase text-slate-400">TradeOS Affiliate Share</p>
-              <p className="font-extrabold text-amber-700 text-xs mt-0.5">
-                +£{merchantAffiliate.affiliateCommissionAmount.toFixed(2)} <span className="text-[9px] text-slate-500">({(merchantAffiliate.affiliateRate * 100).toFixed(1)}%)</span>
+              <p className="text-[9px] font-extrabold uppercase text-black/60">Estimated Basket</p>
+              <p className="font-extrabold text-black text-xs mt-0.5">
+                £{totalMaterialsCost.toFixed(2)} ex. VAT
               </p>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => setShowBomModal(true)}
-              className="w-full py-2.5 bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs rounded-xl transition flex items-center justify-center gap-1.5 shadow-sm active:scale-98"
-            >
-              <Sparkles className="w-4 h-4 text-slate-950" />
-              <span>🚀 Open Direct Merchant AI BOM Ordering (Screwfix/Travis Perkins)</span>
-            </button>
+          <button
+            type="button"
+            onClick={() => setShowBomModal(true)}
+            className="w-full py-2.5 bg-amber-400 hover:bg-amber-300 text-black font-black text-xs rounded-xl border border-black transition flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
+          >
+            <Sparkles className="w-4 h-4 text-black" />
+            <span>
+              {activeBomOrder
+                ? "View Active Merchant Order & Barcode"
+                : "Open 1-Click Merchant BOM Ordering"}
+            </span>
+          </button>
 
-            <button
-              type="button"
-              onClick={handleFulfillViaMerchantAffiliate}
-              className="w-full py-2.5 bg-slate-900 hover:bg-black text-amber-300 font-extrabold text-xs rounded-xl border border-black shadow-sm flex items-center justify-center gap-2 transition active:scale-98"
-            >
-              <ShoppingBag className="w-4 h-4 text-amber-400" />
-              <span>Fulfill Cart via {merchantAffiliate.merchantName} (+£{merchantAffiliate.affiliateCommissionAmount.toFixed(2)} Fee)</span>
-            </button>
-          </div>
+          {loadingBomOrder && (
+            <div className="pt-2 border-t border-black/15 flex items-center justify-center gap-2 text-xs text-black font-bold">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>Loading persisted materials order...</span>
+            </div>
+          )}
 
-          {activeBomOrder && (
-            <div className="pt-2 border-t border-amber-200">
+          {activeBomOrder && !loadingBomOrder && (
+            <div className="pt-2 border-t border-black/15">
               <button
                 type="button"
                 onClick={() => setShowOrderTracker(!showOrderTracker)}
-                className="w-full py-2 px-3 bg-purple-700 hover:bg-purple-800 text-white font-black text-xs rounded-xl flex items-center justify-between shadow-sm transition"
+                className="w-full py-2 px-3 bg-purple-700 hover:bg-purple-800 text-white font-black text-xs rounded-xl border border-black flex items-center justify-between shadow-sm transition cursor-pointer"
               >
-                <div className="flex items-center gap-2">
-                  <Truck className="w-4 h-4 text-amber-300 animate-pulse" />
-                  <span>
-                    Active 1-Click Order ({activeBomOrder.pickupReferenceCode}) • Status:{" "}
-                    <strong className="uppercase text-amber-300">{activeBomOrder.status.replace(/_/g, " ")}</strong>
+                <div className="flex items-center gap-2 min-w-0">
+                  <Truck className="w-4 h-4 text-amber-300 shrink-0" />
+                  <span className="truncate">
+                    Order ({activeBomOrder.pickupReferenceCode}) •{" "}
+                    <strong className="uppercase text-amber-300">
+                      {formatBomStatusLabel(activeBomOrder.status)}
+                    </strong>
                   </span>
                 </div>
-                <span className="text-[10px] bg-purple-900 px-2 py-0.5 rounded-lg text-purple-200 font-extrabold">
-                  {showOrderTracker ? "Hide Tracker" : "Open Animated Live Tracker"}
+                <span className="text-[10px] bg-purple-900 px-2 py-0.5 rounded-lg text-purple-100 font-extrabold shrink-0 ml-2">
+                  {showOrderTracker ? "Hide Tracker" : "Track Order"}
                 </span>
               </button>
             </div>
@@ -335,18 +345,18 @@ export function MaterialsTracker({
         </div>
       )}
 
-      {/* Embedded Live Animated Status Tracker */}
+      {/* Embedded Live Status Tracker */}
       {showOrderTracker && activeBomOrder && (
-        <div className="p-2">
+        <div className="pt-1">
           <BomOrderStatusTracker
             order={activeBomOrder}
+            readOnly={readOnly}
             onStatusUpdate={(newStatus) => {
               setActiveBomOrder({
                 ...activeBomOrder,
-                status: newStatus
+                status: newStatus,
               });
             }}
-            allowManualStageTesting={true}
           />
         </div>
       )}
@@ -359,34 +369,35 @@ export function MaterialsTracker({
             placeholder="Material name (e.g. 15mm Copper Pipe)"
             value={newItemName}
             onChange={(e) => setNewItemName(e.target.value)}
-            className="sm:col-span-5 p-2.5 rounded-xl border border-black text-xs font-medium focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
+            className="sm:col-span-5 p-2.5 rounded-xl border border-black text-xs font-medium text-black focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
           />
           <input
             type="number"
             min="1"
             placeholder="Qty"
             value={newItemQty}
-            onChange={(e) => setNewItemQty(parseInt(e.target.value) || 1)}
-            className="sm:col-span-2 p-2.5 rounded-xl border border-black text-xs font-bold text-center bg-white"
+            onChange={(e) => setNewItemQty(Math.max(1, parseInt(e.target.value, 10) || 1))}
+            className="sm:col-span-2 p-2.5 rounded-xl border border-black text-xs font-bold text-black text-center bg-white"
           />
           <input
             type="number"
+            min="0"
             step="0.01"
             placeholder="Unit £"
             value={newItemCost}
             onChange={(e) => setNewItemCost(e.target.value)}
-            className="sm:col-span-2 p-2.5 rounded-xl border border-black text-xs font-bold bg-white"
+            className="sm:col-span-2 p-2.5 rounded-xl border border-black text-xs font-bold text-black bg-white"
           />
           <input
             type="text"
             placeholder="Supplier"
             value={newItemSupplier}
             onChange={(e) => setNewItemSupplier(e.target.value)}
-            className="sm:col-span-2 p-2.5 rounded-xl border border-black text-xs font-medium bg-white"
+            className="sm:col-span-2 p-2.5 rounded-xl border border-black text-xs font-medium text-black bg-white"
           />
           <button
             type="submit"
-            className="sm:col-span-1 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-black rounded-xl border border-black flex items-center justify-center transition"
+            className="sm:col-span-1 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-black rounded-xl border border-black flex items-center justify-center transition cursor-pointer"
             title="Add Item"
           >
             <Plus className="w-4 h-4" />
@@ -394,33 +405,36 @@ export function MaterialsTracker({
         </form>
       )}
 
-      {/* Material Items List Table */}
+      {/* Material Items List */}
       {materials.length === 0 ? (
-        <p className="text-xs text-slate-400 text-center py-4 bg-slate-50 rounded-2xl border border-dashed border-slate-300">
-          No materials recorded. Click "AI Materials Sourcing" or enter items manually above.
+        <p className="text-xs text-black/70 text-center py-4 bg-slate-50 rounded-2xl border border-dashed border-black">
+          No materials recorded. Click &quot;AI Materials Sourcing&quot; or enter items manually above.
         </p>
       ) : (
         <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
           {materials.map((item) => (
-            <div key={item.id} className="p-3 bg-white rounded-2xl border border-black flex items-center justify-between gap-3 text-xs">
+            <div
+              key={item.id}
+              className="p-3 bg-white rounded-2xl border border-black flex items-center justify-between gap-3 text-xs"
+            >
               <div className="flex-1 min-w-0">
-                <p className="font-extrabold text-slate-900 truncate">{item.name}</p>
-                <p className="text-[10px] text-slate-500">
-                  Qty: {item.quantity} × £{item.unitCost.toFixed(2)}
-                  {item.supplier ? ` • Supplier: ${item.supplier}` : ''}
+                <p className="font-extrabold text-black truncate">{item.name}</p>
+                <p className="text-[10px] text-black/75">
+                  Qty: {item.quantity} × £{Number(item.unitCost || 0).toFixed(2)}
+                  {item.supplier ? ` • Supplier: ${item.supplier}` : ""}
                 </p>
               </div>
 
               <div className="flex items-center gap-3">
-                <span className="font-black text-slate-900 text-xs">
-                  £{(item.totalCost || item.quantity * item.unitCost).toFixed(2)}
+                <span className="font-black text-black text-xs">
+                  £{Number(item.totalCost || item.quantity * item.unitCost).toFixed(2)}
                 </span>
 
                 {!readOnly ? (
                   <select
                     value={item.status}
                     onChange={(e) => handleStatusChange(item.id, e.target.value as any)}
-                    className="p-1 rounded-lg border border-black text-[10px] font-extrabold bg-slate-50"
+                    className="p-1 rounded-lg border border-black text-[10px] font-extrabold text-black bg-slate-50"
                   >
                     <option value="needed">Needed</option>
                     <option value="ordered">Ordered</option>
@@ -428,14 +442,14 @@ export function MaterialsTracker({
                     <option value="delivered">Delivered</option>
                   </select>
                 ) : (
-                  <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-slate-100 border border-slate-300">
+                  <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-slate-100 text-black border border-black">
                     {item.status}
                   </span>
                 )}
 
-                {!readOnly && (
-                  confirmDeleteId === item.id ? (
-                    <div className="flex items-center gap-1 bg-red-50 p-0.5 rounded-lg border border-red-300">
+                {!readOnly &&
+                  (confirmDeleteId === item.id ? (
+                    <div className="flex items-center gap-1 bg-red-50 p-0.5 rounded-lg border border-black">
                       <button
                         type="button"
                         onClick={() => {
@@ -450,7 +464,7 @@ export function MaterialsTracker({
                       <button
                         type="button"
                         onClick={() => setConfirmDeleteId(null)}
-                        className="px-1 py-0.5 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold text-[9px] rounded transition cursor-pointer"
+                        className="px-1 py-0.5 bg-slate-200 hover:bg-slate-300 text-black font-bold text-[9px] rounded transition cursor-pointer"
                         title="Cancel"
                       >
                         ✕
@@ -460,13 +474,12 @@ export function MaterialsTracker({
                     <button
                       type="button"
                       onClick={() => setConfirmDeleteId(item.id)}
-                      className="p-1 text-red-500 hover:text-red-700 hover:bg-red-50 rounded transition cursor-pointer"
+                      className="p-1 text-red-600 hover:text-red-800 hover:bg-red-50 rounded transition cursor-pointer"
                       title="Delete material"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
-                  )
-                )}
+                  ))}
               </div>
             </div>
           ))}
@@ -476,22 +489,23 @@ export function MaterialsTracker({
       <BomOneClickOrderingModal
         isOpen={showBomModal}
         onClose={() => setShowBomModal(false)}
-        job={job || { title: jobTitle, category: category, description: description }}
+        job={job || { title: jobTitle, category, description }}
         onOrderCreated={(order) => {
-          // Convert BOM items to Materials list
-          const newMaterials: MaterialItem[] = order.items.map(i => ({
+          const newMaterials: MaterialItem[] = order.items.map((i) => ({
             id: i.id,
             name: i.name,
             quantity: i.quantity,
             unitCost: i.unitCost,
             totalCost: i.totalCost,
             supplier: order.selectedMerchant,
-            status: "ordered" as const
+            status: "ordered" as const,
           }));
           onUpdateMaterials(newMaterials);
           setActiveBomOrder(order);
           setShowOrderTracker(true);
-          setShowBomModal(false);
+        }}
+        onOrderStatusUpdated={(newStatus) => {
+          setActiveBomOrder((prev) => (prev ? { ...prev, status: newStatus } : prev));
         }}
       />
     </div>

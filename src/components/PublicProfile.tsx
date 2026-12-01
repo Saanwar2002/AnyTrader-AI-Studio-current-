@@ -24,7 +24,7 @@ import { SEO } from "./SEO";
 import { Logo } from "./Logo";
 import { TraderVideoVerificationCard } from "./TraderVideoVerificationCard";
 import { DealCountdownBadge, shareDeal } from "@/src/lib/dealUtils";
-import { isDealSoldOut, getRemainingSlots, getDealCapacityInfo, formatDealBadgeText, formatDealScheduleText } from "@/src/lib/flashDeals";
+import { isDealSoldOut, isDealPaused, isDealExpired, getRemainingSlots, getDealCapacityInfo, formatDealBadgeText, formatDealScheduleText } from "@/src/lib/flashDeals";
 import { findCategoryForTrader, getCategoryHotSearches, isJobMatchingTrader, CategoryHotSearchPreset } from "@/src/utils/tradePresets";
 import { isProfileAcceptingNewWork } from "@/src/lib/marketplaceContracts";
 
@@ -61,10 +61,12 @@ export default function PublicProfile() {
     const q = query(
       collection(db, "flash_deals"),
       where("traderId", "==", id),
-      where("status", "==", "active")
+      where("status", "in", ["active", "sold_out"])
     );
     const unsubscribe = onSnapshot(q, (snapshot) => {
-      const dbDeals = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      const dbDeals = snapshot.docs
+        .map(doc => ({ id: doc.id, ...doc.data() }))
+        .filter((d: any) => !isDealPaused(d) && !isDealExpired(d));
       setActiveDeals(dbDeals);
     }, (error) => {
       console.error("Error fetching trader flash deals:", error);
@@ -150,32 +152,31 @@ export default function PublicProfile() {
       navigate('/login');
       return;
     }
+    if (!id || id === currentUser.uid) {
+      toast.error("You cannot book an appointment with yourself.");
+      return;
+    }
     setIsProcessing(true);
     try {
-      const apptRef = await addDoc(collection(db, "appointments"), {
-        customerId: currentUser.uid,
-        traderId: id,
-        serviceId: selectedService?.id || "general",
-        serviceName: selectedService?.name || "General Consultation",
-        price: selectedService?.price || 0,
-        durationMinutes: selectedService?.durationMinutes || 60,
-        date: bookingDate,
-        startTime: bookingTime,
-        notes: bookingNotes,
-        status: "pending",
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp()
+      const token = await currentUser.getIdToken();
+      const res = await fetch("/api/appointments", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          traderId: id,
+          serviceId: selectedService?.id || "general",
+          date: bookingDate,
+          startTime: bookingTime,
+          notes: bookingNotes,
+        }),
       });
-
-      // Send notification to trader with authoritative appointmentId relationship context
-      await sendNotification(
-        id!,
-        "New Appointment Request",
-        `You have a new appointment request from ${currentUserProfile?.name || 'a customer'} for ${bookingDate} at ${bookingTime}.`,
-        "system",
-        "/profile#appointments",
-        { appointmentId: apptRef.id }
-      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to send appointment request.");
+      }
 
       setIsBookingModalOpen(false);
       setBookingDate("");
@@ -183,9 +184,8 @@ export default function PublicProfile() {
       setBookingNotes("");
       setSelectedService(null);
       toast.success("Appointment request sent! You will be notified when it is confirmed.");
-    } catch(err) {
-      handleFirestoreError(err, OperationType.CREATE, "appointments");
-      toast.error("Failed to send appointment request.");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to send appointment request.");
     } finally {
       setIsProcessing(false);
     }
@@ -417,34 +417,79 @@ export default function PublicProfile() {
     setIsProcessing(true);
     setError(null);
     try {
+      if (!currentUser || !id || !profile) return;
+      if (currentUser.uid === id) {
+        toast.error("You cannot invite yourself to quote on your own job.");
+        return;
+      }
+      if (!isProfileAcceptingNewWork(profile)) {
+        toast.error("This tradesperson is currently not accepting new work requests.");
+        return;
+      }
+
       if (await checkBidirectionalChatBlock(id)) {
         toast.error("Cannot invite or message this user because one of the accounts has blocked the other.");
         return;
       }
 
-      // 1. Check for existing conversation for this job
+      const activeDeal =
+        selectedDealForQuote?.id && !isDealSoldOut(selectedDealForQuote)
+          ? selectedDealForQuote
+          : null;
+
+      // 1. Authoritative server-side invite & optional atomic Flash Deal claim FIRST
+      // (prevents orphan chat messages if the job is closed, emergency, already declined, or deal is sold out)
+      const idToken = await currentUser.getIdToken();
+      const inviteRes = await fetch(getApiUrl(`/api/jobs/${encodeURIComponent(job.id)}/invite-trader`), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          traderId: id,
+          ...(activeDeal?.id ? { claimedDealId: activeDeal.id } : {}),
+        }),
+      });
+      const inviteBody = await inviteRes.json().catch(() => ({}));
+      if (!inviteRes.ok) {
+        toast.error(inviteBody?.error || "Could not send quote invitation. Please try again.");
+        return;
+      }
+
+      const verifiedDeal = inviteBody?.claimedDeal || activeDeal;
+      const dealNote = verifiedDeal
+        ? `\n\n⚡ CLAIMED FLASH DEAL (${verifiedDeal.discountPercentage}% OFF):\n• Service: ${verifiedDeal.service || verifiedDeal.dealTitle || "Off-Peak Deal"}\n• Off-Peak Rate: £${verifiedDeal.discountedPrice || verifiedDeal.targetRate || verifiedDeal.price}`
+        : "";
+      const inviteMessageText = verifiedDeal
+        ? `Hi ${profile.name}, I'd like to invite you to quote for my job: "${job.title}".${dealNote}\n\nPlease review the job details and confirm the quote with the Flash Deal discount!`
+        : `Hi ${profile.name}, I'd like to invite you to quote for my job: "${job.title}". Please review the job details and let me know your quote!`;
+      const lastMessageSummary = verifiedDeal
+        ? `⚡ Invitation with ${verifiedDeal.discountPercentage}% OFF Deal: ${job.title}`
+        : `Invitation to quote for: ${job.title}`;
+
+      // 2. Check for existing conversation for this job
       const q = query(
         collection(db, "conversations"),
         where("jobId", "==", job.id),
         where("participants", "array-contains", currentUser.uid)
       );
       const snapshot = await getDocs(q);
-      const existingConv = snapshot.docs.find(doc => doc.data().participants.includes(id));
-
-      const dealNote = selectedDealForQuote
-        ? `\n\n⚡ CLAIMED FLASH DEAL (${selectedDealForQuote.discountPercentage}% OFF):\n• Service: ${selectedDealForQuote.service}\n• Off-Peak Rate: £${selectedDealForQuote.discountedPrice || selectedDealForQuote.price}`
-        : "";
+      const existingConv = snapshot.docs.find((d) => Array.isArray(d.data().participants) && d.data().participants.includes(id));
 
       let convId;
       if (existingConv) {
         convId = existingConv.id;
+        const prevUnread = Number(existingConv.data()?.unreadCounts?.[id] || 0);
         await addDoc(collection(db, "conversations", convId, "messages"), {
           senderId: currentUser.uid,
-          text: `Hi ${profile.name}, I'd like to invite you to quote for my job: "${job.title}".${dealNote} Please review and confirm the quote with the Flash Deal discount!`,
+          text: inviteMessageText,
           createdAt: serverTimestamp()
         });
         await updateDoc(doc(db, "conversations", convId), {
-          lastMessage: `Invitation to quote for: ${job.title}${selectedDealForQuote ? ` (${selectedDealForQuote.discountPercentage}% OFF Deal)` : ''}`,
+          lastMessage: lastMessageSummary,
+          lastSenderId: currentUser.uid,
+          [`unreadCounts.${id}`]: prevUnread + 1,
           lastMessageAt: serverTimestamp(),
           updatedAt: serverTimestamp()
         });
@@ -458,11 +503,12 @@ export default function PublicProfile() {
           },
           unreadCounts: {
             [currentUser.uid]: 0,
-            [id]: 0,
+            [id]: 1,
           },
           jobId: job.id,
           jobTitle: job.title,
-          lastMessage: `Invitation to quote for: ${job.title}${selectedDealForQuote ? ` (${selectedDealForQuote.discountPercentage}% OFF Deal)` : ''}`,
+          lastMessage: lastMessageSummary,
+          lastSenderId: currentUser.uid,
           lastMessageAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
           createdAt: serverTimestamp()
@@ -472,35 +518,16 @@ export default function PublicProfile() {
         // Add initial invitation message
         await addDoc(collection(db, "conversations", convId, "messages"), {
           senderId: currentUser.uid,
-          text: `Hi ${profile.name}, I'd like to invite you to quote for my job: "${job.title}".${dealNote} Please review and confirm the quote with the Flash Deal discount!`,
+          text: inviteMessageText,
           createdAt: serverTimestamp()
         });
       }
 
-      // Update job document with invited trader ID via server-authoritative command
-      try {
-        const idToken = await currentUser.getIdToken();
-        const inviteRes = await fetch(getApiUrl(`/api/jobs/${encodeURIComponent(job.id)}/invite-trader`), {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({ traderId: id }),
-        });
-        if (!inviteRes.ok) {
-          const errBody = await inviteRes.json().catch(() => ({}));
-          console.warn("Could not record job trader invite:", errBody?.error || inviteRes.status);
-        }
-      } catch (jobErr) {
-        console.warn("Could not update job invitedTraderIds:", jobErr);
-      }
-
-      // 2. Send notification with authoritative jobId context
+      // 3. Send notification with authoritative jobId context
       await sendNotification(
         id,
-        "New Quote Request! 📝",
-        `${currentUserProfile?.name || 'A homeowner'} invited you to quote for "${job.title}"${selectedDealForQuote ? ` (${selectedDealForQuote.discountPercentage}% OFF Flash Deal)` : ''}`,
+        verifiedDeal ? "⚡ Flash Deal Invite! 🎉" : "New Quote Request! 📝",
+        `${currentUserProfile?.name || 'A homeowner'} invited you to quote for "${job.title}"${verifiedDeal ? ` (${verifiedDeal.discountPercentage}% OFF Flash Deal)` : ''}`,
         "quote",
         `/job/${job.id}`,
         { jobId: job.id }
@@ -512,6 +539,7 @@ export default function PublicProfile() {
       });
     } catch (error) {
       console.error("Error inviting to job:", error);
+      toast.error("Failed to send quote invitation.");
     } finally {
       setIsProcessing(false);
     }
@@ -1486,7 +1514,7 @@ export default function PublicProfile() {
                 <span>{selectedDealForQuote && !isDealSoldOut(selectedDealForQuote) ? `Request Quote (${selectedDealForQuote.discountPercentage}% OFF)` : 'Request Quote'}</span>
               </button>
             </div>
-            {profile.appointmentSettings?.enabled && (
+            {profile.appointmentSettings?.enabled && isProfileAcceptingNewWork(profile) && (
               <button 
                 onClick={() => setIsBookingModalOpen(true)}
                 disabled={isProcessing}

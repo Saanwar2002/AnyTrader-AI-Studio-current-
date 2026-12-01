@@ -59,8 +59,19 @@ interface TickerItem {
   link: string;
 }
 
+export interface TickerPromotedAd {
+  id: string;
+  title: string;
+  trade?: string;
+  postcodeArea?: string;
+  targetProfileId?: string;
+  distanceMiles?: number | null;
+}
+
 interface IllustratedAdTickerProps {
   role?: string;
+  promotedAds?: TickerPromotedAd[];
+  onPromotedAdClick?: (adId: string, profileId?: string) => void;
 }
 
 // 1. Comprehensive Platform Trade & Service Categories Pool
@@ -481,7 +492,11 @@ function shuffleArray<T>(array: T[]): T[] {
   return shuffled;
 }
 
-export function IllustratedAdTicker({ role = "homeowner" }: IllustratedAdTickerProps) {
+export function IllustratedAdTicker({
+  role = "homeowner",
+  promotedAds = [],
+  onPromotedAdClick,
+}: IllustratedAdTickerProps) {
   const navigate = useNavigate();
   const [flexiPayMode, setFlexiPayMode] = useState<FlexiPayMode>("coming_soon");
   const [taxiPortalMode, setTaxiPortalMode] = useState<string>("off");
@@ -552,21 +567,57 @@ export function IllustratedAdTicker({ role = "homeowner" }: IllustratedAdTickerP
         ]
       : [];
 
-    // Interleave randomized items for a balanced showcase: Category -> Feature -> Function
-    const combinedList: TickerItem[] = [...traderCallouts];
+    // Live verified paid trader spotlights (interleaved at front & intervals for bonus top-strip exposure)
+    const promotedTickerItems: Array<TickerItem & { promotedAdId?: string; promotedProfileId?: string }> = (promotedAds || [])
+      .filter((ad) => ad && ad.id && ad.title)
+      .slice(0, 3)
+      .map((ad) => {
+        const areaPart =
+          typeof ad.distanceMiles === "number" && Number.isFinite(ad.distanceMiles)
+            ? `${ad.distanceMiles < 1 ? "<1" : ad.distanceMiles.toFixed(1)} mi away`
+            : ad.postcodeArea || "Local Pro";
+        const highlightText = [ad.trade || "Verified Trade", areaPart].filter(Boolean).join(" · ");
+        return {
+          id: `promoted-${ad.id}`,
+          type: "feature" as const,
+          tag: "⭐ FEATURED PRO",
+          tagClass: "bg-amber-200 text-black border-black/40",
+          icon: Award,
+          iconClass: "text-amber-700",
+          iconBgClass: "bg-amber-50 border-amber-300",
+          term: ad.title,
+          highlight: highlightText,
+          link: ad.targetProfileId ? `/profile/${ad.targetProfileId}` : "/find-trades",
+          promotedAdId: ad.id,
+          promotedProfileId: ad.targetProfileId,
+        };
+      });
+
+    // Interleave randomized items for a balanced showcase: Promoted -> Category -> Feature -> Function
+    const combinedList: Array<TickerItem & { promotedAdId?: string; promotedProfileId?: string }> = [...traderCallouts];
     const maxLength = Math.max(shuffledCategories.length, shuffledFeatures.length, shuffledFunctions.length);
 
     for (let i = 0; i < maxLength; i++) {
+      if (promotedTickerItems.length > 0 && i % 4 === 0) {
+        const promoIdx = Math.floor(i / 4) % promotedTickerItems.length;
+        if (Math.floor(i / 4) < promotedTickerItems.length) {
+          combinedList.push(promotedTickerItems[promoIdx]);
+        }
+      }
       if (shuffledCategories[i]) combinedList.push(shuffledCategories[i]);
       if (shuffledFeatures[i]) combinedList.push(shuffledFeatures[i]);
       if (shuffledFunctions[i]) combinedList.push(shuffledFunctions[i]);
     }
 
     return combinedList;
-  }, [isTrader, flexiPayMode, taxiPortalMode]);
+  }, [isTrader, flexiPayMode, taxiPortalMode, promotedAds]);
 
-  const handleItemClick = (item: TickerItem, e: React.MouseEvent) => {
+  const handleItemClick = (item: TickerItem & { promotedAdId?: string; promotedProfileId?: string }, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (item.promotedAdId && onPromotedAdClick) {
+      onPromotedAdClick(item.promotedAdId, item.promotedProfileId);
+      return;
+    }
     if (item.link) {
       navigate(item.link);
     }

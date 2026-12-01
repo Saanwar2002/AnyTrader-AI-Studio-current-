@@ -3,12 +3,13 @@ import { Search, Filter, Star, MapPin, CheckCircle, ChevronRight, X, SlidersHori
 import { GoogleMap, useJsApiLoader, MarkerF, InfoWindowF, CircleF } from "@react-google-maps/api";
 import { getGoogleMapsApiKey, triggerHaptic } from "@/src/lib/capacitor";
 import { db, auth, collection, query, where, orderBy, onSnapshot, setDoc, updateDoc, doc, handleFirestoreError, OperationType, increment } from "@/src/firebase";
-import { limit } from "firebase/firestore";
+import { limit, getDoc } from "firebase/firestore";
 import { DidYouMeanSuggestion } from "./common/DidYouMeanSuggestion";
 import { findFuzzySuggestion, buildCandidateDictionary, matchTraderWithSearchQuery, textContainsTokenMatch, categoryMatchesSearch, CATEGORY_SYNONYMS, FuzzyMatchResult, CandidateItem } from "@/src/lib/fuzzyMatch";
 import { initSearchOptimizationService, recordUnmatchedSearch, onDynamicSynonymsUpdate } from "@/src/services/searchOptimizationService";
 import { cn, getDealPricing, getHomeownerAreaName } from "@/src/lib/utils";
-import { isWithinAdRadiusMiles, extractExplicitGeoPoint } from "@/src/lib/geoDistance";
+import { extractExplicitGeoPoint } from "@/src/lib/geoDistance";
+import { scoreAndSelectTopPromotedAds, fairShuffleByUid } from "@/src/lib/adFairness";
 import { Link, useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from "./AuthProvider";
 import { useCategories } from "../lib/CategoryProvider";
@@ -19,8 +20,9 @@ import { getTraderUnifiedTrustBadges } from "@/src/lib/trustBadges";
 import { TraderDocumentViewerModal } from "./TraderDocumentViewerModal";
 import { SlowTrustBadgesCarousel } from "./SlowTrustBadgesCarousel";
 import { SEO } from "./SEO";
+import PartnerAdvertisement from "./shared/PartnerAdvertisement";
 
-import { isDealSoldOut, isDealPaused, getRemainingSlots, getDealCapacityInfo, formatDealBadgeText, formatDealScheduleText } from "@/src/lib/flashDeals";
+import { isDealSoldOut, isDealPaused, isDealActive, getRemainingSlots, getDealCapacityInfo, formatDealBadgeText, formatDealScheduleText } from "@/src/lib/flashDeals";
 import { shareDeal, DealCountdownBadge } from "@/src/lib/dealUtils";
 import { getCategoryHotSearches } from "@/src/utils/tradePresets";
 import { toast } from "sonner";
@@ -252,6 +254,8 @@ export default function FindTrades() {
   const [postcodeFilterValue, setPostcodeFilterValue] = useState(() => localStorage.getItem("postcodeFilterValue") || "");
   const [tempPostcodeFilterEnabled, setTempPostcodeFilterEnabled] = useState(false);
   const [tempPostcodeFilterValue, setTempPostcodeFilterValue] = useState("");
+  const [hydratedPromotedProfiles, setHydratedPromotedProfiles] = useState<Record<string, Tradesperson>>({});
+  const trackedFeedImpressionsRef = React.useRef<Set<string>>(new Set());
 
   // --- View Mode & Google Map State ---
   const [viewMode, setViewMode] = useState<"list" | "map">("list");
@@ -792,9 +796,23 @@ export default function FindTrades() {
     // Subscribe to sanitized public_ads projection for search-feed promoted campaigns
     const adsQuery = query(collection(db, "public_ads"), where("isActive", "==", true), limit(50));
     const unsubAds = onSnapshot(adsQuery, (snapshot) => {
+      const nowMs = Date.now();
       const ads = snapshot.docs
         .map(d => ({ id: d.id, ...d.data() }))
-        .filter((ad: any) => ad.hasAvailableBudget !== false);
+        .filter((ad: any) => {
+          if (ad.isActive !== true) return false;
+          if (ad.approvalStatus && ad.approvalStatus !== "approved") return false;
+          if (ad.hasAvailableBudget === false || ad.paymentVerified === false) return false;
+          if (ad.endDate) {
+            const endMs = typeof ad.endDate?.toMillis === "function"
+              ? ad.endDate.toMillis()
+              : typeof ad.endDate?.seconds === "number"
+              ? ad.endDate.seconds * 1000
+              : Date.parse(String(ad.endDate));
+            if (Number.isFinite(endMs) && endMs <= nowMs) return false;
+          }
+          return true;
+        });
       setActiveAds(ads);
     }, (err) => {
       console.error("Error fetching active public search ads:", err);
@@ -822,10 +840,12 @@ export default function FindTrades() {
       });
     }
 
-    // Subscribe to active off-peak flash deals
-    const dealsQuery = query(collection(db, "flash_deals"), where("status", "==", "active"), limit(40));
+    // Subscribe to active off-peak flash deals (plus sold_out that rolled over to a fresh day)
+    const dealsQuery = query(collection(db, "flash_deals"), where("status", "in", ["active", "sold_out"]), limit(40));
     const unsubDeals = onSnapshot(dealsQuery, (snapshot) => {
-      const dbDeals = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      const dbDeals = snapshot.docs
+        .map(doc => ({ id: doc.id, ...doc.data() }))
+        .filter((d: any) => isDealActive(d));
       setAllDeals(dbDeals);
     }, (err) => {
       console.error("Error fetching active flash deals:", err);
@@ -840,6 +860,49 @@ export default function FindTrades() {
       unsubDeals();
     };
   }, []);
+
+  // Targeted hydration for paying promoted traders whose public_profile is outside the initial 250-doc slice
+  useEffect(() => {
+    if (!activeAds.length) return;
+    const loadedUids = new Set(tradespeople.map((t) => t.uid));
+    const missingUids = Array.from(
+      new Set(
+        activeAds
+          .map((ad: any) => String(ad.targetProfileId || ad.advertiserUid || "").trim())
+          .filter((uid) => uid.length > 0 && !loadedUids.has(uid) && !hydratedPromotedProfiles[uid])
+      )
+    ).slice(0, 25);
+
+    if (missingUids.length === 0) return;
+
+    let cancelled = false;
+    Promise.all(
+      missingUids.map(async (uid) => {
+        try {
+          const snap = await getDoc(doc(db, "public_profiles", uid));
+          if (snap.exists()) {
+            return { uid: snap.id, ...snap.data() } as Tradesperson;
+          }
+        } catch {
+          // Non-fatal fallback
+        }
+        return null;
+      })
+    ).then((fetched) => {
+      if (cancelled) return;
+      const updates: Record<string, Tradesperson> = {};
+      for (const tp of fetched) {
+        if (tp?.uid) updates[tp.uid] = tp;
+      }
+      if (Object.keys(updates).length > 0) {
+        setHydratedPromotedProfiles((prev) => ({ ...prev, ...updates }));
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAds, tradespeople, hydratedPromotedProfiles]);
 
   const isUserRecommended = (tp: Tradesperson, category: string) => {
     const manual = category !== "All" && tp.recommendedCategories?.includes(category);
@@ -923,105 +986,80 @@ export default function FindTrades() {
     setDisplayLimit(10);
   }, [selectedCategory, searchQuery, sortBy, minRating, verifiedOnly, postcodeFilterEnabled, postcodeFilterValue, quickEmergency, quickVerified, quickTopRated, quickFastReply]);
 
-  // Fair Dynamic Rotation Engine for Promoted Profiles (15-20 active promoters rotated fairly into top 3)
+  // Fair Dynamic Rotation Engine for Promoted Profiles (15-min avalanche rotation, 1 slot per trader, anti-hijacking, proximity & pacing)
   const finalDisplayList = useMemo(() => {
-    const userLocationPostcode = profile?.postcode?.toUpperCase().replace(/\s/g, "") || "";
-    const searchPostcode = postcodeFilterEnabled && postcodeFilterValue ? postcodeFilterValue.toUpperCase().replace(/\s/g, "") : "";
-    const effectiveSearchPostcode = searchPostcode || userLocationPostcode;
-
-    const matchingAds = activeAds.filter((ad: any) => {
-      if (ad.hasAvailableBudget === false) return false;
-
-      const placementMatch = !ad.placement || ad.placement === "search_feed" || ad.placement === "both";
-      if (!placementMatch) return false;
-
-      const targetUid = ad.targetProfileId || ad.advertiserUid;
-      const tp = targetUid ? tradespeople.find(t => t.uid === targetUid) : undefined;
-      if (!tp || tp.isDisabled || (tp as any).acceptingNewWork === false) return false;
-
-      // 1. Search Query Relevance Filter
-      if (searchQuery.trim().length > 0) {
-        const tpMatches = matchTraderWithSearchQuery(tp, searchQuery, candidateDictionary);
-        
-        const adMatches = 
-          (ad.title && textContainsTokenMatch(ad.title, searchQuery)) ||
-          (ad.tagline && textContainsTokenMatch(ad.tagline, searchQuery)) ||
-          ad.targetCategories?.some((cat: string) => {
-            if (!cat || cat.toLowerCase() === "all") return false;
-            return textContainsTokenMatch(cat, searchQuery);
-          });
-
-        if (!tpMatches && !adMatches) return false;
+    const tradespeopleByUid = new globalThis.Map<string, Tradesperson>();
+    for (const tp of tradespeople) {
+      tradespeopleByUid.set(tp.uid, tp);
+    }
+    for (const [uid, tp] of Object.entries(hydratedPromotedProfiles)) {
+      if (!tradespeopleByUid.has(uid)) {
+        tradespeopleByUid.set(uid, tp);
       }
+    }
 
-      // 2. Category Relevance Filter
-      if (selectedCategory !== "All") {
-        const adTargetsCategory = ad.targetCategories?.includes(selectedCategory);
-        const traderHasTrade = tp.trades?.includes(selectedCategory);
-        if (!adTargetsCategory && !traderHasTrade) return false;
-      }
-
-      // 3. Quick & Advanced Filter Matching
-      if (quickEmergency && !tp.isAvailableForEmergency) return false;
-      if ((quickVerified || verifiedOnly) && tp.verificationStatus !== "verified") return false;
-      if (quickTopRated && (tp.rating || 0) < 4.5) return false;
-      if (quickFastReply && (tp.responseRate || 0) < 70) return false;
-      if (minRating !== null && (tp.rating || 0) < minRating) return false;
-
-      // 4. Geodesic Haversine radius targeting check (AT-ADS-12)
-      return isWithinAdRadiusMiles({
-        promotionRadius: ad.promotionRadius,
-        traderCoords: extractExplicitGeoPoint(tp),
-        traderPostcode: tp.postcode || ad.postcodeArea,
-        searchCoords: extractExplicitGeoPoint(profile),
-        searchPostcode: effectiveSearchPostcode,
-      }).withinRadius;
+    const topPromotedCandidates = scoreAndSelectTopPromotedAds({
+      ads: activeAds,
+      tradespeopleByUid,
+      viewerRole: profile?.role === "tradesperson" ? "tradesperson" : "homeowner",
+      searchQuery,
+      selectedCategory,
+      quickFilters: {
+        quickEmergency,
+        quickVerified,
+        verifiedOnly,
+        quickTopRated,
+        quickFastReply,
+        minRating,
+      },
+      postcodeFilterEnabled,
+      postcodeFilterValue,
+      viewerCoords: extractExplicitGeoPoint(profile),
+      viewerPostcode: profile?.postcode || "",
+      maxSlots: 3,
+      bucketMinutes: 15,
+      matchTraderSearch: (tp, q) => matchTraderWithSearchQuery(tp, q, candidateDictionary),
+      textTokenMatch: textContainsTokenMatch,
     });
 
-    if (matchingAds.length === 0) {
+    if (topPromotedCandidates.length === 0) {
       return filteredTradespeople;
     }
 
-    // Dynamic hourly hash seed to rotate impressions across all active paying promoters
-    const currentHourSeed = new Date().getHours() + new Date().getDate() * 24 + new Date().getMonth() * 720;
-    
-    const scoredPromotedUids = matchingAds.map((ad: any) => {
-      const uid = String(ad.targetProfileId || ad.advertiserUid || ad.id);
-      let hash = 0;
-      for (let i = 0; i < uid.length; i++) {
-        hash = (hash << 5) - hash + uid.charCodeAt(i);
-        hash |= 0;
-      }
-      const pseudoRandomHash = Math.abs(hash + currentHourSeed) % 1000;
-      const tp = tradespeople.find(t => t.uid === uid);
-      const rating = tp?.rating || 4.0;
-      const score = pseudoRandomHash * (rating / 5);
+    const topPromotedUidSet = new Set(topPromotedCandidates.map((c) => c.uid));
+    const promotedTraders: (Tradesperson & {
+      isPromotedAd?: boolean;
+      adId?: string;
+      adData?: any;
+      promotedDistanceMiles?: number | null;
+    })[] = topPromotedCandidates.map((cand) => ({
+      ...cand.trader,
+      isPromotedAd: true,
+      adId: cand.adId,
+      adData: cand.adData,
+      promotedDistanceMiles: cand.distanceMiles,
+    }));
 
-      return { uid, score, adId: ad.id, adData: ad };
-    });
-
-    scoredPromotedUids.sort((a, b) => b.score - a.score);
-    const topPromotedCandidates = scoredPromotedUids.slice(0, 3);
-    const topPromotedUidSet = new Set(topPromotedCandidates.map(c => c.uid));
-
-    const promotedTraders: (Tradesperson & { isPromotedAd?: boolean; adId?: string; adData?: any })[] = [];
-    
-    topPromotedCandidates.forEach(cand => {
-      const tp = tradespeople.find(t => t.uid === cand.uid);
-      if (tp && !tp.isDisabled && (tp as any).acceptingNewWork !== false) {
-        promotedTraders.push({
-          ...tp,
-          isPromotedAd: true,
-          adId: cand.adId,
-          adData: cand.adData
-        });
-      }
-    });
-
-    const organicTraders = filteredTradespeople.filter(tp => !topPromotedUidSet.has(tp.uid));
-
+    const organicTraders = filteredTradespeople.filter((tp) => !topPromotedUidSet.has(tp.uid));
     return [...promotedTraders, ...organicTraders];
-  }, [filteredTradespeople, activeAds, selectedCategory, searchQuery, minRating, verifiedOnly, postcodeFilterEnabled, postcodeFilterValue, quickEmergency, quickVerified, quickTopRated, quickFastReply, profile, tradespeople]);
+  }, [
+    filteredTradespeople,
+    activeAds,
+    selectedCategory,
+    searchQuery,
+    minRating,
+    verifiedOnly,
+    postcodeFilterEnabled,
+    postcodeFilterValue,
+    quickEmergency,
+    quickVerified,
+    quickTopRated,
+    quickFastReply,
+    profile,
+    tradespeople,
+    hydratedPromotedProfiles,
+    candidateDictionary,
+  ]);
 
   const autocompleteSuggestions = useMemo(() => {
     const queryTrimmed = searchQuery.trim().toLowerCase();
@@ -1137,6 +1175,41 @@ export default function FindTrades() {
     return finalDisplayList.slice(0, displayLimit);
   }, [finalDisplayList, displayLimit]);
 
+  // Real search-feed impression tracking (once per promoted ad per session, excludes self-views)
+  useEffect(() => {
+    const promotedVisible = visibleTradespeople.filter((tp: any) => {
+      if (!tp?.isPromotedAd || !tp?.adId) return false;
+      const id = String(tp.adId);
+      if (id.startsWith("default") || id.startsWith("seed-")) return false;
+      if (user?.uid && tp.uid === user.uid) return false;
+      return !trackedFeedImpressionsRef.current.has(id);
+    });
+
+    if (promotedVisible.length === 0) return;
+
+    const timer = setTimeout(async () => {
+      const token = await auth.currentUser?.getIdToken().catch(() => null);
+      for (const tp of promotedVisible as any[]) {
+        const id = String(tp.adId);
+        if (trackedFeedImpressionsRef.current.has(id)) continue;
+        trackedFeedImpressionsRef.current.add(id);
+        fetch(`/api/ads/${encodeURIComponent(id)}/track`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            eventType: "impression",
+            placement: "search_feed",
+          }),
+        }).catch(() => {});
+      }
+    }, 600);
+
+    return () => clearTimeout(timer);
+  }, [visibleTradespeople, user?.uid]);
+
   // Zero-result Search Telemetry with session deduplication & cost optimization
   useEffect(() => {
     const trimmed = searchQuery.trim();
@@ -1249,16 +1322,9 @@ export default function FindTrades() {
       qualifyingPool = qualifyingPool.slice(0, 20); // Keep top 20 qualifying pool for rotation
     }
 
-    // Fair Equal-Chance Rotation: Time/session-based rotation seed so every qualifying trader gets equal exposure
-    const rotationSeed = Math.floor(Date.now() / (1000 * 60 * 15)); // Rotates every 15 minutes or session update
+    // Fair Equal-Chance Rotation: Full FNV-1a avalanche hash per 15-minute bucket
     const candidates = qualifyingPool.map(item => item.tp);
-
-    // Deterministic shuffle using candidate UID & rotation seed
-    const shuffled = [...candidates].sort((a, b) => {
-      const hashA = (a.uid.charCodeAt(0) + rotationSeed) % 17;
-      const hashB = (b.uid.charCodeAt(0) + rotationSeed) % 17;
-      return hashA - hashB;
-    });
+    const shuffled = fairShuffleByUid(candidates, Date.now(), 15);
 
     // Return maximum of 10 profiles for the trending section
     return shuffled.slice(0, 10);
@@ -1883,6 +1949,16 @@ export default function FindTrades() {
             </button>
           ))}
         </div>
+      </div>
+
+      {/* Paid Trader Spotlight Carousel on High-Intent Search Page */}
+      <div className="px-4">
+        <PartnerAdvertisement
+          role={profile?.role === "tradesperson" ? "tradesperson" : "homeowner"}
+          category={selectedCategory !== "All" ? selectedCategory : undefined}
+          showTicker={false}
+          className="mt-0 mb-5"
+        />
       </div>
 
       {/* Discovery / Hot Searches - Only visible when search is empty */}
@@ -2639,6 +2715,11 @@ export default function FindTrades() {
               <div className="bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 text-white px-4 py-1 flex items-center justify-between text-[11px] font-black uppercase tracking-wider">
                 <span className="flex items-center gap-1.5">
                   <Sparkles className="w-3.5 h-3.5 fill-white text-white animate-pulse" /> Promoted Profile
+                  {typeof (tp as any).promotedDistanceMiles === "number" && (
+                    <span className="text-[10px] font-bold opacity-95 normal-case">
+                      · {(tp as any).promotedDistanceMiles < 1 ? "< 1" : (tp as any).promotedDistanceMiles.toFixed(1)} mi away
+                    </span>
+                  )}
                 </span>
                 <span className="text-[9px] opacity-90 lowercase font-medium">sponsored</span>
               </div>

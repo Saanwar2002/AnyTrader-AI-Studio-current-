@@ -255,82 +255,6 @@ export default function Dashboard() {
         </div>
       </button>
 
-      {/* Homeowner-only Self-Service Upgrade to Tradesperson (Property Businesses intentionally excluded) */}
-      {canUpgradeToTradesperson && (
-        <div className="bg-white rounded-2xl border border-black p-4 sm:p-5 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-amber-400 text-black border border-black flex items-center justify-center shrink-0">
-              <Briefcase className="w-5 h-5" />
-            </div>
-            <div>
-              <h3 className="text-sm font-black text-black leading-tight">
-                Offer Your Services on AnyTrader
-              </h3>
-              <p className="text-xs font-medium text-black mt-1 leading-relaxed">
-                Start a side hustle or trade business using your existing account. Keep all your homeowner jobs and switch between Homeowner &amp; Tradesperson views anytime.
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => setShowBecomeTraderModal(true)}
-            className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white border border-black text-xs font-black shrink-0 cursor-pointer transition-colors"
-          >
-            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-            <span>Become a Tradesperson</span>
-          </button>
-        </div>
-      )}
-
-      {/* New Home Move-In Pack & Day-One Concierge Banner */}
-      {!isMoveInDismissed && (
-        <div className="relative w-full group">
-          <Link
-            to="/move-in"
-            className="w-full bg-gradient-to-r from-amber-500/10 via-orange-500/10 to-amber-500/15 border border-black p-4 sm:p-5 pr-12 sm:pr-14 rounded-2xl sm:rounded-3xl flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 sm:gap-4 shadow-sm hover:shadow-md transition-all block"
-          >
-            <div className="flex items-start sm:items-center gap-3.5 min-w-0">
-              <div className="w-10 h-10 sm:w-12 sm:h-12 bg-amber-500 text-slate-950 rounded-xl sm:rounded-2xl flex items-center justify-center shrink-0 shadow-sm border border-black group-hover:scale-105 transition-transform mt-0.5 sm:mt-0">
-                <KeyRound className="w-5 h-5 sm:w-6 sm:h-6" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h3 className="font-display font-black text-slate-900 text-base sm:text-lg leading-tight">
-                    📦 New Home Move-In Pack & Trade Hub
-                  </h3>
-                  <span className="text-[9px] sm:text-[10px] font-black uppercase tracking-wider bg-amber-200 text-amber-950 px-2 py-0.5 rounded-full border border-black/20 whitespace-nowrap">
-                    Estate Agent Ready
-                  </span>
-                </div>
-                <p className="text-xs sm:text-sm text-slate-700 font-bold mt-1 leading-snug">
-                  Day-One Checklist: Insurance Locks, Gas Safe Boiler Service, Deep Clean & 1-Click Quotes
-                </p>
-              </div>
-            </div>
-
-            <div className="bg-slate-900 text-white text-xs sm:text-sm font-black px-4 py-2.5 rounded-xl sm:rounded-2xl flex items-center justify-center gap-1.5 shrink-0 shadow-sm group-hover:bg-slate-800 transition-all border border-black w-full sm:w-auto">
-              <span>Open Move-In Hub</span>
-              <ChevronRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
-            </div>
-          </Link>
-
-          {/* Close/Dismiss Button in Top-Right Corner */}
-          <button
-            type="button"
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              setShowMoveInDismissModal(true);
-            }}
-            title="Dismiss Move-In Pack"
-            aria-label="Dismiss Move-In Pack"
-            className="absolute top-3 right-3 sm:top-4 sm:right-4 w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-white/90 hover:bg-white text-slate-700 hover:text-black border border-black flex items-center justify-center shadow-xs transition-all hover:scale-105 cursor-pointer z-10"
-          >
-            <X className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[2.5]" />
-          </button>
-        </div>
-      )}
-
       {/* Move-In Pack Dismissal Confirmation Modal */}
       {showMoveInDismissModal && (
         <div 
@@ -445,30 +369,40 @@ export default function Dashboard() {
       )}
 
       {/* Quick Actions */}
-      <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
-        <Link to="/find-trades" className="bg-white border border-black p-2.5 sm:p-3 rounded-xl flex flex-col items-center justify-center gap-1.5 font-bold text-slate-700 hover:bg-slate-50 transition-all shadow-sm group min-w-0 min-h-0 aspect-[4/5] sm:aspect-square">
-          <div className="w-8 h-8 bg-slate-50 rounded-lg flex items-center justify-center group-hover:bg-blue-50 transition-colors shrink-0">
-            <Search className="w-4 h-4 text-slate-400 group-hover:text-blue-600" />
-          </div>
-          <span className="text-[10px] sm:text-xs text-center leading-[1.1] truncate w-full px-1">Find Trades</span>
-        </Link>
-        <Link 
-          to="/analytics" 
-          className="bg-white border border-black p-2.5 sm:p-3 rounded-xl flex flex-col items-center justify-center gap-1.5 font-bold text-slate-700 hover:bg-slate-50 transition-all shadow-sm group min-w-0 min-h-0 aspect-[4/5] sm:aspect-square"
+      <div className="grid grid-cols-3 gap-2 sm:gap-3">
+        <Link
+          to="/find-trades"
+          className="h-11 sm:h-12 px-2.5 sm:px-4 bg-white hover:bg-slate-50 border border-black rounded-full flex items-center justify-center gap-1.5 sm:gap-2 font-extrabold text-black transition-all shadow-xs hover:shadow-sm active:scale-[0.98] group min-w-0"
         >
-          <div className="w-8 h-8 bg-slate-50 rounded-lg flex items-center justify-center group-hover:bg-green-50 transition-colors shrink-0">
-            <BarChart3 className="w-4 h-4 text-green-500" />
-          </div>
-          <span className="text-[10px] sm:text-xs text-center leading-[1.1] truncate w-full px-1">Analytics</span>
+          <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-blue-50 text-blue-600 group-hover:bg-blue-600 group-hover:text-white flex items-center justify-center transition-colors shrink-0">
+            <Search className="w-3.5 h-3.5 stroke-[2.5]" />
+          </span>
+          <span className="text-[11px] sm:text-xs font-extrabold text-black leading-tight truncate">
+            Find Trades
+          </span>
         </Link>
-        <Link 
-          to="/post-emergency-job" 
-          className="bg-red-50 border border-black p-2.5 sm:p-3 rounded-xl flex flex-col items-center justify-center gap-1.5 font-bold text-red-700 hover:bg-red-100 transition-all shadow-sm group min-w-0 min-h-0 aspect-[4/5] sm:aspect-square"
+        <Link
+          to="/analytics"
+          className="h-11 sm:h-12 px-2.5 sm:px-4 bg-white hover:bg-slate-50 border border-black rounded-full flex items-center justify-center gap-1.5 sm:gap-2 font-extrabold text-black transition-all shadow-xs hover:shadow-sm active:scale-[0.98] group min-w-0"
         >
-          <div className="w-8 h-8 bg-white rounded-lg flex items-center justify-center group-hover:bg-red-100 transition-colors border border-black/20 shrink-0">
-            <EmergencyIcon className="w-4 h-4 text-red-600" />
-          </div>
-          <span className="text-[9px] sm:text-[10px] text-center leading-[1.1]">Emergency<br/>Fast Job Post</span>
+          <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-emerald-50 text-emerald-600 group-hover:bg-emerald-600 group-hover:text-white flex items-center justify-center transition-colors shrink-0">
+            <BarChart3 className="w-3.5 h-3.5 stroke-[2.5]" />
+          </span>
+          <span className="text-[11px] sm:text-xs font-extrabold text-black leading-tight truncate">
+            Analytics
+          </span>
+        </Link>
+        <Link
+          to="/post-emergency-job"
+          className="h-11 sm:h-12 px-2.5 sm:px-4 bg-red-50 hover:bg-red-100 border border-black rounded-full flex items-center justify-center gap-1.5 sm:gap-2 font-extrabold text-red-700 transition-all shadow-xs hover:shadow-sm active:scale-[0.98] group min-w-0"
+        >
+          <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-red-600 text-white group-hover:bg-red-700 flex items-center justify-center transition-colors shrink-0">
+            <EmergencyIcon className="w-3.5 h-3.5 stroke-[2.5]" />
+          </span>
+          <span className="text-[10px] sm:text-xs font-extrabold text-red-700 leading-[1.05] text-left truncate">
+            <span className="block sm:inline">Emergency</span>
+            <span className="block sm:inline sm:ml-1 text-[9px] sm:text-xs font-bold text-red-600">Fast Post</span>
+          </span>
         </Link>
       </div>
 
@@ -830,6 +764,82 @@ export default function Dashboard() {
               ))
             )}
           </div>
+
+          {/* Homeowner-only Self-Service Upgrade to Tradesperson (Property Businesses intentionally excluded) */}
+          {canUpgradeToTradesperson && (
+            <div className="bg-white rounded-2xl border border-black p-4 sm:p-5 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-400 text-black border border-black flex items-center justify-center shrink-0">
+                  <Briefcase className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-black leading-tight">
+                    Offer Your Services on AnyTrader
+                  </h3>
+                  <p className="text-xs font-medium text-black mt-1 leading-relaxed">
+                    Start a side hustle or trade business using your existing account. Keep all your homeowner jobs and switch between Homeowner &amp; Tradesperson views anytime.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowBecomeTraderModal(true)}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white border border-black text-xs font-black shrink-0 cursor-pointer transition-colors"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                <span>Become a Tradesperson</span>
+              </button>
+            </div>
+          )}
+
+          {/* New Home Move-In Pack & Day-One Concierge Banner */}
+          {!isMoveInDismissed && (
+            <div className="relative w-full group">
+              <Link
+                to="/move-in"
+                className="w-full bg-gradient-to-r from-amber-500/10 via-orange-500/10 to-amber-500/15 border border-black p-4 sm:p-5 pr-12 sm:pr-14 rounded-2xl sm:rounded-3xl flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 sm:gap-4 shadow-sm hover:shadow-md transition-all block"
+              >
+                <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+                  <div className="w-10 h-10 sm:w-12 sm:h-12 bg-amber-500 text-slate-950 rounded-xl sm:rounded-2xl flex items-center justify-center shrink-0 shadow-sm border border-black group-hover:scale-105 transition-transform mt-0.5 sm:mt-0">
+                    <KeyRound className="w-5 h-5 sm:w-6 sm:h-6" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="font-display font-black text-slate-900 text-base sm:text-lg leading-tight">
+                        📦 New Home Move-In Pack & Trade Hub
+                      </h3>
+                      <span className="text-[9px] sm:text-[10px] font-black uppercase tracking-wider bg-amber-200 text-amber-950 px-2 py-0.5 rounded-full border border-black/20 whitespace-nowrap">
+                        Estate Agent Ready
+                      </span>
+                    </div>
+                    <p className="text-xs sm:text-sm text-slate-700 font-bold mt-1 leading-snug">
+                      Day-One Checklist: Insurance Locks, Gas Safe Boiler Service, Deep Clean & 1-Click Quotes
+                    </p>
+                  </div>
+                </div>
+
+                <div className="bg-slate-900 text-white text-xs sm:text-sm font-black px-4 py-2.5 rounded-xl sm:rounded-2xl flex items-center justify-center gap-1.5 shrink-0 shadow-sm group-hover:bg-slate-800 transition-all border border-black w-full sm:w-auto">
+                  <span>Open Move-In Hub</span>
+                  <ChevronRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
+                </div>
+              </Link>
+
+              {/* Close/Dismiss Button in Top-Right Corner */}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setShowMoveInDismissModal(true);
+                }}
+                title="Dismiss Move-In Pack"
+                aria-label="Dismiss Move-In Pack"
+                className="absolute top-3 right-3 sm:top-4 sm:right-4 w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-white/90 hover:bg-white text-slate-700 hover:text-black border border-black flex items-center justify-center shadow-xs transition-all hover:scale-105 cursor-pointer z-10"
+              >
+                <X className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[2.5]" />
+              </button>
+            </div>
+          )}
 
           {/* AI Home Health & Seasonal Preventive Maintenance Forecast */}
           <HomeHealthWidget 

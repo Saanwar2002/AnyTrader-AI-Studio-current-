@@ -55,6 +55,8 @@ export const PUBLIC_PROFILE_ALLOWED_KEYS = [
   "workingHours",
   "workingDays",
   "availability",
+  "dateOverrides",
+  "appointmentSettings",
   "acceptingNewWork",
   "isAcceptingRequests",
   "isAvailableForEmergency",
@@ -183,6 +185,7 @@ export function sanitizePublicProfilePayload(
     "hasVerifiedVideoProSubscription",
     "recommendedCategories",
     "referralBoostUntil",
+    "appointmentSettings",
     "isDisabled",
   ]);
 

@@ -204,15 +204,44 @@ export function assertCanAccessJob(user: AuthenticatedUser, jobData: Record<stri
   if (isUserAdminClaim(user)) {
     return;
   }
-  
-  const ownerId = jobData.homeownerId || jobData.userId || jobData.ownerId;
-  const assignedTraderId = jobData.tradespersonId || jobData.proId || jobData.traderId;
-  const isPublicOpen = jobData.status === "open" || jobData.status === "quoted";
 
-  if (user.uid === ownerId || user.uid === assignedTraderId || isPublicOpen) {
+  const ownerId = jobData.homeownerId || jobData.userId || jobData.ownerId || jobData.posterId;
+  const assignedTraderId =
+    jobData.acceptedTradespersonId ||
+    jobData.acceptedTraderId ||
+    jobData.assignedTraderId ||
+    jobData.tradespersonId ||
+    jobData.proId ||
+    jobData.traderId;
+  const targetedTraderId =
+    jobData.targetTradespersonId ||
+    jobData.targetTraderId ||
+    jobData.targetProId ||
+    jobData.directTraderId;
+  const invitedTraderIds: string[] = Array.isArray(jobData.invitedTraderIds)
+    ? jobData.invitedTraderIds
+    : [];
+  const visibility = String(jobData.visibility || "").toLowerCase();
+  const isPrivateDirectJob = Boolean(
+    jobData.isDirectQuote === true ||
+      jobData.isDirectJob === true ||
+      visibility === "direct" ||
+      visibility === "private" ||
+      targetedTraderId
+  );
+  const isPublicOpen =
+    !isPrivateDirectJob && (jobData.status === "open" || jobData.status === "quoted");
+
+  if (
+    user.uid === ownerId ||
+    user.uid === assignedTraderId ||
+    user.uid === targetedTraderId ||
+    invitedTraderIds.includes(user.uid) ||
+    isPublicOpen
+  ) {
     return;
   }
-  
+
   throw new ForbiddenError("You do not have permission to access this job.");
 }
 

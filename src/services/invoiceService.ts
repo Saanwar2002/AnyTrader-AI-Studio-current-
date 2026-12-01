@@ -27,7 +27,7 @@ export interface InvoiceData {
     accountNumber?: string;
   };
   tier: "free" | "pro";
-  status: "paid" | "unpaid" | "pending";
+  status: "paid" | "unpaid" | "pending" | "void";
   createdAt: any;
   dueDate: string;
   laborAmount: number;
@@ -38,6 +38,8 @@ export interface InvoiceData {
   totalAmount: number;
   isBrandedPro: boolean;
   notes?: string;
+  source?: "manual" | "job";
+  items?: Array<{ description: string; amount: number }>;
 }
 
 /**
@@ -273,6 +275,17 @@ export async function downloadInvoicePDF(invoice: InvoiceData): Promise<void> {
   const doc = new jsPDF();
   const isPro = invoice.isBrandedPro;
 
+  const invoiceDateFormatted = (() => {
+    try {
+      if (invoice.createdAt?.toDate) return invoice.createdAt.toDate().toLocaleDateString("en-GB");
+      if (invoice.createdAt) {
+        const d = new Date(invoice.createdAt);
+        if (!Number.isNaN(d.getTime())) return d.toLocaleDateString("en-GB");
+      }
+    } catch {}
+    return new Date().toLocaleDateString("en-GB");
+  })();
+
   // Header Background
   if (isPro) {
     // Elegant Dark Slate Header for Pro
@@ -291,7 +304,7 @@ export async function downloadInvoicePDF(invoice: InvoiceData): Promise<void> {
     doc.setFontSize(9);
     doc.setFont("helvetica", "normal");
     doc.setTextColor(226, 232, 240);
-    doc.text(`⚡ Verified Trader • Powered by AnyTrader`, 15, 28);
+    doc.text(`Verified Trader • Powered by AnyTrader`, 15, 28);
     if (invoice.tradespersonVatNumber) {
       doc.text(`VAT Reg No: ${invoice.tradespersonVatNumber}`, 15, 34);
     } else if (invoice.tradespersonPhone) {
@@ -306,8 +319,8 @@ export async function downloadInvoicePDF(invoice: InvoiceData): Promise<void> {
     doc.setFontSize(9);
     doc.setFont("helvetica", "normal");
     doc.setTextColor(226, 232, 240);
-    doc.text(`Date: ${new Date().toLocaleDateString("en-GB")}`, 195, 28, { align: "right" });
-    doc.text(`Status: ${invoice.status.toUpperCase()}`, 195, 34, { align: "right" });
+    doc.text(`Date: ${invoiceDateFormatted}`, 195, 28, { align: "right" });
+    doc.text(`Status: ${String(invoice.status || "unpaid").toUpperCase()}`, 195, 34, { align: "right" });
   } else {
     // Clean Standard Header for Free
     doc.setFillColor(241, 245, 249); // slate-100
@@ -322,7 +335,9 @@ export async function downloadInvoicePDF(invoice: InvoiceData): Promise<void> {
     doc.setFont("helvetica", "normal");
     doc.setTextColor(71, 85, 105);
     doc.text("Official Trade Invoice • Powered by AnyTrader", 15, 28);
-    if (invoice.tradespersonPhone) {
+    if (invoice.tradespersonVatNumber) {
+      doc.text(`VAT Reg No: ${invoice.tradespersonVatNumber}`, 15, 34);
+    } else if (invoice.tradespersonPhone) {
       doc.text(`Contact: ${invoice.tradespersonPhone}`, 15, 34);
     }
 
@@ -332,8 +347,8 @@ export async function downloadInvoicePDF(invoice: InvoiceData): Promise<void> {
     doc.text(invoice.invoiceNumber, 195, 20, { align: "right" });
     doc.setFontSize(9);
     doc.setFont("helvetica", "normal");
-    doc.text(`Date: ${new Date().toLocaleDateString("en-GB")}`, 195, 28, { align: "right" });
-    doc.text(`Status: ${invoice.status.toUpperCase()}`, 195, 34, { align: "right" });
+    doc.text(`Date: ${invoiceDateFormatted}`, 195, 28, { align: "right" });
+    doc.text(`Status: ${String(invoice.status || "unpaid").toUpperCase()}`, 195, 34, { align: "right" });
   }
 
   let y = 58;
@@ -393,42 +408,61 @@ export async function downloadInvoicePDF(invoice: InvoiceData): Promise<void> {
   doc.setTextColor(30, 41, 59);
 
   // Recompute display figures consistently so printed lines + summary always sum identically
+  const customItems = Array.isArray(invoice.items) && invoice.items.length > 0 ? invoice.items : null;
   const materialsAmount = Math.round(Number(invoice.materialsAmount || 0) * 100) / 100;
   const rawLaborAmount = Math.round(Number(invoice.laborAmount || 0) * 100) / 100;
   const platformFee = Math.round(Number(invoice.platformFee || 0) * 100) / 100;
-  const expectedSubtotal = Math.round((rawLaborAmount + materialsAmount) * 100) / 100;
+  const expectedSubtotal = customItems
+    ? Math.round(customItems.reduce((sum, item) => sum + Number(item?.amount || 0), 0) * 100) / 100
+    : Math.round((rawLaborAmount + materialsAmount) * 100) / 100;
   const subtotal = Math.round(Number(invoice.subtotal ?? expectedSubtotal) * 100) / 100;
   const vatAmount = Math.round(Number(invoice.vatAmount || 0) * 100) / 100;
   const totalAmount = Math.round((subtotal + vatAmount) * 100) / 100;
-  const showSplitCommission = platformFee > 0 && rawLaborAmount >= platformFee;
-  const netLaborLine = showSplitCommission
-    ? Math.round((rawLaborAmount - platformFee) * 100) / 100
-    : rawLaborAmount;
 
-  // Line 1: Labor (Net of Platform Allocation if itemized below)
-  doc.text(
-    showSplitCommission ? "Trade Labour & Professional Works (Net of Platform Fee)" : "Trade Labour & Professional Works",
-    20,
-    y + 6
-  );
-  doc.text(`£${netLaborLine.toFixed(2)}`, 185, y + 6, { align: "right" });
-  doc.line(15, y + 9, 195, y + 9);
-  y += 9;
+  if (customItems) {
+    for (const item of customItems) {
+      if (y > 235) {
+        doc.addPage();
+        y = 20;
+      }
+      const lineDesc = String(item?.description || "Trade Service").slice(0, 75);
+      const lineAmt = Math.round(Number(item?.amount || 0) * 100) / 100;
+      doc.text(lineDesc, 20, y + 6);
+      doc.text(`£${lineAmt.toFixed(2)}`, 185, y + 6, { align: "right" });
+      doc.line(15, y + 9, 195, y + 9);
+      y += 9;
+    }
+  } else {
+    const showSplitCommission = platformFee > 0 && rawLaborAmount >= platformFee;
+    const netLaborLine = showSplitCommission
+      ? Math.round((rawLaborAmount - platformFee) * 100) / 100
+      : rawLaborAmount;
 
-  // Line 2: Materials (if any)
-  if (materialsAmount > 0) {
-    doc.text("Materials & Parts Procurement", 20, y + 6);
-    doc.text(`£${materialsAmount.toFixed(2)}`, 185, y + 6, { align: "right" });
+    // Line 1: Labor (Net of Platform Allocation if itemized below)
+    doc.text(
+      showSplitCommission ? "Trade Labour & Professional Works (Net of Platform Fee)" : "Trade Labour & Professional Works",
+      20,
+      y + 6
+    );
+    doc.text(`£${netLaborLine.toFixed(2)}`, 185, y + 6, { align: "right" });
     doc.line(15, y + 9, 195, y + 9);
     y += 9;
-  }
 
-  // Line 3: AnyTrader Service Fee (strictly additive so netLaborLine + materialsAmount + platformFee === subtotal)
-  if (platformFee > 0) {
-    doc.text("AnyTrader Platform Processing & Guarantee Service Fee", 20, y + 6);
-    doc.text(`£${platformFee.toFixed(2)}`, 185, y + 6, { align: "right" });
-    doc.line(15, y + 9, 195, y + 9);
-    y += 9;
+    // Line 2: Materials (if any)
+    if (materialsAmount > 0) {
+      doc.text("Materials & Parts Procurement", 20, y + 6);
+      doc.text(`£${materialsAmount.toFixed(2)}`, 185, y + 6, { align: "right" });
+      doc.line(15, y + 9, 195, y + 9);
+      y += 9;
+    }
+
+    // Line 3: AnyTrader Service Fee (strictly additive so netLaborLine + materialsAmount + platformFee === subtotal)
+    if (platformFee > 0) {
+      doc.text("AnyTrader Platform Processing & Guarantee Service Fee", 20, y + 6);
+      doc.text(`£${platformFee.toFixed(2)}`, 185, y + 6, { align: "right" });
+      doc.line(15, y + 9, 195, y + 9);
+      y += 9;
+    }
   }
   y += 3;
 

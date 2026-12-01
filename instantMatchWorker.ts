@@ -18,6 +18,7 @@ function getStripeClient(): Stripe | null {
 let globalConfig: any = {
   imMaxAttempts: 10,
   imAttemptIntervalSeconds: 60,
+  imRequireOptIn: true,
   imRequireEmergencyToggle: false,
   imRequireVerified: true,
   imRequireCategoryMatch: true,
@@ -97,8 +98,45 @@ export async function expireAndRefundInstantMatch(db: admin.firestore.Firestore,
       leaseExpiresAtMs: nowMs + leaseMs, attemptCount: 1,
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     }, { merge: true });
-    return { action: "refund" as const, paymentIntentId, idempotencyKey, amount, currency, claimToken };
+    return { action: "refund" as const, paymentIntentId, idempotencyKey, amount, currency, claimToken, jobId: match.jobId || null, customerId: match.customerId || null, notifyHomeowner: true };
   });
+
+  // Notify homeowner and sync job instantMatchStatus when an Instant Match expires cleanly
+  if ((operation as any)?.jobId || (operation as any)?.customerId) {
+    try {
+      const opAny = operation as any;
+      if (opAny.jobId) {
+        await db.collection("jobs").doc(opAny.jobId).set(
+          {
+            instantMatchStatus: "expired",
+            updatedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
+      if (opAny.customerId && opAny.notifyHomeowner && reason !== "job_no_longer_open") {
+        const notifColl = db.collection("notifications");
+        if (notifColl && typeof notifColl.doc === "function") {
+          await notifColl.doc().set({
+            userId: opAny.customerId,
+            type: "instant_match_expired",
+            title: "Instant Match Fee Automatically Refunded",
+            message:
+              "No emergency specialist was immediately available for Instant Match dispatch. Your Instant Match fee is being automatically refunded, and your job remains open for local quotes.",
+            jobId: opAny.jobId || null,
+            link: opAny.jobId ? `/job/${opAny.jobId}` : "/dashboard",
+            actionPath: opAny.jobId ? `/job/${opAny.jobId}` : "/dashboard",
+            read: false,
+            isRead: false,
+            createdAt: new Date().toISOString(),
+          }).catch(() => {});
+        }
+      }
+    } catch {
+      // Non-blocking expiry notification failure
+    }
+  }
+
   if (operation.action !== "refund") return;
 
   if (!stripe) {
@@ -190,6 +228,22 @@ export async function processSearchingInstantMatch(
 ): Promise<{ action: "created_attempt" | "expired" | "waiting" | "skipped"; attemptNumber?: number }> {
   if (!matchData || matchData.status !== "searching") {
     return { action: "skipped" };
+  }
+
+  // Stop dispatching immediately if the underlying job was already cancelled, accepted, or closed
+  if (matchData.jobId) {
+    try {
+      const jobSnap = await db.collection("jobs").doc(matchData.jobId).get();
+      if (jobSnap.exists) {
+        const jStatus = String(jobSnap.data()?.status || "").toLowerCase();
+        if (["accepted", "in_progress", "completed", "cancelled", "disputed"].includes(jStatus)) {
+          await expireAndRefundInstantMatch(db, matchRef, getStripeClient(), "job_no_longer_open");
+          return { action: "expired" };
+        }
+      }
+    } catch {
+      // Continue safely if job read fails transiently
+    }
   }
 
   const attemptsSnap = await db.collection("instant_match_attempts")
@@ -525,11 +579,13 @@ export async function selectNextInstantMatchCandidate(
   let jobLat: number | null = null;
   let jobLng: number | null = null;
   let requiredCertifications: string[] | undefined;
+  let homeownerId: string | null = match?.customerId || null;
 
   if (match?.jobId) {
     const jobSnap = await db.collection("jobs").doc(match.jobId).get();
     if (jobSnap.exists) {
       const jobData = jobSnap.data() || {};
+      homeownerId = jobData.homeownerId || jobData.userId || jobData.ownerId || homeownerId;
       jobCategory = jobData.category || null;
       jobSubCategory = extractJobSubCategory(jobData) || null;
       jobPostcode = extractJobPostcode(jobData) || jobData.postcode || "";
@@ -615,6 +671,7 @@ export async function selectNextInstantMatchCandidate(
     jobLng,
     requiredCertifications,
     triedTraderIds,
+    homeownerId,
   };
 
   const rankedCandidates: Array<{

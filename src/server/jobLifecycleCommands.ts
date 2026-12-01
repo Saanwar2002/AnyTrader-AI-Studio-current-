@@ -950,10 +950,12 @@ export async function executeJobScheduleActionCommand(
     }
 
     const traderRef = tradespersonId ? db.collection("users").doc(tradespersonId) : null;
-    const traderSnap =
-      traderRef && (action === "accept_reschedule" || action === "confirm_booking")
-        ? await transaction.get(traderRef)
-        : null;
+    const traderPublicRef = tradespersonId ? db.collection("public_profiles").doc(tradespersonId) : null;
+    const needsCalendarSync = action === "accept_reschedule" || action === "confirm_booking";
+    const [traderSnap, traderPublicSnap] =
+      traderRef && traderPublicRef && needsCalendarSync
+        ? await Promise.all([transaction.get(traderRef), transaction.get(traderPublicRef)])
+        : [null, null];
 
     let calendarSynced = false;
     let notifyRecipientId: string | null = null;
@@ -1023,6 +1025,9 @@ export async function executeJobScheduleActionCommand(
         }
         dateOverrides[newDate] = "booked";
         transaction.update(traderRef, { dateOverrides, updatedAt: nowIso });
+        if (traderPublicRef && traderPublicSnap?.exists) {
+          transaction.update(traderPublicRef, { dateOverrides, updatedAt: nowIso });
+        }
         calendarSynced = true;
       }
 
@@ -1073,6 +1078,9 @@ export async function executeJobScheduleActionCommand(
         const dateOverrides: Record<string, string> = { ...(traderData.dateOverrides || {}) };
         dateOverrides[String(jobData.scheduledDate)] = "booked";
         transaction.update(traderRef, { dateOverrides, updatedAt: nowIso });
+        if (traderPublicRef && traderPublicSnap?.exists) {
+          transaction.update(traderPublicRef, { dateOverrides, updatedAt: nowIso });
+        }
         calendarSynced = true;
       }
 

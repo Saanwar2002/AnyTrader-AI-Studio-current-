@@ -11,8 +11,9 @@ import { toast } from "sonner";
 import { 
   BOMItem, MerchantQuoteComparison, CourierDispatchDetails, BOMOrderRecord,
   extractBillOfMaterials, compareMerchantsForBOM, calculateCourierDispatchQuote, 
-  createBOMOrder, TRADE_MERCHANTS 
+  createBOMOrder, fetchBOMOrderById, TRADE_MERCHANTS 
 } from "@/src/services/bomMerchantService";
+import { isLabourOnlyScope, resolveScheduledDeliveryLabel } from "@/src/lib/bomMaterialsHelpers";
 import { BomOrderStatusTracker } from "./BomOrderStatusTracker";
 import { useAuth } from "./AuthProvider";
 
@@ -23,6 +24,7 @@ interface BomOneClickOrderingModalProps {
   quote?: any;
   propertyPassportSpecs?: any;
   onOrderCreated?: (order: BOMOrderRecord) => void;
+  onOrderStatusUpdated?: (status: BOMOrderRecord["status"]) => void;
 }
 
 export function BomOneClickOrderingModal({
@@ -31,7 +33,8 @@ export function BomOneClickOrderingModal({
   job,
   quote,
   propertyPassportSpecs,
-  onOrderCreated
+  onOrderCreated,
+  onOrderStatusUpdated
 }: BomOneClickOrderingModalProps) {
   const { user, profile } = useAuth();
   
@@ -81,16 +84,64 @@ export function BomOneClickOrderingModal({
     isPassportComponent: false
   });
 
-  // Step 4 Completed Order
+  // Step 4 Completed Order & Billing Source
   const [completedOrder, setCompletedOrder] = useState<BOMOrderRecord | null>(null);
   const [isSubmittingOrder, setIsSubmittingOrder] = useState(false);
+  const [paymentSource, setPaymentSource] = useState<
+    "homeowner_materials_escrow" | "trader_trade_credit" | "stripe_card"
+  >(() =>
+    isLabourOnlyScope(quote?.quoteScope)
+      ? "homeowner_materials_escrow"
+      : "trader_trade_credit"
+  );
+  const [submissionKey, setSubmissionKey] = useState<string>("");
 
-  // Initialize and run AI extraction on open
+  const createFreshSubmissionKey = (jobId?: string) =>
+    `bom_${jobId || "adhoc"}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  // Initialize on open: show existing persisted BOM order if present, otherwise run AI extraction
   useEffect(() => {
-    if (isOpen) {
-      loadAI_BOM();
-    }
-  }, [isOpen, job?.id]);
+    if (!isOpen) return;
+    let cancelled = false;
+
+    setShowAddForm(false);
+    setEditingItemId(null);
+    setConfirmDeleteId(null);
+    setDeliveryAddress(job?.address?.line1 || job?.propertyName || "Site Address");
+    setPaymentSource(
+      isLabourOnlyScope(quote?.quoteScope)
+        ? "homeowner_materials_escrow"
+        : "trader_trade_credit"
+    );
+    setSubmissionKey(createFreshSubmissionKey(job?.id));
+
+    const initializeModal = async () => {
+      if (job?.hasBOMOrder && job?.bomOrderId) {
+        setLoading(true);
+        try {
+          const existing = await fetchBOMOrderById(job.bomOrderId);
+          if (cancelled) return;
+          if (existing) {
+            setCompletedOrder(existing);
+            setCurrentStep(4);
+            setLoading(false);
+            return;
+          }
+        } catch (err) {
+          console.error("Failed to fetch existing BOM order:", err);
+        }
+      }
+      if (cancelled) return;
+      setCompletedOrder(null);
+      setCurrentStep(1);
+      await loadAI_BOM();
+    };
+
+    initializeModal();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, job?.id, job?.bomOrderId, job?.hasBOMOrder]);
 
   const loadAI_BOM = async () => {
     setLoading(true);
@@ -284,13 +335,14 @@ export function BomOneClickOrderingModal({
     setIsSubmittingOrder(true);
     try {
       let courierDetails: CourierDispatchDetails | undefined = undefined;
+      const scheduledLabel = resolveScheduledDeliveryLabel(deliveryWindow);
 
       if (fulfillmentType === "courier_dispatch") {
         courierDetails = {
           vanType,
           vanTypeLabel: courierQuote.vanTypeLabel,
           deliveryWindow,
-          scheduledTime: deliveryWindow === "early_morning_0800" ? "Tomorrow 08:00 AM" : "ASAP (Within 90 mins)",
+          scheduledTime: scheduledLabel,
           pickupBranch: selectedMerchant.branchAddress,
           pickupAddress: selectedMerchant.branchAddress,
           deliveryAddress: deliveryAddress || "Site Location",
@@ -298,20 +350,19 @@ export function BomOneClickOrderingModal({
           courierFee: courierQuote.courierFee,
           platformCommission: courierQuote.platformCommission,
           driverPayout: courierQuote.driverPayout,
-          status: "assigned",
-          driverName: "Dave M. (Category 84 Express Courier)",
-          driverPhone: "+44 7700 900482",
-          vehiclePlate: "VE72 TKX (Ford Transit Custom)",
+          status: "unassigned",
           trackingCode: `TRK-VAN-${Math.floor(100000 + Math.random() * 900000)}`,
           notes: courierInstructions.trim() || undefined
         };
       }
 
+      const idempotencyKey = submissionKey || createFreshSubmissionKey(job?.id);
+
       const order = await createBOMOrder({
-        jobId: job?.id || "job_demo",
+        jobId: job?.id || undefined,
         jobTitle: job?.title || "Trade Renovation Project",
-        tradespersonId: user?.uid || "trader_123",
-        tradespersonName: profile?.firstName ? `${profile.firstName} ${profile.lastName || ''}` : "Verified Tradesperson",
+        tradespersonId: user?.uid || "",
+        tradespersonName: profile?.firstName ? `${profile.firstName} ${profile.lastName || ''}`.trim() : "Verified Tradesperson",
         homeownerId: job?.homeownerId || job?.userId,
         homeownerName: job?.homeownerName || "Homeowner",
         propertyId: job?.propertyId || job?.linkedPropertyId,
@@ -319,20 +370,24 @@ export function BomOneClickOrderingModal({
         selectedMerchant,
         fulfillmentType,
         courierDetails,
-        paymentSource: "homeowner_materials_escrow"
+        paymentSource,
+        idempotencyKey
       });
 
       setCompletedOrder(order);
       setCurrentStep(4);
       if (onOrderCreated) onOrderCreated(order);
+      if (order.courierDispatchWarning) {
+        toast.warning(order.courierDispatchWarning);
+      }
       toast.success(
         fulfillmentType === "click_and_collect"
-          ? `🎉 Click & Collect order reserved at ${selectedMerchant.merchantName}! Ready for 1-minute counter pickup.`
-          : `🚀 On-Demand Category 84 Courier dispatched! Driver arriving at site by ${courierDetails?.scheduledTime}.`
+          ? `Click & Collect order reserved at ${selectedMerchant.merchantName}. Ready for counter pickup.`
+          : `Materials order placed and Category 84 courier requested for ${scheduledLabel}.`
       );
-    } catch (err) {
+    } catch (err: any) {
       console.error("Order creation failed:", err);
-      toast.error("Failed to place BOM order");
+      toast.error(err?.message || "Failed to place BOM order");
     } finally {
       setIsSubmittingOrder(false);
     }
@@ -455,34 +510,39 @@ export function BomOneClickOrderingModal({
                   </div>
 
                   {/* Quote Scope & Billing Transparency Banner */}
-                  <div className={`p-3.5 rounded-2xl border flex items-start gap-3 text-xs ${
-                    quote?.quoteScope === "labour_only" 
-                      ? "bg-amber-500/10 border-amber-400/30 text-amber-200" 
-                      : "bg-emerald-500/10 border-emerald-400/30 text-emerald-200"
-                  }`}>
-                    <ShieldCheck className={`w-4 h-4 shrink-0 mt-0.5 ${
-                      quote?.quoteScope === "labour_only" ? "text-amber-400" : "text-emerald-400"
-                    }`} />
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <p className="font-extrabold text-white text-xs">
-                          {quote?.quoteScope === "labour_only" ? "Labour Only Quote Scope" : "All-Inclusive Package Scope"}
-                        </p>
-                        <span className={`text-[9px] font-bold px-2 py-0.5 rounded-full uppercase ${
-                          quote?.quoteScope === "labour_only" 
-                            ? "bg-amber-400 text-slate-950" 
-                            : "bg-emerald-400 text-slate-950"
-                        }`}>
-                          {quote?.quoteScope === "labour_only" ? "Homeowner Supplies Parts" : "Parts Included in Quote"}
-                        </span>
+                  {(() => {
+                    const labourOnly = isLabourOnlyScope(quote?.quoteScope);
+                    return (
+                      <div className={`p-3.5 rounded-2xl border flex items-start gap-3 text-xs ${
+                        labourOnly 
+                          ? "bg-amber-500/10 border-amber-400/30 text-amber-200" 
+                          : "bg-emerald-500/10 border-emerald-400/30 text-emerald-200"
+                      }`}>
+                        <ShieldCheck className={`w-4 h-4 shrink-0 mt-0.5 ${
+                          labourOnly ? "text-amber-400" : "text-emerald-400"
+                        }`} />
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <p className="font-extrabold text-white text-xs">
+                              {labourOnly ? "Labour Only Quote Scope" : "All-Inclusive Package Scope"}
+                            </p>
+                            <span className={`text-[9px] font-bold px-2 py-0.5 rounded-full uppercase ${
+                              labourOnly 
+                                ? "bg-amber-400 text-slate-950" 
+                                : "bg-emerald-400 text-slate-950"
+                            }`}>
+                              {labourOnly ? "Homeowner Supplies Parts" : "Parts Included in Quote"}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-300 leading-snug">
+                            {labourOnly
+                              ? "The agreed quote covers labour only. Materials are charged directly at merchant trade price with 0% AnyTrader markup."
+                              : `Materials are funded out of the agreed all-inclusive quote (£${quote?.amount || quote?.total || 'Agreed'}). Homeowner will not be billed twice.`}
+                          </p>
+                        </div>
                       </div>
-                      <p className="text-[11px] text-slate-300 leading-snug">
-                        {quote?.quoteScope === "labour_only"
-                          ? "The agreed quote covers labour only. Materials are charged directly at merchant trade trade price with 0% AnyTrader markup."
-                          : `Materials are funded out of the agreed all-inclusive quote (£${quote?.amount || quote?.total || 'Agreed'}). Homeowner will not be billed twice.`}
-                      </p>
-                    </div>
-                  </div>
+                    );
+                  })()}
 
                   {/* AI Extraction Context Banner */}
                   <div className="p-3.5 bg-blue-500/15 border border-blue-400/30 rounded-2xl flex items-start gap-3 text-xs">
@@ -1278,6 +1338,59 @@ export function BomOneClickOrderingModal({
                       </div>
                     </motion.div>
                   )}
+
+                  {/* Payment & Funding Source Selector */}
+                  <div className="p-4 bg-white text-black rounded-2xl border border-black space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h5 className="font-black text-xs text-black uppercase tracking-wider">
+                        Materials Funding Source
+                      </h5>
+                      <span className="text-[10px] font-bold text-slate-700">
+                        {isLabourOnlyScope(quote?.quoteScope)
+                          ? "Recommended: Homeowner Escrow"
+                          : "Recommended: Trade Account"}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {[
+                        {
+                          id: "homeowner_materials_escrow" as const,
+                          label: "Homeowner Escrow",
+                          desc: "Funded directly by client",
+                        },
+                        {
+                          id: "trader_trade_credit" as const,
+                          label: "Trade Account Credit",
+                          desc: "Covered by agreed quote",
+                        },
+                        {
+                          id: "stripe_card" as const,
+                          label: "Direct Payment Card",
+                          desc: "Pay at merchant checkout",
+                        },
+                      ].map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setPaymentSource(opt.id)}
+                          className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                            paymentSource === opt.id
+                              ? "bg-slate-900 text-white border-black"
+                              : "bg-slate-50 text-black border-black/30 hover:border-black"
+                          }`}
+                        >
+                          <p className="text-xs font-black leading-tight">{opt.label}</p>
+                          <p
+                            className={`text-[10px] mt-0.5 ${
+                              paymentSource === opt.id ? "text-slate-300" : "text-slate-700"
+                            }`}
+                          >
+                            {opt.desc}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -1288,12 +1401,11 @@ export function BomOneClickOrderingModal({
                   <BomOrderStatusTracker
                     order={completedOrder}
                     onStatusUpdate={(newStatus) => {
-                      setCompletedOrder({
-                        ...completedOrder,
-                        status: newStatus
-                      });
+                      setCompletedOrder((prev) =>
+                        prev ? { ...prev, status: newStatus } : prev
+                      );
+                      onOrderStatusUpdated?.(newStatus);
                     }}
-                    allowManualStageTesting={true}
                   />
 
                   {/* VAT Invoice & Making Tax Digital (MTD) Summary */}
@@ -1446,7 +1558,20 @@ export function BomOneClickOrderingModal({
 
             {/* Step 4 Done Button */}
             {currentStep === 4 && (
-              <div className="flex items-center gap-2 w-full sm:w-auto">
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCompletedOrder(null);
+                    setCurrentStep(1);
+                    setSubmissionKey(createFreshSubmissionKey(job?.id));
+                    loadAI_BOM();
+                  }}
+                  className="py-2.5 px-3.5 bg-white/10 hover:bg-white/20 text-amber-300 font-bold text-xs rounded-xl border border-white/20 transition flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>New Order</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => {

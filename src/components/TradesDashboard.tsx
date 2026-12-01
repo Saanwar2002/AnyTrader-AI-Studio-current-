@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useAuth } from "./AuthProvider";
 import { 
   collection, query, where, orderBy, onSnapshot, db, collectionGroup, handleFirestoreError, OperationType, limit, updateDoc, doc, getDoc, getDocs, setDoc
@@ -11,7 +11,7 @@ import {
   Briefcase, Clock, MessageSquare, CheckCircle2, 
   ChevronRight, Star, Search, BarChart3, PoundSterling, ShieldCheck, Zap, UserPlus,
   Image as ImageIcon, Video as VideoIcon, Loader2, MapPin, Share2, Calendar, X, Info, Award, ArrowRight,
-  ChevronDown, ChevronUp, Activity, XCircle, AlertCircle, RotateCw
+  ChevronDown, ChevronUp, Activity, XCircle, AlertCircle, RotateCw, Settings
 } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
@@ -23,12 +23,12 @@ import { SEO } from "./SEO";
 import PartnerPerks from "./PartnerPerks";
 import PartnerAdvertisement from "./shared/PartnerAdvertisement";
 import { getRegionalDemandData, RegionalDemand } from "@/src/services/demandHeatmapService";
-import { InstantMatchTraderAlert } from "./InstantMatchTraderAlert";
 import { FinancialDashboardWidget } from "./FinancialDashboardWidget";
 import { TraderMonetizationBanners } from "./TraderMonetizationBanners";
 import { 
   isDealSoldOut, 
   isDealPaused, 
+  isDealExpired,
   getRemainingSlots, 
   getDealCapacityInfo, 
   FLASH_DEAL_SCHEDULE_OPTIONS, 
@@ -37,16 +37,23 @@ import {
 } from "@/src/lib/flashDeals";
 import TraderNotificationPreferencesModal from "./TraderNotificationPreferencesModal";
 import DocumentComplianceReminderBanner from "./shared/DocumentComplianceReminderBanner";
-import { checkAndNotifyTraderMatches } from "@/src/services/traderNotificationEngine";
+import {
+  checkAndNotifyTraderMatches,
+  filterEligibleRecommendedJobs,
+} from "@/src/services/traderNotificationEngine";
 import { isTradeProviderAccount } from "@/src/lib/accountRoles";
 import { PUBLIC_OPEN_JOB_STATUSES, isOpenJobStatus, isProfileAcceptingNewWork } from "@/src/lib/marketplaceContracts";
 import { calculateJobFitForTrader } from "@/src/services/matchingEngine";
 import {
-  evaluateGeographicFit,
   extractTraderCategories,
-  hasExclusiveLeadAccess,
-  isWithinExclusiveWindow,
+  parseTimestampToMs,
 } from "@/src/lib/unifiedJobMatching";
+import {
+  mergeAndSortDirectRequests,
+  DECLINE_INVITE_REASONS,
+  type DeclineInviteReasonCode,
+} from "@/src/lib/directRequests";
+import { getApiUrl } from "@/src/lib/apiUrl";
 
 const iconMap: Record<string, any> = {
   Briefcase, Clock, MessageSquare, CheckCircle2, ChevronRight, Star, Search, BarChart3, PoundSterling, ShieldCheck, Zap, UserPlus, ImageIcon, VideoIcon
@@ -80,14 +87,50 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
   const [confirmingIM, setConfirmingIM] = useState(false);
   const [showIMToast, setShowIMToast] = useState(false);
   const [isSavingIM, setIsSavingIM] = useState(false);
+  const imConfirmTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (imConfirmTimeoutRef.current) clearTimeout(imConfirmTimeoutRef.current);
+    };
+  }, []);
+
+  const saveInstantMatchSettings = async (payload: {
+    enabled: boolean;
+    callOutFee?: number;
+    hourlyRate?: number;
+    terms?: string;
+  }) => {
+    if (!user) throw new Error("You must be signed in.");
+    const token = await user.getIdToken();
+    const res = await fetch("/api/instant-match/settings", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || "Unable to save Instant Match settings.");
+    }
+    return data;
+  };
   const [showSavingsInfo, setShowSavingsInfo] = useState(false);
   const [showTimingModal, setShowTimingModal] = useState(false);
   const [pendingDeleteDealId, setPendingDeleteDealId] = useState<string | null>(null);
 
-  // Background check for newly matched jobs according to schedule & emergency bypass
+  // Background check for newly matched jobs according to schedule & deduplicated emergency bypass
   useEffect(() => {
-    if (user && profile && (profile.role === "tradesperson" || profile.role === "business")) {
-      checkAndNotifyTraderMatches(profile).catch((e) => {
+    if (user && profile && isTradeProviderAccount(profile)) {
+      const quotedIds = new Set<string>(
+        activeQuotes.map((q: any) => String(q.jobId || "")).filter(Boolean)
+      );
+      checkAndNotifyTraderMatches(profile, {
+        quotedJobIds: quotedIds,
+        sysConfig,
+      }).catch((e) => {
         console.warn("Auto-match background check error:", e);
       });
     }
@@ -133,15 +176,22 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
   const [isProcessingExclusive, setIsProcessingExclusive] = useState(false);
   const [exclusiveCheckoutError, setExclusiveCheckoutError] = useState<string | null>(null);
 
-  // Off-Peak Quiet Period Flash Deals State
+  // Off-Peak Quiet Period Flash Deals & Incoming Direct Requests State
   const [myDeals, setMyDeals] = useState<any[]>([]);
-  const [directRequests, setDirectRequests] = useState<any[]>([]);
+  const [targetDirectRequests, setTargetDirectRequests] = useState<any[]>([]);
+  const [invitedDirectRequests, setInvitedDirectRequests] = useState<any[]>([]);
+  const [declineTargetJob, setDeclineTargetJob] = useState<any | null>(null);
+  const [declineReason, setDeclineReason] = useState<DeclineInviteReasonCode>("fully_booked");
+  const [declineNote, setDeclineNote] = useState("");
+  const [isDecliningInvite, setIsDecliningInvite] = useState(false);
   const [isCreatingDeal, setIsCreatingDeal] = useState(false);
+  const [editingDealId, setEditingDealId] = useState<string | null>(null);
   const [dealService, setDealService] = useState("");
   const [dealDiscount, setDealDiscount] = useState(20);
-  const [dealDay, setDealDay] = useState("Tuesday");
+  const [dealDay, setDealDay] = useState("All Week");
   const [dealDesc, setDealDesc] = useState("");
   const [dealOrigPrice, setDealOrigPrice] = useState("");
+  const [dealExpiresAt, setDealExpiresAt] = useState("");
   const [dealLimitType, setDealLimitType] = useState<"preset" | "custom" | "unlimited">("preset");
   const [dealMaxClaims, setDealMaxClaims] = useState<number | null>(5);
   const [customLimitInput, setCustomLimitInput] = useState("5");
@@ -149,144 +199,39 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
   const [editLimitNumber, setEditLimitNumber] = useState<number | string>(5);
   const [isSavingDeal, setIsSavingDeal] = useState(false);
 
-  const [sysConfig, setSysConfig] = useState<any>(null);
-
-  // Instant Match Alert State
-  const [activeIMAttempt, setActiveIMAttempt] = useState<any | null>(null);
-  const [activeIMJob, setActiveIMJob] = useState<any | null>(null);
-  const [showIMAlert, setShowIMAlert] = useState(false);
-
-  useEffect(() => {
-    if (!user) return;
-    const unsub = onSnapshot(query(
-      collection(db, "instant_match_attempts"),
-      where("traderId", "==", user.uid),
-      where("status", "in", ["pending", "notified"])
-    ), async (snap) => {
-      if (!snap.empty) {
-        const attemptArray = snap.docs.map(d => ({id: d.id, ...d.data()} as any));
-        // Sort by attempt number descending just in case, though there should only be one active
-        attemptArray.sort((a: any, b: any) => b.attemptNumber - a.attemptNumber);
-        const attempt = attemptArray[0];
-        
-        // Use embedded non-PII job summary from attempt doc first, falling back to public_job_cards (never crash on private jobs/{id})
-        try {
-          let resolvedJobId = attempt.jobId || null;
-          if (!resolvedJobId && attempt.instantMatchId) {
-            const matchDoc = await getDoc(doc(db, "instant_matches", attempt.instantMatchId)).catch(() => null);
-            if (matchDoc && matchDoc.exists()) {
-              resolvedJobId = matchDoc.data()?.jobId || null;
-            }
-          }
-
-          if (attempt.jobTitle || attempt.jobCategory) {
-            setActiveIMJob({
-              id: resolvedJobId || attempt.id,
-              title: attempt.jobTitle || `Emergency ${attempt.jobCategory || "Trade"} Job`,
-              category: attempt.jobCategory || "Emergency",
-              description: attempt.jobDescription || "",
-              postcode: attempt.jobPostcodeArea || "",
-              urgency: attempt.jobUrgency || "emergency",
-              location: { address: attempt.jobPostcodeArea || "Local area" },
-            });
-            setActiveIMAttempt(attempt);
-            setShowIMAlert(true);
-          } else if (resolvedJobId) {
-            const cardDoc = await getDoc(doc(db, "public_job_cards", resolvedJobId)).catch(() => null);
-            if (cardDoc && cardDoc.exists()) {
-              const cardData = cardDoc.data();
-              setActiveIMJob({
-                id: cardDoc.id,
-                ...cardData,
-                location: { address: cardData?.postcodeArea || cardData?.city || "Local area" },
-              });
-              setActiveIMAttempt(attempt);
-              setShowIMAlert(true);
-            } else {
-              setActiveIMJob({
-                id: resolvedJobId,
-                title: "Urgent Instant Match Job",
-                category: "Emergency",
-                location: { address: "Local area" },
-              });
-              setActiveIMAttempt(attempt);
-              setShowIMAlert(true);
-            }
-          }
-        } catch (e) {
-          console.error("Failed to load instant match job details:", e);
-        }
-      } else {
-        setShowIMAlert(false);
-        setActiveIMAttempt(null);
-        setActiveIMJob(null);
-      }
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, "instant_match_attempts");
+  const callFlashDealsApi = async (path: string, method: "POST" | "PATCH" | "DELETE", body?: Record<string, any>) => {
+    if (!user) throw new Error("Sign-in required.");
+    const token = await user.getIdToken();
+    const res = await fetch(path, {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
     });
-    return () => unsub();
-  }, [user]);
-
-  const handleAcceptIM = async () => {
-    if (!activeIMAttempt || !activeIMJob || !user) return;
-    try {
-      setShowIMAlert(false);
-      const token = await user.getIdToken();
-      const response = await fetch("/api/instant-match/respond", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          attemptId: activeIMAttempt.id,
-          action: "accept",
-        }),
-      });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(payload?.error || "Failed to accept instant match");
-      }
-
-      toast.success("Instant Match accepted! Please contact the customer immediately.");
-      navigate(`/job/${payload?.jobId || activeIMJob.id}`);
-    } catch (e: any) {
-      console.error(e);
-      toast.error(e?.message || "Failed to accept. It may have expired.");
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || "Unable to update Flash Deal.");
     }
+    return data;
   };
 
-  const handleDeclineIM = async () => {
-    if (!activeIMAttempt || !user) return;
-    setShowIMAlert(false);
-    try {
-      const token = await user.getIdToken();
-      await fetch("/api/instant-match/respond", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          attemptId: activeIMAttempt.id,
-          action: "decline",
-        }),
-      });
-      setActiveIMAttempt(null);
-      setActiveIMJob(null);
-    } catch (e) {
-      console.error(e);
-    }
-  };
+  const [sysConfig, setSysConfig] = useState<any>(null);
+  // Instant Match Emergency Dispatch alerts are now mounted globally in Layout.tsx (GlobalInstantMatchOverlay)
+  // so active traders receive alerts on every AnyTrader screen, not just TradesDashboard.
 
   const getExclusivePrice = () => {
-    if (sysConfig?.paidAddons?.exclusiveLeads?.price !== undefined) {
-      return sysConfig.paidAddons.exclusiveLeads.price;
+    const cfgPrice = Number(sysConfig?.paidAddons?.exclusiveLeads?.price ?? sysConfig?.exclusiveLeadsFee);
+    if (Number.isFinite(cfgPrice) && cfgPrice > 0) {
+      return cfgPrice;
     }
-    const tier = profile?.tierId || "Basic";
-    if (tier === "Basic") return 29;
-    if (tier.includes("Enterprise") || tier.includes("Highest") || tier.includes("Platinum")) return 19;
     return 29;
+  };
+
+  const getExclusiveEarlyMinutes = () => {
+    const raw = Number(sysConfig?.paidAddons?.exclusiveLeads?.earlyAccessMinutes ?? 30);
+    return Number.isFinite(raw) ? Math.min(120, Math.max(5, Math.round(raw))) : 30;
   };
 
   useEffect(() => {
@@ -462,7 +407,7 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
       setMyDeals([]);
     });
 
-    // Fetch incoming direct quote requests and claimed flash deals
+    // Fetch incoming direct quote requests and claimed flash deals (primary target + multi-trader invites)
     const directRequestsQuery = query(
       collection(db, "jobs"),
       where("targetTradespersonId", "==", user.uid),
@@ -471,9 +416,22 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
 
     const unsubscribeDirectRequests = onSnapshot(directRequestsQuery, (snapshot) => {
       const requests = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      setDirectRequests(requests);
+      setTargetDirectRequests(requests);
     }, (error) => {
       console.error("Error fetching direct requests for tradesperson:", error);
+    });
+
+    // Secondary/multi-trader invites via single-field array-contains index (no composite index required)
+    const invitedRequestsQuery = query(
+      collection(db, "jobs"),
+      where("invitedTraderIds", "array-contains", user.uid)
+    );
+
+    const unsubscribeInvitedRequests = onSnapshot(invitedRequestsQuery, (snapshot) => {
+      const requests = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setInvitedDirectRequests(requests);
+    }, (error) => {
+      console.error("Error fetching invited requests for tradesperson:", error);
     });
 
     return () => {
@@ -483,35 +441,98 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
       unsubscribePostedJobs();
       unsubscribeDeals();
       unsubscribeDirectRequests();
+      unsubscribeInvitedRequests();
     };
   }, [user, profile]);
 
-  const fetchRecommendations = async (bypassCache = false) => {
+  const mergedDirectRequests = React.useMemo(
+    () =>
+      mergeAndSortDirectRequests({
+        targetJobs: targetDirectRequests,
+        invitedJobs: invitedDirectRequests,
+        traderUid: user?.uid || "",
+        activeQuotes,
+      }),
+    [targetDirectRequests, invitedDirectRequests, user?.uid, activeQuotes]
+  );
+
+  const pendingDirectRequestsCount = React.useMemo(
+    () => mergedDirectRequests.filter((item) => !item.hasQuoted).length,
+    [mergedDirectRequests]
+  );
+
+  const handleConfirmDeclineInvite = async () => {
+    if (!user || !declineTargetJob?.id) return;
+    setIsDecliningInvite(true);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch(
+        getApiUrl(`/api/jobs/${encodeURIComponent(declineTargetJob.id)}/decline-invite`),
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            reason: declineReason,
+            note: declineNote.trim(),
+          }),
+        }
+      );
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(body?.error || "Could not decline request.");
+      }
+      toast.success("Request declined. The homeowner has been notified.");
+      setDeclineTargetJob(null);
+      setDeclineReason("fully_booked");
+      setDeclineNote("");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to decline request.");
+    } finally {
+      setIsDecliningInvite(false);
+    }
+  };
+
+  const fetchRecommendations = async (bypassCache = false, radiusOverride?: number) => {
     if (!user || !profile || !isTradeProviderAccount(profile)) return;
-    
+
     setIsRecommending(true);
     try {
       const cacheRef = doc(db, "users", user.uid, "recommendations", "current");
-      const CACHE_TTL_MS = 15 * 60 * 1000; // 15-minute fresh cache (prevents showing day-old closed jobs)
-      
+      const CACHE_TTL_MS = 15 * 60 * 1000; // 15-minute fresh cache
+      const quotedIds = new Set<string>(
+        activeQuotes.map((q: any) => String(q.jobId || "")).filter(Boolean)
+      );
+
       if (!bypassCache) {
-        const cacheSnap = await getDoc(cacheRef);
-        if (cacheSnap.exists()) {
-          const cacheData = cacheSnap.data();
-          const createdAt = cacheData.createdAt;
-          const cacheTime = createdAt ? new Date(createdAt).getTime() : 0;
-          if (Date.now() - cacheTime < CACHE_TTL_MS) {
-            const freshOpenJobs = (cacheData.jobs || []).filter((j: any) => isOpenJobStatus(j?.status));
-            setRecommendedJobs(freshOpenJobs);
-            setIsRecommending(false);
-            return;
+        try {
+          const cacheSnap = await getDoc(cacheRef);
+          if (cacheSnap.exists()) {
+            const cacheData = cacheSnap.data();
+            const cacheTime = parseTimestampToMs(cacheData.createdAt) || 0;
+            if (Date.now() - cacheTime < CACHE_TTL_MS && Array.isArray(cacheData.jobs)) {
+              // Always re-filter cached recommendations against live quoted/self/cert/exclusive/radius rules
+              const freshEligibleCached = filterEligibleRecommendedJobs(cacheData.jobs, profile, {
+                quotedJobIds: quotedIds,
+                sysConfig,
+                radiusMiles: radiusOverride,
+              });
+              setRecommendedJobs(freshEligibleCached);
+              setIsRecommending(false);
+              return;
+            }
           }
+        } catch (cacheReadErr) {
+          // Non-blocking: never let cache read failure abort live AI job recommendations
+          console.warn("[AI Recommendations] Cache read skipped:", cacheReadErr);
         }
       }
 
       // Match across ALL registered trader categories (up to Firestore `in` limit of 10), not just trades[0]
       const traderCategories = extractTraderCategories(profile).slice(0, 10);
-      
+
       // Query public_job_cards discovery projection (never private jobs collection; max 1 `in` clause per Firestore query)
       const q =
         traderCategories.length > 0
@@ -525,20 +546,19 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
               where("status", "in", [...PUBLIC_OPEN_JOB_STATUSES]),
               limit(30)
             );
-      
-      const snapshot = await getDocs(q);
 
-      // Filter by open status, Priority Offers exclusive window, and unified geodesic/postcode-centroid radius,
-      // then pre-rank with honest trader-facing Job Fit Score before Gemini refinement
-      const eligibleJobs = snapshot.docs
-        .map((docSnap: any) => ({ id: docSnap.id, ...docSnap.data() }))
-        .filter((job: any) => {
-          if (!isOpenJobStatus(job.status)) return false;
-          if (isWithinExclusiveWindow(job) && !hasExclusiveLeadAccess(profile)) return false;
-          if (Number(job.quoteCount || 0) >= 5) return false;
-          const geo = evaluateGeographicFit(profile, job);
-          return geo.withinRadius;
-        })
+      const snapshot = await getDocs(q);
+      const rawJobs = snapshot.docs.map((docSnap: any) => ({ id: docSnap.id, ...docSnap.data() }));
+
+      // Enforce unified strict eligibility: open status, under 5 quotes, not self-posted,
+      // not already quoted, regulated certifications verified, exclusive window respected, and within radius
+      const strictlyEligible = filterEligibleRecommendedJobs(rawJobs, profile, {
+        quotedJobIds: quotedIds,
+        sysConfig,
+        radiusMiles: radiusOverride,
+      });
+
+      const eligibleJobs = strictlyEligible
         .map((job: any) => {
           const fit = calculateJobFitForTrader(profile, job, { mode: "strict" });
           return {
@@ -591,11 +611,15 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
 
         setRecommendedJobs(enriched);
 
-        // Save to 15-minute Firestore cache
-        await setDoc(cacheRef, {
-          jobs: enriched,
-          createdAt: new Date().toISOString(),
-        });
+        // Save to 15-minute Firestore cache (non-blocking)
+        try {
+          await setDoc(cacheRef, {
+            jobs: enriched,
+            createdAt: new Date().toISOString(),
+          });
+        } catch (cacheWriteErr) {
+          console.warn("[AI Recommendations] Cache write skipped:", cacheWriteErr);
+        }
       } else {
         setRecommendedJobs([]);
       }
@@ -606,11 +630,19 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
     }
   };
 
+  const recCategoriesKey = profile ? extractTraderCategories(profile).join("|") : "";
+  const recQuotedKey = activeQuotes
+    .map((q: any) => String(q.jobId || ""))
+    .filter(Boolean)
+    .sort()
+    .join("|");
+  const recRadiusKey = Number(profile?.matchNotificationSettings?.radiusMiles ?? profile?.serviceRadius ?? 25);
+
   useEffect(() => {
-    if (activeJobs.length >= 0) {
+    if (user?.uid && profile && isTradeProviderAccount(profile)) {
       fetchRecommendations(false);
     }
-  }, [user, profile, activeJobs.length]);
+  }, [user?.uid, recCategoriesKey, profile?.postcode, recRadiusKey, activeJobs.length, recQuotedKey]);
 
   return (
     <div className={cn("space-y-6", !isSubView && "pb-12")}>
@@ -790,10 +822,20 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
               e.preventDefault();
               e.stopPropagation();
               if (!user) return;
-              
-              // If turning on and no pricing set, show setup
-              if (!profile?.isAvailableForInstantMatch && (!profile?.instantMatchPricing || !profile?.instantMatchPricing.callOutFee)) {
-                setImSetupData(profile?.instantMatchPricing || { callOutFee: "", hourlyRate: "", terms: "" });
+              const existingPricing = profile?.instantMatchPricing || (profile as any)?.instantMatchSettings;
+              const hasValidPricing =
+                existingPricing &&
+                existingPricing.callOutFee !== undefined &&
+                existingPricing.callOutFee !== "" &&
+                Number(existingPricing.hourlyRate) > 0;
+
+              // If turning on and no valid pricing set, open setup modal
+              if (!profile?.isAvailableForInstantMatch && !hasValidPricing) {
+                setImSetupData({
+                  callOutFee: existingPricing?.callOutFee !== undefined ? String(existingPricing.callOutFee) : "",
+                  hourlyRate: existingPricing?.hourlyRate !== undefined ? String(existingPricing.hourlyRate) : "",
+                  terms: existingPricing?.terms || "",
+                });
                 setShowInstantMatchSetup(true);
                 return;
               }
@@ -801,23 +843,23 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
               if (!confirmingIM) {
                 setConfirmingIM(true);
                 setShowIMToast(true);
-                setTimeout(() => setShowIMToast(false), 3000);
-                setTimeout(() => setConfirmingIM(false), 3000);
+                if (imConfirmTimeoutRef.current) clearTimeout(imConfirmTimeoutRef.current);
+                imConfirmTimeoutRef.current = setTimeout(() => {
+                  setShowIMToast(false);
+                  setConfirmingIM(false);
+                }, 3000);
                 return;
               }
+              if (imConfirmTimeoutRef.current) clearTimeout(imConfirmTimeoutRef.current);
               setConfirmingIM(false);
               setShowIMToast(false);
               try {
                 const nextIM = !profile?.isAvailableForInstantMatch;
-                await updateDoc(doc(db, "users", user.uid), {
-                  isAvailableForInstantMatch: nextIM
-                });
-                await setDoc(doc(db, "public_profiles", user.uid), {
-                  isAvailableForInstantMatch: nextIM
-                }, { merge: true }).catch(() => {});
-              } catch (error) {
+                await saveInstantMatchSettings({ enabled: nextIM });
+                toast.success(nextIM ? "Instant Match dispatch enabled!" : "Instant Match dispatch paused.");
+              } catch (error: any) {
                 console.error("Error updating Instant Match status:", error);
-                toast.error("Unable to update Instant Match status.");
+                toast.error(error?.message || "Unable to update Instant Match status.");
               }
             }}
             className={cn(
@@ -825,69 +867,103 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
               profile?.isAvailableForInstantMatch ? "bg-blue-50/70" : "hover:bg-slate-50"
             )}
           >
-            <div className="flex items-center gap-1.5 text-slate-900 font-extrabold">
-              <Zap className={cn("w-4 h-4 shrink-0 transition-colors", profile?.isAvailableForInstantMatch ? "text-[#2563EB] fill-[#2563EB]" : "text-slate-700")} />
-              <span className="text-[13px] tracking-tight font-extrabold text-slate-900">Instant Match</span>
+            <div className="flex items-center gap-1.5 text-black font-extrabold">
+              <Zap className={cn("w-4 h-4 shrink-0 transition-colors", profile?.isAvailableForInstantMatch ? "text-[#2563EB] fill-[#2563EB]" : "text-black")} />
+              <span className="text-[13px] tracking-tight font-extrabold text-black">Instant Match</span>
             </div>
-            {/* Compact Slider Switch */}
-            <div className={cn(
-              "w-[34px] h-[18px] rounded-full p-[2px] transition-colors relative flex items-center shrink-0 border border-black",
-              confirmingIM ? "bg-amber-400" : (profile?.isAvailableForInstantMatch ? "bg-[#2563EB]" : "bg-slate-200")
-            )}>
+            <div className="flex items-center gap-1.5">
+              {profile?.isAvailableForInstantMatch && (
+                <button
+                  type="button"
+                  title="Edit Instant Match Rates"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const ep = profile?.instantMatchPricing || (profile as any)?.instantMatchSettings || {};
+                    setImSetupData({
+                      callOutFee: ep.callOutFee !== undefined ? String(ep.callOutFee) : "0",
+                      hourlyRate: ep.hourlyRate !== undefined ? String(ep.hourlyRate) : "",
+                      terms: ep.terms || "",
+                    });
+                    setShowInstantMatchSetup(true);
+                  }}
+                  className="p-1 rounded-md border border-black bg-white hover:bg-slate-100 text-black transition-colors cursor-pointer"
+                >
+                  <Settings className="w-3 h-3" />
+                </button>
+              )}
+              {/* Compact Slider Switch */}
               <div className={cn(
-                "w-[12px] h-[12px] bg-white rounded-full shadow-xs transition-transform duration-200 ease-in-out shrink-0",
-                profile?.isAvailableForInstantMatch ? "translate-x-[16px]" : "translate-x-0"
-              )} />
+                "w-[34px] h-[18px] rounded-full p-[2px] transition-colors relative flex items-center shrink-0 border border-black",
+                confirmingIM ? "bg-amber-400" : (profile?.isAvailableForInstantMatch ? "bg-[#2563EB]" : "bg-slate-200")
+              )}>
+                <div className={cn(
+                  "w-[12px] h-[12px] bg-white rounded-full shadow-xs transition-transform duration-200 ease-in-out shrink-0",
+                  profile?.isAvailableForInstantMatch ? "translate-x-[16px]" : "translate-x-0"
+                )} />
+              </div>
             </div>
           </div>
 
           {/* Exclusive Job Offers Toggle */}
-          {sysConfig?.paywallEnabled !== false && (
-            <div
-              role="button"
-              tabIndex={0}
-              onClick={async (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                if (!profile?.hasExclusiveAddon) {
-                  setShowExclusiveModal(true);
-                } else {
-                  try {
-                    const newState = profile?.isExclusiveActive === false ? true : false;
-                    await updateDoc(doc(db, "users", user!.uid), {
-                      isExclusiveActive: newState
-                    });
-                    
-                    // Brief toast explanation
-                    if (newState) {
-                       toast.success("Priority Offers Activated: You will now receive early-access notifications for matching jobs.");
+          {sysConfig?.paywallEnabled !== false && sysConfig?.paidAddons?.exclusiveLeads?.enabled !== false && (() => {
+            const subStatus = String((profile as any)?.exclusiveSubscriptionStatus || "").toLowerCase();
+            const isSubHealthy =
+              profile?.hasExclusiveAddon === true &&
+              !["canceled", "cancelled", "unpaid", "incomplete_expired"].includes(subStatus);
+            const isPriorityOn = isSubHealthy && profile?.isExclusiveActive !== false;
+            return (
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={async (e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!isSubHealthy) {
+                    setShowExclusiveModal(true);
+                  } else {
+                    try {
+                      const newState = profile?.isExclusiveActive === false ? true : false;
+                      await updateDoc(doc(db, "users", user!.uid), {
+                        isExclusiveActive: newState
+                      });
+                      await setDoc(doc(db, "public_profiles", user!.uid), {
+                        isExclusiveActive: newState
+                      }, { merge: true }).catch(() => {});
+
+                      if (newState) {
+                        toast.success(`Priority Offers Active: You get ${getExclusiveEarlyMinutes()}-min early access to matching jobs.`);
+                      } else {
+                        toast.info("Priority Offers paused. You can re-enable anytime or manage billing in Billing.");
+                      }
+                    } catch (error) {
+                      console.error("Error toggling exclusive status", error);
+                      toast.error("Unable to update Priority Offers status right now.");
                     }
-                  } catch (error) {
-                    console.error("Error toggling exclusive status", error);
                   }
-                }
-              }}
-              className={cn(
-                "flex items-center justify-between gap-2.5 bg-white border border-black rounded-[10px] px-3 py-2 shadow-xs cursor-pointer select-none transition-all active:scale-[0.99] shrink-0",
-                (profile?.hasExclusiveAddon && profile?.isExclusiveActive !== false) ? "bg-blue-50/70" : "hover:bg-slate-50"
-              )}
-            >
-              <div className="flex items-center gap-1.5 text-slate-900 font-extrabold">
-                <Zap className={cn("w-4 h-4 shrink-0 transition-colors", (profile?.hasExclusiveAddon && profile?.isExclusiveActive !== false) ? "text-[#2563EB] fill-[#2563EB]" : "text-slate-700")} />
-                <span className="text-[13px] tracking-tight font-extrabold text-slate-900">Priority Offers</span>
-              </div>
-              {/* Compact Slider Switch */}
-              <div className={cn(
-                "w-[34px] h-[18px] rounded-full p-[2px] transition-colors relative flex items-center shrink-0 border border-black",
-                (profile?.hasExclusiveAddon && profile?.isExclusiveActive !== false) ? "bg-[#2563EB]" : "bg-slate-200"
-              )}>
+                }}
+                className={cn(
+                  "flex items-center justify-between gap-2.5 bg-white border border-black rounded-[10px] px-3 py-2 shadow-xs cursor-pointer select-none transition-all active:scale-[0.99] shrink-0",
+                  isPriorityOn ? "bg-blue-50/70" : "hover:bg-slate-50"
+                )}
+              >
+                <div className="flex items-center gap-1.5 text-black font-extrabold">
+                  <Zap className={cn("w-4 h-4 shrink-0 transition-colors", isPriorityOn ? "text-[#2563EB] fill-[#2563EB]" : "text-black")} />
+                  <span className="text-[13px] tracking-tight font-extrabold text-black">Priority Offers</span>
+                </div>
+                {/* Compact Slider Switch */}
                 <div className={cn(
-                  "w-[12px] h-[12px] bg-white rounded-full shadow-xs transition-transform duration-200 ease-in-out shrink-0",
-                  (profile?.hasExclusiveAddon && profile?.isExclusiveActive !== false) ? "translate-x-[16px]" : "translate-x-0"
-                )} />
+                  "w-[34px] h-[18px] rounded-full p-[2px] transition-colors relative flex items-center shrink-0 border border-black",
+                  isPriorityOn ? "bg-[#2563EB]" : "bg-slate-200"
+                )}>
+                  <div className={cn(
+                    "w-[12px] h-[12px] bg-white rounded-full shadow-xs transition-transform duration-200 ease-in-out shrink-0",
+                    isPriorityOn ? "translate-x-[16px]" : "translate-x-0"
+                  )} />
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
         </div>
       </div>
 
@@ -1020,29 +1096,31 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
       <FinancialDashboardWidget />
 
       {/* Incoming Direct Requests & Claimed Flash Deals */}
-      {directRequests.length > 0 && (
-        <div className="space-y-3 bg-gradient-to-r from-emerald-50 via-teal-50 to-blue-50 p-4 sm:p-5 rounded-3xl border border-emerald-300 shadow-sm animate-in fade-in">
-          <div className="flex items-center justify-between">
+      {mergedDirectRequests.length > 0 && (
+        <div className="space-y-3 bg-gradient-to-r from-emerald-50 via-teal-50 to-blue-50 p-4 sm:p-5 rounded-3xl border border-black shadow-sm animate-in fade-in">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <span className="w-8 h-8 rounded-full bg-emerald-600 text-white flex items-center justify-center font-black text-sm shadow-xs">
+              <span className="w-8 h-8 rounded-full bg-emerald-600 text-white flex items-center justify-center font-black text-sm shadow-xs shrink-0">
                 ⚡
               </span>
               <div>
-                <h2 className="text-base sm:text-lg font-black text-slate-900 leading-tight">
+                <h2 className="text-base sm:text-lg font-black text-black leading-tight">
                   Incoming Direct Requests & Claimed Deals
                 </h2>
-                <p className="text-[11px] sm:text-xs text-slate-600 font-medium">
+                <p className="text-[11px] sm:text-xs text-black/75 font-medium">
                   Homeowners who booked your Flash Deals or invited you directly to quote.
                 </p>
               </div>
             </div>
-            <span className="bg-emerald-600 text-white text-xs font-black px-2.5 py-1 rounded-full shadow-2xs">
-              {directRequests.length} Pending
+            <span className="bg-emerald-600 text-white text-xs font-black px-2.5 py-1 rounded-full shadow-2xs shrink-0">
+              {pendingDirectRequestsCount > 0
+                ? `${pendingDirectRequestsCount} Pending`
+                : `${mergedDirectRequests.length} Quoted`}
             </span>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-            {directRequests.map(job => (
+            {mergedDirectRequests.map(({ job, hasQuoted, myQuoteAmount }) => (
               <div
                 key={job.id}
                 className="bg-white p-4 rounded-2xl border border-black shadow-xs flex flex-col justify-between hover:shadow-md transition-all relative overflow-hidden group"
@@ -1059,59 +1137,151 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
 
                 <div className="space-y-1.5 pr-24">
                   <div className="flex items-center gap-2 max-w-full overflow-hidden flex-wrap">
-                    <span className="text-[10px] font-extrabold uppercase text-slate-500 bg-slate-100 px-2 py-0.5 rounded truncate whitespace-nowrap max-w-full">
+                    <span className="text-[10px] font-extrabold uppercase text-black bg-slate-100 px-2 py-0.5 rounded truncate whitespace-nowrap max-w-full">
                       {job.category} {job.subcategory ? `• ${job.subcategory}` : ''}
                     </span>
-                    {(() => {
-                      const qCount = job.quoteCount || 0;
-                      const isFull = qCount >= 5;
-                      return (
-                        <span className={cn(
-                          "text-[9px] font-black uppercase px-2 py-0.5 rounded-full transition-all",
-                          isFull
-                            ? "border-2 border-red-500 text-red-700 bg-red-50"
-                            : "border-2 border-emerald-500 text-emerald-800 bg-emerald-50 pulse-green-border"
-                        )}>
-                          {isFull ? 'Max Quotes Reached' : 'Seeking Quotes'}
-                        </span>
-                      );
-                    })()}
+                    {hasQuoted ? (
+                      <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded-full border border-emerald-600 text-emerald-800 bg-emerald-50">
+                        ✓ Quote Sent{myQuoteAmount != null ? ` (£${myQuoteAmount})` : ""}
+                      </span>
+                    ) : (
+                      <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded-full border-2 border-emerald-500 text-emerald-800 bg-emerald-50 pulse-green-border">
+                        Awaiting Your Quote
+                      </span>
+                    )}
                   </div>
-                  <h3 className="font-extrabold text-slate-900 text-sm line-clamp-1 group-hover:text-emerald-700 transition-colors">
+                  <h3 className="font-extrabold text-black text-sm line-clamp-1 group-hover:text-emerald-700 transition-colors">
                     {job.title}
                   </h3>
-                  <p className="text-xs text-slate-500 line-clamp-2 leading-snug">
+                  <p className="text-xs text-black/75 line-clamp-2 leading-snug">
                     {job.description}
                   </p>
 
                   {job.claimedDeal && (
-                    <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-2 mt-1.5 flex items-center justify-between text-xs">
-                      <span className="text-[10.5px] font-bold text-emerald-800">
+                    <div className="bg-emerald-50 border border-black rounded-lg p-2 mt-1.5 flex items-center justify-between text-xs">
+                      <span className="text-[10.5px] font-bold text-black">
                         Pre-Agreed Flash Rate:
                       </span>
-                      <span className="font-black text-emerald-700">
+                      <span className="font-black text-emerald-800">
                         £{job.claimedDeal.discountedPrice || job.claimedDeal.targetRate || job.claimedDeal.price}
                       </span>
                     </div>
                   )}
                 </div>
 
-                <div className="flex items-center justify-between border-t border-slate-100 mt-3 pt-3">
-                  <div className="flex items-center gap-1 text-[10px] font-bold text-slate-400 uppercase">
-                    <MapPin className="w-3 h-3" />
-                    <span>{formatJobLocation(job)}</span>
+                <div className="flex items-center justify-between gap-2 border-t border-slate-100 mt-3 pt-3">
+                  <div className="flex items-center gap-1 text-[10px] font-bold text-black/60 uppercase truncate">
+                    <MapPin className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{formatJobLocation(job)}</span>
                   </div>
 
-                  <Link
-                    to={`/job/${job.id}`}
-                    className="px-3.5 py-1.5 bg-black hover:bg-zinc-800 text-white text-xs font-black rounded-xl shadow-2xs flex items-center gap-1 transition-all"
-                  >
-                    <span>Review & Quote</span>
-                    <ChevronRight className="w-3.5 h-3.5" />
-                  </Link>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {!hasQuoted && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeclineTargetJob(job);
+                          setDeclineReason("fully_booked");
+                          setDeclineNote("");
+                        }}
+                        className="px-2.5 py-1.5 bg-white hover:bg-red-50 text-black hover:text-red-700 border border-black text-xs font-bold rounded-xl transition-all cursor-pointer"
+                      >
+                        Decline
+                      </button>
+                    )}
+                    <Link
+                      to={`/job/${job.id}`}
+                      className="px-3.5 py-1.5 bg-black hover:bg-zinc-800 text-white text-xs font-black rounded-xl shadow-2xs flex items-center gap-1 transition-all"
+                    >
+                      <span>{hasQuoted ? "View Quote" : "Review & Quote"}</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </Link>
+                  </div>
                 </div>
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {/* Decline Direct Invite Modal */}
+      {declineTargetJob && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-black max-w-md w-full p-5 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-black text-black">Decline Direct Request</h3>
+                <p className="text-xs text-black/70 mt-0.5 line-clamp-1">
+                  {declineTargetJob.title}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeclineTargetJob(null)}
+                disabled={isDecliningInvite}
+                className="p-1.5 rounded-lg border border-black hover:bg-slate-100 text-black cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <label className="text-xs font-black uppercase text-black block">
+                Reason for declining
+              </label>
+              <div className="space-y-1.5">
+                {DECLINE_INVITE_REASONS.map((option) => (
+                  <button
+                    key={option.code}
+                    type="button"
+                    onClick={() => setDeclineReason(option.code)}
+                    className={cn(
+                      "w-full text-left px-3 py-2 rounded-xl border text-xs font-bold transition-all cursor-pointer",
+                      declineReason === option.code
+                        ? "bg-black text-white border-black"
+                        : "bg-white text-black border-black hover:bg-slate-50"
+                    )}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs font-bold text-black block">
+                Optional note to homeowner
+              </label>
+              <textarea
+                value={declineNote}
+                onChange={(e) => setDeclineNote(e.target.value)}
+                maxLength={300}
+                rows={2}
+                placeholder="e.g. Fully booked until next Thursday..."
+                className="w-full px-3 py-2 rounded-xl border border-black text-xs text-black bg-white focus:outline-hidden"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setDeclineTargetJob(null)}
+                disabled={isDecliningInvite}
+                className="px-3.5 py-2 rounded-xl border border-black bg-white text-black text-xs font-bold hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeclineInvite}
+                disabled={isDecliningInvite}
+                className="px-4 py-2 rounded-xl border border-black bg-red-600 hover:bg-red-700 text-white text-xs font-black flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+              >
+                {isDecliningInvite && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Confirm Decline</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1149,7 +1319,8 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
           {recommendedJobs.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               {recommendedJobs.map((job) => {
-                const isCurrentlyBoosted = job.isBoosted && (job.boostExpiresAt ? new Date().getTime() < new Date(job.boostExpiresAt).getTime() : true);
+                const boostExpMs = parseTimestampToMs(job.boostExpiresAt);
+                const isCurrentlyBoosted = Boolean(job.isBoosted) && (boostExpMs ? Date.now() < boostExpMs : true);
                 
                 return (
                 <Link 
@@ -1471,17 +1642,27 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
               <span className="text-2xl">🍂</span> Quiet Period Off-Peak Deals
             </h2>
             <p className="text-xs text-slate-500 font-medium mt-1">
-              Increase your weekly bookings by offering off-peak weekday discounts. Showcased directly on the homeowner discovery feed!
+              Increase your weekly bookings with off-peak discounts. Daily booking caps reset automatically each day.
             </p>
           </div>
           <button
             onClick={() => {
-              setIsCreatingDeal(!isCreatingDeal);
-              setDealService(profile?.trades?.[0] || "");
-              setDealDiscount(20);
-              setDealDay("All Week");
-              setDealOrigPrice("");
-              setDealDesc("");
+              if (isCreatingDeal) {
+                setIsCreatingDeal(false);
+                setEditingDealId(null);
+              } else {
+                setEditingDealId(null);
+                setIsCreatingDeal(true);
+                setDealService(profile?.trades?.[0] || "");
+                setDealDiscount(20);
+                setDealDay("All Week");
+                setDealOrigPrice("");
+                setDealDesc("");
+                setDealExpiresAt("");
+                setDealLimitType("preset");
+                setDealMaxClaims(5);
+                setCustomLimitInput("5");
+              }
             }}
             className="flex items-center justify-center gap-1.5 px-4 h-11 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl font-bold transition-all text-xs active:scale-95 border border-black cursor-pointer shadow-sm shrink-0"
           >
@@ -1496,24 +1677,26 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
             exit={{ opacity: 0, height: 0 }}
             className="bg-slate-50 p-5 rounded-2xl border border-black space-y-4"
           >
-            <h3 className="text-xs font-black text-slate-400 uppercase tracking-wider">Flash Deal Builder</h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
+            <h3 className="text-xs font-black text-black uppercase tracking-wider">
+              {editingDealId ? "Edit Flash Deal" : "Flash Deal Builder"}
+            </h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-4">
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Service / Trade Title</label>
+                <label className="block text-xs font-bold text-black mb-1">Service / Trade Title</label>
                 <input
                   type="text"
                   value={dealService}
                   onChange={e => setDealService(e.target.value)}
                   placeholder="e.g. Boiler Servicing, Painting"
-                  className="w-full h-11 bg-white border border-black rounded-xl px-3 font-semibold text-xs text-slate-900 focus:outline-none"
+                  className="w-full h-11 bg-white border border-black rounded-xl px-3 font-semibold text-xs text-black focus:outline-none"
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Discount %</label>
+                <label className="block text-xs font-bold text-black mb-1">Discount %</label>
                 <select
                   value={dealDiscount}
                   onChange={e => setDealDiscount(Number(e.target.value))}
-                  className="w-full h-11 bg-white border border-black rounded-xl px-3 font-semibold text-xs text-slate-900 focus:outline-none"
+                  className="w-full h-11 bg-white border border-black rounded-xl px-3 font-semibold text-xs text-black focus:outline-none"
                 >
                   <option value={10}>10% Off</option>
                   <option value={15}>15% Off</option>
@@ -1525,11 +1708,11 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Deal Schedule / Active Days</label>
+                <label className="block text-xs font-bold text-black mb-1">Active Schedule</label>
                 <select
                   value={dealDay}
                   onChange={e => setDealDay(e.target.value)}
-                  className="w-full h-11 bg-white border border-black rounded-xl px-3 font-bold text-xs text-slate-900 focus:outline-none"
+                  className="w-full h-11 bg-white border border-black rounded-xl px-3 font-bold text-xs text-black focus:outline-none"
                 >
                   {FLASH_DEAL_SCHEDULE_OPTIONS.map(opt => (
                     <option key={opt.value} value={opt.value}>
@@ -1539,13 +1722,26 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Typical Price (£ - Optional)</label>
+                <label className="block text-xs font-bold text-black mb-1">Typical Price (£ - Optional)</label>
                 <input
                   type="number"
+                  min="1"
+                  max="50000"
+                  step="0.01"
                   value={dealOrigPrice}
                   onChange={e => setDealOrigPrice(e.target.value)}
                   placeholder="e.g. 100"
-                  className="w-full h-11 bg-white border border-black rounded-xl px-3 font-semibold text-xs text-slate-900 focus:outline-none"
+                  className="w-full h-11 bg-white border border-black rounded-xl px-3 font-semibold text-xs text-black focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-black mb-1">Offer End Date (Optional)</label>
+                <input
+                  type="date"
+                  min={new Date(Date.now() + 86400000).toISOString().slice(0, 10)}
+                  value={dealExpiresAt}
+                  onChange={e => setDealExpiresAt(e.target.value)}
+                  className="w-full h-11 bg-white border border-black rounded-xl px-3 font-semibold text-xs text-black focus:outline-none"
                 />
               </div>
             </div>
@@ -1554,15 +1750,15 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
             <div className="bg-white p-4 rounded-xl border border-black/30 space-y-2.5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                 <div>
-                  <label className="block text-xs font-black text-slate-800">
-                    Deal Booking Limit / Quantity for the Day 🛡️
+                  <label className="block text-xs font-black text-black">
+                    Daily Booking Limit / Quantity 🛡️
                   </label>
-                  <p className="text-[11px] text-slate-500">
-                    Control how many times this deal can be booked on the day so you never get overwhelmed. Once reached, the deal automatically shows as <strong>Sold Out</strong>.
+                  <p className="text-[11px] text-slate-600">
+                    Control how many homeowners can claim this deal each day (resets automatically every midnight UTC; max 1 claim per homeowner per day).
                   </p>
                 </div>
                 <span className="text-[11px] font-extrabold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 w-fit">
-                  {dealLimitType === "unlimited" ? "Unlimited Bookings" : `${dealLimitType === "custom" ? customLimitInput : dealMaxClaims} Bookings Max`}
+                  {dealLimitType === "unlimited" ? "Unlimited Bookings" : `${dealLimitType === "custom" ? customLimitInput : dealMaxClaims} Bookings / Day`}
                 </span>
               </div>
 
@@ -1599,7 +1795,7 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
                         "px-3 py-1.5 rounded-lg text-xs font-bold transition-all border cursor-pointer",
                         isSelected
                           ? "bg-black text-white border-black shadow-xs"
-                          : "bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-300"
+                          : "bg-slate-50 hover:bg-slate-100 text-black border-slate-300"
                       )}
                     >
                       {opt.label}
@@ -1610,38 +1806,38 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
 
               {dealLimitType === "custom" && (
                 <div className="flex items-center gap-2 pt-1">
-                  <span className="text-xs font-bold text-slate-600">Set Max Bookings:</span>
+                  <span className="text-xs font-bold text-black">Set Max Bookings:</span>
                   <input
                     type="number"
                     min="1"
-                    max="100"
+                    max="200"
                     value={customLimitInput}
                     onChange={(e) => setCustomLimitInput(e.target.value)}
-                    className="w-24 h-9 bg-slate-50 border border-black rounded-lg px-2.5 font-bold text-xs text-slate-900 focus:outline-none"
+                    className="w-24 h-9 bg-slate-50 border border-black rounded-lg px-2.5 font-bold text-xs text-black focus:outline-none"
                   />
-                  <span className="text-[11px] text-slate-500">deals max per day</span>
+                  <span className="text-[11px] text-slate-600">deals max per day</span>
                 </div>
               )}
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">Promo Message / Short Notes</label>
+              <label className="block text-xs font-bold text-black mb-1">Promo Message / Short Notes</label>
               <textarea
                 value={dealDesc}
                 onChange={e => setDealDesc(e.target.value)}
-                placeholder="e.g. Free filter cleaning included. Valid for any residential boiler booked for this Tuesday."
+                placeholder="e.g. Free filter cleaning included. Valid for any residential boiler booked for off-peak slots."
                 rows={2}
-                className="w-full bg-white border border-black rounded-xl p-3 font-semibold text-xs text-slate-900 focus:outline-none"
+                className="w-full bg-white border border-black rounded-xl p-3 font-semibold text-xs text-black focus:outline-none"
               />
             </div>
 
-            <div className="flex items-center justify-between pt-2">
-              <span className="text-[10px] text-slate-500 font-bold italic">
-                Preview: {dealDiscount}% off {dealService || 'Service'} · {formatDealScheduleText(dealDay)} ({dealLimitType === 'unlimited' ? 'Unlimited' : `Cap: ${dealLimitType === 'custom' ? customLimitInput : dealMaxClaims} claims`})
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2">
+              <span className="text-[10px] text-slate-600 font-bold italic">
+                Preview: {dealDiscount}% off {dealService || 'Service'} · {formatDealScheduleText(dealDay)} ({dealLimitType === 'unlimited' ? 'Unlimited' : `Cap: ${dealLimitType === 'custom' ? customLimitInput : dealMaxClaims}/day`}){dealExpiresAt ? ` · Ends ${dealExpiresAt}` : ""}
               </span>
               <button
                 type="button"
-                disabled={isSavingDeal || !dealService}
+                disabled={isSavingDeal || !dealService.trim()}
                 onClick={async () => {
                   if (!user) return;
                   setIsSavingDeal(true);
@@ -1653,42 +1849,42 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
                         ? Number(customLimitInput) || 5
                         : Number(dealMaxClaims) || 5;
 
-                    const dealId = `deal-${Date.now()}`;
-                    const dealObj = {
-                      id: dealId,
-                      traderId: user.uid,
-                      traderName: profile?.name || "Verified Trader",
-                      traderBusinessName: profile?.businessName || profile?.name || "Verified Specialist",
-                      traderAvatarUrl: profile?.avatarUrl || "",
-                      service: dealService,
-                      category: profile?.primaryCategory || profile?.trade || (profile?.trades && profile?.trades[0]) || "General",
+                    const expiresIso = dealExpiresAt
+                      ? new Date(`${dealExpiresAt}T23:59:59.000Z`).toISOString()
+                      : null;
+
+                    const payload = {
+                      service: dealService.trim(),
                       discountPercentage: Number(dealDiscount),
                       originalPrice: dealOrigPrice ? Number(dealOrigPrice) : null,
-                      discountedPrice: dealOrigPrice ? Number(dealOrigPrice) * (1 - Number(dealDiscount) / 100) : null,
                       dayOfWeek: dealDay,
-                      description: dealDesc || `Special weekday discount for off-peak bookings.`,
-                      status: "active",
+                      description: dealDesc.trim() || "Special off-peak weekday discount for direct bookings.",
                       maxClaims: finalMaxClaims,
-                      claimedCount: 0,
-                      createdAt: new Date().toISOString(),
-                      city: profile?.city || "",
-                      postcode: profile?.postcode || "",
-                      rating: profile?.rating || 5.0,
-                      totalReviews: profile?.totalReviews || 0
+                      expiresAt: expiresIso,
                     };
-                    await setDoc(doc(db, "flash_deals", dealId), dealObj);
+
+                    if (editingDealId) {
+                      await callFlashDealsApi(`/api/flash-deals/${encodeURIComponent(editingDealId)}`, "PATCH", {
+                        action: "edit",
+                        ...payload,
+                      });
+                      toast.success("Flash Deal updated!");
+                    } else {
+                      await callFlashDealsApi("/api/flash-deals", "POST", payload);
+                      toast.success("Quiet Period Flash Deal published live with daily booking limit!");
+                    }
                     setIsCreatingDeal(false);
-                    toast.success("Quiet Period Flash Deal published live with booking limit!");
-                  } catch (e) {
-                    console.error("Error creating flash deal:", e);
-                    toast.error("Failed to publish flash deal.");
+                    setEditingDealId(null);
+                  } catch (e: any) {
+                    console.error("Error saving flash deal:", e);
+                    toast.error(e?.message || "Failed to save flash deal.");
                   } finally {
                     setIsSavingDeal(false);
                   }
                 }}
                 className="px-5 h-11 bg-black hover:bg-zinc-800 text-white rounded-xl text-xs font-extrabold transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
-                {isSavingDeal ? <Loader2 className="w-4 h-4 animate-spin" /> : "Publish Live Deal"}
+                {isSavingDeal ? <Loader2 className="w-4 h-4 animate-spin" /> : editingDealId ? "Save Changes" : "Publish Live Deal"}
               </button>
             </div>
           </motion.div>
@@ -1696,38 +1892,42 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
 
         <div className="space-y-3">
           <div className="flex items-center justify-between">
-            <h3 className="text-xs font-extrabold text-slate-400 uppercase tracking-wider">
-              My Active Flash Deals & Capacity Limits
+            <h3 className="text-xs font-extrabold text-slate-500 uppercase tracking-wider">
+              My Active Flash Deals &amp; Capacity Limits
             </h3>
             {myDeals.length > 0 && (
-              <span className="text-[11px] font-bold text-slate-500">
-                {myDeals.length} Deal{myDeals.length === 1 ? "" : "s"} Configured
+              <span className="text-[11px] font-bold text-slate-600">
+                {myDeals.length} Deal{myDeals.length === 1 ? "" : "s"} Configured (Max 5 active)
               </span>
             )}
           </div>
 
           {myDeals.length === 0 ? (
             <div className="border border-dashed border-black/30 bg-slate-50 p-6 rounded-2xl text-center">
-              <p className="text-slate-500 text-xs font-medium">You don't have any active off-peak deals currently.</p>
-              <p className="text-[10px] text-slate-400 mt-1">Create one above to show up in the Deals Feed with automated booking limit protection!</p>
+              <p className="text-slate-600 text-xs font-medium">You don't have any active off-peak deals currently.</p>
+              <p className="text-[10px] text-slate-500 mt-1">Create one above to show up in the Deals Feed with automated daily booking protection!</p>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {myDeals.map(deal => {
-                const soldOut = isDealSoldOut(deal);
+                const cap = getDealCapacityInfo(deal);
+                const soldOut = cap.isSoldOut;
+                const expired = cap.isExpired || isDealExpired(deal);
                 const paused = isDealPaused(deal);
-                const isUnlimited = deal.maxClaims === null || deal.maxClaims === undefined || deal.maxClaims <= 0;
-                const claims = Number(deal.claimedCount) || 0;
-                const max = Number(deal.maxClaims) || 0;
-                const remaining = isUnlimited ? null : Math.max(0, max - claims);
-                const progressPct = isUnlimited ? 0 : Math.min(100, Math.round((claims / (max || 1)) * 100));
+                const isUnlimited = cap.isUnlimited;
+                const claims = cap.claimed;
+                const max = cap.max || 0;
+                const remaining = cap.remaining;
+                const progressPct = cap.progressPct;
 
                 return (
                   <div
                     key={deal.id}
                     className={cn(
                       "border rounded-2xl p-4 flex flex-col justify-between relative overflow-hidden transition-all shadow-xs",
-                      soldOut
+                      expired
+                        ? "border-red-400 bg-red-50/40"
+                        : soldOut
                         ? "border-amber-400 bg-amber-50/40"
                         : paused
                         ? "border-slate-300 bg-slate-50/60"
@@ -1745,13 +1945,17 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
                         </span>
                       </div>
 
-                      {paused ? (
+                      {expired ? (
+                        <span className="bg-red-600 text-white font-black text-[9px] px-2.5 py-0.5 uppercase rounded-full shadow-2xs">
+                          ⏱️ Expired
+                        </span>
+                      ) : paused ? (
                         <span className="bg-slate-700 text-white font-black text-[9px] px-2.5 py-0.5 uppercase rounded-full shadow-2xs">
                           ⏸️ Paused
                         </span>
                       ) : soldOut ? (
                         <span className="bg-amber-600 text-white font-black text-[9px] px-2.5 py-0.5 uppercase rounded-full shadow-2xs animate-pulse">
-                          🔴 Sold Out (Limit Reached)
+                          🔴 Sold Out Today
                         </span>
                       ) : (
                         <span className="bg-emerald-600 text-white font-black text-[9px] px-2.5 py-0.5 uppercase rounded-full shadow-2xs">
@@ -1762,13 +1966,18 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
 
                     {/* Deal Info */}
                     <div className="space-y-1.5">
-                      <h4 className="font-extrabold text-slate-900 text-sm">{deal.service}</h4>
-                      <p className="text-xs text-slate-500 line-clamp-2 leading-snug">{deal.description}</p>
+                      <h4 className="font-extrabold text-black text-sm">{deal.service}</h4>
+                      <p className="text-xs text-slate-600 line-clamp-2 leading-snug">{deal.description}</p>
                       
                       {deal.originalPrice && (
-                        <p className="text-xs font-extrabold text-slate-600">
-                          Price: <span className="line-through text-slate-400 mr-1.5">£{deal.originalPrice}</span> 
-                          <span className="text-emerald-600">£{deal.discountedPrice?.toFixed(0)}</span>
+                        <p className="text-xs font-extrabold text-black">
+                          Price: <span className="line-through text-slate-400 mr-1.5">£{Number(deal.originalPrice).toFixed(2)}</span> 
+                          <span className="text-emerald-700">£{Number(deal.discountedPrice || 0).toFixed(2)}</span>
+                        </p>
+                      )}
+                      {deal.expiresAt && (
+                        <p className="text-[10.5px] font-bold text-amber-800">
+                          {expired ? "Ended" : "Ends"}: {new Date(deal.expiresAt).toLocaleDateString()}
                         </p>
                       )}
                     </div>
@@ -1776,15 +1985,15 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
                     {/* Capacity & Claim Progress Tracker */}
                     <div className="bg-slate-100/90 border border-slate-200 rounded-xl p-2.5 mt-3 space-y-1.5">
                       <div className="flex items-center justify-between text-[11px] font-extrabold">
-                        <span className="text-slate-700 flex items-center gap-1">
-                          <span>📊 Booking Capacity:</span>
+                        <span className="text-black flex items-center gap-1">
+                          <span>📊 Today&apos;s Capacity:</span>
                         </span>
                         {isUnlimited ? (
                           <span className="text-emerald-700 font-black">
-                            Unlimited ({claims} booked)
+                            Unlimited ({claims} today)
                           </span>
                         ) : (
-                          <span className={cn("font-black", soldOut ? "text-amber-700" : "text-slate-800")}>
+                          <span className={cn("font-black", soldOut ? "text-amber-700" : "text-black")}>
                             {claims} of {max} Claimed ({progressPct}%)
                           </span>
                         )}
@@ -1803,17 +2012,21 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
                       )}
 
                       <div className="flex items-center justify-between text-[10px] pt-0.5 font-bold">
-                        {soldOut ? (
+                        {expired ? (
+                          <span className="text-red-700 font-extrabold">
+                            Offer ended — click Edit Deal to extend the end date.
+                          </span>
+                        ) : soldOut ? (
                           <span className="text-amber-800 font-extrabold flex items-center gap-1">
-                            ⚠️ Deal is grayed out for homeowners. Add slots below to reactivate.
+                            ⚠️ Daily cap reached. Resets tomorrow, or add slots below.
                           </span>
                         ) : isUnlimited ? (
-                          <span className="text-slate-500">
-                            Homeowners can claim without booking caps.
+                          <span className="text-slate-600">
+                            Homeowners can claim without daily caps (1 per homeowner/day).
                           </span>
                         ) : (
                           <span className="text-emerald-700 font-black">
-                            🔥 {remaining} spot{remaining === 1 ? "" : "s"} remaining before auto-close.
+                            🔥 {remaining} spot{remaining === 1 ? "" : "s"} remaining today before auto-close.
                           </span>
                         )}
                       </div>
@@ -1821,85 +2034,110 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
 
                     {/* Quick Reactivation & Slot Adjustment Controls */}
                     <div className="bg-slate-50 border border-slate-200 rounded-xl p-2 mt-2 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[10px] font-black text-slate-500 uppercase tracking-tight">
-                          Manage Deal Slots:
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-black text-slate-600 uppercase tracking-tight">
+                          Manage Deal:
                         </span>
-                        
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (editingDealLimitId === deal.id) {
-                              setEditingDealLimitId(null);
-                            } else {
-                              setEditingDealLimitId(deal.id);
-                              setEditLimitNumber(deal.maxClaims || 5);
-                            }
-                          }}
-                          className="text-[10.5px] font-extrabold text-blue-600 hover:text-blue-800 cursor-pointer"
-                        >
-                          {editingDealLimitId === deal.id ? "Close" : "⚙️ Edit Limit / Mode"}
-                        </button>
+                        <div className="flex items-center gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingDealId(deal.id);
+                              setIsCreatingDeal(true);
+                              setDealService(deal.service || "");
+                              setDealDiscount(Number(deal.discountPercentage) || 20);
+                              setDealDay(deal.dayOfWeek || "All Week");
+                              setDealOrigPrice(deal.originalPrice ? String(deal.originalPrice) : "");
+                              setDealDesc(deal.description || "");
+                              setDealExpiresAt(deal.expiresAt ? new Date(deal.expiresAt).toISOString().slice(0, 10) : "");
+                              if (deal.maxClaims === null || deal.maxClaims === undefined || deal.maxClaims === "unlimited") {
+                                setDealLimitType("unlimited");
+                                setDealMaxClaims(null);
+                              } else if ([1, 3, 5, 10].includes(Number(deal.maxClaims))) {
+                                setDealLimitType("preset");
+                                setDealMaxClaims(Number(deal.maxClaims));
+                              } else {
+                                setDealLimitType("custom");
+                                setCustomLimitInput(String(deal.maxClaims));
+                              }
+                            }}
+                            className="text-[10.5px] font-extrabold text-black hover:underline cursor-pointer"
+                          >
+                            ✏️ Edit Deal
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (editingDealLimitId === deal.id) {
+                                setEditingDealLimitId(null);
+                              } else {
+                                setEditingDealLimitId(deal.id);
+                                setEditLimitNumber(deal.maxClaims || 5);
+                              }
+                            }}
+                            className="text-[10.5px] font-extrabold text-blue-600 hover:text-blue-800 cursor-pointer"
+                          >
+                            {editingDealLimitId === deal.id ? "Close" : "⚙️ Limit"}
+                          </button>
+                        </div>
                       </div>
 
-                      {/* Quick Reactivation Buttons when sold out or limited */}
+                      {/* Quick Reactivation Buttons (hide +3/+5 on Unlimited deals so we never shrink Unlimited into 3!) */}
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            try {
-                              const newMax = (deal.maxClaims || 0) + 3;
-                              await updateDoc(doc(db, "flash_deals", deal.id), {
-                                maxClaims: newMax,
-                                status: "active",
-                                updatedAt: new Date().toISOString()
-                              });
-                              toast.success("Added +3 slots & reactivated deal!");
-                            } catch (e) {
-                              toast.error("Failed to update slots.");
-                            }
-                          }}
-                          className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[10px] font-black shadow-2xs cursor-pointer transition-all active:scale-95 flex items-center gap-0.5"
-                        >
-                          <span>⚡ +3 Slots</span>
-                        </button>
+                        {!isUnlimited && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await callFlashDealsApi(`/api/flash-deals/${encodeURIComponent(deal.id)}`, "PATCH", {
+                                    action: "add_slots",
+                                    delta: 3,
+                                  });
+                                  toast.success("Added +3 slots & reactivated deal!");
+                                } catch (e: any) {
+                                  toast.error(e?.message || "Failed to update slots.");
+                                }
+                              }}
+                              className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[10px] font-black shadow-2xs cursor-pointer transition-all active:scale-95 flex items-center gap-0.5"
+                            >
+                              <span>⚡ +3 Slots</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await callFlashDealsApi(`/api/flash-deals/${encodeURIComponent(deal.id)}`, "PATCH", {
+                                    action: "add_slots",
+                                    delta: 5,
+                                  });
+                                  toast.success("Added +5 slots & reactivated deal!");
+                                } catch (e: any) {
+                                  toast.error(e?.message || "Failed to update slots.");
+                                }
+                              }}
+                              className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[10px] font-black shadow-2xs cursor-pointer transition-all active:scale-95 flex items-center gap-0.5"
+                            >
+                              <span>⚡ +5 Slots</span>
+                            </button>
+                          </>
+                        )}
 
                         <button
                           type="button"
                           onClick={async () => {
                             try {
-                              const newMax = (deal.maxClaims || 0) + 5;
-                              await updateDoc(doc(db, "flash_deals", deal.id), {
-                                maxClaims: newMax,
-                                status: "active",
-                                updatedAt: new Date().toISOString()
+                              await callFlashDealsApi(`/api/flash-deals/${encodeURIComponent(deal.id)}`, "PATCH", {
+                                action: "reset_claims",
                               });
-                              toast.success("Added +5 slots & reactivated deal!");
-                            } catch (e) {
-                              toast.error("Failed to update slots.");
+                              toast.success("Reset today's claims to 0 & reactivated deal!");
+                            } catch (e: any) {
+                              toast.error(e?.message || "Failed to reset claims.");
                             }
                           }}
-                          className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[10px] font-black shadow-2xs cursor-pointer transition-all active:scale-95 flex items-center gap-0.5"
-                        >
-                          <span>⚡ +5 Slots</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            try {
-                              await updateDoc(doc(db, "flash_deals", deal.id), {
-                                claimedCount: 0,
-                                status: "active",
-                                updatedAt: new Date().toISOString()
-                              });
-                              toast.success("Reset claims to 0 & reactivated deal!");
-                            } catch (e) {
-                              toast.error("Failed to reset claims.");
-                            }
-                          }}
-                          title="Resets claims counter to 0 for a fresh batch of bookings"
-                          className="px-2 py-1 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-lg text-[10px] font-bold shadow-2xs cursor-pointer transition-all active:scale-95"
+                          title="Resets today's claims counter to 0 for a fresh batch of bookings"
+                          className="px-2 py-1 bg-white hover:bg-slate-100 text-black border border-black rounded-lg text-[10px] font-bold shadow-2xs cursor-pointer transition-all active:scale-95"
                         >
                           <span>🔄 Reset Count</span>
                         </button>
@@ -1908,14 +2146,12 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
                           type="button"
                           onClick={async () => {
                             try {
-                              const nextStatus = paused ? "active" : "paused";
-                              await updateDoc(doc(db, "flash_deals", deal.id), {
-                                status: nextStatus,
-                                updatedAt: new Date().toISOString()
+                              await callFlashDealsApi(`/api/flash-deals/${encodeURIComponent(deal.id)}`, "PATCH", {
+                                action: "toggle_pause",
                               });
                               toast.success(paused ? "Deal resumed & active!" : "Deal paused.");
-                            } catch (e) {
-                              toast.error("Failed to update status.");
+                            } catch (e: any) {
+                              toast.error(e?.message || "Failed to update status.");
                             }
                           }}
                           className="px-2 py-1 bg-slate-800 hover:bg-black text-white rounded-lg text-[10px] font-bold shadow-2xs cursor-pointer transition-all active:scale-95 ml-auto"
@@ -1926,8 +2162,8 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
 
                       {/* Expanded Inline Limit Editor */}
                       {editingDealLimitId === deal.id && (
-                        <div className="bg-white p-3 rounded-lg border border-slate-300 space-y-2 mt-2">
-                          <p className="text-[11px] font-bold text-slate-800">Adjust Deal Capacity:</p>
+                        <div className="bg-white p-3 rounded-lg border border-black space-y-2 mt-2">
+                          <p className="text-[11px] font-bold text-black">Adjust Daily Capacity:</p>
                           <div className="flex items-center gap-2">
                             <input
                               type="number"
@@ -1935,26 +2171,24 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
                               max="200"
                               value={editLimitNumber}
                               onChange={(e) => setEditLimitNumber(e.target.value)}
-                              className="w-20 h-8 bg-slate-50 border border-black rounded-md px-2 font-bold text-xs text-slate-900"
+                              className="w-20 h-8 bg-slate-50 border border-black rounded-md px-2 font-bold text-xs text-black"
                             />
                             <button
                               type="button"
                               onClick={async () => {
                                 try {
                                   const newL = Number(editLimitNumber) || 5;
-                                  const isNowSoldOut = (deal.claimedCount || 0) >= newL;
-                                  await updateDoc(doc(db, "flash_deals", deal.id), {
+                                  await callFlashDealsApi(`/api/flash-deals/${encodeURIComponent(deal.id)}`, "PATCH", {
+                                    action: "set_limit",
                                     maxClaims: newL,
-                                    status: isNowSoldOut ? "sold_out" : "active",
-                                    updatedAt: new Date().toISOString()
                                   });
                                   setEditingDealLimitId(null);
-                                  toast.success(`Capacity updated to ${newL} bookings!`);
-                                } catch (e) {
-                                  toast.error("Failed to update capacity.");
+                                  toast.success(`Daily capacity updated to ${newL} bookings!`);
+                                } catch (e: any) {
+                                  toast.error(e?.message || "Failed to update capacity.");
                                 }
                               }}
-                              className="px-2.5 py-1 bg-black text-white text-[10px] font-black rounded-md hover:bg-zinc-800"
+                              className="px-2.5 py-1 bg-black text-white text-[10px] font-black rounded-md hover:bg-zinc-800 cursor-pointer"
                             >
                               Save Limit
                             </button>
@@ -1963,18 +2197,17 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
                               type="button"
                               onClick={async () => {
                                 try {
-                                  await updateDoc(doc(db, "flash_deals", deal.id), {
+                                  await callFlashDealsApi(`/api/flash-deals/${encodeURIComponent(deal.id)}`, "PATCH", {
+                                    action: "set_limit",
                                     maxClaims: null,
-                                    status: "active",
-                                    updatedAt: new Date().toISOString()
                                   });
                                   setEditingDealLimitId(null);
-                                  toast.success("Set deal to unlimited capacity!");
-                                } catch (e) {
-                                  toast.error("Failed to update capacity.");
+                                  toast.success("Set deal to unlimited daily capacity!");
+                                } catch (e: any) {
+                                  toast.error(e?.message || "Failed to update capacity.");
                                 }
                               }}
-                              className="px-2.5 py-1 bg-emerald-50 text-emerald-800 border border-emerald-300 text-[10px] font-bold rounded-md hover:bg-emerald-100"
+                              className="px-2.5 py-1 bg-emerald-50 text-black border border-black text-[10px] font-bold rounded-md hover:bg-emerald-100 cursor-pointer"
                             >
                               Set Unlimited
                             </button>
@@ -1985,13 +2218,13 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
 
                     {/* Footer Date & Remove Action */}
                     <div className="flex items-center justify-between border-t border-slate-100 mt-3 pt-2.5">
-                      <span className="text-[10px] text-slate-400 font-bold">
+                      <span className="text-[10px] text-slate-500 font-bold">
                         Published {new Date(deal.createdAt).toLocaleDateString()}
                       </span>
                       <button
                         type="button"
                         onClick={() => setPendingDeleteDealId(deal.id)}
-                        className="text-xs font-bold text-red-500 hover:text-red-700 transition-colors cursor-pointer"
+                        className="text-xs font-bold text-red-600 hover:text-red-800 transition-colors cursor-pointer"
                       >
                         Remove Deal
                       </button>
@@ -2116,17 +2349,17 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
                       <Clock className="w-4 h-4 text-amber-600" />
                     </div>
                     <div>
-                      <h4 className="font-bold text-slate-900 text-sm">Time-Gated Leads</h4>
-                      <p className="text-xs text-slate-500">Access emergency jobs early and standard jobs 30 mins early.</p>
+                      <h4 className="font-bold text-black text-sm">Time-Gated Leads</h4>
+                      <p className="text-xs text-black">View and quote on newly posted standard jobs {getExclusiveEarlyMinutes()} mins before the public feed.</p>
                     </div>
                   </div>
                   <div className="flex items-start gap-3">
-                    <div className="w-8 h-8 bg-amber-50 rounded-xl flex items-center justify-center flex-shrink-0">
+                    <div className="w-8 h-8 bg-amber-50 rounded-xl flex items-center justify-center flex-shrink-0 border border-black">
                       <Zap className="w-4 h-4 text-amber-600 fill-current" />
                     </div>
                     <div>
-                      <h4 className="font-bold text-slate-900 text-sm">Top 5 Quote Guarantee</h4>
-                      <p className="text-xs text-slate-500">Submit your quote while others are locked out. Get matched to 3 Exclusive Offer per day.</p>
+                      <h4 className="font-bold text-black text-sm">Top 5 Quote Guarantee</h4>
+                      <p className="text-xs text-black">Submit your quote while non-members wait. Includes up to 3 exclusive early-access quotes per day.</p>
                     </div>
                   </div>
                 </div>
@@ -2163,17 +2396,7 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
           </div>
         )}
       </AnimatePresence>
-      {/* Actual Instant Match Worker Notification */}
-      <AnimatePresence>
-        {showIMAlert && activeIMJob && activeIMAttempt && (
-          <InstantMatchTraderAlert 
-            job={activeIMJob}
-            expiresAt={activeIMAttempt.expiresAt}
-            onAccept={handleAcceptIM}
-            onDecline={handleDeclineIM}
-          />
-        )}
-      </AnimatePresence>
+      {/* Instant Match Emergency Alert now rendered globally via GlobalInstantMatchOverlay in Layout.tsx */}
 
       <AnimatePresence>
         {showIMToast && (
@@ -2275,30 +2498,32 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
 
               <div className="p-6 border-t border-black">
                 <button
-                  disabled={isSavingIM || !imSetupData.callOutFee || !imSetupData.hourlyRate}
+                  disabled={
+                    isSavingIM ||
+                    imSetupData.callOutFee === "" ||
+                    imSetupData.hourlyRate === "" ||
+                    Number(imSetupData.callOutFee) < 0 ||
+                    Number(imSetupData.hourlyRate) <= 0
+                  }
                   onClick={async () => {
                     setIsSavingIM(true);
                     try {
-                      await updateDoc(doc(db, "users", user!.uid), {
-                        instantMatchPricing: {
-                           callOutFee: Number(imSetupData.callOutFee),
-                           hourlyRate: Number(imSetupData.hourlyRate),
-                           terms: imSetupData.terms || ""
-                        },
-                        isAvailableForInstantMatch: true
+                      await saveInstantMatchSettings({
+                        enabled: true,
+                        callOutFee: Number(imSetupData.callOutFee),
+                        hourlyRate: Number(imSetupData.hourlyRate),
+                        terms: imSetupData.terms || "",
                       });
-                      await setDoc(doc(db, "public_profiles", user!.uid), {
-                        isAvailableForInstantMatch: true
-                      }, { merge: true }).catch(() => {});
                       setShowInstantMatchSetup(false);
-                    } catch (error) {
+                      toast.success("Instant Match emergency rates saved & enabled!");
+                    } catch (error: any) {
                       console.error("Failed to save instant match settings", error);
-                      toast.error("Error saving Instant Match settings.");
+                      toast.error(error?.message || "Error saving Instant Match settings.");
                     } finally {
                       setIsSavingIM(false);
                     }
                   }}
-                  className="w-full h-12 bg-amber-500 hover:bg-amber-600 active:bg-amber-700 disabled:opacity-50 disabled:bg-slate-300 text-white rounded-2xl font-black transition-colors flex items-center justify-center gap-2"
+                  className="w-full h-12 bg-amber-500 hover:bg-amber-600 active:bg-amber-700 disabled:opacity-50 disabled:bg-slate-300 text-black border border-black rounded-2xl font-black transition-colors flex items-center justify-center gap-2 cursor-pointer"
                 >
                   {isSavingIM ? <Loader2 className="w-5 h-5 animate-spin" /> : "Save & Enable Instant Match"}
                 </button>
@@ -2332,12 +2557,11 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
                   const dealId = pendingDeleteDealId;
                   setPendingDeleteDealId(null);
                   try {
-                    const { deleteDoc, doc } = await import("firebase/firestore");
-                    await deleteDoc(doc(db, "flash_deals", dealId));
+                    await callFlashDealsApi(`/api/flash-deals/${encodeURIComponent(dealId)}`, "DELETE");
                     toast.success("Deal deleted successfully.");
-                  } catch (e) {
+                  } catch (e: any) {
                     console.error("Error deleting deal:", e);
-                    toast.error("Failed to delete deal.");
+                    toast.error(e?.message || "Failed to delete deal.");
                   }
                 }}
                 className="flex-1 py-2.5 rounded-xl bg-red-600 text-white text-xs font-black border border-black hover:bg-red-700 cursor-pointer"
@@ -2354,6 +2578,11 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
         isOpen={showTimingModal}
         onClose={() => setShowTimingModal(false)}
         traderProfile={profile}
+        onSaved={(updated) => {
+          if (updated?.radiusMiles && updated.radiusMiles !== recRadiusKey) {
+            fetchRecommendations(true, updated.radiusMiles);
+          }
+        }}
       />
 
     </div>

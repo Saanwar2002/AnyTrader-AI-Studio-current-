@@ -15,6 +15,8 @@ export interface ShareOptions {
   subtitle?: string;
   amount?: number;
   postcode?: string;
+  token?: string;
+  invoiceNumber?: string;
 }
 
 /**
@@ -36,27 +38,28 @@ export function maskSensitiveInfo(text: string): string {
  * Builds an in-app privacy URL for a given resource.
  * Adheres strictly to Strategy 1 (opens strictly inside our application domain).
  */
-export function getPrivacyShareUrl(type: ShareType, id: string): string {
+export function getPrivacyShareUrl(type: ShareType, id: string, token?: string): string {
   const origin = window.location.origin + window.location.pathname;
-  return `${origin}?shareType=${type}&shareId=${encodeURIComponent(id)}`;
+  const tokenQuery = token ? `&token=${encodeURIComponent(token)}` : "";
+  return `${origin}?shareType=${type}&shareId=${encodeURIComponent(id)}${tokenQuery}`;
 }
 
 /**
  * Prepares formatted WhatsApp share text and copies it safely without calling window.open.
  */
 export function shareToWhatsApp(options: ShareOptions): void {
-  const shareUrl = getPrivacyShareUrl(options.type, options.id);
-  
+  const shareUrl = getPrivacyShareUrl(options.type, options.id, options.token);
+
   let message = "";
   switch (options.type) {
     case "job":
       message = `📋 *AnyTrader Job Details*\n*${options.title}*\nLocation: ${options.postcode || 'UK'}\n\nView details & quote securely in-app:\n${shareUrl}`;
       break;
     case "quote":
-      message = `💰 *Trade Quote Estimate*\n*${options.title}*\n${options.amount ? `Estimated Total: £${options.amount.toLocaleString()}` : ''}\n\nReview quote & respond securely in-app:\n${shareUrl}`;
+      message = `💰 *Trade Quote Estimate*\n*${options.title}*\n${options.amount ? `Estimated Total: £${options.amount.toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : ''}\n\nReview quote & respond securely in-app:\n${shareUrl}`;
       break;
     case "invoice":
-      message = `🧾 *AnyTrader Invoice*\n*${options.title}*\n${options.amount ? `Amount Due: £${options.amount.toLocaleString()}` : ''}\n\nView invoice & pay securely in-app:\n${shareUrl}`;
+      message = `🧾 *AnyTrader Invoice${options.invoiceNumber ? ` (${options.invoiceNumber})` : ''}*\n*${options.title}*\n${options.amount ? `Amount: £${options.amount.toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : ''}\n\nView itemized invoice securely in-app:\n${shareUrl}`;
       break;
     case "passport":
       message = `🏡 *TradeOS Property Passport*\n*${options.title}*\nLocation: ${options.postcode || 'UK'}\n\nView verified property maintenance history, EPC & certificates:\n${shareUrl}`;
@@ -80,8 +83,8 @@ export function shareToWhatsApp(options: ShareOptions): void {
 /**
  * Copies the privacy share URL to the system clipboard.
  */
-export async function copyPrivacyShareLink(type: ShareType, id: string): Promise<boolean> {
-  const url = getPrivacyShareUrl(type, id);
+export async function copyPrivacyShareLink(type: ShareType, id: string, token?: string): Promise<boolean> {
+  const url = getPrivacyShareUrl(type, id, token);
   try {
     await navigator.clipboard.writeText(url);
     return true;

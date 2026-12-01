@@ -151,11 +151,12 @@ export default function AdminAdvertsTab() {
         bgColor,
         iconName,
         targetRole,
-        targetCategories: targetRole === "tradesperson" ? targetCategories : [],
+        targetCategories: targetCategories.length > 0 ? targetCategories : (editingAd?.targetCategories || []),
         costPerDisplay: Number(costPerDisplay),
         dailyDisplayLimit: Number(dailyDisplayLimit),
         durationDays: Number(durationDays),
         isActive,
+        approvalStatus: editingAd?.approvalStatus || "approved",
         advertiserName,
         advertiserEmail,
         billingCycle,
@@ -182,10 +183,21 @@ export default function AdminAdvertsTab() {
     if (!pendingDeleteAdId) return;
     setIsDeletingAd(true);
     try {
-      await deleteDoc(doc(db, "advertisements", pendingDeleteAdId));
+      const token = await auth.currentUser?.getIdToken().catch(() => null);
+      let deletedViaApi = false;
+      if (token) {
+        const res = await fetch(`/api/ads/${encodeURIComponent(pendingDeleteAdId)}`, {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) deletedViaApi = true;
+      }
+      if (!deletedViaApi) {
+        await deleteDoc(doc(db, "advertisements", pendingDeleteAdId));
+        void syncPublicAdsProjection();
+      }
       setPendingDeleteAdId(null);
       toast.success("Advertisement deleted");
-      void syncPublicAdsProjection();
     } catch (e: any) {
       console.error(e);
       toast.error(e?.message || "Failed to delete advertisement");
@@ -318,7 +330,8 @@ export default function AdminAdvertsTab() {
                     <span className="ml-1">({ad.type === "trader_promo" ? "Flat Rate" : ad.billingCycle || "N/A"})</span>
                   </p>
                   <p className="text-xs text-slate-500">
-                    Clicks: <span className="font-bold text-blue-600">{ad.clicks || 0}</span> • 
+                    Views: <span className="font-bold text-slate-900">{ad.impressions || 0}</span> •{" "}
+                    Clicks: <span className="font-bold text-blue-600">{ad.clicks || 0}</span> •{" "}
                     {ad.type === "trader_promo" ? (
                        <span>Duration: <span className="font-bold text-slate-900">{ad.durationDays} days</span> (Total: £{ad.totalCost?.toFixed(2)})</span>
                     ) : (

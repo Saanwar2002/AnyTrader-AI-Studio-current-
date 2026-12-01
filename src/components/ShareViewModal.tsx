@@ -47,11 +47,27 @@ export function ShareViewModal({ shareType, shareId, onClose, onOpenChat }: Shar
           }
           snapshot = await getDoc(doc(db, "jobs", jobIdParam, "quotes", shareId));
         } else {
+          const params = new URLSearchParams(window.location.search);
+          const shareToken = params.get("token");
+          if (shareToken) {
+            const resp = await fetch(
+              `/api/invoices/shared/${encodeURIComponent(shareId)}?token=${encodeURIComponent(shareToken)}`
+            );
+            const json = await resp.json().catch(() => ({}));
+            if (resp.ok && json?.invoice) {
+              setData(json.invoice);
+              setLoading(false);
+              return;
+            }
+            setError(json?.error || "Shared invoice not found or link has expired.");
+            setLoading(false);
+            return;
+          }
           const docRef = doc(db, "invoices", shareId);
           snapshot = await getDoc(docRef);
         }
 
-        if (snapshot.exists()) {
+        if (snapshot && snapshot.exists()) {
           setData({ id: snapshot.id, ...snapshot.data() });
         } else {
           setError(`Shared ${shareType} record not found or link has expired.`);
@@ -142,50 +158,138 @@ export function ShareViewModal({ shareType, shareId, onClose, onOpenChat }: Shar
 
                 {/* Details Card */}
                 <div className="p-5 rounded-2xl border border-black bg-slate-50 space-y-3">
-                  <h4 className="font-black text-slate-900 text-lg leading-snug">
-                    {data.title || data.name || `${shareType.toUpperCase()} #${data.id.slice(0, 8)}`}
-                  </h4>
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h4 className="font-black text-black text-lg leading-snug">
+                        {data.title || data.jobTitle || data.name || `${shareType.toUpperCase()} #${data.id.slice(0, 8)}`}
+                      </h4>
+                      {shareType === "invoice" && (
+                        <p className="text-[11px] font-bold text-black/70 mt-0.5">
+                          {data.invoiceNumber ? `${data.invoiceNumber} • ` : ""}
+                          Issued by {data.traderName || data.tradespersonBusinessName || "TradeOS Specialist"}
+                          {data.tradespersonVatNumber ? ` (VAT: ${data.tradespersonVatNumber})` : ""}
+                        </p>
+                      )}
+                    </div>
+                    {shareType === "invoice" && data.status && (
+                      <span
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border border-black shrink-0 ${
+                          data.status === "paid"
+                            ? "bg-emerald-100 text-black"
+                            : data.status === "void"
+                            ? "bg-slate-200 text-black"
+                            : "bg-amber-100 text-black"
+                        }`}
+                      >
+                        {data.status}
+                      </span>
+                    )}
+                  </div>
 
                   {data.description && (
-                    <p className="text-xs text-slate-700 leading-relaxed font-medium">
+                    <p className="text-xs text-black leading-relaxed font-medium">
                       {maskSensitiveInfo(data.description)}
                     </p>
                   )}
 
+                  {/* Invoice Line Items Breakdown */}
+                  {shareType === "invoice" && Array.isArray(data.items) && data.items.length > 0 && (
+                    <div className="bg-white rounded-xl border border-black p-3 space-y-1.5 text-xs">
+                      <p className="text-[10px] uppercase font-black text-black">Itemized Breakdown</p>
+                      {data.items.map((item: any, idx: number) => (
+                        <div key={idx} className="flex items-center justify-between gap-2 text-black border-t border-black/10 pt-1.5">
+                          <span className="font-medium truncate">{maskSensitiveInfo(String(item.description || "Trade Service"))}</span>
+                          <span className="font-black shrink-0">£{Number(item.amount || 0).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                        </div>
+                      ))}
+                      <div className="border-t border-black pt-2 mt-2 space-y-1">
+                        <div className="flex justify-between text-[11px] font-bold text-black">
+                          <span>Subtotal</span>
+                          <span>£{Number(data.subtotal || 0).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                        </div>
+                        {Number(data.vatAmount || 0) > 0 && (
+                          <div className="flex justify-between text-[11px] font-bold text-black">
+                            <span>UK VAT ({data.vatRate || 20}%)</span>
+                            <span>£{Number(data.vatAmount || 0).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between text-sm font-black text-black pt-1 border-t border-black/20">
+                          <span>{data.status === "paid" ? "Total Paid" : "Total Due"}</span>
+                          <span>£{Number(data.totalAmount ?? data.amount ?? 0).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Specific Fields */}
-                  <div className="grid grid-cols-2 gap-2 text-xs pt-2 border-t border-slate-200">
-                    {data.amount && (
-                      <div className="bg-white p-2.5 rounded-xl border border-slate-200">
-                        <p className="text-[10px] text-slate-500 uppercase font-extrabold">Amount</p>
-                        <p className="font-black text-slate-900 text-sm">£{Number(data.amount).toLocaleString()}</p>
+                  <div className="grid grid-cols-2 gap-2 text-xs pt-2 border-t border-black/15">
+                    {(data.amount || data.totalAmount) && !(shareType === "invoice" && Array.isArray(data.items) && data.items.length > 0) && (
+                      <div className="bg-white p-2.5 rounded-xl border border-black">
+                        <p className="text-[10px] text-black/70 uppercase font-extrabold">Amount</p>
+                        <p className="font-black text-black text-sm">£{Number(data.totalAmount ?? data.amount).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p>
+                      </div>
+                    )}
+
+                    {shareType === "invoice" && data.clientName && (
+                      <div className="bg-white p-2.5 rounded-xl border border-black">
+                        <p className="text-[10px] text-black/70 uppercase font-extrabold">Billed To</p>
+                        <p className="font-bold text-black">{maskSensitiveInfo(data.clientName)}{data.clientArea ? ` (${data.clientArea})` : ""}</p>
+                      </div>
+                    )}
+
+                    {shareType === "invoice" && data.dueDate && (
+                      <div className="bg-white p-2.5 rounded-xl border border-black">
+                        <p className="text-[10px] text-black/70 uppercase font-extrabold">Due Date</p>
+                        <p className="font-bold text-black">
+                          {new Date(data.dueDate).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}
+                        </p>
+                      </div>
+                    )}
+
+                    {shareType === "invoice" && data.notes && (
+                      <div className="bg-white p-2.5 rounded-xl border border-black col-span-2">
+                        <p className="text-[10px] text-black/70 uppercase font-extrabold">Notes</p>
+                        <p className="font-medium text-black">{maskSensitiveInfo(data.notes)}</p>
+                      </div>
+                    )}
+
+                    {shareType === "invoice" && data.isBrandedPro && data.tradespersonBankDetails?.accountNumber && (
+                      <div className="bg-white p-2.5 rounded-xl border border-black col-span-2 space-y-0.5">
+                        <p className="text-[10px] text-black/70 uppercase font-extrabold">Direct Bank Transfer Details</p>
+                        <p className="font-bold text-black">
+                          {data.tradespersonBankDetails.bankName} • Sort: {data.tradespersonBankDetails.sortCode} • Acc: {data.tradespersonBankDetails.accountNumber}
+                        </p>
+                        {data.invoiceNumber && (
+                          <p className="text-[11px] font-bold text-black/70">Reference: {data.invoiceNumber}</p>
+                        )}
                       </div>
                     )}
 
                     {data.propertyType && (
-                      <div className="bg-white p-2.5 rounded-xl border border-slate-200">
-                        <p className="text-[10px] text-slate-500 uppercase font-extrabold">Property Type</p>
-                        <p className="font-bold text-slate-900 capitalize">{data.propertyType}</p>
+                      <div className="bg-white p-2.5 rounded-xl border border-black">
+                        <p className="text-[10px] text-black/70 uppercase font-extrabold">Property Type</p>
+                        <p className="font-bold text-black capitalize">{data.propertyType}</p>
                       </div>
                     )}
 
                     {data.address?.line1 && (
-                      <div className="bg-white p-2.5 rounded-xl border border-slate-200 col-span-2">
-                        <p className="text-[10px] text-slate-500 uppercase font-extrabold">Address / Location</p>
-                        <p className="font-bold text-slate-900">{maskSensitiveInfo(data.address.line1)}</p>
+                      <div className="bg-white p-2.5 rounded-xl border border-black col-span-2">
+                        <p className="text-[10px] text-black/70 uppercase font-extrabold">Address / Location</p>
+                        <p className="font-bold text-black">{maskSensitiveInfo(data.address.line1)}</p>
                       </div>
                     )}
 
                     {data.epcRating && (
-                      <div className="bg-white p-2.5 rounded-xl border border-slate-200">
-                        <p className="text-[10px] text-slate-500 uppercase font-extrabold">EPC Rating</p>
+                      <div className="bg-white p-2.5 rounded-xl border border-black">
+                        <p className="text-[10px] text-black/70 uppercase font-extrabold">EPC Rating</p>
                         <p className="font-black text-blue-600">{data.epcRating}</p>
                       </div>
                     )}
 
                     {data.boilerInfo?.model && (
-                      <div className="bg-white p-2.5 rounded-xl border border-slate-200">
-                        <p className="text-[10px] text-slate-500 uppercase font-extrabold">Boiler Specs</p>
-                        <p className="font-bold text-slate-900">{data.boilerInfo.model}</p>
+                      <div className="bg-white p-2.5 rounded-xl border border-black">
+                        <p className="text-[10px] text-black/70 uppercase font-extrabold">Boiler Specs</p>
+                        <p className="font-bold text-black">{data.boilerInfo.model}</p>
                       </div>
                     )}
                   </div>

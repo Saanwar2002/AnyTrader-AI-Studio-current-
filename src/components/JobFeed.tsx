@@ -21,13 +21,32 @@ import { PUBLIC_OPEN_JOB_STATUSES, isOpenJobStatus } from "@/src/lib/marketplace
 import { isTradeProviderAccount } from "@/src/lib/accountRoles";
 import {
   computeJobTraderDistance,
+  evaluateCertificationEligibility,
   extractJobDate,
   extractJobSubCategory,
   extractTraderCategories,
   hasExclusiveLeadAccess,
   isTraderCalendarAvailableForDate,
   isWithinExclusiveWindow,
+  parseTimestampToMs,
 } from "@/src/lib/unifiedJobMatching";
+import {
+  isExclusiveDirectJob,
+  isTraderInvitedToJob,
+} from "@/src/lib/directRequests";
+import {
+  formatJobBudgetRange,
+  formatUrgencyLabel,
+  getJobPostedTimestampMs,
+  isActiveTraderQuote,
+  isJobBoostActive,
+  mapAiUrgencyToFilter,
+  matchesPriceSelection,
+  matchesSavedFilter,
+  matchesUrgencySelection,
+  resolveQueryCategoriesForTrader,
+  sortJobFeedItems,
+} from "@/src/lib/jobFeedHelpers";
 
 const iconMap: Record<string, any> = {
   Wrench, Briefcase, Clock, MapPin, Search, Filter, X
@@ -70,15 +89,8 @@ export default function JobFeed() {
       return [];
     }
   });
-  const isTraderRole = Boolean(
-    profile?.role === "tradesperson" ||
-    profile?.role === "business" ||
-    profile?.subscriptionType === "business" ||
-    (profile?.trades && (Array.isArray(profile.trades) ? profile.trades.length > 0 : Boolean(profile.trades))) ||
-    profile?.category ||
-    profile?.tradeCategory ||
-    profile?.businessCategory
-  );
+  const isTradeProvider = isTradeProviderAccount(profile);
+  const isTraderRole = isTradeProvider;
 
   const [sortBy, setSortBy] = useState<"match" | "newest" | "urgency" | "completion">(() => {
     if (profile?.activeFilter?.sortBy) return profile.activeFilter.sortBy;
@@ -222,15 +234,7 @@ export default function JobFeed() {
   // Persistence: Sync from profile when it loads for the first time
   useEffect(() => {
     if (profile && !hasSyncedFromCloud) {
-      const isTrader = Boolean(
-        profile.role === "tradesperson" ||
-        profile.role === "business" ||
-        profile.subscriptionType === "business" ||
-        (profile.trades && (Array.isArray(profile.trades) ? profile.trades.length > 0 : Boolean(profile.trades))) ||
-        profile.category ||
-        profile.tradeCategory ||
-        profile.businessCategory
-      );
+      const isTrader = isTradeProviderAccount(profile);
 
       const stored = localStorage.getItem("job_feed_showMatchedOnly");
 
@@ -497,15 +501,16 @@ export default function JobFeed() {
       if ((result?.categories?.length || 0) > 0) {
         setSelectedCategories(result.categories);
       }
-      
-      if (result?.urgency) {
-        // We don't have a direct urgency filter state yet, but we can use it to filter the list
-        // For now, let's just set the search term to the keywords if any
-        if ((result?.keywords?.length || 0) > 0) {
-          setSearchTerm(result.keywords.join(" "));
-        }
+
+      const mappedUrgency = mapAiUrgencyToFilter(result?.urgency);
+      if (mappedUrgency) {
+        setUrgencyFilter(mappedUrgency);
       }
-      
+
+      if ((result?.keywords?.length || 0) > 0) {
+        setSearchTerm(result.keywords.join(" "));
+      }
+
       setShowFilters(true);
     } catch (err) {
       console.error("AI Search Error:", err);
@@ -527,7 +532,6 @@ export default function JobFeed() {
   };
 
   // Listen for the tradesperson / trade business submitted quotes to display active quote status
-  const isTradeProvider = isTradeProviderAccount(profile);
   useEffect(() => {
     if (!user || !isTradeProvider) {
       setMyQuotes({});
@@ -546,7 +550,7 @@ export default function JobFeed() {
         snapshot.docs.forEach((docSnap) => {
           const qData = docSnap.data();
           const targetJobId = qData.jobId || docSnap.ref.parent.parent?.id;
-          if (targetJobId) {
+          if (targetJobId && isActiveTraderQuote(qData)) {
             qMap[targetJobId] = { id: docSnap.id, ...qData };
           }
         });
@@ -561,10 +565,14 @@ export default function JobFeed() {
     }
   }, [user?.uid, isTradeProvider]);
 
-  // Stable list of up to 10 registered categories for Firestore category-scoped queries
+  // Stable list of up to 10 canonical registered categories for Firestore category-scoped queries
   const traderRegisteredCategoriesKey = useMemo(() => {
     if (!isTradeProvider || !profile) return "";
-    return extractTraderCategories(profile).slice(0, 10).join("||");
+    const resolved = resolveQueryCategoriesForTrader(
+      extractTraderCategories(profile),
+      (term) => categoryRegistry.getCategoryByName(term)?.name || categoryRegistry.resolveCanonicalCategory(term, term)
+    );
+    return resolved.join("||");
   }, [isTradeProvider, profile]);
 
   useEffect(() => {
@@ -613,7 +621,7 @@ export default function JobFeed() {
         }
       });
       return Array.from(uniqueJobsMap.values()).sort(
-        (a: any, b: any) => new Date(b.postedDate || b.createdAt || 0).getTime() - new Date(a.postedDate || a.createdAt || 0).getTime()
+        (a: any, b: any) => getJobPostedTimestampMs(b) - getJobPostedTimestampMs(a)
       );
     };
 
@@ -661,7 +669,7 @@ export default function JobFeed() {
         }
       });
       const sorted = Array.from(uniqueJobsMap.values()).sort(
-        (a: any, b: any) => new Date(b.postedDate || b.createdAt || 0).getTime() - new Date(a.postedDate || a.createdAt || 0).getTime()
+        (a: any, b: any) => getJobPostedTimestampMs(b) - getJobPostedTimestampMs(a)
       );
       setJobs(sorted);
       toast.success("Job feed refreshed");
@@ -688,18 +696,20 @@ export default function JobFeed() {
     return scores;
   }, [jobs, profile, isTradeProvider, userCoords, showMatchedOnly]);
 
-  const filteredJobs = jobs.filter(job => {
+  const isExclusiveFeatureEnabled =
+    sysConfig?.paywallEnabled !== false && sysConfig?.paidAddons?.exclusiveLeads?.enabled !== false;
+
+  const filteredJobs = sortJobFeedItems(
+    jobs.filter(job => {
     // 1. Direct 1-on-1 Quote Request & Claimed Flash Deal Isolation Security
-    // If a job was submitted as a direct 1-to-1 quote request or claimed deal targeted to a specific tradesperson,
-    // only that specific targeted tradesperson or the homeowner who created the job can see it.
+    // Strictly UID-authorized (never name-string matching to prevent cross-trader name collisions)
     const isDirectJob = Boolean(
-      job.targetTradespersonId ||
+      isExclusiveDirectJob(job) ||
       job.targetTradespersonName ||
-      job.directTradespersonId ||
-      job.targetTraderId ||
       job.claimedDeal?.traderId ||
       job.claimedDeal?.traderName
     );
+    const isInvitedTrader = isTraderInvitedToJob(job, user?.uid);
 
     if (isDirectJob) {
       const isJobCreator = Boolean(
@@ -708,43 +718,20 @@ export default function JobFeed() {
         (job.userId && user?.uid && job.userId === user.uid)
       );
 
-      const targetTraderName = (
-        job.targetTradespersonName ||
-        job.claimedDeal?.traderName ||
-        job.claimedDeal?.businessName ||
-        ""
-      ).trim().toLowerCase();
-
-      const myBusinessName = (profile?.businessName || "").trim().toLowerCase();
-      const myName = (profile?.name || "").trim().toLowerCase();
-      const myDisplayName = (profile?.displayName || "").trim().toLowerCase();
-
-      const isTargetTradesperson = Boolean(
-        (job.targetTradespersonId && user?.uid && job.targetTradespersonId === user.uid) ||
-        (job.directTradespersonId && user?.uid && job.directTradespersonId === user.uid) ||
-        (job.targetTraderId && user?.uid && job.targetTraderId === user.uid) ||
-        (job.claimedDeal?.traderId && user?.uid && job.claimedDeal.traderId === user.uid) ||
-        (targetTraderName && (
-          (myBusinessName && myBusinessName === targetTraderName) ||
-          (myName && myName === targetTraderName) ||
-          (myDisplayName && myDisplayName === targetTraderName)
-        ))
-      );
-
-      if (!isJobCreator && !isTargetTradesperson) {
+      if (!isJobCreator && !isInvitedTrader) {
         return false; // Strictly hide direct jobs targeted to other tradespeople from this feed
       }
     }
 
     // Time-Gate Security Check (unified exclusiveUntil + Priority Offers access check)
-    const isCurrentlyExclusive = isWithinExclusiveWindow(job);
-    if (isCurrentlyExclusive && !hasExclusiveLeadAccess(profile) && sysConfig?.paywallEnabled !== false) {
+    const isCurrentlyExclusive = isExclusiveFeatureEnabled && isWithinExclusiveWindow(job);
+    if (isCurrentlyExclusive && !hasExclusiveLeadAccess(profile) && !isInvitedTrader) {
       return false;
     }
 
-    // Hide if job has reached maximum quotes limit (5) and user hasn't already quoted on it
+    // Hide if job has reached maximum quotes limit (5) unless user already quoted or was directly invited
     const hasMyQuote = !!myQuotes[job.id];
-    if ((job.quoteCount || 0) >= 5 && !hasMyQuote) {
+    if ((job.quoteCount || 0) >= 5 && !hasMyQuote && !isInvitedTrader) {
       return false;
     }
 
@@ -761,37 +748,9 @@ export default function JobFeed() {
     // Base filters that always apply
     const baseFiltersMatch = matchesSearch && matchesCategory;
 
-    // Urgency Filter
-    let matchesUrgency = true;
-    if (urgencyFilter !== "any") {
-      if (urgencyFilter === "emergency") matchesUrgency = job.urgency === "emergency" || job.urgency === "asap" || job.isEmergency === true;
-      else if (urgencyFilter === "this_week") matchesUrgency = job.urgency === "this_week";
-      else if (urgencyFilter === "flexible") matchesUrgency = job.urgency === "flexible" || job.urgency === "routine";
-      else if (urgencyFilter === "this_month") {
-        const now = new Date();
-        const thirtyDaysFromNow = new Date();
-        thirtyDaysFromNow.setDate(now.getDate() + 30);
-        const resolvedJobDate = extractJobDate(job);
-        
-        if (resolvedJobDate) {
-          const jobDate = new Date(resolvedJobDate);
-          matchesUrgency = !Number.isNaN(jobDate.getTime()) && jobDate >= now && jobDate <= thirtyDaysFromNow;
-        } else {
-          matchesUrgency = job.urgency === "flexible" || job.urgency === "routine" || job.urgency === "this_week" || job.urgency === "asap";
-        }
-      }
-    }
-
-    // Price Filter
-    let matchesPrice = true;
-    if (priceFilter !== "any") {
-      const min = job.estimateMin || 0;
-      const max = job.estimateMax || 0;
-      if (priceFilter === "under_500") matchesPrice = max <= 500;
-      else if (priceFilter === "500_2000") matchesPrice = (min >= 500 && min <= 2000) || (max >= 500 && max <= 2000);
-      else if (priceFilter === "2000_5000") matchesPrice = (min >= 2000 && min <= 5000) || (max >= 2000 && max <= 5000);
-      else if (priceFilter === "over_5000") matchesPrice = min >= 5000;
-    }
+    // Urgency & Price Filters (unified with Saved Filters)
+    const matchesUrgency = matchesUrgencySelection(job, urgencyFilter);
+    const matchesPrice = matchesPriceSelection(job, priceFilter);
 
     // Unified Geodesic + UK Postcode-Centroid Distance Calculation & Filter (works on public_job_cards.postcodeArea!)
     const distEval = computeJobTraderDistance(profile, job, userCoords);
@@ -916,12 +875,16 @@ export default function JobFeed() {
     const hasTraderSpecialtyDefined = userTrades.length > 0 || userServices.length > 0 || userTags.length > 0;
 
     // Strict Match Mode (when "Best Match Only" is toggled ON):
-    // Requires direct trade category alignment, direct service alignment, or verified subcategory/tag matches.
-    const isStrictMatched = !hasTraderSpecialtyDefined || 
-      matchesTradeCategory || 
-      matchesService || 
-      (matchesTradeSubOrText && Boolean(jSub || normJobSub)) || 
-      (matchesTagOrSkill && (matchesTrade || matchesService));
+    // Requires direct trade category alignment, direct service alignment, or verified subcategory/tag matches,
+    // AND certification eligibility on regulated jobs for trade providers.
+    const certEligible = !isTradeProvider || evaluateCertificationEligibility(profile, job).eligible;
+    const isStrictMatched =
+      certEligible &&
+      (!hasTraderSpecialtyDefined ||
+        matchesTradeCategory ||
+        matchesService ||
+        (matchesTradeSubOrText && Boolean(jSub || normJobSub)) ||
+        (matchesTagOrSkill && (matchesTrade || matchesService)));
 
     // Relaxed Match Mode (when "Best Match Only" is toggled OFF):
     // Relaxes rules to show all relevant job offers aligned with the trader's trade skills,
@@ -940,38 +903,9 @@ export default function JobFeed() {
     if (selectedSavedFilterIds.length > 0 && savedFiltersList.length > 0) {
       const activeSavedFilters = savedFiltersList.filter((f: any) => selectedSavedFilterIds.includes(f.id));
       if (activeSavedFilters.length > 0) {
-        matchesSelectedSavedFilters = activeSavedFilters.some((f: any) => {
-          if (f.searchTerm && f.searchTerm.trim() !== "") {
-            const term = f.searchTerm.toLowerCase().trim();
-            const inTitle = textContainsTokenMatch(job.title, term);
-            const inDesc = textContainsTokenMatch(job.description, term);
-            const inCat = job.category?.toLowerCase().includes(term);
-            const inJobNo = job.jobNo?.toLowerCase().includes(term);
-            if (!inTitle && !inDesc && !inCat && !inJobNo) return false;
-          }
-
-          const fCats = f.categories || (f.category ? [f.category] : []);
-          if (fCats.length > 0 && !fCats.includes(job.category)) {
-            return false;
-          }
-
-          if (f.urgencyFilter && f.urgencyFilter !== "any") {
-            if (f.urgencyFilter === "emergency" && !(job.urgency === "emergency" || job.urgency === "asap" || job.isEmergency)) return false;
-            if (f.urgencyFilter === "this_week" && job.urgency !== "this_week") return false;
-            if (f.urgencyFilter === "flexible" && job.urgency !== "flexible") return false;
-          }
-
-          if (f.priceFilter && f.priceFilter !== "any") {
-            const min = job.estimateMin || 0;
-            const max = job.estimateMax || 0;
-            if (f.priceFilter === "under_500" && max > 500) return false;
-            if (f.priceFilter === "500_2000" && !((min >= 500 && min <= 2000) || (max >= 500 && max <= 2000))) return false;
-            if (f.priceFilter === "2000_5000" && !((min >= 2000 && min <= 5000) || (max >= 2000 && max <= 5000))) return false;
-            if (f.priceFilter === "over_5000" && min < 5000) return false;
-          }
-
-          return true;
-        });
+        matchesSelectedSavedFilters = activeSavedFilters.some((f: any) =>
+          matchesSavedFilter(job, f, { profile, userCoords })
+        );
       }
     }
 
@@ -982,54 +916,9 @@ export default function JobFeed() {
     }
 
     return isRelaxedMatched && allCriteriaMatch;
-  }).sort((a, b) => {
-    // 1. Boosted emergency jobs ALWAYS go to the top
-    if (a.isBoosted && !b.isBoosted) return -1;
-    if (!a.isBoosted && b.isBoosted) return 1;
-
-    // 2. Best Match sort for tradespeople
-    if (sortBy === "match") {
-      const scoreA = traderMatchScores[a.id]?.compositeScore || 0;
-      const scoreB = traderMatchScores[b.id]?.compositeScore || 0;
-      if (scoreA !== scoreB) {
-        return scoreB - scoreA;
-      }
-      // If equal match score, fall back to newest
-      const dateA = a.createdAt?.seconds || 0;
-      const dateB = b.createdAt?.seconds || 0;
-      return dateB - dateA;
-    }
-
-    // 3. Newest sort
-    if (sortBy === "newest") {
-      const dateA = a.createdAt?.seconds || 0;
-      const dateB = b.createdAt?.seconds || 0;
-      return dateB - dateA;
-    }
-    
-    // 4. Urgency sort
-    if (sortBy === "urgency") {
-      const urgencyOrder = ["emergency", "asap", "this_week", "flexible", "specific_date"];
-      const indexA = urgencyOrder.indexOf(a.urgency);
-      const indexB = urgencyOrder.indexOf(b.urgency);
-      return (indexA === -1 ? 99 : indexA) - (indexB === -1 ? 99 : indexB);
-    }
-    
-    // 5. Completion time sort
-    if (sortBy === "completion") {
-      const getHours = (val: any, unit: string) => {
-        const num = parseFloat(val) || 0;
-        if (unit === "days") return num * 24;
-        if (unit === "weeks") return num * 168;
-        return num;
-      };
-      const hoursA = getHours(a.estimatedCompletionTime, a.estimatedCompletionTimeUnit);
-      const hoursB = getHours(b.estimatedCompletionTime, b.estimatedCompletionTimeUnit);
-      return hoursA - hoursB;
-    }
-    
-    return 0;
-  });
+  }),
+    { sortBy, matchScores: traderMatchScores }
+  );
 
   const isCurrentSearchSaved = savedFiltersList.some((f: any) => {
     const fCats = [...(f.categories || [])].sort().join(',');
@@ -1920,19 +1809,16 @@ export default function JobFeed() {
           <div className="grid grid-cols-1 gap-4">
             {filteredJobs.map((job) => {
             
-            // Entitlements Delay Logic
-            const createdAtMs = job.createdAt?.toMillis?.() || new Date(job.createdAt).getTime();
+            // Entitlements Delay Logic (ISO strings + Firestore Timestamps supported)
+            const createdAtMs = getJobPostedTimestampMs(job) || Date.now();
+            const isActiveBoost = isJobBoostActive(job);
             const isDelayed = !entitlements.canBypassLeadDelay(createdAtMs);
             const delayMinutes = entitlements.entitlements.leadAccessDelayMinutes;
             const unlockTimeMs = createdAtMs + (delayMinutes * 60 * 1000);
             const msRemaining = unlockTimeMs - Date.now();
-            const minutesToUnlock = Math.ceil(msRemaining / 60000);
+            const minutesToUnlock = Math.max(1, Math.ceil(msRemaining / 60000));
 
-            // Existing Exclusive Timer Logic
-            const jobExclusiveUntil = job.exclusiveUntil?.toDate ? job.exclusiveUntil.toDate() : (job.exclusiveUntil ? new Date(job.exclusiveUntil) : null);
-            const isCurrentlyExclusive = jobExclusiveUntil && jobExclusiveUntil > new Date() && !job.isBoosted; // Emergency boosts bypass exclusivity visual
-
-            if (isDelayed && !job.isBoosted) {
+            if (isDelayed && !isActiveBoost) {
               return (
                 <div
                   key={job.id}
@@ -1965,10 +1851,10 @@ export default function JobFeed() {
                         </span>
                       </div>
                       <h4 className="font-bold text-lg text-slate-900 mb-2">
-                        {job.title.replace(/[a-zA-Z]/g, "x")}
+                        {(job.title || "Untitled Job").replace(/[a-zA-Z]/g, "x")}
                       </h4>
                       <p className="text-sm text-slate-500 line-clamp-2">
-                        {job.description.replace(/[a-zA-Z]/g, "x")}
+                        {(job.description || "").replace(/[a-zA-Z]/g, "x")}
                       </p>
                     </div>
                   </div>
@@ -1976,11 +1862,18 @@ export default function JobFeed() {
               );
             }
 
-            const isEmergency = job.urgency === "emergency" || job.isEmergency === true || job.isBoosted;
+            const isEmergency = job.urgency === "emergency" || job.isEmergency === true || isActiveBoost;
             const isUrgentAsap = !isEmergency && (job.urgency === "asap" || job.urgency === "urgent");
             const isInstantMatch = !isEmergency && !isUrgentAsap && (job.boostTier === "instant_match" || job.isInstantMatch);
-            const isDirectRequest = Boolean(job.targetTradespersonName || job.targetTradespersonId);
+            const isDirectRequest = Boolean(isExclusiveDirectJob(job) || job.targetTradespersonName);
             const isFlashDeal = Boolean(job.claimedDeal);
+            const scheduledDateMs = job.urgency === "specific_date" ? parseTimestampToMs(job.jobDate) : null;
+            const budgetDisplay = formatJobBudgetRange(job);
+            const isOwnJob = Boolean(
+              user?.uid &&
+              (job.customerId === user.uid || job.homeownerId === user.uid || job.userId === user.uid)
+            );
+            const isInvitedToThisJob = isTraderInvitedToJob(job, user?.uid);
 
             return (
             <Link
@@ -2050,11 +1943,11 @@ export default function JobFeed() {
                     Priority
                   </span>
                 </div>
-              ) : job.urgency === "specific_date" && job.jobDate ? (
+              ) : scheduledDateMs ? (
                 <div className="bg-slate-900 text-white font-black text-[11px] tracking-widest uppercase py-1.5 px-4 sm:px-5 flex items-center justify-between border-b border-slate-800">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <Calendar className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-                    <span className="truncate">Scheduled Date: {new Date(job.jobDate).toLocaleDateString('en-GB')}</span>
+                    <span className="truncate">Scheduled Date: {new Date(scheduledDateMs).toLocaleDateString('en-GB')}</span>
                   </div>
                   <span className="text-slate-400 text-[10px] shrink-0">Open For Quotes</span>
                 </div>
@@ -2120,7 +2013,7 @@ export default function JobFeed() {
 
                   {/* 40+ Signal Match Engine Pill */}
                   {(() => {
-                    if (profile?.role !== "tradesperson") return null;
+                    if (!isTradeProvider) return null;
                     const matchData = traderMatchScores[job.id];
                     const score = matchData?.compositeScore || 0;
                     
@@ -2158,7 +2051,7 @@ export default function JobFeed() {
                     <h4 className="font-extrabold text-base sm:text-lg text-slate-950 group-hover:text-blue-600 transition-colors line-clamp-2 leading-snug">
                       {job.title}
                     </h4>
-                    {profile?.role === "tradesperson" && traderMatchScores[job.id]?.keyHighlights?.[0] && (
+                    {isTradeProvider && traderMatchScores[job.id]?.keyHighlights?.[0] && (
                       <p className="text-[11px] font-bold text-slate-600 flex items-center gap-1 mt-0.5">
                         <span className="text-amber-500 font-black">★</span> {traderMatchScores[job.id].keyHighlights[0]}
                       </p>
@@ -2176,11 +2069,11 @@ export default function JobFeed() {
                       </div>
                     ) : (
                       <div>
-                        <div className="text-lg font-black text-green-600">
-                          £{job.estimateMin || 0} - £{job.estimateMax || 0}
+                        <div className={cn("text-lg font-black", budgetDisplay.hasRange ? "text-green-600" : "text-slate-700")}>
+                          {budgetDisplay.label}
                         </div>
                         <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                          Estimated Budget
+                          {budgetDisplay.hasRange ? "Estimated Budget" : "Customer Quote Request"}
                         </div>
                       </div>
                     )}
@@ -2188,16 +2081,18 @@ export default function JobFeed() {
                 </div>
                 
                 {(() => {
-                  const jobExclusiveUntil = job.exclusiveUntil?.toDate ? job.exclusiveUntil.toDate() : (job.exclusiveUntil ? new Date(job.exclusiveUntil) : null);
-                  const isCurrentlyExclusive = jobExclusiveUntil && jobExclusiveUntil > new Date();
+                  const exclusiveUntilMs = parseTimestampToMs(job.exclusiveUntil);
+                  const isCurrentlyExclusive = Boolean(
+                    isExclusiveFeatureEnabled && exclusiveUntilMs && exclusiveUntilMs > Date.now()
+                  );
                   
-                  if (isCurrentlyExclusive) {
-                    const minutesRemaining = Math.max(0, Math.floor((jobExclusiveUntil.getTime() - Date.now()) / 60000));
+                  if (isCurrentlyExclusive && exclusiveUntilMs) {
+                    const minutesRemaining = Math.max(1, Math.ceil((exclusiveUntilMs - Date.now()) / 60000));
                     return (
                       <div>
                         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-gradient-to-r from-amber-500 to-amber-600 text-[10px] font-black uppercase text-white shadow-sm ring-1 ring-amber-500/50">
                           <Zap className="w-3.5 h-3.5 fill-current" />
-                          Exclusive Access: {minutesRemaining}m remaining
+                          Priority Access: {minutesRemaining}m early window
                         </span>
                       </div>
                     );
@@ -2217,12 +2112,12 @@ export default function JobFeed() {
                   <div className="flex items-center gap-1.5 text-slate-900 font-extrabold">
                     <Clock className="w-4 h-4 text-slate-800" />
                     {job.urgency === "emergency" ? (
-                      <EmergencyTimer postedDate={job.createdAt?.seconds ? new Date(job.createdAt.seconds * 1000) : job.createdAt} />
+                      <EmergencyTimer postedDate={new Date(createdAtMs)} />
                     ) : (
                       <span className={cn(
-                        job.urgency === "asap" ? "text-orange-600 font-bold" : "text-slate-900 font-black"
+                        job.urgency === "asap" || job.urgency === "urgent" ? "text-orange-600 font-bold" : "text-slate-900 font-black"
                       )}>
-                        {job.urgency === "specific_date" && job.jobDate ? `Date: ${new Date(job.jobDate).toLocaleDateString()}` : job.urgency || "Flexible"}
+                        {formatUrgencyLabel(job)}
                       </span>
                     )}
                   </div>
@@ -2235,7 +2130,7 @@ export default function JobFeed() {
                   </div>
                   <div className="flex items-center gap-1.5 text-slate-900 font-bold">
                     <Calendar className="w-4 h-4 text-slate-800" />
-                    <span className="text-slate-900 font-bold">Posted {new Date(job.createdAt?.seconds * 1000 || Date.now()).toLocaleDateString('en-GB')}</span>
+                    <span className="text-slate-900 font-bold">Posted {new Date(createdAtMs).toLocaleDateString('en-GB')}</span>
                   </div>
                 </div>
 
@@ -2274,7 +2169,7 @@ export default function JobFeed() {
                 )}
 
                 {/* Bottom Action Controls */}
-                {profile?.role === "tradesperson" && (
+                {isTradeProvider && !isOwnJob && (
                   myQuotes[job.id] ? (
                     <div className="pt-2">
                       <div className="p-3 bg-emerald-50 border border-emerald-300 rounded-2xl flex items-center justify-between gap-3 shadow-xs">
@@ -2303,7 +2198,7 @@ export default function JobFeed() {
                         </button>
                       </div>
                     </div>
-                  ) : (job.quoteCount || 0) >= 5 ? (
+                  ) : (job.quoteCount || 0) >= 5 && !isInvitedToThisJob ? (
                     <div className="pt-2">
                       <div className="w-full bg-slate-100 text-slate-600 py-2.5 rounded-2xl font-black text-xs flex items-center justify-center gap-2 border border-slate-300">
                         <AlertCircle className="w-4 h-4 text-slate-500" />
@@ -2323,7 +2218,7 @@ export default function JobFeed() {
                         <FileText className="w-4 h-4" />
                         <span>Quick Quote</span>
                         <span className="ml-auto bg-white/20 px-2 py-0.5 rounded-lg text-[10px] font-bold">
-                          AI Guide: £{job.estimateMin || 0}-£{job.estimateMax || 0}
+                          {budgetDisplay.hasRange ? `AI Guide: ${budgetDisplay.label}` : "Open Budget"}
                         </span>
                       </button>
                     </div>
@@ -2465,11 +2360,12 @@ export default function JobFeed() {
         onClose={() => setQuickQuoteJob(null)}
         user={user}
         profile={profile}
-        onQuoteSubmitted={(submittedQuote) => {
-          if (quickQuoteJob?.id) {
+        onQuoteSubmitted={(jobId, submittedQuote) => {
+          const targetId = jobId || quickQuoteJob?.id;
+          if (targetId && submittedQuote) {
             setMyQuotes(prev => ({
               ...prev,
-              [quickQuoteJob.id]: submittedQuote
+              [targetId]: submittedQuote
             }));
           }
         }}

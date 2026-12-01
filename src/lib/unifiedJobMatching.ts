@@ -692,11 +692,11 @@ export function evaluateCertificationEligibility(
     const missing = explicitJobCerts.filter((cert) => {
       const token = normalizeTradeToken(cert);
       if (!token) return false;
-      // Match either full cert string or key prefix (e.g. "gas safe" inside "Gas Safe Registered")
+      // Return false (NOT missing) if trader possesses the full cert string or all key words
       const keywords = token.split(" ").filter((w) => w.length >= 3);
-      if (traderCertBlob.includes(token)) return true;
-      if (keywords.length > 0 && keywords.every((kw) => traderCertBlob.includes(kw))) return true;
-      return false;
+      if (traderCertBlob.includes(token)) return false;
+      if (keywords.length > 0 && keywords.every((kw) => traderCertBlob.includes(kw))) return false;
+      return true;
     });
 
     // Only hard-block on explicit job cert list if trader is not verified for that specific category AND lacks the cert markers
@@ -761,13 +761,37 @@ export function isWithinExclusiveWindow(
   return untilMs !== null && untilMs > nowMs;
 }
 
-export function hasExclusiveLeadAccess(trader: Record<string, any> | null | undefined): boolean {
+export function computeExclusiveUntilIso(
+  globalConfig: Record<string, any> | null | undefined,
+  nowMs: number = Date.now()
+): string | null {
+  if (!globalConfig || typeof globalConfig !== "object") return null;
+  if (globalConfig.paywallEnabled === false) return null;
+  const exclusiveCfg = globalConfig.paidAddons?.exclusiveLeads;
+  if (exclusiveCfg && exclusiveCfg.enabled === false) return null;
+  const rawMinutes = Number(exclusiveCfg?.earlyAccessMinutes ?? 30);
+  const clampedMinutes = Number.isFinite(rawMinutes)
+    ? Math.min(120, Math.max(5, Math.round(rawMinutes)))
+    : 30;
+  return new Date(nowMs + clampedMinutes * 60 * 1000).toISOString();
+}
+
+export function hasExclusiveLeadAccess(
+  trader: Record<string, any> | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
   if (!trader || typeof trader !== "object") return false;
-  if (trader.hasExclusiveAddon === true && trader.isExclusiveActive !== false) return true;
-  if (trader.priorityOffersEnabled === true) return true;
-  const tier = normalizeText(trader.tier || trader.tierId || trader.subscriptionTier);
-  return ["pro", "gold", "enterprise", "business_pro", "priority"].includes(tier) &&
-    normalizeText(trader.subscriptionStatus || "active") === "active";
+  if (trader.hasExclusiveAddon !== true) return false;
+  if (trader.isExclusiveActive === false) return false;
+  const subStatus = normalizeText(trader.exclusiveSubscriptionStatus);
+  if (subStatus && ["canceled", "cancelled", "unpaid", "incomplete_expired"].includes(subStatus)) {
+    return false;
+  }
+  const periodEndMs = parseTimestampToMs(trader.exclusiveSubscriptionPeriodEnd);
+  if (periodEndMs !== null && periodEndMs < nowMs) {
+    return false;
+  }
+  return true;
 }
 
 export function isTraderInQuietHours(
@@ -848,7 +872,12 @@ export function isTraderCalendarAvailableForDate(
         weekly[dayName.charAt(0).toUpperCase() + dayName.slice(1)];
       if (dayEntry === false) return false;
       if (dayEntry && typeof dayEntry === "object") {
-        if (dayEntry.available === false || dayEntry.enabled === false || dayEntry.isAvailable === false) {
+        if (
+          dayEntry.active === false ||
+          dayEntry.available === false ||
+          dayEntry.enabled === false ||
+          dayEntry.isAvailable === false
+        ) {
           return false;
         }
       }
