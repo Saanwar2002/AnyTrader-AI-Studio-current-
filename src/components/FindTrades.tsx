@@ -15,8 +15,24 @@ import { useAuth } from "./AuthProvider";
 import { useCategories } from "../lib/CategoryProvider";
 import { motion, AnimatePresence } from "motion/react";
 import { TRADE_CATEGORIES, PROFESSIONAL_BADGES } from "@/src/constants";
-import { getTraderBadges, BadgeOverlay } from "@/src/lib/badges";
+import { getTraderBadges, BadgeOverlay, resolveBadgeChipForCard } from "@/src/lib/badges";
 import { getTraderUnifiedTrustBadges } from "@/src/lib/trustBadges";
+import {
+  getCanonicalCompletedJobsCount,
+  getCanonicalRating,
+  getCanonicalResponseRate,
+  getCanonicalReviewCount,
+  getCanonicalTrustScore,
+  isCanonicalTraderVerified,
+  resolveTraderCardBadges,
+} from "@/src/lib/profileOfferingsAndBadges";
+import {
+  formatCallOutFeeDisplay,
+  formatCompactRateLabel,
+  formatHourlyRateDisplay,
+  formatTypicalPricingSummary,
+  resolveStandardRates,
+} from "@/src/lib/ratesAndFaqsHelpers";
 import { TraderDocumentViewerModal } from "./TraderDocumentViewerModal";
 import { SlowTrustBadgesCarousel } from "./SlowTrustBadgesCarousel";
 import { SEO } from "./SEO";
@@ -1695,21 +1711,26 @@ export default function FindTrades() {
                                     Promoted
                                   </span>
                                 ) : (
-                                  tp.verificationStatus === "verified" && (
+                                  isCanonicalTraderVerified(tp) && (
                                     <ShieldCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                                   )
                                 )}
                               </div>
                               <p className="text-[10.5px] font-black text-[#002b5c] truncate">
-                                {tp.trades?.[0] || 'Tradesperson'} • £{tp.miniProfileSettings?.callOutFee ?? tp.miniProfilePricing?.callOutFee ?? tp.callOutFee ?? 0} call-out
+                                {tp.trades?.[0] || 'Tradesperson'} • {formatCompactRateLabel(tp)}
                               </p>
                             </div>
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
-                            <div className="flex items-center gap-1 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
-                              <Star className="w-3 h-3 text-amber-500 fill-amber-500" />
-                              <span className="text-[10px] font-extrabold text-amber-800">{tp.rating?.toFixed(1) || '5.0'}</span>
-                            </div>
+                            {(() => {
+                              const dropdownRating = getCanonicalRating(tp);
+                              return (
+                                <div className="flex items-center gap-1 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
+                                  <Star className={cn("w-3 h-3", dropdownRating !== null ? "text-amber-500 fill-amber-500" : "text-slate-400")} />
+                                  <span className="text-[10px] font-extrabold text-amber-800">{dropdownRating !== null ? dropdownRating.toFixed(1) : 'New'}</span>
+                                </div>
+                              );
+                            })()}
                             <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-blue-600 group-hover:translate-x-0.5 transition-all" />
                           </div>
                         </button>
@@ -2575,13 +2596,18 @@ export default function FindTrades() {
                             </div>
                           </div>
 
-                          <div className="flex items-center justify-between text-[11px] bg-slate-50 p-1.5 rounded-lg border border-slate-200 mb-2">
-                            <span className="font-extrabold text-amber-700 flex items-center gap-1">
-                              <Star className="w-3 h-3 fill-amber-500 text-amber-500" />
-                              {selectedMapTrader.rating?.toFixed(1) || '5.0'} ({selectedMapTrader.totalReviews || 0})
-                            </span>
+                          <div className="flex items-center justify-between text-[11px] bg-slate-50 p-1.5 rounded-lg border border-black mb-2">
+                            {(() => {
+                              const mapRating = getCanonicalRating(selectedMapTrader);
+                              return (
+                                <span className="font-extrabold text-black flex items-center gap-1">
+                                  <Star className={cn("w-3 h-3", mapRating !== null ? "fill-amber-500 text-amber-500" : "text-slate-400")} />
+                                  {mapRating !== null ? mapRating.toFixed(1) : "New"} ({getCanonicalReviewCount(selectedMapTrader)})
+                                </span>
+                              );
+                            })()}
                             <span className="font-bold text-blue-700">
-                              £{selectedMapTrader.miniProfileSettings?.callOutFee ?? selectedMapTrader.miniProfilePricing?.callOutFee ?? selectedMapTrader.callOutFee ?? 0} call-out
+                              {formatCompactRateLabel(selectedMapTrader)}
                             </span>
                           </div>
 
@@ -2670,17 +2696,25 @@ export default function FindTrades() {
         </AnimatePresence>
 
         {visibleTradespeople.map((tp, index) => {
-          let testReviews = tp.totalReviews || 0;
-          let testRecmd = tp.totalRecommendations || 0;
-
-          // Get the actual badge objects for the selected search feed badges
-          const searchFeedBadgeObjects = (tp.searchFeedBadges || [])
-            .map(id => PROFESSIONAL_BADGES.find(b => b.id === id))
-            .filter(Boolean)
-            .slice(0, 4); // Tier 1 Rule Constraint: Max 4 badges
+          const testReviews = getCanonicalReviewCount(tp);
+          const testRecmd = tp.totalRecommendations || 0;
+          const tpRating = getCanonicalRating(tp);
+          const tpJobsDone = getCanonicalCompletedJobsCount(tp);
+          const tpTrustScore = getCanonicalTrustScore(tp);
+          const tpIsVerified = isCanonicalTraderVerified(tp);
+          const tpEarnedBadges = getTraderBadges(tp);
+          const tpResolvedBadges = resolveTraderCardBadges(tp);
+          const tpEarnedIdSet = new Set(tpEarnedBadges.map((b) => b.id));
+          const tpGuaranteesNotEarned = tpResolvedBadges.selectableGuarantees.filter(
+            (g) => !tpEarnedIdSet.has(g.id)
+          );
+          const searchCardBadgeChips = tpResolvedBadges.searchCardBadgeIds
+            .map((id) => resolveBadgeChipForCard(id, tp, tpEarnedBadges))
+            .filter((b): b is NonNullable<typeof b> => Boolean(b))
+            .slice(0, 4);
 
           let typicalPriceHtml: React.ReactNode = null;
-          if ((tp.totalJobsDone || 0) >= 5 && (tp.completedJobsRevenue || 0) > 0) {
+          if (tpJobsDone >= 5 && (tp.completedJobsRevenue || 0) > 0) {
             const avg = (tp.completedJobsRevenue || 0) / (tp.totalJobsDone || 1);
             const lowerBound = Math.round(avg * 0.85 / 10) * 10; // Round to nearest 10
             const upperBound = Math.round(avg * 1.15 / 10) * 10;
@@ -2789,7 +2823,7 @@ export default function FindTrades() {
                         <h3 className="font-black text-[#002b5c] text-base sm:text-lg tracking-tight leading-tight truncate">
                           {tp.name}
                         </h3>
-                        {tp.verificationStatus === "verified" && (
+                        {tpIsVerified && (
                           <ShieldCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                         )}
                       </div>
@@ -2799,105 +2833,103 @@ export default function FindTrades() {
                     </div>
                   </div>
 
-                  <div className="space-y-2">
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="bg-white rounded-xl py-1.5 border border-[#2563eb] text-center shadow-xs">
-                        <p className="text-[8.5px] font-black text-slate-800 uppercase tracking-wider mb-0.5">CALL-OUT FEE</p>
-                        <p className="text-xl font-black text-[#002b5c]">£{tp.miniProfileSettings?.callOutFee ?? tp.miniProfilePricing?.callOutFee ?? tp.callOutFee ?? 0}</p>
-                      </div>
-                      <div className="bg-white rounded-xl py-1.5 border border-[#2563eb] text-center shadow-xs">
-                        <p className="text-[8.5px] font-black text-slate-800 uppercase tracking-wider mb-0.5">HOURLY RATE</p>
-                        <p className="text-xl font-black text-[#002b5c]">£{tp.miniProfileSettings?.hourlyRate ?? tp.miniProfilePricing?.hourlyRate ?? tp.hourlyRate ?? 0}</p>
-                      </div>
-                    </div>
+                  {(() => {
+                    const tpRates = resolveStandardRates(tp);
+                    return (
+                      <div className="space-y-2">
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="bg-white rounded-xl py-1.5 px-1 border border-black text-center shadow-xs">
+                            <p className="text-[8.5px] font-black text-black uppercase tracking-wider mb-0.5">CALL-OUT FEE</p>
+                            <p className="text-base sm:text-lg font-black text-black">
+                              {formatCallOutFeeDisplay(tpRates.callOutFee, "On request")}
+                            </p>
+                          </div>
+                          <div className="bg-white rounded-xl py-1.5 px-1 border border-black text-center shadow-xs">
+                            <p className="text-[8.5px] font-black text-black uppercase tracking-wider mb-0.5">HOURLY RATE</p>
+                            <p className="text-base sm:text-lg font-black text-black">
+                              {formatHourlyRateDisplay(tpRates.hourlyRate, "On request")}
+                            </p>
+                          </div>
+                        </div>
 
-                    {(tp.miniProfileSettings?.extraInfo || tp.miniProfilePricing?.extraInfo || tp.extraInfo) && (
-                      <div className="bg-white rounded-xl p-2 border border-[#2563eb] text-center shadow-xs">
-                        <p className="text-[8.5px] font-black text-slate-800 uppercase tracking-wider mb-0.5">EXTRA INFO</p>
-                        <p className="text-xs font-bold text-slate-900 leading-tight break-words whitespace-pre-wrap line-clamp-2">
-                          "{((tp.miniProfileSettings?.extraInfo || tp.miniProfilePricing?.extraInfo || tp.extraInfo) as string).length > 120 ? ((tp.miniProfileSettings?.extraInfo || tp.miniProfilePricing?.extraInfo || tp.extraInfo) as string).substring(0, 120) + '...' : (tp.miniProfileSettings?.extraInfo || tp.miniProfilePricing?.extraInfo || tp.extraInfo)}"
-                        </p>
+                        {tpRates.extraInfo && (
+                          <div className="bg-white rounded-xl p-2 border border-black text-center shadow-xs">
+                            <p className="text-[8.5px] font-black text-black uppercase tracking-wider mb-0.5">EXTRA INFO</p>
+                            <p className="text-xs font-bold text-black leading-tight break-words whitespace-pre-wrap line-clamp-2">
+                              &ldquo;{tpRates.extraInfo.length > 120 ? tpRates.extraInfo.substring(0, 120) + '...' : tpRates.extraInfo}&rdquo;
+                            </p>
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
+                    );
+                  })()}
 
                   {/* Performance Badges & Achievements Section (At Very Bottom) */}
                   <div className="border-t border-slate-300 pt-2 mt-2 w-full">
-                    {/* Performance Metrics Bar */}
-                    <div className="grid grid-cols-3 gap-1 text-center mb-2 bg-slate-100 p-1.5 rounded-lg border border-slate-300">
+                    {/* Performance Metrics Bar (Truthful — zero fake 5.0 or 95 defaults) */}
+                    <div className="grid grid-cols-3 gap-1 text-center mb-2 bg-slate-100 p-1.5 rounded-lg border border-black">
                       <div>
-                        <p className="text-[8px] font-black text-slate-700 uppercase tracking-wider">Rating</p>
-                        <p className="text-xs font-black text-slate-950 flex items-center justify-center gap-0.5">
-                          <Star className="w-3 h-3 text-amber-500 fill-amber-500" />
-                          {tp.rating?.toFixed(1) || "5.0"}
+                        <p className="text-[8px] font-black text-black uppercase tracking-wider">Rating</p>
+                        <p className="text-xs font-black text-black flex items-center justify-center gap-0.5">
+                          <Star className={cn("w-3 h-3", tpRating !== null ? "text-amber-500 fill-amber-500" : "text-slate-400")} />
+                          {tpRating !== null ? tpRating.toFixed(1) : "New"}
                         </p>
                       </div>
                       <div>
-                        <p className="text-[8px] font-black text-slate-700 uppercase tracking-wider">Jobs Done</p>
-                        <p className="text-xs font-black text-slate-950 flex items-center justify-center gap-0.5">
+                        <p className="text-[8px] font-black text-black uppercase tracking-wider">Jobs Done</p>
+                        <p className="text-xs font-black text-black flex items-center justify-center gap-0.5">
                           <Trophy className="w-3 h-3 text-purple-700" />
-                          {tp.totalJobsDone || 0}
+                          {tpJobsDone}
                         </p>
                       </div>
                       <div>
-                        <p className="text-[8px] font-black text-slate-700 uppercase tracking-wider">Trust Score</p>
-                        <p className="text-xs font-black text-slate-950 flex items-center justify-center gap-0.5">
+                        <p className="text-[8px] font-black text-black uppercase tracking-wider">Trust Score</p>
+                        <p className="text-xs font-black text-black flex items-center justify-center gap-0.5">
                           <ShieldCheck className="w-3 h-3 text-emerald-700" />
-                          {tp.trustScore || 95}
+                          {tpTrustScore !== null ? tpTrustScore : "—"}
                         </p>
                       </div>
                     </div>
 
-                    {/* All Earned Badges & Achievements */}
+                    {/* All Canonical Earned Badges & Active Guarantees */}
                     <div>
                       <div className="flex items-center justify-between mb-1">
-                        <span className="text-[9px] font-black text-slate-900 uppercase tracking-wider">
-                          Badges & Achievements
+                        <span className="text-[9px] font-black text-black uppercase tracking-wider">
+                          Badges & Guarantees
                         </span>
-                        <span className="text-[8px] text-slate-700 font-black">
-                          {getTraderBadges(tp).length + (Array.from(new Set([...(tp.badges || []), ...(tp.searchFeedBadges || [])])).filter(id => !getTraderBadges(tp).some(b => b.id === id)).length)} Badges
+                        <span className="text-[8px] text-black font-black">
+                          {tpEarnedBadges.length + tpGuaranteesNotEarned.length} Badges
                         </span>
                       </div>
-                      
+
                       <div className="flex flex-wrap gap-1 max-h-[75px] overflow-y-auto pr-0.5">
-                        {/* 1. Dynamic Performance & Milestone Badges */}
-                        {getTraderBadges(tp).map((badge) => (
-                          <span 
-                            key={`dynamic-${badge.id}`} 
+                        {tpEarnedBadges.map((badge) => (
+                          <span
+                            key={`dynamic-${badge.id}`}
                             className={cn(
-                              "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8.5px] font-black border shadow-2xs text-slate-950",
-                              badge.bgColor,
-                              badge.color,
-                              "border-slate-400/50"
+                              "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8.5px] font-black border border-black shadow-2xs text-black",
+                              badge.bgColor
                             )}
                             title={badge.description}
                           >
                             {badge.icon}
-                            <span className="text-slate-950 font-black">{badge.label}</span>
+                            <span className="text-black font-black">{badge.label}</span>
                           </span>
                         ))}
 
-                        {/* 2. Professional Accreditation Badges */}
-                        {Array.from(new Set([...(tp.badges || []), ...(tp.searchFeedBadges || [])])).map((badgeId) => {
-                          const badge = PROFESSIONAL_BADGES.find(b => b.id === badgeId);
-                          if (!badge) return null;
-                          if (getTraderBadges(tp).some(b => b.id === badgeId)) return null;
-                          return (
-                            <span 
-                              key={`prof-${badge.id}`} 
-                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8.5px] font-black bg-slate-100 text-slate-950 border border-slate-400"
-                            >
-                              <Award className="w-2.5 h-2.5 text-blue-700" />
-                              <span>{(badge as any).label || badge.name}</span>
-                            </span>
-                          );
-                        })}
+                        {tpGuaranteesNotEarned.map((badge) => (
+                          <span
+                            key={`prof-${badge.id}`}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8.5px] font-black bg-slate-100 text-black border border-black"
+                          >
+                            <Award className="w-2.5 h-2.5 text-blue-700" />
+                            <span>{badge.name}</span>
+                          </span>
+                        ))}
 
-                        {/* Fallback if no badges exist */}
-                        {(getTraderBadges(tp)?.length || 0) === 0 && (!tp.badges || tp.badges.length === 0) && (!tp.searchFeedBadges || tp.searchFeedBadges.length === 0) && (
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8.5px] font-black bg-slate-100 text-slate-950 border border-slate-300">
-                            <ShieldCheck className="w-2.5 h-2.5 text-blue-700" />
-                            <span>Verified AnyTrader Member</span>
+                        {tpEarnedBadges.length === 0 && tpGuaranteesNotEarned.length === 0 && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[8.5px] font-bold bg-slate-100 text-black border border-black/30">
+                            <span>New Member — No badges earned yet</span>
                           </span>
                         )}
                       </div>
@@ -2931,10 +2963,10 @@ export default function FindTrades() {
 
                       <div className="flex-1 min-w-0 flex flex-col justify-center">
                         <div className="flex items-center gap-1 mb-0">
-                          <h3 className="font-bold text-slate-900 text-sm sm:text-base truncate group-hover:text-blue-600 transition-colors leading-snug">
+                          <h3 className="font-bold text-black text-sm sm:text-base truncate group-hover:text-blue-600 transition-colors leading-snug">
                             {tp.name}
                           </h3>
-                          {tp.verificationStatus === "verified" && (
+                          {tpIsVerified && (
                             <ShieldCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                           )}
                         </div>
@@ -2974,21 +3006,23 @@ export default function FindTrades() {
                           );
                         })()}
 
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9.5px] font-bold text-slate-600 leading-none mt-0.5">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9.5px] font-bold text-slate-700 leading-none mt-0.5">
                           <div className="flex items-center gap-1">
-                            <Star className="w-2.5 h-2.5 text-orange-500 fill-orange-500" />
-                            <span className="text-slate-900 font-extrabold">{tp.rating?.toFixed(1) || '5.0'}</span>
-                            <span className="text-slate-400 font-medium tracking-tight shrink-0">({testReviews})</span>
+                            <Star className={cn("w-2.5 h-2.5", tpRating !== null ? "text-orange-500 fill-orange-500" : "text-slate-400")} />
+                            <span className="text-black font-extrabold">
+                              {tpRating !== null ? tpRating.toFixed(1) : "New"}
+                            </span>
+                            <span className="text-slate-500 font-medium tracking-tight shrink-0">({testReviews})</span>
                           </div>
                           <div className="flex items-center gap-0.5 bg-green-50 border border-green-200 rounded px-1 py-0.2 text-green-800 shrink-0">
                             <Users className="w-2 h-2 text-green-700" />
                             <span className="text-[7.5px] font-black uppercase tracking-widest text-green-900 shrink-0 whitespace-nowrap">Recmd By {testRecmd}</span>
                           </div>
-                          <div className="flex items-center gap-0.5 font-black text-slate-900 shrink-0">
-                            <MapPin className="w-2.5 h-2.5 text-slate-900" />
-                            <span className="font-black text-slate-900 tracking-tight">{tp.postcode?.split(' ')[0] || 'Local'}</span>
+                          <div className="flex items-center gap-0.5 font-black text-black shrink-0">
+                            <MapPin className="w-2.5 h-2.5 text-black" />
+                            <span className="font-black text-black tracking-tight">{tp.postcode?.split(' ')[0] || 'Local'}</span>
                           </div>
-                          <div className="flex items-center gap-0.5 text-slate-500">
+                          <div className="flex items-center gap-0.5 text-slate-600">
                              <Clock className="w-2 h-2" />
                              <span className="truncate">&lt; 1hr reply</span>
                           </div>
@@ -3000,10 +3034,29 @@ export default function FindTrades() {
                     <div className="mt-1.5 flex items-center justify-between gap-1.5 bg-slate-50 p-1 px-2 rounded-lg border border-black text-[9.5px]">
                       <div className="flex items-center gap-1">
                         <div className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse shadow-[0_0_6px_rgba(34,197,94,0.6)]" />
-                        <span className="font-bold text-slate-800">Available this week</span>
+                        <span className="font-bold text-black">Available this week</span>
                       </div>
                       {typicalPriceHtml}
                     </div>
+
+                    {/* Curated Search Card Badges (Max 4 — Verified Earned + Active Guarantees) */}
+                    {searchCardBadgeChips.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                        {searchCardBadgeChips.map((chip) => (
+                          <span
+                            key={`search-chip-${chip.id}`}
+                            title={chip.description}
+                            className={cn(
+                              "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-black text-[8.5px] font-black text-black leading-none",
+                              chip.bgColor
+                            )}
+                          >
+                            {chip.icon}
+                            <span className="truncate max-w-[115px]">{chip.label}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
 
                     {/* 5 Unified Trust Checkmarks Very Slow Scrollable Carousel */}
                     <div className="mt-1 pt-0.5 border-t border-slate-200">
@@ -3134,72 +3187,118 @@ export default function FindTrades() {
                     )}
                   </div>
                   <div className="flex flex-col justify-center overflow-hidden">
-                    <h2 className="text-2xl font-black text-slate-900 mb-1 leading-tight line-clamp-2">{selectedTraderPreview.name}</h2>
+                    <h2 className="text-2xl font-black text-black mb-1 leading-tight line-clamp-2">{selectedTraderPreview.name}</h2>
                     <div className="flex flex-wrap items-center gap-1.5 gap-y-2 mb-2">
-                       {selectedTraderPreview.verificationStatus === "verified" && (
+                       {isCanonicalTraderVerified(selectedTraderPreview) && (
                          <div className="flex items-center gap-1">
-                           <ShieldCheck className="w-4 h-4 text-emerald-500" />
-                           <span className="text-xs font-bold text-emerald-700">Verified ID</span>
+                           <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                           <span className="text-xs font-bold text-emerald-800">Verified ID</span>
                          </div>
                        )}
-                       {selectedTraderPreview.verificationStatus === "verified" && <span className="text-slate-300 mx-1">•</span>}
+                       {isCanonicalTraderVerified(selectedTraderPreview) && <span className="text-slate-300 mx-1">•</span>}
                        <div className="flex items-center gap-1">
-                         <MapPin className="w-3.5 h-3.5 text-slate-400" />
-                         <span className="text-xs font-bold text-slate-600 truncate max-w-[100px]">{selectedTraderPreview.postcode?.split(' ')[0] || 'Local Area'}</span>
+                         <MapPin className="w-3.5 h-3.5 text-slate-500" />
+                         <span className="text-xs font-bold text-black truncate max-w-[120px]">{selectedTraderPreview.postcode?.split(' ')[0] || 'Local Area'}</span>
                        </div>
                     </div>
                   </div>
                 </div>
 
+                {/* Canonical Earned Badges & Service Guarantees */}
+                {(() => {
+                  const previewEarned = getTraderBadges(selectedTraderPreview);
+                  const previewEarnedIds = new Set(previewEarned.map((b) => b.id));
+                  const previewResolved = resolveTraderCardBadges(selectedTraderPreview);
+                  const previewGuarantees = previewResolved.selectableGuarantees.filter(
+                    (g) => !previewEarnedIds.has(g.id)
+                  );
+                  if (previewEarned.length === 0 && previewGuarantees.length === 0) return null;
+                  return (
+                    <div className="flex flex-wrap gap-1.5 mb-5">
+                      {previewEarned.map((b) => (
+                        <span
+                          key={`preview-earned-${b.id}`}
+                          title={b.description}
+                          className={cn(
+                            "inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-black text-[11px] font-black text-black",
+                            b.bgColor
+                          )}
+                        >
+                          {b.icon}
+                          {b.label}
+                        </span>
+                      ))}
+                      {previewGuarantees.map((g) => (
+                        <span
+                          key={`preview-guarantee-${g.id}`}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-black bg-white text-[11px] font-bold text-black"
+                        >
+                          <Award className="w-3 h-3 text-blue-700" />
+                          {g.name}
+                        </span>
+                      ))}
+                    </div>
+                  );
+                })()}
+
                 {/* Skills/Trades */}
                 <div className="flex flex-wrap items-center gap-2 mb-6 max-h-[120px] overflow-y-auto no-scrollbar">
                   {(selectedTraderPreview.trades && selectedTraderPreview.trades.length > 0) ? (
                     selectedTraderPreview.trades.map((trade: string, idx: number) => (
-                      <span key={`${trade}-${idx}`} className="text-xs leading-tight font-bold text-blue-700 bg-blue-50 px-3 py-1.5 rounded-lg border border-blue-200">
+                      <span key={`${trade}-${idx}`} className="text-xs leading-tight font-bold text-blue-800 bg-blue-50 px-3 py-1.5 rounded-lg border border-black">
                         {trade}
                       </span>
                     ))
                   ) : (
-                    <p className="text-sm font-bold text-blue-600 truncate">Professional Tradesperson</p>
+                    <p className="text-sm font-bold text-blue-700 truncate">Professional Tradesperson</p>
                   )}
                 </div>
 
-                {/* Trust Stats */}
-                <div className="grid grid-cols-3 gap-3 mb-6">
-                  <div className="bg-slate-50 border-2 border-black rounded-2xl p-3 text-center">
-                    <p className="text-lg font-black text-slate-900">
-                      {selectedTraderPreview.trustScore !== undefined && selectedTraderPreview.trustScore !== null
-                        ? `${selectedTraderPreview.trustScore}%`
-                        : (previewReviews.length > 0 || (selectedTraderPreview.totalReviews || 0) > 0)
-                          ? (selectedTraderPreview.rating ? `${(selectedTraderPreview.rating * 20).toFixed(0)}%` : "100%")
-                          : "100%"}
-                    </p>
-                    <p className="text-[9px] font-bold text-slate-500 uppercase tracking-widest mt-1">Trust Score</p>
-                  </div>
-                  <div className="bg-slate-50 border-2 border-black rounded-2xl p-3 text-center">
-                    <p className="text-lg font-black text-slate-900">{selectedTraderPreview.totalJobsDone ?? (selectedTraderPreview as any).jobsDone ?? 0}</p>
-                    <p className="text-[9px] font-bold text-slate-500 uppercase tracking-widest mt-1">Jobs Done</p>
-                  </div>
-                  <div className="bg-slate-50 border-2 border-black rounded-2xl p-3 text-center">
-                    <p className="text-lg font-black text-slate-900">
-                      {selectedTraderPreview.avgReplyTime
-                        ? `< ${selectedTraderPreview.avgReplyTime}m`
-                        : (selectedTraderPreview.acceptanceRate ? `${selectedTraderPreview.acceptanceRate}%` : "< 1 hr")}
-                    </p>
-                    <p className="text-[9px] font-bold text-slate-500 uppercase tracking-widest mt-1">
-                      {selectedTraderPreview.avgReplyTime ? "Avg Reply" : (selectedTraderPreview.acceptanceRate ? "Acceptance" : "Response")}
-                    </p>
-                  </div>
-                </div>
+                {/* Trust Stats (Truthful — zero fabricated 100% defaults) */}
+                {(() => {
+                  const previewTrust = getCanonicalTrustScore(selectedTraderPreview);
+                  const previewJobs = getCanonicalCompletedJobsCount(selectedTraderPreview);
+                  const previewResp = getCanonicalResponseRate(selectedTraderPreview);
+                  return (
+                    <div className="grid grid-cols-3 gap-3 mb-6">
+                      <div className="bg-slate-50 border border-black rounded-2xl p-3 text-center">
+                        <p className="text-lg font-black text-black">
+                          {previewTrust !== null ? `${previewTrust}%` : "—"}
+                        </p>
+                        <p className="text-[9px] font-bold text-black uppercase tracking-widest mt-1">Trust Score</p>
+                      </div>
+                      <div className="bg-slate-50 border border-black rounded-2xl p-3 text-center">
+                        <p className="text-lg font-black text-black">{previewJobs}</p>
+                        <p className="text-[9px] font-bold text-black uppercase tracking-widest mt-1">Jobs Done</p>
+                      </div>
+                      <div className="bg-slate-50 border border-black rounded-2xl p-3 text-center">
+                        <p className="text-lg font-black text-black">
+                          {selectedTraderPreview.avgReplyTime
+                            ? `< ${selectedTraderPreview.avgReplyTime}m`
+                            : previewResp !== null
+                              ? `${previewResp}%`
+                              : "—"}
+                        </p>
+                        <p className="text-[9px] font-bold text-black uppercase tracking-widest mt-1">
+                          {selectedTraderPreview.avgReplyTime ? "Avg Reply" : "Response"}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {selectedTraderPreview.bio && selectedTraderPreview.bio.trim().length > 0 ? (
-                  <p className="text-sm text-slate-700 leading-relaxed font-medium mb-6 bg-slate-50 p-4 rounded-2xl italic border-2 border-black">
+                  <p className="text-sm text-black leading-relaxed font-medium mb-6 bg-slate-50 p-4 rounded-2xl italic border border-black">
                     "{selectedTraderPreview.bio.substring(0, 180)}{selectedTraderPreview.bio.length > 180 ? '...' : ''}"
                   </p>
                 ) : (
-                  <div className="mb-6 bg-slate-50 p-3.5 rounded-2xl border border-black/10 flex items-center gap-2.5">
+                  <div className="mb-6 bg-slate-50 p-3.5 rounded-2xl border border-black flex items-center gap-2.5">
                     <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
-                    <p className="text-xs font-semibold text-slate-700">Verified trade professional on AnyTrader.</p>
+                    <p className="text-xs font-semibold text-black">
+                      {isCanonicalTraderVerified(selectedTraderPreview)
+                        ? "Verified trade professional on AnyTrader."
+                        : "Trade professional on AnyTrader."}
+                    </p>
                   </div>
                 )}
 
@@ -3303,24 +3402,11 @@ export default function FindTrades() {
               {/* Fixed Bottom Action Bar */}
               <div className="absolute bottom-0 left-0 right-0 bg-white border-t-2 border-black p-3.5 pb-6 sm:pb-4 flex items-center gap-4 justify-between shadow-[0_-10px_20px_rgba(0,0,0,0.06)] z-20">
                 {(() => {
-                  const tp = selectedTraderPreview as any;
-                  let pricingText = "Free Quotes";
-                  if ((tp.totalJobsDone || 0) >= 5 && (tp.completedJobsRevenue || 0) > 0) {
-                    const avg = (tp.completedJobsRevenue || 0) / (tp.totalJobsDone || 1);
-                    const lower = Math.round(avg * 0.85 / 10) * 10;
-                    const upper = Math.round(avg * 1.15 / 10) * 10;
-                    pricingText = `£${lower} - £${upper}`;
-                  } else if (tp.miniProfileSettings?.callOutFee || tp.miniProfilePricing?.callOutFee || tp.callOutFee) {
-                    const callOut = tp.miniProfileSettings?.callOutFee ?? tp.miniProfilePricing?.callOutFee ?? tp.callOutFee;
-                    const hourly = tp.miniProfileSettings?.hourlyRate ?? tp.miniProfilePricing?.hourlyRate ?? tp.hourlyRate;
-                    pricingText = hourly ? `£${callOut} / £${hourly}hr` : `£${callOut} Callout`;
-                  } else if (tp.miniProfileSettings?.hourlyRate || tp.miniProfilePricing?.hourlyRate || tp.hourlyRate) {
-                    pricingText = `£${tp.miniProfileSettings?.hourlyRate ?? tp.miniProfilePricing?.hourlyRate ?? tp.hourlyRate}/hr`;
-                  }
+                  const pricingText = formatTypicalPricingSummary(selectedTraderPreview as any);
                   return (
                     <div className="hidden sm:block shrink-0">
-                      <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">Typical Range</p>
-                      <p className="text-base font-black text-slate-900">{pricingText}</p>
+                      <p className="text-[10px] font-bold text-black/70 uppercase tracking-widest">Guide Pricing</p>
+                      <p className="text-base font-black text-black">{pricingText}</p>
                     </div>
                   );
                 })()}
@@ -3707,19 +3793,20 @@ export default function FindTrades() {
                     )}>
                       {compareTradersList.map((tp, idx) => {
                         const theme = COMPARE_THEMES[idx % COMPARE_THEMES.length];
+                        const tpRates = resolveStandardRates(tp);
                         return (
-                          <div key={tp.uid} className={cn("p-1.5 sm:p-2.5 rounded-xl flex flex-col items-center justify-center space-y-0.5 min-w-0 transition-all", theme.cellBg)}>
+                          <div key={tp.uid} className={cn("p-1.5 sm:p-2.5 rounded-xl flex flex-col items-center justify-center space-y-0.5 min-w-0 transition-all border border-black", theme.cellBg)}>
                             <div className="flex items-center gap-1 mb-0.5 max-w-full">
                               <span className={cn("w-3.5 h-3.5 sm:w-4 sm:h-4 rounded-full text-[8.5px] sm:text-[9px] font-black flex items-center justify-center shrink-0 shadow-xs", theme.badgeBg, theme.badgeText)}>
                                 {idx + 1}
                               </span>
-                              <span className="text-[9.5px] sm:text-[10px] font-extrabold text-slate-800 truncate">{tp.name.split(' ')[0]}</span>
+                              <span className="text-[9.5px] sm:text-[10px] font-extrabold text-black truncate">{tp.name.split(' ')[0]}</span>
                             </div>
-                            <p className="text-[10px] sm:text-xs font-extrabold text-slate-900 leading-tight">
-                              Call-Out: <span className="text-blue-700 font-black">£{tp.miniProfileSettings?.callOutFee ?? tp.miniProfilePricing?.callOutFee ?? tp.callOutFee ?? 0}</span>
+                            <p className="text-[10px] sm:text-xs font-extrabold text-black leading-tight">
+                              Call-Out: <span className="text-blue-700 font-black">{formatCallOutFeeDisplay(tpRates.callOutFee, "Not set")}</span>
                             </p>
-                            <p className="text-[9.5px] sm:text-[10.5px] text-slate-700 font-bold leading-tight">
-                              Hourly: <span className="font-extrabold text-slate-900">£{tp.miniProfileSettings?.hourlyRate ?? tp.miniProfilePricing?.hourlyRate ?? tp.hourlyRate ?? 0}/hr</span>
+                            <p className="text-[9.5px] sm:text-[10.5px] text-black font-bold leading-tight">
+                              Hourly: <span className="font-extrabold text-black">{formatHourlyRateDisplay(tpRates.hourlyRate, "On request")}</span>
                             </p>
                           </div>
                         );

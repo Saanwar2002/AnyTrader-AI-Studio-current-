@@ -8,6 +8,8 @@ import { SessionReauthModal } from "./SessionReauthModal";
 import { isAuthorizedAdminEmail } from "../services/adminAuthSecurityService";
 import { checkAndNotifyTraderMatches } from "../services/traderNotificationEngine";
 import { purgeClientSessionOnUidTransition } from "../lib/sessionIsolation";
+import { parseExpiryEndOfDayMs } from "../lib/verificationComplianceHelpers";
+import { getApiUrl } from "../lib/apiUrl";
 
 export type SessionStatus = "active" | "expiring_soon" | "expired" | "invalid";
 
@@ -312,17 +314,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 const thirtyDaysMs = nowMs + 30 * 24 * 60 * 60 * 1000;
                 const needsServerExpirySync = data.verificationDocs.some((docItem: any) => {
                   if (!docItem?.expiryDate) return false;
-                  const expMs = Date.parse(docItem.expiryDate);
-                  if (!Number.isFinite(expMs)) return false;
-                  return (expMs < nowMs && docItem.status !== "expired") ||
-                    (expMs >= nowMs && expMs < thirtyDaysMs && !docItem.expiryWarningSent);
+                  const rawDocStatus = String(docItem.status || "").trim().toLowerCase();
+                  if (rawDocStatus === "rejected") return false;
+                  const expMs = parseExpiryEndOfDayMs(docItem.expiryDate);
+                  if (expMs === null) return false;
+                  return (nowMs > expMs && rawDocStatus !== "expired") ||
+                    (expMs >= nowMs && expMs <= thirtyDaysMs && !docItem.expiryWarningSent);
                 });
                 if (needsServerExpirySync) {
                   expirySyncTriggeredForSession = true;
                   firebaseUser
                     .getIdToken()
                     .then((idToken) =>
-                      fetch("/api/account/sync-expired-docs", {
+                      fetch(getApiUrl("/api/account/sync-expired-docs"), {
                         method: "POST",
                         headers: {
                           "Content-Type": "application/json",

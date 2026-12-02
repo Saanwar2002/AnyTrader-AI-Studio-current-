@@ -4268,22 +4268,24 @@ const libraries: any[] = ['places', 'geometry'];
                   <div className="flex items-start justify-between gap-4 w-full">
                     <div className="flex-1 min-w-0 space-y-3">
                     <div className="flex items-center gap-3">
-                      <div className="w-10 h-10 bg-slate-100 rounded-full overflow-hidden border border-black relative">
-                        {tpProfile?.avatarUrl ? (
-                          <img src={tpProfile.avatarUrl} alt={tpProfile.name} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center text-slate-400">
-                            <UserIcon className="w-5 h-5" />
-                          </div>
-                        )}
+                      <div className="relative shrink-0">
+                        <div className="w-10 h-10 bg-slate-100 rounded-full overflow-hidden border border-black">
+                          {tpProfile?.avatarUrl ? (
+                            <img src={tpProfile.avatarUrl} alt={tpProfile.name} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center text-slate-400">
+                              <UserIcon className="w-5 h-5" />
+                            </div>
+                          )}
+                        </div>
                         <BadgeOverlay 
                           badges={getTraderBadges(tpProfile)} 
-                          className="absolute -bottom-1 -left-1 -right-1 justify-center z-10 scale-75" 
+                          className="absolute -bottom-2 left-1/2 -translate-x-1/2 justify-center z-10 scale-75" 
                         />
                       </div>
                       <div className="flex flex-col gap-1">
                         <div className="flex items-center gap-2">
-                          <span className="font-bold text-slate-900 block">{tpProfile?.name || "Tradesperson"}</span>
+                          <span className="font-bold text-black block">{tpProfile?.name || "Tradesperson"}</span>
                           {quote.id === fastestStartId && (
                             <span className="text-[9px] font-black bg-green-100 text-green-700 px-2 py-0.5 rounded-full uppercase tracking-wider flex items-center gap-1">
                               <Zap className="w-2.5 h-2.5 fill-current" />
@@ -4300,8 +4302,10 @@ const libraries: any[] = ['places', 'geometry'];
                         )}
                         <div className="flex items-center gap-1">
                           <Star className="w-3 h-3 text-amber-400 fill-current" />
-                          <span className="text-[10px] font-bold text-slate-500">
-                            {tpProfile?.rating ? tpProfile.rating.toFixed(1) : "5.0"} ({tpProfile?.totalReviews || 0} reviews)
+                          <span className="text-[10px] font-bold text-slate-600">
+                            {Number(tpProfile?.totalReviews || tpProfile?.reviewsCount || 0) > 0 && Number(tpProfile?.rating || 0) > 0
+                              ? `${Number(tpProfile.rating).toFixed(1)} (${tpProfile.totalReviews || tpProfile.reviewsCount} reviews)`
+                              : "New (0 reviews)"}
                           </span>
                         </div>
                       </div>

@@ -101,6 +101,7 @@ export default function AnyTraderAdmin() {
   const [disputeNotes, setDisputeNotes] = useState<Record<string, string>>({});
   const [resolvingDisputeId, setResolvingDisputeId] = useState<string | null>(null);
   const [reviewingVideoUid, setReviewingVideoUid] = useState<string | null>(null);
+  const [videoRejectionReasons, setVideoRejectionReasons] = useState<Record<string, string>>({});
   const [overridingProvisionalUid, setOverridingProvisionalUid] = useState<string | null>(null);
   const [logs, setLogs] = useState<any[]>([]);
   const [usersPageSize, setUsersPageSize] = useState(50);
@@ -3960,6 +3961,24 @@ export default function AnyTraderAdmin() {
                               No valid video URL attached to this submission.
                             </div>
                           )}
+                          <div>
+                            <label className="block text-[10px] font-black uppercase text-black mb-1">
+                              Rejection Note (Optional)
+                            </label>
+                            <input
+                              type="text"
+                              value={videoRejectionReasons[vu.id] || ""}
+                              onChange={(e) =>
+                                setVideoRejectionReasons((prev) => ({
+                                  ...prev,
+                                  [vu.id]: e.target.value,
+                                }))
+                              }
+                              maxLength={250}
+                              placeholder="e.g. Video is blurry or audio unclear..."
+                              className="w-full px-3 py-2 text-xs text-black bg-slate-50 border border-black rounded-xl"
+                            />
+                          </div>
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
@@ -3973,7 +3992,14 @@ export default function AnyTraderAdmin() {
                             <button
                               type="button"
                               disabled={isBusy}
-                              onClick={() => handleVideoVerification(vu.id, "rejected", "Video unclear or does not match trader profile.")}
+                              onClick={() =>
+                                handleVideoVerification(
+                                  vu.id,
+                                  "rejected",
+                                  (videoRejectionReasons[vu.id] || "").trim() ||
+                                    "Video unclear or does not match trader profile."
+                                )
+                              }
                               className="flex-1 px-3 py-2 rounded-xl bg-red-600 text-white text-xs font-black hover:bg-red-700 disabled:opacity-50 flex items-center justify-center gap-1.5"
                             >
                               {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <XCircle className="w-3.5 h-3.5" />}

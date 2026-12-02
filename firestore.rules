@@ -245,7 +245,48 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
-    // --- Public Profiles (Strict Non-PII Allowlisted Metadata — AT-PROFILE-03) ---
+    function isValidSelectableGuaranteeBadges(list) {
+      return list is list &&
+        list.size() <= 6 &&
+        list.hasOnly([
+          'no_call_out', 'emergency_24_7', 'free_estimates',
+          'guaranteed_work', 'local_business', 'senior_discount'
+        ]);
+    }
+
+    function isValidSearchFeedBadges(list) {
+      return list is list &&
+        list.size() <= 4 &&
+        list.hasOnly([
+          'no_call_out', 'emergency_24_7', 'free_estimates',
+          'guaranteed_work', 'local_business', 'senior_discount',
+          'id_verified', 'fully_insured', 'video_verified', 'community_hero',
+          'top_rated', 'fast_responder', 'milestone_10', 'milestone_50',
+          'auditioned_pro', 'vetted_pro', 'verified_pro',
+          'guarantee_1k', 'guarantee_500', 'founding_member', 'local_favorite'
+        ]);
+    }
+
+    function isValidOptionalRate(val, maxVal) {
+      return val == null || ((val is int || val is float) && val >= 0 && val <= maxVal);
+    }
+
+    function isValidMiniProfilePricingMap(m) {
+      return m == null || (
+        m is map &&
+        m.keys().hasOnly(['callOutFee', 'hourlyRate', 'dayRate', 'extraInfo', 'updatedAt']) &&
+        (!('callOutFee' in m) || isValidOptionalRate(m.callOutFee, 5000)) &&
+        (!('hourlyRate' in m) || isValidOptionalRate(m.hourlyRate, 5000)) &&
+        (!('dayRate' in m) || isValidOptionalRate(m.dayRate, 25000)) &&
+        (!('extraInfo' in m) || m.extraInfo == null || (m.extraInfo is string && m.extraInfo.size() <= 160))
+      );
+    }
+
+    function isValidFaqsList(list) {
+      return list is list && list.size() <= 15;
+    }
+
+    // --- Public Profiles (Strict Non-PII Allowlisted Metadata — AT-PROFILE-03 + Phase C14) ---
     match /public_profiles/{userId} {
       allow read: if true;
       allow create: if isOwner(userId) && (
@@ -262,21 +303,32 @@ service cloud.firestore {
             'experienceYears', 'yearsInBusiness', 'qualifications', 'certifications', 'tradeBodyMemberships',
             'portfolio', 'galleryImages', 'workingHours', 'workingDays', 'availability', 'dateOverrides',
             'acceptingNewWork', 'isAcceptingRequests', 'isAvailableForEmergency', 'isAvailableForInstantMatch', 'emergencyCallout', 'emergencyAvailable',
-            'isGasSafeRegistered', 'isNiceicApproved', 'insuranceVerified', 'publicLiabilityVerified',
+            'isGasSafeRegistered', 'isNiceicApproved', 'insuranceVerified', 'publicLiabilityVerified', 'idVerified',
             'rating', 'trustScore', 'totalReviews', 'verifiedTrader', 'isVerified', 'videoVerified', 'verificationStatus',
-            'miniProfileSettings', 'createdAt', 'updatedAt'
+            'professionalBadges', 'searchFeedBadges', 'faqs',
+            'miniProfileSettings', 'miniProfilePricing', 'createdAt', 'updatedAt'
           ]) &&
           request.resource.data.get('rating', 0) == 0 &&
           request.resource.data.get('totalReviews', 0) == 0 &&
           request.resource.data.get('trustScore', 0) == 0 &&
           request.resource.data.get('verifiedTrader', false) == false &&
           request.resource.data.get('isVerified', false) == false &&
+          request.resource.data.get('idVerified', false) == false &&
           request.resource.data.get('videoVerified', false) == false &&
           request.resource.data.get('verificationStatus', 'unverified') == 'unverified' &&
           request.resource.data.get('isGasSafeRegistered', false) == false &&
           request.resource.data.get('isNiceicApproved', false) == false &&
           request.resource.data.get('insuranceVerified', false) == false &&
-          request.resource.data.get('publicLiabilityVerified', false) == false
+          request.resource.data.get('publicLiabilityVerified', false) == false &&
+          (!('professionalBadges' in request.resource.data) || isValidSelectableGuaranteeBadges(request.resource.data.professionalBadges)) &&
+          (!('searchFeedBadges' in request.resource.data) || isValidSearchFeedBadges(request.resource.data.searchFeedBadges)) &&
+          (!('faqs' in request.resource.data) || isValidFaqsList(request.resource.data.faqs)) &&
+          (!('miniProfileSettings' in request.resource.data) || isValidMiniProfilePricingMap(request.resource.data.miniProfileSettings)) &&
+          (!('miniProfilePricing' in request.resource.data) || isValidMiniProfilePricingMap(request.resource.data.miniProfilePricing)) &&
+          (!('callOutFee' in request.resource.data) || isValidOptionalRate(request.resource.data.callOutFee, 5000)) &&
+          (!('hourlyRate' in request.resource.data) || isValidOptionalRate(request.resource.data.hourlyRate, 5000)) &&
+          (!('dayRate' in request.resource.data) || isValidOptionalRate(request.resource.data.dayRate, 25000)) &&
+          (!('extraInfo' in request.resource.data) || request.resource.data.extraInfo == null || (request.resource.data.extraInfo is string && request.resource.data.extraInfo.size() <= 160))
         )
       );
       allow update: if isSignedIn() && (
@@ -294,21 +346,65 @@ service cloud.firestore {
             'experienceYears', 'yearsInBusiness', 'qualifications', 'certifications', 'tradeBodyMemberships',
             'portfolio', 'galleryImages', 'workingHours', 'workingDays', 'availability', 'dateOverrides', 'appointmentSettings',
             'acceptingNewWork', 'isAcceptingRequests', 'isAvailableForEmergency', 'isAvailableForInstantMatch', 'emergencyCallout', 'emergencyAvailable',
-            'isGasSafeRegistered', 'isNiceicApproved', 'insuranceVerified', 'publicLiabilityVerified',
-            'isDisabled', 'rating', 'trustScore', 'totalReviews', 'reviewsCount', 'reviewCount', 'totalJobsDone', 'totalJobsCompleted', 'completedJobsCount',
-            'responseRate', 'availabilityStatus', 'fairnessScore', 'verified', 'isVerified', 'verifiedTrader', 'verificationStatus', 'requiresAdminVerification',
+            'isGasSafeRegistered', 'isNiceicApproved', 'insuranceVerified', 'publicLiabilityVerified', 'idVerified',
+            'isDisabled', 'rating', 'trustScore', 'totalReviews', 'reviewsCount', 'reviewCount',
+            'totalJobsDone', 'totalJobsCompleted', 'completedJobsCount', 'completedJobs', 'jobsCompleted', 'boostedEmergencyJobsDone',
+            'responseRate', 'acceptanceRate', 'availabilityStatus', 'fairnessScore',
+            'verified', 'isVerified', 'verifiedTrader', 'verificationStatus', 'requiresAdminVerification',
             'videoVerified', 'isVideoVerified', 'videoVerificationStatus', 'videoVerificationUrl',
-            'badges', 'tier', 'tierId', 'hasVerifiedVideoProSubscription', 'recommendedCategories', 'referralBoostUntil',
-            'miniProfileSettings', 'createdAt', 'updatedAt'
+            'isFoundingMember', 'isLocalFavorite',
+            'badges', 'professionalBadges', 'searchFeedBadges', 'faqs',
+            'tier', 'tierId', 'hasVerifiedVideoProSubscription', 'recommendedCategories', 'referralBoostUntil',
+            'miniProfileSettings', 'miniProfilePricing', 'createdAt', 'updatedAt'
           ]) &&
           !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-            'rating', 'trustScore', 'totalReviews', 'reviewsCount', 'reviewCount', 'totalJobsDone', 'totalJobsCompleted', 'completedJobsCount',
-            'verified', 'isVerified', 'verifiedTrader', 'badges', 'videoVerificationStatus', 'videoVerified',
-            'isVideoVerified', 'verificationStatus', 'requiresAdminVerification', 'tier', 'tierId', 'hasVerifiedVideoProSubscription',
+            'rating', 'trustScore', 'totalReviews', 'reviewsCount', 'reviewCount',
+            'totalJobsDone', 'totalJobsCompleted', 'completedJobsCount', 'completedJobs', 'jobsCompleted', 'boostedEmergencyJobsDone',
+            'verified', 'isVerified', 'verifiedTrader', 'idVerified', 'badges', 'videoVerificationStatus', 'videoVerified',
+            'isVideoVerified', 'videoVerificationUrl', 'verificationStatus', 'requiresAdminVerification',
+            'isFoundingMember', 'isLocalFavorite',
+            'tier', 'tierId', 'hasVerifiedVideoProSubscription',
             'isGasSafeRegistered', 'isNiceicApproved', 'insuranceVerified', 'publicLiabilityVerified',
-            'responseRate', 'availabilityStatus', 'fairnessScore', 'recommendedCategories',
+            'responseRate', 'acceptanceRate', 'availabilityStatus', 'fairnessScore', 'recommendedCategories',
             'referralBoostUntil', 'appointmentSettings', 'isDisabled'
-          ])
+          ]) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['professionalBadges']) ||
+            isValidSelectableGuaranteeBadges(request.resource.data.professionalBadges)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['searchFeedBadges']) ||
+            isValidSearchFeedBadges(request.resource.data.searchFeedBadges)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['faqs']) ||
+            isValidFaqsList(request.resource.data.faqs)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['miniProfileSettings']) ||
+            isValidMiniProfilePricingMap(request.resource.data.miniProfileSettings)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['miniProfilePricing']) ||
+            isValidMiniProfilePricingMap(request.resource.data.miniProfilePricing)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['callOutFee']) ||
+            isValidOptionalRate(request.resource.data.callOutFee, 5000)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['hourlyRate']) ||
+            isValidOptionalRate(request.resource.data.hourlyRate, 5000)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['dayRate']) ||
+            isValidOptionalRate(request.resource.data.dayRate, 25000)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['extraInfo']) ||
+            request.resource.data.extraInfo == null ||
+            (request.resource.data.extraInfo is string && request.resource.data.extraInfo.size() <= 160)
+          )
         )
       );
       allow delete: if isOwner(userId) || isSuperAdmin();
@@ -334,13 +430,14 @@ service cloud.firestore {
             'city', 'county', 'postcode', 'postcodeArea', 'location', 'area',
             'coordinates', 'lat', 'lng', 'latitude', 'longitude',
             'website', 'portfolio', 'portfolioPhotos', 'socialLinks',
+            'professionalBadges', 'searchFeedBadges',
             'hourlyRate', 'dayRate', 'calloutFee', 'callOutFee', 'pricingNotes', 'extraInfo',
             'qualifications', 'certifications', 'insurancePolicyNumber', 'insuranceExpiry',
             'insuranceProvider', 'experienceYears', 'yearsInBusiness', 'tradeBodyMemberships',
             'availability', 'acceptingNewWork', 'schedule', 'workingHours', 'workingDays', 'serviceRadius', 'coverageRadiusMiles',
             'emergencyCallout', 'emergencyAvailable', 'isAvailableForEmergency', 'isAvailableForInstantMatch',
             'emergencyContact', 'emergencyContactName', 'emergencyContactPhone', 'emergencyContacts',
-            'vehicleCategories', 'isPetFriendly', 'referralCode', 'verificationDocs',
+            'vehicleCategories', 'isPetFriendly', 'referralCode',
             'preferences', 'notificationPreferences', 'notificationSettings', 'matchNotificationSettings', 'settings', 'theme', 'language',
             'uiMode', 'requirePasscode',
             'soundEnabled', 'hapticsEnabled', 'emailNotifications', 'smsNotifications', 'pushNotifications',
@@ -348,17 +445,60 @@ service cloud.firestore {
             'updatedAt', 'createdAt', 'lastLoginAt', 'lastActiveAt',
             'completedOnboarding', 'onboardingStep'
           ]) &&
-          request.resource.data.get('role', 'homeowner') in ['homeowner', 'tradesperson', 'business', 'fleet_driver']
+          request.resource.data.get('role', 'homeowner') in ['homeowner', 'tradesperson', 'business', 'fleet_driver'] &&
+          (!('professionalBadges' in request.resource.data) || isValidSelectableGuaranteeBadges(request.resource.data.professionalBadges)) &&
+          (!('searchFeedBadges' in request.resource.data) || isValidSearchFeedBadges(request.resource.data.searchFeedBadges)) &&
+          (!('callOutFee' in request.resource.data) || isValidOptionalRate(request.resource.data.callOutFee, 5000)) &&
+          (!('hourlyRate' in request.resource.data) || isValidOptionalRate(request.resource.data.hourlyRate, 5000)) &&
+          (!('dayRate' in request.resource.data) || isValidOptionalRate(request.resource.data.dayRate, 25000)) &&
+          (!('extraInfo' in request.resource.data) || request.resource.data.extraInfo == null || (request.resource.data.extraInfo is string && request.resource.data.extraInfo.size() <= 160))
         )
       );
       
       allow delete: if isOwner(userId) || isSuperAdmin();
       
-      // Task 35-A + AT-ACCOUNT-02: Explicit allowlist on update — clients can ONLY modify approved non-privileged fields
-      // Prevents self-elevation of role, driver, verification, tier, balance, credits, or unexpected fields
+      // Task 35-A + AT-ACCOUNT-02 + Phase C14: Explicit allowlist on update — clients can ONLY modify approved non-privileged fields
+      // Prevents self-elevation of role, driver, verification, tier, balance, credits, earned badges, or unexpected fields
       allow update: if isSignedIn() && (
         isMutatingAdmin() || (
           isOwner(userId) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['professionalBadges']) ||
+            isValidSelectableGuaranteeBadges(request.resource.data.professionalBadges)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['searchFeedBadges']) ||
+            isValidSearchFeedBadges(request.resource.data.searchFeedBadges)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['faqs']) ||
+            isValidFaqsList(request.resource.data.faqs)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['miniProfileSettings']) ||
+            isValidMiniProfilePricingMap(request.resource.data.miniProfileSettings)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['miniProfilePricing']) ||
+            isValidMiniProfilePricingMap(request.resource.data.miniProfilePricing)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['callOutFee']) ||
+            isValidOptionalRate(request.resource.data.callOutFee, 5000)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['hourlyRate']) ||
+            isValidOptionalRate(request.resource.data.hourlyRate, 5000)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['dayRate']) ||
+            isValidOptionalRate(request.resource.data.dayRate, 25000)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['extraInfo']) ||
+            request.resource.data.extraInfo == null ||
+            (request.resource.data.extraInfo is string && request.resource.data.extraInfo.size() <= 160)
+          ) &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'id', 'uid', 'name', 'displayName', 'email', 'phone', 'phoneNumber',
             'photoURL', 'avatarUrl', 'profileImage', 'avatar',
@@ -392,8 +532,13 @@ service cloud.firestore {
             'completedOnboarding', 'onboardingStep'
           ]) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['isExclusiveActive']) || resource.data.get('hasExclusiveAddon', false) == true) &&
-          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['verificationStatus']) || request.resource.data.get('verificationStatus', '') == 'pending') &&
-          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['videoVerificationStatus']) || request.resource.data.get('videoVerificationStatus', '') in ['pending', 'none'])
+          // Phase C12: Lock AnyTrader verificationDocs & verificationStatus strictly to server-authoritative API routes
+          // (Preserves AnyRoller driver/fleet_driver compliance uploads untouched per scope boundary)
+          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['verificationDocs']) || resource.data.get('role', '') in ['driver', 'fleet_driver']) &&
+          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['verificationStatus']) || (resource.data.get('role', '') in ['driver', 'fleet_driver'] && request.resource.data.get('verificationStatus', '') == 'pending')) &&
+          // Phase C13: Lock AnyTrader video verification fields strictly to server-authoritative API routes (/api/account/video-verification & /api/account/remove-video-verification)
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['videoVerificationUrl', 'videoVerificationTimestamp']) &&
+          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['videoVerificationStatus']) || (resource.data.get('role', '') == 'system_only' && request.resource.data.get('videoVerificationStatus', '') in ['pending', 'none']))
         )
       );
 

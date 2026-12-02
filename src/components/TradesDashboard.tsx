@@ -54,6 +54,7 @@ import {
   type DeclineInviteReasonCode,
 } from "@/src/lib/directRequests";
 import { getApiUrl } from "@/src/lib/apiUrl";
+import { shareProfileWithFallback } from "@/src/lib/publicProfileHelpers";
 
 const iconMap: Record<string, any> = {
   Briefcase, Clock, MessageSquare, CheckCircle2, ChevronRight, Star, Search, BarChart3, PoundSterling, ShieldCheck, Zap, UserPlus, ImageIcon, VideoIcon
@@ -972,29 +973,20 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
         <div className="flex items-center gap-2 w-full sm:w-auto">
           {/* Share Button */}
           <button 
+            type="button"
             onClick={async () => {
               if (!user) return;
-              const profileUrl = `${window.location.origin}/profile/${user.uid}`;
-              try {
-                if (navigator.share) {
-                  await navigator.share({
-                    title: `${profile?.name} on AnyTrader`,
-                    text: `Check out my profile on AnyTrader!`,
-                    url: profileUrl,
-                  });
-                } else {
-                  await navigator.clipboard.writeText(profileUrl);
-                  toast.success("Profile link copied to clipboard!");
-                }
-              } catch (err: any) {
-                if (err.name === 'AbortError') {
-                  console.log('Sharing canceled by user');
-                  return;
-                }
-                console.error('Error sharing:', err);
+              const outcome = await shareProfileWithFallback({
+                uid: user.uid,
+                displayName: profile?.businessName || profile?.name || "My Business",
+              });
+              if (outcome.status === "copied") {
+                toast.success("Profile link copied to clipboard!");
+              } else if (outcome.status === "failed") {
+                toast.error("Could not share automatically. Visit your public profile to copy the link.");
               }
             }}
-            className="bg-white text-slate-700 border border-black h-10 sm:h-11 rounded-2xl text-xs font-bold hover:bg-slate-50 transition-all flex flex-1 sm:flex-none items-center justify-center sm:justify-start px-3.5 gap-2 shadow-xs shrink-0"
+            className="bg-white text-black border border-black h-10 sm:h-11 rounded-2xl text-xs font-bold hover:bg-slate-50 transition-all flex flex-1 sm:flex-none items-center justify-center sm:justify-start px-3.5 gap-2 shadow-xs shrink-0 cursor-pointer"
           >
             <Share2 className="w-4 h-4 text-blue-600" />
             Share
@@ -2238,7 +2230,7 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
       </div>
 
       {/* Trader Monetization & Advertising Banners (Placed at bottom below Flash Deal Creator) */}
-      <TraderMonetizationBanners onOpenVideoVerification={() => navigate('/profile#verification')} />
+      <TraderMonetizationBanners onOpenVideoVerification={() => navigate('/profile#trader-video-verification')} />
 
       {/* Partner Perks Section */}
       <div className="mt-12">

@@ -27,6 +27,8 @@ import PlatformSwitcher from "./components/shared/PlatformSwitcher";
 import { AppUpdateModal } from "./components/common/AppUpdateModal";
 import { ShareViewModal } from "./components/ShareViewModal";
 import { ShareType } from "./utils/shareUtils";
+import { isValidShareType } from "./lib/publicProfileHelpers";
+import { getApiUrl } from "./lib/apiUrl";
 import ReferralTracker, { RefRedirect } from "./components/shared/ReferralTracker";
 import { RecurringJobManager } from "./components/RecurringJobManager";
 import { registerForPushNotifications, subscribeForegroundWebPush } from "./lib/pushNotifications";
@@ -163,11 +165,11 @@ function ShareGlobalContainer() {
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const shareType = params.get("shareType") as ShareType | null;
+    const shareType = params.get("shareType");
     const shareId = params.get("shareId");
 
-    if (shareType && shareId) {
-      setShared({ type: shareType, id: shareId });
+    if (isValidShareType(shareType) && shareId && shareId.trim()) {
+      setShared({ type: shareType, id: shareId.trim() });
     }
   }, []);
 
@@ -176,6 +178,8 @@ function ShareGlobalContainer() {
     const url = new URL(window.location.href);
     url.searchParams.delete("shareType");
     url.searchParams.delete("shareId");
+    url.searchParams.delete("token");
+    url.searchParams.delete("jobId");
     window.history.replaceState({}, "", url.pathname + url.search);
   };
 
@@ -187,7 +191,7 @@ function ShareGlobalContainer() {
     if (recipientId && recipientId !== user.uid) {
       try {
         const token = await user.getIdToken();
-        const blockRes = await fetch("/api/chat/blocks", {
+        const blockRes = await fetch(getApiUrl("/api/chat/blocks"), {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (blockRes.ok) {
@@ -467,7 +471,7 @@ export default function App() {
                 <Route path="consultancy/portfolio" element={<RoleRoute allowed="consultancy"><BusinessDashboard /></RoleRoute>} />
                 <Route path="consultancy/proposals" element={<RoleRoute allowed="consultancy"><BusinessDashboard /></RoleRoute>} />
                 <Route path="consultancy/new" element={<RoleRoute allowed="consultancy"><BusinessDashboard /></RoleRoute>} />
-                <Route path="trader/outreach" element={<RoleRoute allowed="trader"><TraderOutreachAgent /></RoleRoute>} />
+                <Route path="trader/outreach" element={<RoleRoute allowed="admin"><TraderOutreachAgent /></RoleRoute>} />
                 <Route path="portfolio" element={<Portfolio />} />
                 <Route path="move-in" element={<MoveInLanding />} />
                 <Route path="passport/view/:id" element={<PublicPropertyPassportView />} />

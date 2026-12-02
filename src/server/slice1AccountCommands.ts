@@ -15,6 +15,10 @@ import admin from "firebase-admin";
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "./httpErrors.ts";
 import { dispatchTransactionalEmail } from "./emailTransport.ts";
 import { CURRENT_TERMS_VERSION } from "../constants/termsAndPrivacy.ts";
+import {
+  deriveVerifiedCredentialFlags,
+  parseExpiryEndOfDayMs,
+} from "../lib/verificationComplianceHelpers.ts";
 
 const BASIC_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -161,10 +165,12 @@ export async function executeSyncExpiredVerificationDocsCommand(params: {
 
   const updatedDocs = docs.map((docItem: any) => {
     if (!docItem || !docItem.expiryDate) return docItem;
-    const expiry = new Date(docItem.expiryDate);
-    if (Number.isNaN(expiry.getTime())) return docItem;
+    const rawDocStatus = String(docItem.status || "").trim().toLowerCase();
+    if (rawDocStatus === "rejected") return docItem;
+    const expiryEndMs = parseExpiryEndOfDayMs(docItem.expiryDate);
+    if (expiryEndMs === null) return docItem;
 
-    if (expiry < now && docItem.status !== "expired") {
+    if (now.getTime() > expiryEndMs && rawDocStatus !== "expired") {
       needsUpdate = true;
       expiredCount += 1;
       newVerificationStatus = "unverified";
@@ -175,12 +181,13 @@ export async function executeSyncExpiredVerificationDocsCommand(params: {
       return { ...docItem, status: "expired", expiredAt: nowIso };
     }
 
-    if (expiry >= now && expiry < thirtyDaysFromNow && !docItem.expiryWarningSent) {
+    if (expiryEndMs >= now.getTime() && expiryEndMs <= thirtyDaysFromNow.getTime() && !docItem.expiryWarningSent) {
       needsUpdate = true;
       warnedCount += 1;
+      const expiryDisplay = new Date(expiryEndMs).toLocaleDateString("en-GB");
       notificationsToCreate.push({
         title: "Verification Expiring Soon",
-        message: `Your ${docItem.type || "verification document"} will expire on ${expiry.toLocaleDateString("en-GB")}. Please prepare your renewal documents.`,
+        message: `Your ${docItem.type || "verification document"} will expire on ${expiryDisplay}. Please prepare your renewal documents.`,
       });
       return { ...docItem, expiryWarningSent: true, expiryWarningSentAt: nowIso };
     }
@@ -198,6 +205,7 @@ export async function executeSyncExpiredVerificationDocsCommand(params: {
     };
   }
 
+  const derivedFlags = deriveVerifiedCredentialFlags(updatedDocs, now);
   const userUpdate: Record<string, any> = {
     verificationDocs: updatedDocs,
     updatedAt: getServerTimestamp(nowIso),
@@ -206,6 +214,12 @@ export async function executeSyncExpiredVerificationDocsCommand(params: {
     userUpdate.verificationStatus = "unverified";
     userUpdate.isVerified = false;
     userUpdate.verifiedTrader = false;
+    userUpdate.verified = false;
+    userUpdate.idVerified = derivedFlags.idVerified;
+    userUpdate.publicLiabilityVerified = derivedFlags.publicLiabilityVerified;
+    userUpdate.insuranceVerified = derivedFlags.insuranceVerified;
+    userUpdate.isGasSafeRegistered = derivedFlags.isGasSafeRegistered;
+    userUpdate.isNiceicApproved = derivedFlags.isNiceicApproved;
   }
 
   await userRef.set(userUpdate, { merge: true });
@@ -220,6 +234,11 @@ export async function executeSyncExpiredVerificationDocsCommand(params: {
             verificationStatus: "unverified",
             isVerified: false,
             verifiedTrader: false,
+            verified: false,
+            publicLiabilityVerified: derivedFlags.publicLiabilityVerified,
+            insuranceVerified: derivedFlags.insuranceVerified,
+            isGasSafeRegistered: derivedFlags.isGasSafeRegistered,
+            isNiceicApproved: derivedFlags.isNiceicApproved,
             updatedAt: getServerTimestamp(nowIso),
           },
           { merge: true }
@@ -274,6 +293,9 @@ export async function executeRemoveVideoVerificationCommand(params: {
   await userRef.set(
     {
       videoVerificationUrl: null,
+      videoVerificationStoragePath: null,
+      videoVerificationTimestamp: null,
+      videoVerificationRejectionReason: null,
       videoVerificationStatus: "none",
       videoVerified: false,
       isVideoVerified: false,
@@ -300,6 +322,17 @@ export async function executeRemoveVideoVerificationCommand(params: {
     }
   } catch {
     // Non-fatal public profile sync
+  }
+
+  try {
+    await db.collection("audit_logs").add({
+      action: "video_verification_removed",
+      actorUid: caller.uid,
+      publicProfileSynced,
+      createdAt: getServerTimestamp(nowIso),
+    });
+  } catch {
+    // Non-blocking audit log
   }
 
   return {

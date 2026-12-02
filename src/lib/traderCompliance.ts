@@ -193,9 +193,20 @@ export function evaluateTraderDocumentCompliance(
         : [];
 
   const docs = Array.isArray(traderData?.verificationDocs) ? traderData.verificationDocs : [];
-  const hasUploadedAnyDoc = docs.some(
-    (d: any) => d && typeof d.fileUrl === "string" && d.fileUrl.trim().length > 0 && d.status !== "rejected"
-  );
+  const hasUploadedAnyDoc = docs.some((d: any) => {
+    if (!d || typeof d.fileUrl !== "string" || d.fileUrl.trim().length === 0) return false;
+    const docStatus = normalizeName(d.status);
+    if (docStatus === "rejected" || docStatus === "expired") return false;
+    if (typeof d.expiryDate === "string" && d.expiryDate.trim().length > 0) {
+      const trimmed = d.expiryDate.trim();
+      const dateMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      const expEndMs = dateMatch
+        ? Date.UTC(Number(dateMatch[1]), Number(dateMatch[2]) - 1, Number(dateMatch[3]), 23, 59, 59, 999)
+        : Date.parse(trimmed);
+      if (Number.isFinite(expEndMs) && nowMs > expEndMs) return false;
+    }
+    return true;
+  });
 
   const storedVerifStatus = normalizeName(traderData?.verificationStatus);
   const isVerified =

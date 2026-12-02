@@ -16,6 +16,7 @@ import { getApiUrl } from "../lib/apiUrl";
 import { registerDynamicSynonyms, SynonymMeta } from "../lib/fuzzyMatch";
 import { classifyUnmatchedSearchTerm, SynonymClassificationResult, syncCategoryRegistryWithServer } from "./gemini";
 import { categoryRegistry } from "./categoryRegistrySync";
+import { sanitizeDemandGapItems, type SanitizedDemandGap } from "../lib/profileCoachHelpers";
 
 export interface UnmatchedSearchItem {
   id: string;
@@ -199,7 +200,14 @@ export function recordUnmatchedSearch(
 
   // Guard 3: Session check - if already logged in this tab session, skip completely ($0 cost)
   const sessionKey = `anytrader_unmatched_${slug}`;
-  if (sessionLoggedTerms.has(slug) || sessionStorage.getItem(sessionKey)) {
+  let alreadyInSessionStorage = false;
+  try {
+    alreadyInSessionStorage =
+      typeof sessionStorage !== "undefined" && Boolean(sessionStorage.getItem(sessionKey));
+  } catch {
+    alreadyInSessionStorage = false;
+  }
+  if (sessionLoggedTerms.has(slug) || alreadyInSessionStorage) {
     return;
   }
 
@@ -295,6 +303,28 @@ export async function fetchUnmatchedSearches(maxResults = 30): Promise<Unmatched
 }
 
 /**
+ * Phase C17: Fetches PII-free aggregated local search demand gaps via the server-authoritative
+ * endpoint so non-admin tradespeople can receive data-driven Profile Coach suggestions
+ * without hitting Firestore admin-only permission errors.
+ */
+export async function fetchCoachDemandGaps(maxResults = 25): Promise<SanitizedDemandGap[]> {
+  try {
+    const token = await auth?.currentUser?.getIdToken().catch(() => null);
+    if (!token) return [];
+    const safeLimit = Math.max(1, Math.min(30, Math.round(maxResults)));
+    const resp = await fetch(getApiUrl(`/api/profile/coach/demand-gaps?limit=${safeLimit}`), {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) return [];
+    const json = await resp.json().catch(() => ({}));
+    return sanitizeDemandGapItems(json?.items);
+  } catch (err) {
+    console.warn("[SearchOptimizationService] Failed to fetch coach demand gaps:", err);
+    return [];
+  }
+}
+
+/**
  * Saves a dynamic synonym to Firestore.
  * Automatically injects it into fuzzyMatch.ts runtime memory for instant platform-wide availability without code changes.
  */
@@ -309,7 +339,10 @@ export async function saveDynamicSynonym(
       return { success: false, message: "Missing term or categoryName" };
     }
 
-    const slug = cleanTerm.replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, "_");
+    const slug = cleanTerm.replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, "_").slice(0, 60);
+    if (!slug) {
+      return { success: false, message: "Term contains no valid alphanumeric characters" };
+    }
     const docRef = doc(db, "dynamic_search_synonyms", slug);
 
     const docData: StoredDynamicSynonym = {
@@ -351,7 +384,8 @@ export async function saveDynamicSynonym(
 export async function deleteDynamicSynonym(term: string): Promise<{ success: boolean }> {
   try {
     const cleanTerm = (term || "").trim().toLowerCase();
-    const slug = cleanTerm.replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, "_");
+    const slug = cleanTerm.replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, "_").slice(0, 60);
+    if (!slug) return { success: false };
     await deleteDoc(doc(db, "dynamic_search_synonyms", slug));
     return { success: true };
   } catch (err) {

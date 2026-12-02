@@ -1,4 +1,6 @@
 import express from "express";
+import { buildPartnerLeadDedupeKey } from "./src/lib/monetizationPerksHelpers.ts";
+import { isTerminalSubscriptionStatus, resolveFreeTierAccountEligibility } from "./src/lib/billingSubscriptionHelpers.ts";
 import { decrementGothamPropertyUsage, evaluateGothamPropertyQuota } from "./src/server/gothamPropertyQuota.ts";
 import { getSubscriptionIdForProduct, isExplicitMockSubscriptionAllowed, isMockSubscriptionId, resolveVerifiedSubscriptionTarget } from "./src/server/stripeSubscriptionGuards.ts";
 import { buildLandlordCheckoutFulfillmentPatch, buildSubscriptionLifecyclePatch, extractInvoiceSubscriptionId, isStripeSubscriptionLifecycleEventType, resolveSubscriptionProductMatch } from "./src/server/subscriptionLifecycle.ts";
@@ -84,6 +86,8 @@ import {
   updateAppointmentStatusCommand,
   updateAppointmentServicesCommand,
 } from "./src/server/appointmentsEngine.ts";
+import { executeSubmitVerificationDocumentCommand } from "./src/server/verificationLifecycle.ts";
+import { executeSubmitVideoVerificationCommand } from "./src/server/videoVerificationLifecycle.ts";
 
 const requireAppCheck = createAppCheckMiddleware();
 import { buildClaimPropertyTransferUpdate } from "./src/server/propertyTransferCommand.ts";
@@ -3098,21 +3102,21 @@ async function startServerInternal() {
       const userSnap = await userRef.get();
       if (!userSnap.exists) throw new NotFoundError("User profile not found.");
       const userData = userSnap.data() || {};
-      const role = String(userData.role || "").toLowerCase();
       const { globalTiers } = await getDynamicFirestoreConfigs(db);
 
-      const terminalStatuses = ["canceled", "unpaid", "incomplete_expired", "free"];
-      if (role === "homeowner" || role === "customer") {
-        if (!["standard", "standard homeowner"].includes(tierName)) {
-          throw new ForbiddenError("Homeowners may select only the Standard free tier without a paid subscription.");
-        }
+      const eligibility = resolveFreeTierAccountEligibility(userData, tierName);
+      if (!eligibility.allowed || !eligibility.bucket) {
+        throw new ForbiddenError(eligibility.reason || "This account cannot select the requested free tier.");
+      }
+
+      if (eligibility.bucket === "homeowner") {
         const configuredPrice = globalTiers?.providerModels?.homeowners?.tiers?.standard?.price;
         if (configuredPrice !== undefined && Number(configuredPrice) !== 0) {
           throw new ForbiddenError("The Standard Homeowner tier is not currently configured as free.");
         }
         const activeLandlordSubId = userData.landlordSubscriptionId || (userData.subscriptionType === "landlord" ? userData.subscriptionId : undefined);
         if (activeLandlordSubId &&
-            !terminalStatuses.includes(String(userData.homeownerSubscriptionStatus || ""))) {
+            !isTerminalSubscriptionStatus(userData.homeownerSubscriptionStatus)) {
           throw new ConflictError("Cancel the active Landlord subscription before selecting the free tier.");
         }
         await db.runTransaction(async (tx: any) => {
@@ -3121,7 +3125,7 @@ async function startServerInternal() {
           const current = latest.data() || {};
           const latestLandlordSubId = current.landlordSubscriptionId || (current.subscriptionType === "landlord" ? current.subscriptionId : undefined);
           if (latestLandlordSubId &&
-              !terminalStatuses.includes(String(current.homeownerSubscriptionStatus || ""))) {
+              !isTerminalSubscriptionStatus(current.homeownerSubscriptionStatus)) {
             throw new ConflictError("Cancel the active Landlord subscription before selecting the free tier.");
           }
           tx.update(userRef, {
@@ -3141,11 +3145,8 @@ async function startServerInternal() {
         }});
       }
 
-      if (!["tradesperson", "business"].includes(role) || !["payg", "free explorer", "free explorer plan"].includes(tierName)) {
-        throw new ForbiddenError("This account cannot select the requested free tier.");
-      }
       if (userData.subscriptionType !== "landlord" && userData.subscriptionId &&
-          !terminalStatuses.includes(String(userData.subscriptionStatus || ""))) {
+          !isTerminalSubscriptionStatus(userData.subscriptionStatus)) {
         throw new ConflictError("Cancel the active membership subscription before selecting the free tier.");
       }
       await db.runTransaction(async (tx: any) => {
@@ -3153,7 +3154,7 @@ async function startServerInternal() {
         if (!latest.exists) throw new NotFoundError("User profile not found.");
         const current = latest.data() || {};
         if (current.subscriptionType !== "landlord" && current.subscriptionId &&
-            !terminalStatuses.includes(String(current.subscriptionStatus || ""))) {
+            !isTerminalSubscriptionStatus(current.subscriptionStatus)) {
           throw new ConflictError("Cancel the active membership subscription before selecting the free tier.");
         }
         tx.update(userRef, {
@@ -3999,7 +4000,7 @@ async function startServerInternal() {
           success: true,
           mock: true,
           cancelAtPeriodEnd: true,
-          currentPeriodEnd: fieldUpdates.currentPeriodEnd || fieldUpdates.homeownerCurrentPeriodEnd || fieldUpdates.exclusiveCurrentPeriodEnd || fieldUpdates.videoProCurrentPeriodEnd || fieldUpdates.gothamCurrentPeriodEnd || fieldUpdates.driverCurrentPeriodEnd,
+          currentPeriodEnd: fieldUpdates.currentPeriodEnd || fieldUpdates.homeownerCurrentPeriodEnd || fieldUpdates.exclusiveCurrentPeriodEnd || fieldUpdates.videoProCurrentPeriodEnd || fieldUpdates.appointmentsCurrentPeriodEnd || fieldUpdates.gothamCurrentPeriodEnd || fieldUpdates.driverCurrentPeriodEnd,
           message: "Subscription set to cancel at the end of the current billing cycle without renewing."
         });
       }
@@ -6655,19 +6656,24 @@ async function startServerInternal() {
     }
   });
 
-  // AT-PROFILE-02: Server-authoritative Profile Coach acknowledgment & dismissal persistence
+  // AT-PROFILE-02 / Phase C17: Server-authoritative Profile Coach acknowledgment, dismissal & demand-gap endpoints
   app.get("/api/profile/coach/state", requireAuth, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const uid = String((req as any).user?.uid || "");
       const stateSnap = await db.collection("users").doc(uid).collection("profile_coach_state").doc("current").get();
       const data = stateSnap.exists ? (stateSnap.data() || {}) : {};
-      return res.json({
-        success: true,
+      const state = {
         acknowledgedSuggestionIds: Array.isArray(data.acknowledgedSuggestionIds) ? data.acknowledgedSuggestionIds : [],
         dismissedSuggestionIds: Array.isArray(data.dismissedSuggestionIds) ? data.dismissedSuggestionIds : [],
         lastNotifiedAt: data.lastNotifiedAt || null,
         lastAuditedAt: data.lastAuditedAt || null,
+        lastHealthScore: typeof data.lastHealthScore === "number" ? data.lastHealthScore : null,
+      };
+      return res.json({
+        success: true,
+        ...state,
+        state,
       });
     } catch (error: any) {
       sendHttpError(res, error, req);
@@ -6678,11 +6684,21 @@ async function startServerInternal() {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const uid = String((req as any).user?.uid || "");
-      const { suggestionId, action = "acknowledge", auditSummary } = req.body || {};
+      const { suggestionId, action = "acknowledge", auditSummary, healthScore } = req.body || {};
+      const allowedActions = new Set(["acknowledge", "dismiss", "record_audit", "reset_dismissed"]);
+      if (typeof action !== "string" || !allowedActions.has(action)) {
+        throw new BadRequestError("Invalid coach action.");
+      }
+
       const cleanId = typeof suggestionId === "string" ? suggestionId.trim().slice(0, 120) : "";
-      if (!cleanId && action !== "record_audit") {
+      if (!cleanId && action !== "record_audit" && action !== "reset_dismissed") {
         throw new BadRequestError("suggestionId is required.");
       }
+
+      const parsedHealthScore =
+        typeof healthScore === "number" && Number.isFinite(healthScore)
+          ? Math.max(0, Math.min(100, Math.round(healthScore)))
+          : null;
 
       const stateRef = db.collection("users").doc(uid).collection("profile_coach_state").doc("current");
       const nowIso = new Date().toISOString();
@@ -6694,10 +6710,17 @@ async function startServerInternal() {
         const ackSet = new Set<string>(Array.isArray(existing.acknowledgedSuggestionIds) ? existing.acknowledgedSuggestionIds : []);
         const dismissSet = new Set<string>(Array.isArray(existing.dismissedSuggestionIds) ? existing.dismissedSuggestionIds : []);
 
-        if (cleanId) {
-          ackSet.add(cleanId);
+        if (action === "reset_dismissed") {
+          for (const dismissedId of dismissSet) {
+            ackSet.delete(dismissedId);
+          }
+          dismissSet.clear();
+        } else if (cleanId) {
           if (action === "dismiss") {
             dismissSet.add(cleanId);
+          } else if (action === "acknowledge") {
+            ackSet.add(cleanId);
+            dismissSet.delete(cleanId);
           }
         }
 
@@ -6706,14 +6729,66 @@ async function startServerInternal() {
           dismissedSuggestionIds: Array.from(dismissSet).slice(0, 200),
           lastAuditedAt: action === "record_audit" ? nowIso : (existing.lastAuditedAt || nowIso),
           lastAuditSummary: typeof auditSummary === "string" ? auditSummary.slice(0, 300) : (existing.lastAuditSummary || null),
+          lastHealthScore: parsedHealthScore !== null ? parsedHealthScore : (typeof existing.lastHealthScore === "number" ? existing.lastHealthScore : null),
           updatedAt: nowIso,
         };
         tx.set(stateRef, nextState, { merge: true });
       });
 
-      return res.json({ success: true, ...nextState });
+      return res.json({ success: true, ...nextState, state: nextState });
     } catch (error: any) {
       console.error("Profile Coach Acknowledge Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Phase C17: PII-free aggregated local search demand gaps for authenticated traders' Profile Coach
+  app.get("/api/profile/coach/demand-gaps", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const rawLimit = Number(req.query?.limit);
+      const maxItems = Number.isFinite(rawLimit) ? Math.max(1, Math.min(30, Math.round(rawLimit))) : 25;
+
+      const snap = await db.collection("unmatched_search_telemetry").limit(60).get();
+      const items: Array<{
+        id: string;
+        query: string;
+        normalizedQuery: string;
+        searchCount: number;
+        postcodeArea?: string;
+        suggestedCategory?: string;
+        suggestedTrade?: string;
+        gapType: "unmatched_category" | "no_traders_found";
+      }> = [];
+
+      snap.forEach((docSnap: any) => {
+        const data = docSnap.data() || {};
+        if (String(data.status || "").toLowerCase() === "ignored") return;
+        const query = String(data.query || "").trim().slice(0, 80);
+        if (query.length < 3) return;
+        const count = Number(data.searchCount);
+        items.push({
+          id: docSnap.id,
+          query,
+          normalizedQuery: String(data.normalizedQuery || docSnap.id).trim().toLowerCase().slice(0, 60),
+          searchCount: Number.isFinite(count) && count >= 1 ? Math.round(count) : 1,
+          ...(typeof data.postcodeArea === "string" && data.postcodeArea.trim()
+            ? { postcodeArea: data.postcodeArea.trim().toUpperCase().slice(0, 8) }
+            : {}),
+          ...(typeof data.suggestedCategory === "string" && data.suggestedCategory.trim()
+            ? { suggestedCategory: data.suggestedCategory.trim().slice(0, 80) }
+            : {}),
+          ...(typeof data.suggestedTrade === "string" && data.suggestedTrade.trim()
+            ? { suggestedTrade: data.suggestedTrade.trim().slice(0, 80) }
+            : {}),
+          gapType: data.gapType === "no_traders_found" ? "no_traders_found" : "unmatched_category",
+        });
+      });
+
+      items.sort((a, b) => b.searchCount - a.searchCount);
+      return res.json({ success: true, items: items.slice(0, maxItems) });
+    } catch (error: any) {
+      console.error("Profile Coach Demand Gaps Error:", error);
       sendHttpError(res, error, req);
     }
   });
@@ -7873,6 +7948,24 @@ async function startServerInternal() {
     }
   });
 
+  // Phase C12: Server-Authoritative Verification Document Submission
+  app.post("/api/account/verification-docs", requireAuth, async (req, res) => {
+    try {
+      const caller = (req as any).user;
+      if (!db) {
+        return res.status(503).json({ error: "Database service unavailable." });
+      }
+      const result = await executeSubmitVerificationDocumentCommand({
+        db,
+        identity: caller,
+        rawInput: req.body,
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      sendHttpError(res, error, req);
+    }
+  });
+
   // Slice 1 P1 #8: Server-Authoritative Verification Document Expiry & 30-Day Warning Sync
   app.post("/api/account/sync-expired-docs", requireAuth, async (req, res) => {
     try {
@@ -7883,6 +7976,24 @@ async function startServerInternal() {
       const result = await executeSyncExpiredVerificationDocsCommand({
         db,
         caller,
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Phase C13: Server-Authoritative Video Credential Verification Submission (Private + Public Profile Sync)
+  app.post("/api/account/video-verification", requireAuth, async (req, res) => {
+    try {
+      const caller = (req as any).user;
+      if (!db) {
+        return res.status(503).json({ error: "Database service unavailable." });
+      }
+      const result = await executeSubmitVideoVerificationCommand({
+        db,
+        identity: caller,
+        rawInput: req.body,
       });
       res.status(200).json(result);
     } catch (error: any) {
@@ -11573,7 +11684,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
     }
   });
 
-  // AT-LEAD-02: Server-verified partner lead attribution endpoint (prevents forged client lead writes)
+  // AT-LEAD-02: Server-verified partner lead attribution endpoint (prevents forged client lead writes & same-day spam)
   app.post("/api/partner-leads", requireAuth, generalLimiter, async (req, res) => {
     try {
       if (!db) {
@@ -11581,21 +11692,27 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       }
       const caller = (req as any).user;
       const campaignId = typeof req.body?.campaignId === "string" ? req.body.campaignId.trim() : "";
-      if (!campaignId) {
-        return res.status(400).json({ error: "campaignId is required." });
+      if (!campaignId || campaignId.length > 128 || campaignId.includes("/") || campaignId.includes("..")) {
+        return res.status(400).json({ error: "A valid campaignId is required." });
       }
 
       const campaignRef = db.collection("campaigns").doc(campaignId);
       const userRef = db.collection("users").doc(caller.uid);
-      const leadRef = db.collection("leads").doc();
+      const dedupeLeadId = buildPartnerLeadDedupeKey(campaignId, caller.uid);
+      const leadRef = db.collection("leads").doc(dedupeLeadId);
       const safeData =
         req.body?.data && typeof req.body.data === "object" && !Array.isArray(req.body.data)
           ? Object.fromEntries(Object.entries(req.body.data).slice(0, 20))
           : {};
 
-      let attributedLeadId = "";
+      let attributedLeadId = dedupeLeadId;
+      let deduplicated = false;
       await db.runTransaction(async (tx: any) => {
-        const [campaignSnap, userSnap] = await Promise.all([tx.get(campaignRef), tx.get(userRef)]);
+        const [campaignSnap, userSnap, existingLeadSnap] = await Promise.all([
+          tx.get(campaignRef),
+          tx.get(userRef),
+          tx.get(leadRef),
+        ]);
         if (!campaignSnap.exists) {
           throw new NotFoundError("Partner campaign not found.");
         }
@@ -11608,6 +11725,13 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         if (!authoritativePartnerId) {
           throw new BadRequestError("Campaign has no verified partner attribution.");
         }
+
+        if (existingLeadSnap.exists) {
+          deduplicated = true;
+          attributedLeadId = leadRef.id;
+          return;
+        }
+
         const userData = userSnap.exists ? userSnap.data() || {} : {};
         const authoritativeRole = String(userData.role || "homeowner");
 
@@ -11628,7 +11752,11 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         attributedLeadId = leadRef.id;
       });
 
-      res.status(201).json({ success: true, leadId: attributedLeadId });
+      res.status(deduplicated ? 200 : 201).json({
+        success: true,
+        leadId: attributedLeadId,
+        deduplicated,
+      });
     } catch (err: any) {
       sendHttpError(res, err, req);
     }
@@ -11640,7 +11768,9 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         return res.status(503).json({ error: "Service Unavailable: database not initialized." });
       }
       const campaignId = String(req.params.campaignId || "").trim();
-      if (!campaignId) return res.status(400).json({ error: "campaignId is required." });
+      if (!campaignId || campaignId.length > 128 || campaignId.includes("/") || campaignId.includes("..")) {
+        return res.status(400).json({ error: "A valid campaignId is required." });
+      }
 
       const campaignRef = db.collection("campaigns").doc(campaignId);
       await db.runTransaction(async (tx: any) => {

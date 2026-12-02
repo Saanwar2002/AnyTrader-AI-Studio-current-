@@ -18,8 +18,6 @@ import { usePWAInstall } from "@/src/hooks/usePWAInstall";
 import { usePortal } from "@/src/lib/PortalContext";
 import { CURRENT_APP_VERSION, checkUpdateNeeded, requestStoreReview } from "@/src/lib/version";
 import { AppUpdateModal } from "./common/AppUpdateModal";
-import { TraderVideoVerificationCard } from "./TraderVideoVerificationCard";
-import { AiProfileOptimizerSection } from "./AiProfileOptimizerSection";
 import { TraderIdentityCard } from "./profile/TraderIdentityCard";
 import { TrustVerificationCard } from "./profile/TrustVerificationCard";
 import { BioOfferingsCard } from "./profile/BioOfferingsCard";
@@ -29,6 +27,17 @@ import { RecurringContractsCard } from "./profile/RecurringContractsCard";
 import { HomeownerIdentityCard } from "./profile/HomeownerIdentityCard";
 import { SafetyEmergencyCard } from "./profile/SafetyEmergencyCard";
 import { getApiUrl } from "@/src/lib/apiUrl";
+import { useDialogA11y } from "@/src/lib/useDialogA11y";
+import {
+  countPeriodQuotesSafely,
+  formatBillingPeriodDate,
+  formatQuotaDisplay,
+  isTrustedStripeOrAppRedirectUrl,
+  normalizeCanonicalTraderTier,
+  resolveEffectiveTraderTier,
+  resolveTierQuotaConfig,
+  resolveTraderSubscriptionTiers,
+} from "@/src/lib/billingSubscriptionHelpers";
 import type { RecurringAction } from "@/src/lib/recurringContractsHelpers";
 import TraderNotificationPreferencesModal from "./TraderNotificationPreferencesModal";
 import { OfflineAlertsCard } from "./shared/OfflineAlertsCard";
@@ -43,6 +52,33 @@ import {
 } from "@/src/lib/accountRoles";
 import { isProfileAcceptingNewWork } from "@/src/lib/marketplaceContracts";
 import { validateAndNormalizeProfilePhone } from "@/src/lib/profileValidation";
+import {
+  isValidVerificationExpiryDate,
+  validateVerificationFile,
+} from "@/src/lib/verificationComplianceHelpers";
+import {
+  MAX_OFFERINGS_ITEMS,
+  MAX_PORTFOLIO_IMAGES,
+  MAX_SEARCH_FEED_BADGES,
+  dedupePortfolioUrls,
+  getSelectableGuaranteeCatalog,
+  getSystemEarnedCatalog,
+  isSelectableGuaranteeBadgeId,
+  isSystemEarnedBadgeId,
+  normalizeOfferingsList,
+  resolveTraderCardBadges,
+  sanitizeSearchFeedBadges,
+  sanitizeSelectableProfessionalBadges,
+  validatePortfolioImageFile,
+} from "@/src/lib/profileOfferingsAndBadges";
+import {
+  MAX_EXTRA_INFO_LENGTH,
+  MAX_PROFILE_FAQS,
+  resolveStandardRates,
+  sanitizeFaqsList,
+  validateAndNormalizeStandardRates,
+  validateFaqsBeforeSave,
+} from "@/src/lib/ratesAndFaqsHelpers";
 import { 
   DndContext, 
   closestCenter,
@@ -576,6 +612,19 @@ export default function Profile() {
 
   const [isEditing, setIsEditing] = useState(false);
   const [isEditingMiniProfile, setIsEditingMiniProfile] = useState(false);
+  const [isSavingMiniProfile, setIsSavingMiniProfile] = useState(false);
+  const [miniProfileError, setMiniProfileError] = useState<string | null>(null);
+  const [miniProfileDraft, setMiniProfileDraft] = useState<{
+    callOutFee: string;
+    hourlyRate: string;
+    dayRate: string;
+    extraInfo: string;
+  }>({
+    callOutFee: "",
+    hourlyRate: "",
+    dayRate: "",
+    extraInfo: "",
+  });
   const [expandedMenuId, setExpandedMenuId] = useState<string | null>(null);
   const [expandedMenuGroups, setExpandedMenuGroups] = useState<string[]>([]);
   const [isEditingNotifications, setIsEditingNotifications] = useState(false);
@@ -605,8 +654,10 @@ export default function Profile() {
   const [tempServices, setTempServices] = useState<string[]>([]);
   const [newService, setNewService] = useState("");
   const [expiryDates, setExpiryDates] = useState<Record<string, string>>({});
+  const [policyNumbers, setPolicyNumbers] = useState<Record<string, string>>({});
   const [privacyConsent, setPrivacyConsent] = useState<Record<string, boolean>>({});
   const [verificationError, setVerificationError] = useState<string | null>(null);
+  const [uploadingCertType, setUploadingCertType] = useState<string | null>(null);
   const [isAIPolishing, setIsAIPolishing] = useState(false);
   const [editData, setEditData] = useState<any>({
     name: profile?.name || "",
@@ -618,8 +669,14 @@ export default function Profile() {
     trades: (profile?.trades || []).join(", "),
     tags: (profile?.tags || []).join(", "),
     services: profile?.services || [],
-    badges: profile?.badges || [],
-    searchFeedBadges: profile?.searchFeedBadges || [],
+    professionalBadges: sanitizeSelectableProfessionalBadges(
+      profile?.professionalBadges ?? profile?.badges ?? []
+    ),
+    searchFeedBadges: sanitizeSearchFeedBadges(
+      profile?.searchFeedBadges,
+      profile?.professionalBadges ?? profile?.badges ?? [],
+      profile
+    ),
     miniProfileSettings: profile?.miniProfileSettings || { hourlyRate: 0, callOutFee: 0, extraInfo: "" },
     isAvailableForInstantMatch: profile?.isAvailableForInstantMatch || false,
     instantMatchPricing: profile?.instantMatchPricing || { callOutFee: 0, hourlyRate: 0, terms: "" }
@@ -646,6 +703,17 @@ export default function Profile() {
   const [loadingUsage, setLoadingUsage] = useState(false);
   const [showCheckoutForTier, setShowCheckoutForTier] = useState<any | null>(null);
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
+  const [isReactivatingSub, setIsReactivatingSub] = useState(false);
+  const checkoutDialogRef = useDialogA11y<HTMLDivElement>(
+    Boolean(showCheckoutForTier),
+    () => setShowCheckoutForTier(null),
+    isProcessingPayment
+  );
+  const cancelSubDialogRef = useDialogA11y<HTMLDivElement>(
+    showCancelSubConfirm,
+    () => setShowCancelSubConfirm(false),
+    isCancelingSub
+  );
   const [savedCards, setSavedCards] = useState<any[]>([]);
   const [isProcessingSetup, setIsProcessingSetup] = useState(false);
   const [busyCardId, setBusyCardId] = useState<string | null>(null);
@@ -687,11 +755,12 @@ export default function Profile() {
   );
 
   const activeTiers = React.useMemo(() => {
-    if (!platformConfig) return [];
+    if (!platformConfig && !globalTiers) return [];
     if (roleView.tierCatalogBucket === "homeowners") {
       if (globalTiers?.providerModels?.homeowners?.tiers) {
         return Object.entries(globalTiers.providerModels.homeowners.tiers).map(([k, v]: [string, any]) => ({
           name: k,
+          rawKey: k,
           price: v.price || 0,
           description: v.description,
           maxQuotes: v.maxQuotes || 0,
@@ -702,11 +771,12 @@ export default function Profile() {
           includesRecommendation: k.toLowerCase() === "business"
         })).sort((a,b) => a.price - b.price);
       }
-      return platformConfig.businessTiers || [];
+      return platformConfig?.businessTiers || [];
     } else if (roleView.tierCatalogBucket === "on_demand_transport") {
       if (globalTiers?.providerModels?.on_demand_transport?.tiers) {
         return Object.entries(globalTiers.providerModels.on_demand_transport.tiers).map(([k, v]: [string, any]) => ({
           name: k,
+          rawKey: k,
           price: v.price || 0,
           description: v.description,
           maxQuotes: v.maxQuotes || 9999,
@@ -719,52 +789,60 @@ export default function Profile() {
       }
       return [];
     } else {
-      if (globalTiers?.providerModels?.one_off_trades?.tiers) {
-        return Object.entries(globalTiers.providerModels.one_off_trades.tiers).map(([k, v]: [string, any]) => ({
-          name: k,
-          price: v.price || 0,
-          description: v.description,
-          maxQuotes: v.maxQuotes || 10,
-          maxAcceptedQuotes: v.maxAcceptedQuotes || 2,
-          commission: (v.commission || 0) * 100, // ui expects whole numbers
-          limitPeriod: "monthly",
-          leadFee: v.leadFee || 0,
-          includesRecommendation: k.toLowerCase() === "pro"
-        })).sort((a,b) => a.price - b.price);
-      }
-      return platformConfig.feeTiers || [];
+      return resolveTraderSubscriptionTiers(
+        globalTiers,
+        platformConfig,
+        Boolean(profile?.isFoundingMember)
+      );
     }
-  }, [roleView.tierCatalogBucket, platformConfig, globalTiers]);
+  }, [roleView.tierCatalogBucket, platformConfig, globalTiers, profile?.isFoundingMember]);
 
   const handleDragEnd = async (event: DragEndEvent) => {
     const { active, over } = event;
-    if (active.id !== over?.id && user && profile) {
-      const oldIndex = (profile.portfolio || []).indexOf(active.id as string);
-      const newIndex = (profile.portfolio || []).indexOf(over?.id as string);
-      
-      const newPortfolio = arrayMove(profile.portfolio || [], oldIndex, newIndex);
-      setProfile((prev: any) => ({ ...prev, portfolio: newPortfolio }));
-      
-      try {
-        await updateDoc(doc(db, "users", user.uid), {
-          portfolio: newPortfolio
-        });
-        if (roleView.shouldSyncPublicProfile) {
-          await setDoc(
-            doc(db, "public_profiles", user.uid),
-            sanitizePublicProfilePayload({ portfolio: newPortfolio }),
-            { merge: true }
-          ).catch((pubErr) => console.warn("Public profile portfolio reorder sync skipped:", pubErr));
-        }
-      } catch (err) {
-        console.error("Error reordering portfolio:", err);
+    if (!over || active.id === over.id || !user || !profile) return;
+
+    const currentPortfolio = dedupePortfolioUrls(
+      (profile.portfolio && profile.portfolio.length > 0)
+        ? profile.portfolio
+        : (profile.portfolioPhotos && profile.portfolioPhotos.length > 0)
+        ? profile.portfolioPhotos
+        : [],
+      MAX_PORTFOLIO_IMAGES
+    );
+
+    const oldIndex = currentPortfolio.indexOf(active.id as string);
+    const newIndex = currentPortfolio.indexOf(over.id as string);
+    if (oldIndex < 0 || newIndex < 0 || oldIndex === newIndex) return;
+
+    const newPortfolio = arrayMove(currentPortfolio, oldIndex, newIndex);
+    setProfile((prev: any) => ({ ...prev, portfolio: newPortfolio, portfolioPhotos: newPortfolio }));
+
+    try {
+      await updateDoc(doc(db, "users", user.uid), {
+        portfolio: newPortfolio,
+        portfolioPhotos: newPortfolio,
+      });
+      if (roleView.shouldSyncPublicProfile) {
+        await setDoc(
+          doc(db, "public_profiles", user.uid),
+          sanitizePublicProfilePayload({ portfolio: newPortfolio }),
+          { merge: true }
+        ).catch((pubErr) => console.warn("Public profile portfolio reorder sync skipped:", pubErr));
       }
+      toast.success("Portfolio order saved.");
+    } catch (err) {
+      console.error("Error reordering portfolio:", err);
+      setProfile((prev: any) => ({ ...prev, portfolio: currentPortfolio, portfolioPhotos: currentPortfolio }));
+      toast.error("Failed to save new portfolio order.");
     }
   };
 
   useEffect(() => {
     if ((isEditing || isEditingIM) && profile) {
       setPhoneValidationError(null);
+      const cleanSelectable = sanitizeSelectableProfessionalBadges(
+        profile.professionalBadges ?? profile.badges ?? []
+      );
       setEditData({
         name: profile.name || "",
         phone: profile.phone || profile.phoneNumber || "",
@@ -775,14 +853,27 @@ export default function Profile() {
         trades: (profile.trades || []).join(", "),
         tags: (profile.tags || []).join(", "),
         services: profile.services || [],
-        badges: profile.badges || [],
-        searchFeedBadges: profile.searchFeedBadges || [],
+        professionalBadges: cleanSelectable,
+        searchFeedBadges: sanitizeSearchFeedBadges(profile.searchFeedBadges, cleanSelectable, profile),
         miniProfileSettings: profile.miniProfileSettings || { hourlyRate: 0, callOutFee: 0, extraInfo: "" },
         isAvailableForInstantMatch: profile.isAvailableForInstantMatch || false,
         instantMatchPricing: profile.instantMatchPricing || { callOutFee: 0, hourlyRate: 0, terms: "" }
       });
     }
-  }, [isEditing, isEditingIM, isEditingMiniProfile, profile]);
+  }, [isEditing, isEditingIM, profile]);
+
+  useEffect(() => {
+    if (isEditingMiniProfile && profile) {
+      const resolved = resolveStandardRates(profile);
+      setMiniProfileError(null);
+      setMiniProfileDraft({
+        callOutFee: resolved.callOutFee !== null ? String(resolved.callOutFee) : "",
+        hourlyRate: resolved.hourlyRate !== null ? String(resolved.hourlyRate) : "",
+        dayRate: resolved.dayRate !== null ? String(resolved.dayRate) : "",
+        extraInfo: resolved.extraInfo || "",
+      });
+    }
+  }, [isEditingMiniProfile, profile]);
 
   useEffect(() => {
     const unsubConfig = onSnapshot(doc(db, "platform_config", "advertising"), (docSnapshot) => {
@@ -944,7 +1035,7 @@ export default function Profile() {
   const fetchPaymentMethods = async (userId: string) => {
     try {
       const token = await auth.currentUser?.getIdToken();
-      const res = await fetch(`/api/payment-methods/${userId}`, {
+      const res = await fetch(getApiUrl(`/api/payment-methods/${encodeURIComponent(userId)}`), {
         headers: {
            ...(token ? { 'Authorization': `Bearer ${token}` } : {})
         }
@@ -960,7 +1051,13 @@ export default function Profile() {
       }
       const data = await res.json();
       if (data && Array.isArray(data.paymentMethods)) {
-        setSavedCards(data.paymentMethods);
+        const defaultId = typeof data.defaultPaymentMethodId === "string" ? data.defaultPaymentMethodId : null;
+        setSavedCards(
+          data.paymentMethods.map((pm: any) => ({
+            ...pm,
+            isDefault: Boolean(pm.isDefault || (defaultId && pm.id === defaultId)),
+          }))
+        );
       }
     } catch (err) {
       console.error("Error fetching payment methods:", err);
@@ -976,7 +1073,7 @@ export default function Profile() {
         toast.error("Please sign in again to add a payment method.");
         return;
       }
-      const response = await fetch("/api/create-setup-session", {
+      const response = await fetch(getApiUrl("/api/create-setup-session"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -993,7 +1090,7 @@ export default function Profile() {
         toast.error(data.error || "Unable to open card setup right now.");
         return;
       }
-      if (data.url) {
+      if (data.url && isTrustedStripeOrAppRedirectUrl(data.url, window.location.origin)) {
         window.location.href = data.url;
       } else {
         toast.error("Card setup URL was not returned by payment provider.");
@@ -1016,13 +1113,16 @@ export default function Profile() {
         toast.error("Please sign in again to update your default card.");
         return;
       }
-      const res = await fetch(`/api/payment-methods/${user.uid}/${paymentMethodId}/default`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-      });
+      const res = await fetch(
+        getApiUrl(`/api/payment-methods/${encodeURIComponent(user.uid)}/${encodeURIComponent(paymentMethodId)}/default`),
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast.error(data.error || "Unable to set default payment method right now.");
@@ -1054,12 +1154,15 @@ export default function Profile() {
         toast.error("Please sign in again to remove a payment card.");
         return;
       }
-      const res = await fetch(`/api/payment-methods/${user.uid}/${paymentMethodId}`, {
-        method: "DELETE",
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
+      const res = await fetch(
+        getApiUrl(`/api/payment-methods/${encodeURIComponent(user.uid)}/${encodeURIComponent(paymentMethodId)}`),
+        {
+          method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast.error(data.error || "Unable to remove payment card right now.");
@@ -1095,7 +1198,7 @@ export default function Profile() {
         return;
       }
       const appointmentsPrice = Number(platformConfig?.paidAddons?.appointments?.price ?? 9.99);
-      const res = await fetch("/api/create-checkout-session", {
+      const res = await fetch(getApiUrl("/api/create-checkout-session"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1126,11 +1229,11 @@ export default function Profile() {
         })
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data.url) {
+      if (res.ok && data.url && isTrustedStripeOrAppRedirectUrl(data.url, window.location.origin)) {
         window.location.href = data.url;
         return;
       }
-      if (res.ok && data.success) {
+      if (res.ok && data.mock) {
         toast.success(`Appointment System activated (£${appointmentsPrice.toFixed(2)}/mo)!`);
         setProfile((prev: any) => ({
           ...prev,
@@ -1160,7 +1263,7 @@ export default function Profile() {
       }
       const isCurrentlyCanceling = Boolean(profile?.appointmentsCancelAtPeriodEnd);
       const endpoint = isCurrentlyCanceling ? "/api/reactivate-subscription" : "/api/cancel-subscription";
-      const res = await fetch(endpoint, {
+      const res = await fetch(getApiUrl(endpoint), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1192,10 +1295,10 @@ export default function Profile() {
   };
 
   useEffect(() => {
-    if (roleView.shouldLoadMonthlyQuoteUsage && user?.uid && platformConfig) {
+    if (roleView.shouldLoadMonthlyQuoteUsage && user?.uid && (platformConfig || globalTiers)) {
       setLoadingUsage(true);
-      const tier = platformConfig.feeTiers?.find((t: any) => t.name === (profile?.tierId || "Free Explorer"));
-      const isLifetime = tier?.limitPeriod === "lifetime";
+      const quotaCfg = resolveTierQuotaConfig(profile, globalTiers, platformConfig);
+      const isLifetime = quotaCfg.limitPeriod === "lifetime";
 
       const q = query(
         collectionGroup(db, "quotes"),
@@ -1203,24 +1306,8 @@ export default function Profile() {
       );
 
       const unsubscribe = onSnapshot(q, (snapshot) => {
-        let quotesCount = 0;
-        let acceptedCount = 0;
-        const now = new Date();
-        const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-
-        snapshot.docs.forEach(doc => {
-          const data = doc.data();
-          const createdAt = data.createdAt?.toMillis?.() || 0;
-
-          if (isLifetime || createdAt >= startOfMonth) {
-            quotesCount++;
-            if (data.status === "accepted") {
-              acceptedCount++;
-            }
-          }
-        });
-
-        setUsage({ quotes: quotesCount, acceptedQuotes: acceptedCount });
+        const docs = snapshot.docs.map((snapDoc) => snapDoc.data());
+        setUsage(countPeriodQuotesSafely(docs, { isLifetime }));
         setLoadingUsage(false);
       }, (error) => {
         console.error("Error fetching usage:", error);
@@ -1229,7 +1316,16 @@ export default function Profile() {
 
       return () => unsubscribe();
     }
-  }, [user?.uid, roleView.shouldLoadMonthlyQuoteUsage, profile?.tierId, platformConfig]);
+  }, [
+    user?.uid,
+    roleView.shouldLoadMonthlyQuoteUsage,
+    profile?.tierId,
+    profile?.tier,
+    profile?.subscriptionStatus,
+    profile?.isFoundingMember,
+    platformConfig,
+    globalTiers,
+  ]);
 
   const [homeownerJobs, setHomeownerJobs] = useState<any[]>([]);
   const [loadingJobs, setLoadingJobs] = useState(false);
@@ -1370,22 +1466,19 @@ export default function Profile() {
   };
 
   const handlePortfolioUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !user || !profile) return;
+    const inputEl = e.target;
+    const files = Array.from(inputEl.files || []);
+    if (files.length === 0 || !user || !profile) return;
 
     setIsUploadingPortfolio(true);
     setError(null);
     try {
-      let downloadUrl = "";
       if (user.isAnonymous) {
-        // Simulate upload for guest accounts to allow testing without storage restrictions
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        downloadUrl = `https://placehold.co/600x400?text=Portfolio+Item`;
-      } else {
-        downloadUrl = await uploadStorageFile(file, `portfolio/${user.uid}/${Date.now()}_${file.name}`, { contentType: file.type });
+        toast.error("Guest accounts cannot upload portfolio photos. Please sign in with a registered account.");
+        return;
       }
-      
-      const currentPortfolio = (profile.portfolio && profile.portfolio.length > 0)
+
+      const rawCurrent = (profile.portfolio && profile.portfolio.length > 0)
         ? profile.portfolio
         : (profile.portfolioPhotos && profile.portfolioPhotos.length > 0)
         ? profile.portfolioPhotos
@@ -1394,11 +1487,54 @@ export default function Profile() {
         : (profile.images && profile.images.length > 0)
         ? profile.images
         : [];
+      const currentPortfolio = dedupePortfolioUrls(rawCurrent, MAX_PORTFOLIO_IMAGES);
+      const remainingSlots = MAX_PORTFOLIO_IMAGES - currentPortfolio.length;
 
-      const newPortfolioUpdated = [...currentPortfolio, downloadUrl];
+      if (remainingSlots <= 0) {
+        toast.error(`Portfolio limit reached (maximum ${MAX_PORTFOLIO_IMAGES} photos). Remove an image first.`);
+        return;
+      }
+
+      const selectedBatch = files.slice(0, remainingSlots);
+      if (files.length > remainingSlots) {
+        toast.info(`Only ${remainingSlots} photo slot${remainingSlots === 1 ? "" : "s"} remaining (max ${MAX_PORTFOLIO_IMAGES}).`);
+      }
+
+      const uploadedUrls: string[] = [];
+      const skippedErrors: string[] = [];
+
+      for (const file of selectedBatch) {
+        const validation = validatePortfolioImageFile(file);
+        if (!validation.valid) {
+          skippedErrors.push(`${file.name}: ${validation.error}`);
+          continue;
+        }
+        const safeName = file.name.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 120) || "photo.jpg";
+        const storagePath = `portfolio/${user.uid}/${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${safeName}`;
+        const downloadUrl = await uploadStorageFile(file, storagePath, {
+          contentType: file.type || "image/jpeg",
+        });
+        if (downloadUrl) {
+          uploadedUrls.push(downloadUrl);
+        }
+      }
+
+      if (skippedErrors.length > 0) {
+        toast.error(skippedErrors[0]);
+      }
+
+      if (uploadedUrls.length === 0) {
+        return;
+      }
+
+      const newPortfolioUpdated = dedupePortfolioUrls(
+        [...currentPortfolio, ...uploadedUrls],
+        MAX_PORTFOLIO_IMAGES
+      );
+
       await updateDoc(doc(db, "users", user.uid), {
         portfolio: newPortfolioUpdated,
-        portfolioPhotos: newPortfolioUpdated
+        portfolioPhotos: newPortfolioUpdated,
       });
       if (roleView.shouldSyncPublicProfile) {
         await setDoc(
@@ -1407,12 +1543,20 @@ export default function Profile() {
           { merge: true }
         ).catch((pubErr) => console.warn("Public profile portfolio upload sync skipped:", pubErr));
       }
-      
+
       setProfile((prev: any) => ({ ...prev, portfolio: newPortfolioUpdated, portfolioPhotos: newPortfolioUpdated }));
-    } catch (err) {
+      toast.success(
+        uploadedUrls.length === 1
+          ? "Portfolio photo uploaded and published."
+          : `${uploadedUrls.length} portfolio photos uploaded and published.`
+      );
+    } catch (err: any) {
       console.error("Error uploading portfolio image:", err);
-      setError("Failed to upload portfolio image.");
+      const msg = err?.message || "Failed to upload portfolio photo. Please try again.";
+      setError(msg);
+      toast.error(msg);
     } finally {
+      inputEl.value = "";
       setIsUploadingPortfolio(false);
     }
   };
@@ -1420,20 +1564,23 @@ export default function Profile() {
   const removePortfolioImage = async (url: string) => {
     if (!user || !profile) return;
     try {
-      const currentPortfolio = (profile.portfolio && profile.portfolio.length > 0)
-        ? profile.portfolio
-        : (profile.portfolioPhotos && profile.portfolioPhotos.length > 0)
-        ? profile.portfolioPhotos
-        : (profile.workPhotos && profile.workPhotos.length > 0)
-        ? profile.workPhotos
-        : (profile.images && profile.images.length > 0)
-        ? profile.images
-        : [];
+      const currentPortfolio = dedupePortfolioUrls(
+        (profile.portfolio && profile.portfolio.length > 0)
+          ? profile.portfolio
+          : (profile.portfolioPhotos && profile.portfolioPhotos.length > 0)
+          ? profile.portfolioPhotos
+          : (profile.workPhotos && profile.workPhotos.length > 0)
+          ? profile.workPhotos
+          : (profile.images && profile.images.length > 0)
+          ? profile.images
+          : [],
+        MAX_PORTFOLIO_IMAGES
+      );
 
       const newPortfolio = currentPortfolio.filter((item: string) => item !== url);
       await updateDoc(doc(db, "users", user.uid), {
         portfolio: newPortfolio,
-        portfolioPhotos: newPortfolio
+        portfolioPhotos: newPortfolio,
       });
       if (roleView.shouldSyncPublicProfile) {
         await setDoc(
@@ -1443,105 +1590,120 @@ export default function Profile() {
         ).catch((pubErr) => console.warn("Public profile portfolio removal sync skipped:", pubErr));
       }
       setProfile((prev: any) => ({ ...prev, portfolio: newPortfolio, portfolioPhotos: newPortfolio }));
+      toast.success("Portfolio photo removed.");
     } catch (err) {
       console.error("Error removing portfolio image:", err);
+      toast.error("Failed to remove portfolio photo.");
     }
   };
 
   const handleVerificationUpload = async (e: React.ChangeEvent<HTMLInputElement>, certType: string) => {
-    const file = e.target.files?.[0];
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
     if (!file || !user || !profile) return;
 
     setIsUploading(true);
+    setUploadingCertType(certType);
     setError(null);
     setVerificationError(null);
-    console.log("Starting upload for:", certType, "isAnonymous:", user.isAnonymous);
-    
+
     try {
+      if (user.isAnonymous) {
+        setVerificationError("Guest accounts cannot upload verification documents. Please sign in with a registered account.");
+        return;
+      }
+
       if (!privacyConsent[certType]) {
-        setVerificationError(`Please consent to data processing for ${certType}.`);
-        setIsUploading(false);
+        setVerificationError(`Please consent to UK GDPR data processing for ${certType}.`);
         return;
       }
 
       const expiryDate = expiryDates[certType];
-      if (!expiryDate) {
-        setVerificationError(`Please select an expiry date for ${certType}.`);
-        setIsUploading(false);
+      if (!expiryDate || !isValidVerificationExpiryDate(expiryDate)) {
+        setVerificationError(`Please select a valid current or future expiry date for ${certType}.`);
         return;
       }
 
-      let downloadUrlFinal = "";
-
-      if (user.isAnonymous) {
-        // Simulate upload for guest accounts to allow testing without storage restrictions
-        console.log("Simulating upload for guest account...");
-        await new Promise(resolve => setTimeout(resolve, 1500)); // Artificial delay
-        downloadUrlFinal = `https://placehold.co/600x400?text=${certType.replace(/\s/g, '+')}+Verified`;
-      } else {
-        downloadUrlFinal = await uploadStorageFile(
-          file, 
-          `verifications/${user.uid}/${certType.replace(/\s/g, '_')}_${Date.now()}_${file.name}`, 
-          { contentType: file.type }
-        );
+      const fileCheck = validateVerificationFile(file);
+      if (!fileCheck.valid) {
+        setVerificationError(fileCheck.error || "Invalid document file.");
+        return;
       }
 
-      console.log("Upload successful, URL:", downloadUrlFinal);
-      
-      const currentDocs = profile.verificationDocs || [];
-      const updatedDocs = [
-        ...currentDocs.filter((d: any) => d.type !== certType),
-        {
-          type: certType,
-          status: "pending",
+      const safeCertSlug = certType.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 64) || "document";
+      const safeFileName = file.name.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 120) || "document";
+      const storagePath = `verifications/${user.uid}/${safeCertSlug}_${Date.now()}_${safeFileName}`;
+
+      const downloadUrlFinal = await uploadStorageFile(
+        file,
+        storagePath,
+        { contentType: file.type || "application/octet-stream" }
+      );
+
+      const idToken = await user.getIdToken();
+      const policyOrRegNumber = (policyNumbers[certType] || "").trim() || undefined;
+
+      const response = await fetch(getApiUrl("/api/account/verification-docs"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          certType,
           fileUrl: downloadUrlFinal,
-          createdAt: new Date().toISOString(),
-          expiryDate: expiryDate
-        }
-      ];
+          storagePath,
+          fileName: file.name.slice(0, 200),
+          contentType: file.type || undefined,
+          expiryDate,
+          gdprConsent: true,
+          ...(policyOrRegNumber ? { policyOrRegNumber } : {}),
+        }),
+      });
 
-      const currentStatus = String(profile?.verificationStatus || "").trim().toLowerCase();
-      const shouldPreserveStatus = ["provisional", "verified", "vetted", "auditioned"].includes(currentStatus);
-      const userDocUpdate: Record<string, any> = {
-        verificationDocs: updatedDocs,
-      };
-      if (!shouldPreserveStatus) {
-        userDocUpdate.verificationStatus = "pending";
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(result?.error || `Verification upload failed (${response.status})`);
       }
 
-      await updateDoc(doc(db, "users", user.uid), userDocUpdate);
-      
-      setProfile((prev: any) => ({ 
-        ...prev, 
-        verificationDocs: updatedDocs,
-        ...(shouldPreserveStatus ? {} : { verificationStatus: "pending" }),
+      setProfile((prev: any) => ({
+        ...prev,
+        verificationDocs: result.verificationDocs || prev?.verificationDocs || [],
+        verificationStatus: result.verificationStatus || prev?.verificationStatus,
       }));
 
       toast.success(`${certType} uploaded and queued for Admin Verification review.`);
-    } catch (err) {
+    } catch (err: any) {
       console.error("Error uploading verification doc:", err);
-      setError("Failed to upload document. Please try again.");
+      const msg = err?.message || "Failed to upload document. Please try again.";
+      setVerificationError(msg);
+      toast.error(msg);
     } finally {
+      inputEl.value = "";
       setIsUploading(false);
+      setUploadingCertType(null);
     }
   };
 
+  const profileLoadedForHash = Boolean(profile);
   useEffect(() => {
     if (location.hash) {
       const id = location.hash.substring(1);
       if (id === "verification") {
         setIsVerificationExpanded(true);
+      } else if (id === "payments") {
+        setExpandedMenuId("#payments");
       }
       const element = document.getElementById(id);
       if (element) {
         setTimeout(() => {
-          element.scrollIntoView({ behavior: "smooth" });
+          element.scrollIntoView({ behavior: "smooth", block: "start" });
         }, 120);
       }
-    } else {
+    } else if (!profileLoadedForHash) {
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
-  }, [location.hash]);
+  }, [location.hash, profileLoadedForHash]);
 
   const handleSaveNotifications = async (settings: any) => {
     if (!user) return;
@@ -1601,18 +1763,28 @@ export default function Profile() {
 
     setIsSaving(true);
     try {
-      const tradesArray = editData.trades.split(",").map(t => t.trim()).filter(t => t !== "").slice(0, 15);
-      const tagsArray = editData.tags.split(",").map(t => t.trim()).filter(t => t !== "").slice(0, 15);
-      
+      const tradesArray = normalizeOfferingsList(editData.trades, MAX_OFFERINGS_ITEMS);
+      const tagsArray = normalizeOfferingsList(editData.tags, MAX_OFFERINGS_ITEMS);
+      const cleanedServices = normalizeOfferingsList(editData.services, MAX_OFFERINGS_ITEMS);
+      const cleanProfessionalBadges = sanitizeSelectableProfessionalBadges(
+        editData.professionalBadges ?? editData.badges ?? []
+      );
+      const cleanSearchFeedBadges = sanitizeSearchFeedBadges(
+        editData.searchFeedBadges,
+        cleanProfessionalBadges,
+        profile
+      );
+
       const finalData: any = {
         ...editData,
         phone: phoneCheck.normalized,
         phoneNumber: phoneCheck.normalized,
         trades: tradesArray,
         tags: tagsArray,
-        services: editData.services,
-        productsAndServices: editData.services,
-        searchFeedBadges: editData.searchFeedBadges || []
+        services: cleanedServices,
+        productsAndServices: cleanedServices,
+        professionalBadges: cleanProfessionalBadges,
+        searchFeedBadges: cleanSearchFeedBadges,
       };
       // `badges` is server-owned in firestore.rules; never send it from client profile saves
       delete finalData.badges;
@@ -1659,6 +1831,50 @@ export default function Profile() {
     }
   };
 
+  const handleSaveMiniProfileRates = async () => {
+    if (!user) return;
+    setMiniProfileError(null);
+
+    const validation = validateAndNormalizeStandardRates(miniProfileDraft);
+    if (!validation.valid || !validation.firestorePatch) {
+      const msg = validation.error || "Please check your rate values.";
+      setMiniProfileError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    setIsSavingMiniProfile(true);
+    try {
+      const patch = validation.firestorePatch;
+      await updateDoc(doc(db, "users", user.uid), patch);
+
+      if (roleView.shouldSyncPublicProfile) {
+        try {
+          const publicFields = sanitizePublicProfilePayload(patch);
+          if (Object.keys(publicFields).length > 0) {
+            await setDoc(doc(db, "public_profiles", user.uid), publicFields, { merge: true });
+          }
+        } catch (pubSyncErr) {
+          console.warn("Public profile rates sync skipped:", pubSyncErr);
+        }
+      }
+
+      setProfile((prev: any) => ({ ...prev, ...patch }));
+      setIsEditingMiniProfile(false);
+      toast.success("Standard rates updated and synced to your public profile.");
+    } catch (err) {
+      console.error("Error saving standard rates:", err);
+      try {
+        handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
+      } catch (e: any) {
+        setMiniProfileError(e.message || "Failed to save standard rates.");
+        toast.error(e.message || "Failed to save standard rates.");
+      }
+    } finally {
+      setIsSavingMiniProfile(false);
+    }
+  };
+
   const handleToggleAcceptingNewWork = async (nextValue: boolean) => {
     if (!user) return;
     setIsSaving(true);
@@ -1699,17 +1915,14 @@ export default function Profile() {
     if (!user) return;
     setIsSaving(true);
     try {
-      const cleaned = tempServices
-        .map((s: any) => (typeof s === "string" ? s.trim() : (s?.name || s?.title || s?.label || s?.service || "").trim()))
-        .filter((s: string) => s.length > 0)
-        .slice(0, 15);
+      const cleaned = normalizeOfferingsList(tempServices, MAX_OFFERINGS_ITEMS);
 
       const serviceUpdates = {
         services: cleaned,
         productsAndServices: cleaned
       };
       await updateDoc(doc(db, "users", user.uid), serviceUpdates);
-      if (isBusinessProfile) {
+      if (roleView.shouldSyncPublicProfile) {
         await setDoc(
           doc(db, "public_profiles", user.uid),
           sanitizePublicProfilePayload(serviceUpdates),
@@ -1734,25 +1947,22 @@ export default function Profile() {
   const handleRemoveTradeOrSkill = async (itemToRemove: string) => {
     if (!user || !profile) return;
     try {
-      const currentTrades = (Array.isArray(profile.trades) ? profile.trades : typeof profile.trades === "string" ? profile.trades.split(",") : [])
-        .map((t: any) => (typeof t === "string" ? t.trim() : (t?.name || t?.title || "").trim()))
-        .filter((t: string) => t.length > 0 && t.toLowerCase() !== itemToRemove.toLowerCase());
-
-      const currentSkills = (Array.isArray(profile.skills) ? profile.skills : [])
-        .map((s: any) => (typeof s === "string" ? s.trim() : (s?.name || s?.title || "").trim()))
-        .filter((s: string) => s.length > 0 && s.toLowerCase() !== itemToRemove.toLowerCase());
-
-      const currentCategories = (Array.isArray(profile.categories) ? profile.categories : [])
-        .map((c: any) => (typeof c === "string" ? c.trim() : (c?.name || c?.title || "").trim()))
-        .filter((c: string) => c.length > 0 && c.toLowerCase() !== itemToRemove.toLowerCase());
-
-      const currentServices = (Array.isArray(profile.services) ? profile.services : [])
-        .map((s: any) => (typeof s === "string" ? s.trim() : (s?.name || s?.title || "").trim()))
-        .filter((s: string) => s.length > 0 && s.toLowerCase() !== itemToRemove.toLowerCase());
-
-      const currentProductsAndServices = (Array.isArray(profile.productsAndServices) ? profile.productsAndServices : [])
-        .map((s: any) => (typeof s === "string" ? s.trim() : (s?.name || s?.title || "").trim()))
-        .filter((s: string) => s.length > 0 && s.toLowerCase() !== itemToRemove.toLowerCase());
+      const removeKey = itemToRemove.trim().toLowerCase();
+      const currentTrades = normalizeOfferingsList(profile.trades, MAX_OFFERINGS_ITEMS).filter(
+        (t) => t.toLowerCase() !== removeKey
+      );
+      const currentSkills = normalizeOfferingsList(profile.skills, MAX_OFFERINGS_ITEMS).filter(
+        (s) => s.toLowerCase() !== removeKey
+      );
+      const currentCategories = normalizeOfferingsList(profile.categories, MAX_OFFERINGS_ITEMS).filter(
+        (c) => c.toLowerCase() !== removeKey
+      );
+      const currentServices = normalizeOfferingsList(profile.services, MAX_OFFERINGS_ITEMS).filter(
+        (s) => s.toLowerCase() !== removeKey
+      );
+      const currentProductsAndServices = normalizeOfferingsList(profile.productsAndServices, MAX_OFFERINGS_ITEMS).filter(
+        (s) => s.toLowerCase() !== removeKey
+      );
 
       const updates: any = {
         trades: currentTrades,
@@ -1762,15 +1972,15 @@ export default function Profile() {
         productsAndServices: currentProductsAndServices
       };
 
-      if (profile.primaryTrade && profile.primaryTrade.toLowerCase() === itemToRemove.toLowerCase()) {
+      if (profile.primaryTrade && profile.primaryTrade.toLowerCase() === removeKey) {
         updates.primaryTrade = currentTrades[0] || "";
       }
-      if (profile.category && profile.category.toLowerCase() === itemToRemove.toLowerCase()) {
+      if (profile.category && profile.category.toLowerCase() === removeKey) {
         updates.category = currentTrades[0] || "";
       }
 
       await updateDoc(doc(db, "users", user.uid), updates);
-      if (isBusinessProfile) {
+      if (roleView.shouldSyncPublicProfile) {
         await setDoc(
           doc(db, "public_profiles", user.uid),
           sanitizePublicProfilePayload(updates),
@@ -1780,6 +1990,7 @@ export default function Profile() {
       setProfile((prev: any) => ({ ...prev, ...updates }));
     } catch (err) {
       console.error("Error removing trade/skill:", err);
+      toast.error("Failed to remove trade or service.");
     }
   };
 
@@ -1787,13 +1998,12 @@ export default function Profile() {
     if (!user || !profile) return;
     try {
       const cleanTagVal = tagToRemove.replace(/^#+/, "").trim().toLowerCase();
-      const currentTags = (Array.isArray(profile.tags) ? profile.tags : typeof profile.tags === "string" ? profile.tags.split(",") : [])
-        .map((t: any) => (typeof t === "string" ? t.trim().replace(/^#+/, "") : (t?.name || t?.title || "").trim()))
-        .filter((t: string) => t.length > 0 && t.toLowerCase() !== cleanTagVal);
-
-      const currentSpecialisms = (Array.isArray(profile.specialisms) ? profile.specialisms : [])
-        .map((t: any) => (typeof t === "string" ? t.trim().replace(/^#+/, "") : (t?.name || t?.title || "").trim()))
-        .filter((t: string) => t.length > 0 && t.toLowerCase() !== cleanTagVal);
+      const currentTags = normalizeOfferingsList(profile.tags, MAX_OFFERINGS_ITEMS).filter(
+        (t) => t.toLowerCase() !== cleanTagVal
+      );
+      const currentSpecialisms = normalizeOfferingsList(profile.specialisms, MAX_OFFERINGS_ITEMS).filter(
+        (t) => t.toLowerCase() !== cleanTagVal
+      );
 
       const updates: any = {
         tags: currentTags,
@@ -1802,7 +2012,7 @@ export default function Profile() {
       };
 
       await updateDoc(doc(db, "users", user.uid), updates);
-      if (isBusinessProfile) {
+      if (roleView.shouldSyncPublicProfile) {
         await setDoc(
           doc(db, "public_profiles", user.uid),
           sanitizePublicProfilePayload(updates),
@@ -1812,6 +2022,7 @@ export default function Profile() {
       setProfile((prev: any) => ({ ...prev, ...updates }));
     } catch (err) {
       console.error("Error removing tag:", err);
+      toast.error("Failed to remove tag.");
     }
   };
 
@@ -1944,12 +2155,16 @@ export default function Profile() {
   const [isSavingFaqs, setIsSavingFaqs] = useState(false);
 
   useEffect(() => {
-    if (profile?.faqs) {
-      setFaqs(profile.faqs);
+    if (profile?.faqs && !isEditingFaqs) {
+      setFaqs(sanitizeFaqsList(profile.faqs));
     }
-  }, [profile?.faqs]);
+  }, [profile?.faqs, isEditingFaqs]);
 
   const handleAddPresetFaq = (preset: { question: string; answer: string }) => {
+    if (faqs.length >= MAX_PROFILE_FAQS) {
+      toast.error(`You can add up to ${MAX_PROFILE_FAQS} FAQs on your profile.`);
+      return;
+    }
     const exists = faqs.some(f => f.question.toLowerCase().trim() === preset.question.toLowerCase().trim());
     if (exists) {
       toast.info("That question is already in your FAQ list.");
@@ -1962,10 +2177,14 @@ export default function Profile() {
     };
     setFaqs(prev => [...prev, newFaq]);
     setIsEditingFaqs(true);
-    toast.success("Added preset question! You can now customize or save it.");
+    toast.success("Added preset question! Remember to click Save FAQs to publish.");
   };
 
   const handleAddCustomFaq = () => {
+    if (faqs.length >= MAX_PROFILE_FAQS) {
+      toast.error(`You can add up to ${MAX_PROFILE_FAQS} FAQs on your profile.`);
+      return;
+    }
     const newFaq = {
       id: `faq_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       question: "",
@@ -1977,6 +2196,7 @@ export default function Profile() {
 
   const handleUpdateFaq = (id: string, field: "question" | "answer", value: string) => {
     setFaqs(prev => prev.map(f => f.id === id ? { ...f, [field]: value } : f));
+    setIsEditingFaqs(true);
   };
 
   const handleDeleteFaq = (id: string) => {
@@ -1984,31 +2204,64 @@ export default function Profile() {
     setIsEditingFaqs(true);
   };
 
+  const handleMoveFaq = (id: string, direction: "up" | "down") => {
+    setFaqs(prev => {
+      const idx = prev.findIndex(f => f.id === id);
+      if (idx < 0) return prev;
+      const targetIdx = direction === "up" ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(idx, 1);
+      copy.splice(targetIdx, 0, moved);
+      return copy;
+    });
+    setIsEditingFaqs(true);
+  };
+
+  const handleDiscardFaqs = () => {
+    setFaqs(sanitizeFaqsList(profile?.faqs || []));
+    setIsEditingFaqs(false);
+    toast.info("Reverted unsaved FAQ edits.");
+  };
+
   const handleSaveFaqs = async () => {
     if (!user) return;
+    const validation = validateFaqsBeforeSave(faqs);
+    if (!validation.valid) {
+      toast.error(validation.error || "Please complete all FAQ entries before saving.");
+      return;
+    }
+
     setIsSavingFaqs(true);
     try {
-      const cleanedFaqs = faqs
-        .filter(f => f.question.trim() !== "" && f.answer.trim() !== "")
-        .map(f => ({
-          id: f.id || `faq_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-          question: f.question.trim(),
-          answer: f.answer.trim()
-        }));
+      const cleanedFaqs = validation.cleaned;
 
       await updateDoc(doc(db, "users", user.uid), {
         faqs: cleanedFaqs
       });
+
+      if (roleView.shouldSyncPublicProfile) {
+        try {
+          const publicFields = sanitizePublicProfilePayload({ faqs: cleanedFaqs });
+          if (Object.keys(publicFields).length > 0) {
+            await setDoc(doc(db, "public_profiles", user.uid), publicFields, { merge: true });
+          }
+        } catch (pubSyncErr) {
+          console.warn("Public profile FAQ sync skipped:", pubSyncErr);
+        }
+      }
+
       setProfile((prev: any) => ({ ...prev, faqs: cleanedFaqs }));
       setFaqs(cleanedFaqs);
       setIsEditingFaqs(false);
-      toast.success("Profile FAQs saved successfully!");
+      toast.success("Profile FAQs saved and synced to your public profile!");
     } catch (err) {
       console.error("Error saving FAQs:", err);
       try {
         handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
       } catch (e: any) {
         setError(e.message);
+        toast.error(e.message || "Failed to save FAQs.");
       }
     } finally {
       setIsSavingFaqs(false);
@@ -2016,30 +2269,64 @@ export default function Profile() {
   };
 
   const handleToggleBadge = async (badgeId: string) => {
-    if (!user) return;
-    const currentBadges = profile?.professionalBadges || profile?.badges || [];
-    const updatedBadgesnest = currentBadges.includes(badgeId)
-      ? currentBadges.filter((b: string) => b !== badgeId)
+    if (!user || !profile) return;
+
+    if (isSystemEarnedBadgeId(badgeId) || !isSelectableGuaranteeBadgeId(badgeId)) {
+      toast.info("Verified and milestone badges are awarded automatically once your documents or jobs are approved.");
+      return;
+    }
+
+    const currentBadges = sanitizeSelectableProfessionalBadges(
+      profile?.professionalBadges ?? profile?.badges ?? []
+    );
+    const updatedBadges = currentBadges.includes(badgeId)
+      ? currentBadges.filter((b) => b !== badgeId)
       : [...currentBadges, badgeId];
+
+    const updatedSearchFeedBadges = sanitizeSearchFeedBadges(
+      profile?.searchFeedBadges || [],
+      updatedBadges,
+      profile
+    );
+
+    const prevProfessionalBadges = profile?.professionalBadges;
+    const prevSearchFeedBadges = profile?.searchFeedBadges;
 
     setProfile((prev: any) => ({
       ...prev,
-      professionalBadges: updatedBadgesnest,
-      badges: updatedBadgesnest,
+      professionalBadges: updatedBadges,
+      searchFeedBadges: updatedSearchFeedBadges,
     }));
     setEditData((prev: any) => ({
       ...prev,
-      badges: updatedBadgesnest,
+      professionalBadges: updatedBadges,
+      searchFeedBadges: updatedSearchFeedBadges,
     }));
 
     try {
       await updateDoc(doc(db, "users", user.uid), {
-        professionalBadges: updatedBadgesnest,
+        professionalBadges: updatedBadges,
+        searchFeedBadges: updatedSearchFeedBadges,
       });
-      toast.success("Guarantees updated successfully!");
+      if (roleView.shouldSyncPublicProfile) {
+        await setDoc(
+          doc(db, "public_profiles", user.uid),
+          sanitizePublicProfilePayload({
+            professionalBadges: updatedBadges,
+            searchFeedBadges: updatedSearchFeedBadges,
+          }),
+          { merge: true }
+        ).catch((pubSyncErr) => console.warn("Public profile badges sync skipped:", pubSyncErr));
+      }
+      toast.success("Service guarantees updated and synced to your public listing.");
     } catch (err) {
       console.error("Error updating badges:", err);
-      toast.error("Failed to update guarantees.");
+      setProfile((prev: any) => ({
+        ...prev,
+        professionalBadges: prevProfessionalBadges,
+        searchFeedBadges: prevSearchFeedBadges,
+      }));
+      toast.error("Failed to update service guarantees.");
     }
   };
 
@@ -2248,10 +2535,10 @@ export default function Profile() {
         } else if (rawTierLabel.includes("driver") && rawTierLabel.includes("gold")) {
           resolvedPriceId = "price_driver_gold";
         } else if (!rawTierLabel.includes("rider_plus") && !rawTierLabel.includes("rider plus")) {
-          resolvedPriceId = `price_${normalizeTraderTier(showCheckoutForTier.rawKey || showCheckoutForTier.name)}`;
+          resolvedPriceId = `price_${normalizeCanonicalTraderTier(showCheckoutForTier.rawKey || showCheckoutForTier.name)}`;
         }
 
-        const response = await fetch("/api/create-checkout-session", {
+        const response = await fetch(getApiUrl("/api/create-checkout-session"), {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -2274,7 +2561,7 @@ export default function Profile() {
         });
 
         const data = await response.json().catch(() => ({}));
-        if (response.ok && data.url) {
+        if (response.ok && data.url && isTrustedStripeOrAppRedirectUrl(data.url, window.location.origin)) {
           window.location.href = data.url;
           return; // Keep loading state while redirecting to Stripe Checkout
         } else if (response.ok && data.upgraded) {
@@ -2297,13 +2584,13 @@ export default function Profile() {
         // Free-tier changes go through the server because subscription fields are server-owned.
         const token = await user.getIdToken();
         if (!token) throw new Error("Your sign-in session has expired. Please sign in again.");
-        const response = await fetch("/api/select-free-tier", {
+        const response = await fetch(getApiUrl("/api/select-free-tier"), {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${token}`
           },
-          body: JSON.stringify({ tierName: showCheckoutForTier.name })
+          body: JSON.stringify({ tierName: showCheckoutForTier.rawKey || showCheckoutForTier.name })
         });
         const result = await response.json().catch(() => ({}));
         if (!response.ok || !result.success || !result.fields) {
@@ -2344,7 +2631,7 @@ export default function Profile() {
     try {
       const token = await user.getIdToken();
       if (!token) throw new Error("Your sign-in session has expired. Please sign in again.");
-      const response = await fetch("/api/cancel-subscription", {
+      const response = await fetch(getApiUrl("/api/cancel-subscription"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -2364,6 +2651,42 @@ export default function Profile() {
       toast.error(err instanceof Error ? err.message : "Subscription cancellation could not be scheduled.");
     } finally {
       setIsCancelingSub(false);
+    }
+  };
+
+  const handleReactivateSubscription = async () => {
+    if (!user) return;
+    setIsReactivatingSub(true);
+    const subscriptionType = roleView.subscriptionRoleScope;
+    const cancelField =
+      subscriptionType === "landlord"
+        ? "homeownerCancelAtPeriodEnd"
+        : subscriptionType === "driver_gold"
+        ? "driverCancelAtPeriodEnd"
+        : "cancelAtPeriodEnd";
+
+    try {
+      const token = await user.getIdToken();
+      if (!token) throw new Error("Your sign-in session has expired. Please sign in again.");
+      const response = await fetch(getApiUrl("/api/reactivate-subscription"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ subscriptionType }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || !result.success) {
+        throw new Error(result.error || "Unable to resume subscription auto-renewal.");
+      }
+      setProfile((prev: any) => ({ ...prev, [cancelField]: false }));
+      toast.success("Subscription auto-renewal resumed!");
+    } catch (err) {
+      console.error("Error reactivating subscription:", err);
+      toast.error(err instanceof Error ? err.message : "Unable to resume subscription auto-renewal.");
+    } finally {
+      setIsReactivatingSub(false);
     }
   };
 
@@ -2443,11 +2766,19 @@ export default function Profile() {
     }
   };
 
+  const effectiveTraderTier = resolveEffectiveTraderTier(profile);
   const currentRoleTierId = roleView.isHomeownerOrPropertyBilling
     ? (profile.homeownerTierId || "Standard Homeowner")
     : roleView.isDriver && !roleView.isServiceProvider
     ? (profile.driverTierId || profile.tierId || "Standard Driver")
-    : (profile.tierId || "Free Explorer");
+    : effectiveTraderTier.displayName;
+  const isSelectedProfileTier = (tier: any) => {
+    if (roleView.tierCatalogBucket === "one_off_trades") {
+      return normalizeCanonicalTraderTier(tier?.rawKey || tier?.name) === effectiveTraderTier.canonicalTier;
+    }
+    const candidateKey = String(tier?.rawKey || tier?.name || "").trim().toLowerCase();
+    return candidateKey === String(currentRoleTierId || "").trim().toLowerCase();
+  };
   const currentRoleSubscriptionStatus = roleView.isHomeownerOrPropertyBilling
     ? profile.homeownerSubscriptionStatus
     : roleView.isDriver && !roleView.isServiceProvider
@@ -2837,50 +3168,68 @@ export default function Profile() {
         </div>
       )}
 
-      {isBusinessProfile && platformConfig && (
-        <div className="bg-white rounded-[2rem] border border-black shadow-[0_8px_30px_rgb(0,0,0,0.08)] bg-gradient-to-b from-white to-slate-50/50 overflow-hidden p-5 mb-8">
-          {platformConfig.paywallEnabled === false && (
-            <div className="mb-6 p-4 bg-amber-50 rounded-2xl border border-amber-200 flex items-center gap-4">
-              <div className="w-10 h-10 rounded-xl bg-amber-100 flex items-center justify-center text-amber-600 shrink-0">
+      {isBusinessProfile && (platformConfig || globalTiers) && (
+        <div className="bg-white rounded-2xl border border-black shadow-[0_8px_30px_rgb(0,0,0,0.08)] overflow-hidden p-5 mb-8">
+          {platformConfig?.paywallEnabled === false && (
+            <div className="mb-6 p-4 bg-amber-50 rounded-2xl border border-black flex items-center gap-4">
+              <div className="w-10 h-10 rounded-xl bg-amber-100 border border-black flex items-center justify-center text-amber-800 shrink-0">
                 <Sparkles className="w-5 h-5" />
               </div>
               <div>
-                <p className="text-sm font-black text-amber-900 leading-none mb-1 uppercase tracking-tight">Beta Mode Active</p>
-                <p className="text-xs text-amber-700 font-medium">Subscription fees and limits are currently waived. Enjoy unlimited access!</p>
+                <p className="text-sm font-black text-black leading-none mb-1 uppercase tracking-tight">Beta Mode Active</p>
+                <p className="text-xs text-black font-medium">Subscription fees and limits are currently waived. Enjoy unlimited access!</p>
               </div>
             </div>
           )}
-          <div className="flex items-center justify-between mb-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-blue-50 flex items-center justify-center text-blue-600">
+              <div className="w-10 h-10 rounded-xl bg-blue-50 border border-black flex items-center justify-center text-blue-700">
                 <CreditCard className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-xl font-bold text-slate-900">Subscription Plan</h3>
-                <p className="text-xs text-slate-500">Manage your platform structure</p>
+                <h3 className="text-xl font-black text-black">Subscription Plan</h3>
+                <p className="text-xs font-medium text-black">Manage your tier, commission rate &amp; monthly quote quotas</p>
               </div>
             </div>
-            <div id="tier-badge" className="px-3 py-1 bg-blue-600 text-white rounded-full text-[10px] font-black uppercase tracking-widest flex items-center gap-2">
-              {currentRoleTierId}
-              {currentRoleSubscriptionStatus === 'active' && !currentRoleCancelAtPeriodEnd && (
-                <span className="w-2 h-2 rounded-full bg-green-400 animate-pulse" title="Active Subscription" />
-              )}
+            <div className="flex items-center gap-2">
+              <div id="tier-badge" className="px-3 py-1 bg-blue-600 text-white border border-black rounded-full text-[10px] font-black uppercase tracking-widest flex items-center gap-2">
+                {currentRoleTierId}
+                {currentRoleSubscriptionStatus === 'active' && !currentRoleCancelAtPeriodEnd && (
+                  <span className="w-2 h-2 rounded-full bg-green-400 animate-pulse" title="Active Subscription" />
+                )}
+              </div>
+              <Link
+                to="/billing"
+                className="px-3 py-1 bg-white hover:bg-slate-100 text-black border border-black rounded-full text-[10px] font-black uppercase tracking-wider transition"
+              >
+                Full Billing
+              </Link>
             </div>
           </div>
 
           {currentRoleSubscriptionStatus === 'active' && currentRoleCurrentPeriodEnd && (
-            <div className="mb-6 p-4 bg-blue-50 rounded-xl border border-blue-100 flex items-center justify-between">
+            <div className="mb-6 p-4 bg-blue-50 rounded-xl border border-black flex flex-wrap items-center justify-between gap-3">
               <div>
-                <p className="text-xs font-bold text-blue-900">Next Billing Date</p>
-                <p className="text-[10px] text-blue-700">
-                  {new Date(currentRoleCurrentPeriodEnd).toLocaleDateString()}
+                <p className="text-xs font-black text-black">Next Billing Date</p>
+                <p className="text-xs font-medium text-black">
+                  {formatBillingPeriodDate(currentRoleCurrentPeriodEnd)}
                   {currentRoleCancelAtPeriodEnd && " (Cancels at end of period)"}
                 </p>
               </div>
-              {!currentRoleCancelAtPeriodEnd && (
+              {currentRoleCancelAtPeriodEnd ? (
+                <button
+                  type="button"
+                  disabled={isReactivatingSub}
+                  onClick={handleReactivateSubscription}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white border border-black text-[11px] font-black transition cursor-pointer disabled:opacity-50"
+                >
+                  {isReactivatingSub ? "Resuming..." : "Resume Auto-Renewal"}
+                </button>
+              ) : (
                 <button 
+                  type="button"
                   onClick={handleCancelSubscription}
-                  className="text-[10px] font-bold text-red-600 hover:text-red-700 underline"
+                  className="text-xs font-black text-red-700 hover:text-red-800 underline cursor-pointer"
                 >
                   Cancel Subscription
                 </button>
@@ -2889,106 +3238,112 @@ export default function Profile() {
           )}
 
           <div className="grid grid-cols-1 gap-3">
-            {activeTiers.map((tier: any) => (
-              <button
-                key={tier.name}
-                onClick={() => {
-                  if (currentRoleTierId === tier.name) return;
-                  setShowCheckoutForTier(tier);
-                }}
-                className={cn(
-                  "w-full p-4 rounded-2xl border text-left transition-all relative group",
-                  currentRoleTierId === tier.name ? "border-blue-600 bg-blue-50 ring-2 ring-blue-600/10" : "border border-black hover:border-black bg-white"
-                )}
-              >
-                <div className="flex items-center justify-between mb-2">
-                  <span className="font-bold text-slate-900">{tier.name}</span>
-                  <div className="text-right">
-                    <span className="text-lg font-black text-blue-600">
-                      {tier.price === 0 ? "Free" : `£${tier.price}`}
-                    </span>
-                    {tier.price > 0 && (
-                      <span className="text-[10px] text-slate-400 block font-bold uppercase">
-                        {tier.limitPeriod === "monthly" ? "Per Month" : "Lifetime"}
+            {activeTiers.map((tier: any) => {
+              const isSelected = isSelectedProfileTier(tier);
+              const quoteQuota = formatQuotaDisplay(usage.quotes, tier.maxQuotes);
+              const acceptedQuota = formatQuotaDisplay(usage.acceptedQuotes, tier.maxAcceptedQuotes);
+              return (
+                <button
+                  key={tier.rawKey || tier.name}
+                  type="button"
+                  onClick={() => {
+                    if (isSelected) return;
+                    setShowCheckoutForTier(tier);
+                  }}
+                  className={cn(
+                    "w-full p-4 rounded-2xl border text-left transition-all relative group cursor-pointer",
+                    isSelected ? "border-blue-600 bg-blue-50 ring-2 ring-blue-600/15" : "border-black hover:bg-slate-50 bg-white"
+                  )}
+                >
+                  <div className="flex items-center justify-between mb-2 pr-6">
+                    <span className="font-black text-black">{tier.name}</span>
+                    <div className="text-right">
+                      <span className="text-lg font-black text-blue-700">
+                        {tier.price === 0 ? "Free" : `£${tier.price}`}
                       </span>
+                      {tier.price > 0 && (
+                        <span className="text-[10px] text-black block font-bold uppercase">
+                          {tier.limitPeriod === "monthly" ? "Per Month" : "Lifetime"}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <p className="text-xs text-black font-medium mb-2">{tier.description}</p>
+                  
+                  <div className="flex items-center gap-2 flex-wrap mb-4">
+                    {isBusinessProfile ? (
+                      <>
+                        <div className="px-2 py-0.5 bg-slate-100 border border-black/20 rounded text-[10px] font-bold text-black">
+                          {tier.maxQuotes === null ? "Unlimited" : tier.maxQuotes} Quotes / {tier.limitPeriod === "lifetime" ? "Lifetime" : "Month"}
+                        </div>
+                        <div className="px-2 py-0.5 bg-slate-100 border border-black/20 rounded text-[10px] font-bold text-black">
+                          {tier.maxAcceptedQuotes === null ? "Unlimited" : tier.maxAcceptedQuotes} Accepted / {tier.limitPeriod === "lifetime" ? "Lifetime" : "Month"}
+                        </div>
+                        {tier.includesRecommendation && (
+                          <div className="px-2 py-0.5 bg-orange-100 border border-black/20 rounded text-[10px] font-bold text-black flex items-center gap-1">
+                            <Award className="w-3 h-3 text-orange-700" /> Includes Recommended Status
+                          </div>
+                        )}
+                        <div className="px-2 py-0.5 bg-blue-100 border border-black/20 rounded text-[10px] font-bold text-black">
+                          {tier.commission || 0}% Comm
+                        </div>
+                        <div className="px-2 py-0.5 bg-emerald-100 border border-black/20 rounded text-[10px] font-bold text-black">
+                          £{tier.leadFee || 0} Lead Fee
+                        </div>
+                      </>
+                    ) : (
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <div className="px-2 py-0.5 bg-slate-100 rounded text-[10px] font-bold text-black">
+                          {tier.jobPostsLimit === 9999 ? "Unlimited" : tier.jobPostsLimit} Job Posts
+                        </div>
+                        <div className="px-2 py-0.5 bg-blue-100 rounded text-[10px] font-bold text-black">
+                          {tier.commission || 0}% Comm
+                        </div>
+                      </div>
                     )}
                   </div>
-                </div>
-                <p className="text-[10px] text-slate-500 mb-2">{tier.description}</p>
-                
-                <div className="flex items-center gap-2 flex-wrap mb-4">
-                  {isBusinessProfile ? (
-                    <>
-                      <div className="px-2 py-0.5 bg-slate-100 rounded text-[9px] font-bold text-slate-600">
-                        {tier.maxQuotes} Quotes / {tier.limitPeriod === "lifetime" ? "Lifetime" : "Month"}
-                      </div>
-                      <div className="px-2 py-0.5 bg-slate-100 rounded text-[9px] font-bold text-slate-600">
-                        {tier.maxAcceptedQuotes} Accepted / {tier.limitPeriod === "lifetime" ? "Lifetime" : "Month"}
-                      </div>
-                      {tier.includesRecommendation && (
-                        <div className="px-2 py-0.5 bg-orange-100 rounded text-[9px] font-bold text-orange-700 flex items-center gap-1">
-                          <Award className="w-3 h-3" /> Includes Recommended Status
+                  
+                  {isBusinessProfile && isSelected && (
+                    <div className="space-y-3 pt-4 border-t border-black">
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-xs font-bold">
+                          <span className="text-black">Quotes Used</span>
+                          <span className={cn(quoteQuota.isAtLimit ? "text-red-700" : "text-blue-700")}>
+                            {loadingUsage ? "Syncing..." : quoteQuota.text}
+                          </span>
                         </div>
-                      )}
-                      <div className="px-2 py-0.5 bg-blue-100 rounded text-[9px] font-bold text-blue-700">
-                        {tier.commission || 0}% Comm
+                        <div className="h-1.5 bg-white border border-black rounded-full overflow-hidden">
+                          <div 
+                            className={cn("h-full rounded-full transition-all", quoteQuota.isAtLimit ? "bg-red-600" : "bg-blue-600")}
+                            style={{ width: `${quoteQuota.isUnlimited ? 100 : quoteQuota.percent}%` }}
+                          />
+                        </div>
                       </div>
-                      <div className="px-2 py-0.5 bg-emerald-100 rounded text-[9px] font-bold text-emerald-700">
-                        £{tier.leadFee || 0} Lead Fee
-                      </div>
-                    </>
-                  ) : (
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <div className="px-2 py-0.5 bg-slate-100 rounded text-[9px] font-bold text-slate-600">
-                        {tier.jobPostsLimit === 9999 ? "Unlimited" : tier.jobPostsLimit} Job Posts
-                      </div>
-                      <div className="px-2 py-0.5 bg-blue-100 rounded text-[9px] font-bold text-blue-700">
-                        {tier.commission || 0}% Comm
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-xs font-bold">
+                          <span className="text-black">Accepted Quotes</span>
+                          <span className={cn(acceptedQuota.isAtLimit ? "text-red-700" : "text-emerald-700")}>
+                            {loadingUsage ? "Syncing..." : acceptedQuota.text}
+                          </span>
+                        </div>
+                        <div className="h-1.5 bg-white border border-black rounded-full overflow-hidden">
+                          <div 
+                            className={cn("h-full rounded-full transition-all", acceptedQuota.isAtLimit ? "bg-red-600" : "bg-emerald-600")}
+                            style={{ width: `${acceptedQuota.isUnlimited ? 100 : acceptedQuota.percent}%` }}
+                          />
+                        </div>
                       </div>
                     </div>
                   )}
-                </div>
-                
-                {isBusinessProfile && currentRoleTierId === tier.name && (
-                  <div className="space-y-3 pt-4 border-t border border-black">
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[10px] font-bold">
-                        <span className="text-slate-500">Quotes Used</span>
-                        <span className={cn(usage.quotes >= tier.maxQuotes ? "text-red-600" : "text-blue-600")}>
-                          {usage.quotes} / {tier.maxQuotes}
-                        </span>
-                      </div>
-                      <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                        <div 
-                          className={cn("h-full rounded-full transition-all", usage.quotes >= tier.maxQuotes ? "bg-red-500" : "bg-blue-500")}
-                          style={{ width: `${Math.min((usage.quotes / tier.maxQuotes) * 100, 100)}%` }}
-                        />
-                      </div>
-                    </div>
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[10px] font-bold">
-                        <span className="text-slate-500">Accepted Quotes</span>
-                        <span className={cn(usage.acceptedQuotes >= tier.maxAcceptedQuotes ? "text-red-600" : "text-green-600")}>
-                          {usage.acceptedQuotes} / {tier.maxAcceptedQuotes}
-                        </span>
-                      </div>
-                      <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                        <div 
-                          className={cn("h-full rounded-full transition-all", usage.acceptedQuotes >= tier.maxAcceptedQuotes ? "bg-red-500" : "bg-green-500")}
-                          style={{ width: `${Math.min((usage.acceptedQuotes / tier.maxAcceptedQuotes) * 100, 100)}%` }}
-                        />
-                      </div>
-                    </div>
-                  </div>
-                )}
 
-                {currentRoleTierId === tier.name && (
-                  <div className="absolute top-2 right-2">
-                    <CheckCircle2 className="w-4 h-4 text-blue-600" />
-                  </div>
-                )}
-              </button>
-            ))}
+                  {isSelected && (
+                    <div className="absolute top-3 right-3">
+                      <CheckCircle2 className="w-4 h-4 text-blue-600" />
+                    </div>
+                  )}
+                </button>
+              );
+            })}
           </div>
         </div>
       )}
@@ -3090,10 +3445,20 @@ export default function Profile() {
           verificationError={verificationError}
           expiryDates={expiryDates}
           setExpiryDates={setExpiryDates}
+          policyNumbers={policyNumbers}
+          setPolicyNumbers={setPolicyNumbers}
           privacyConsent={privacyConsent}
           setPrivacyConsent={setPrivacyConsent}
           handleVerificationUpload={handleVerificationUpload}
           isUploading={isUploading}
+          uploadingCertType={uploadingCertType}
+          onOpenPayments={() => {
+            setExpandedMenuId("#payments");
+            setTimeout(() => {
+              document.getElementById("payments")?.scrollIntoView({ behavior: "smooth", block: "start" });
+            }, 140);
+          }}
+          onOpenEditProfile={() => setIsEditing(true)}
         />
       )}
 
@@ -3148,9 +3513,11 @@ export default function Profile() {
           setIsEditingFaqs={setIsEditingFaqs}
           isSavingFaqs={isSavingFaqs}
           handleSaveFaqs={handleSaveFaqs}
+          handleDiscardFaqs={handleDiscardFaqs}
           handleAddPresetFaq={handleAddPresetFaq}
           handleUpdateFaq={handleUpdateFaq}
           handleDeleteFaq={handleDeleteFaq}
+          handleMoveFaq={handleMoveFaq}
           handleAddCustomFaq={handleAddCustomFaq}
         />
       )}
@@ -3282,7 +3649,11 @@ export default function Profile() {
                       } else if (item.path?.startsWith("#")) {
                         const isExpanded = expandedMenuId === item.path;
                         return (
-                          <div key={index} className="border-b border border-black last:border-0 overflow-hidden transition-all">
+                          <div
+                            key={index}
+                            id={item.path === "#payments" ? "payments" : undefined}
+                            className="border-b border border-black last:border-0 overflow-hidden transition-all"
+                          >
                             <button
                               onClick={() => setExpandedMenuId(isExpanded ? null : item.path)}
                               className="w-full flex items-center gap-4 p-4 hover:bg-slate-50 transition-all group text-left"
@@ -3860,8 +4231,8 @@ export default function Profile() {
                                           <button
                                             type="button"
                                             onClick={() => {
-                                              setIsEditingFaqs(true);
-                                              toast.info("FAQ editor opened in your Rates & FAQs section above.");
+                                              setExpandedMenuId(null);
+                                              document.getElementById("faqs")?.scrollIntoView({ behavior: "smooth", block: "start" });
                                             }}
                                             className="px-3.5 py-2 bg-blue-600 text-white text-xs font-black rounded-xl border border-black hover:bg-blue-700 shrink-0 cursor-pointer"
                                           >
@@ -4376,79 +4747,169 @@ export default function Profile() {
                           Search Card: {editData.searchFeedBadges?.length || 0}/4
                         </span>
                       </div>
-                      <div className="grid grid-cols-1 gap-3 mb-6">
-                        {PROFESSIONAL_BADGES.map((badge) => {
-                          const Icon = { ShieldCheck, Clock, FileText, Shield, CheckCircle, MapPin, Heart, Star }[badge.icon] as any;
-                          const isSelected = editData.badges?.includes(badge.id) || badge.id === 'local_business';
-                          const isSearchFeed = editData.searchFeedBadges?.includes(badge.id);
-                          const isSearchFeedDisabled = !isSearchFeed && (editData.searchFeedBadges?.length || 0) >= 4;
+                      <div className="space-y-4 mb-6">
+                        {/* Selectable Service Guarantees */}
+                        <div className="grid grid-cols-1 gap-2.5">
+                          {getSelectableGuaranteeCatalog().map((badge) => {
+                            const Icon = ({ ShieldCheck, Clock, FileText, Shield, CheckCircle, MapPin, Heart, Star }[badge.icon] || CheckCircle) as any;
+                            const activeList: string[] = sanitizeSelectableProfessionalBadges(editData.professionalBadges || []);
+                            const isSelected = activeList.includes(badge.id);
+                            const searchList: string[] = editData.searchFeedBadges || [];
+                            const isSearchFeed = searchList.includes(badge.id);
+                            const isSearchFeedDisabled = !isSelected || (!isSearchFeed && searchList.length >= MAX_SEARCH_FEED_BADGES);
 
-                          return (
-                            <div
-                              key={badge.id}
-                              className={cn(
-                                "flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-xl border transition-all",
-                                isSelected
-                                  ? "bg-blue-50/50 border-blue-200" 
-                                  : "bg-white border border-black"
-                              )}
-                            >
-                              <div className="flex items-center gap-3 flex-1">
-                                <div className={cn(
-                                  "w-8 h-8 rounded-lg flex items-center justify-center shrink-0",
-                                  isSelected ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-400"
-                                )}>
-                                  <Icon className="w-4 h-4" />
+                            return (
+                              <div
+                                key={badge.id}
+                                className={cn(
+                                  "flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-xl border border-black transition-all",
+                                  isSelected ? "bg-blue-50/70" : "bg-white"
+                                )}
+                              >
+                                <div className="flex items-center gap-3 flex-1">
+                                  <div className={cn(
+                                    "w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border border-black",
+                                    isSelected ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-600"
+                                  )}>
+                                    <Icon className="w-4 h-4" />
+                                  </div>
+                                  <span className="text-sm font-bold text-black">{badge.name}</span>
                                 </div>
-                                <span className={cn("text-sm font-bold", isSelected ? "text-blue-900" : "text-slate-600")}>{badge.name}</span>
-                              </div>
-                              
-                              <div className="flex items-center gap-2 sm:gap-4 pl-11 sm:pl-0">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (badge.id === 'local_business') return;
-                                    const newBadges = isSelected
-                                      ? editData.badges.filter(b => b !== badge.id)
-                                      : [...(editData.badges || []), badge.id];
 
-                                    setEditData({ ...editData, badges: newBadges });
-                                  }}
-                                  className={cn(
-                                    "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5",
-                                    isSelected 
-                                      ? "bg-blue-600 text-white" 
-                                      : "bg-slate-100 text-slate-500 hover:bg-slate-200"
-                                  )}
-                                >
-                                  {isSelected ? <Check className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
-                                  Profile
-                                </button>
-                                
-                                <button
-                                  type="button"
-                                  disabled={isSearchFeedDisabled}
-                                  onClick={() => {
-                                    const newSearchFeedBadges = isSearchFeed
-                                      ? editData.searchFeedBadges.filter(b => b !== badge.id)
-                                      : [...(editData.searchFeedBadges || []), badge.id];
-                                    setEditData({ ...editData, searchFeedBadges: newSearchFeedBadges });
-                                  }}
-                                  className={cn(
-                                    "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed",
-                                    isSearchFeed 
-                                      ? "bg-indigo-600 text-white" 
-                                      : "bg-slate-100 text-slate-500 hover:bg-slate-200"
-                                  )}
-                                  title={isSearchFeedDisabled ? "Max 4 search feed badges allowed" : ""}
-                                >
-                                  {isSearchFeed ? <Check className="w-3 h-3" /> : <Star className="w-3 h-3" />}
-                                  Search Feed
-                                </button>
+                                <div className="flex items-center gap-2 sm:gap-3 pl-11 sm:pl-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const nextSelectable = isSelected
+                                        ? activeList.filter((b) => b !== badge.id)
+                                        : [...activeList, badge.id];
+                                      const nextSearch = sanitizeSearchFeedBadges(
+                                        searchList,
+                                        nextSelectable,
+                                        profile
+                                      );
+                                      setEditData({
+                                        ...editData,
+                                        professionalBadges: nextSelectable,
+                                        searchFeedBadges: nextSearch,
+                                      });
+                                    }}
+                                    className={cn(
+                                      "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 border border-black cursor-pointer",
+                                      isSelected
+                                        ? "bg-blue-600 text-white"
+                                        : "bg-slate-100 text-black hover:bg-slate-200"
+                                    )}
+                                  >
+                                    {isSelected ? <Check className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
+                                    Profile
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={isSearchFeedDisabled}
+                                    onClick={() => {
+                                      const nextSearch = isSearchFeed
+                                        ? searchList.filter((b) => b !== badge.id)
+                                        : [...searchList, badge.id].slice(0, MAX_SEARCH_FEED_BADGES);
+                                      setEditData({ ...editData, searchFeedBadges: nextSearch });
+                                    }}
+                                    className={cn(
+                                      "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 border border-black cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+                                      isSearchFeed
+                                        ? "bg-indigo-600 text-white"
+                                        : "bg-slate-100 text-black hover:bg-slate-200"
+                                    )}
+                                    title={
+                                      !isSelected
+                                        ? "Enable on Profile first before pinning to Search Card"
+                                        : isSearchFeedDisabled
+                                          ? `Max ${MAX_SEARCH_FEED_BADGES} search card badges allowed`
+                                          : "Pin to Search Card"
+                                    }
+                                  >
+                                    {isSearchFeed ? <Check className="w-3 h-3" /> : <Star className="w-3 h-3" />}
+                                    Search Card
+                                  </button>
+                                </div>
                               </div>
-                            </div>
-                          );
-                        })}
+                            );
+                          })}
+                        </div>
+
+                        {/* Read-Only Auto-Awarded Verified & Activity Badges */}
+                        <div className="p-3.5 rounded-xl bg-slate-50 border border-black space-y-2.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-black text-black uppercase tracking-wider flex items-center gap-1.5">
+                              <Lock className="w-3.5 h-3.5 text-blue-700" />
+                              Auto-Awarded Verification & Earned Badges
+                            </span>
+                            <span className="text-[10px] font-bold text-slate-600">Cannot be self-assigned</span>
+                          </div>
+                          <div className="grid grid-cols-1 gap-2">
+                            {(() => {
+                              const resolved = resolveTraderCardBadges(profile);
+                              const earnedSet = new Set(resolved.earnedBadgeIds);
+                              const searchList: string[] = editData.searchFeedBadges || [];
+                              return getSystemEarnedCatalog().map((sysBadge) => {
+                                const isEarned = earnedSet.has(sysBadge.id);
+                                const isSearchFeed = searchList.includes(sysBadge.id);
+                                const isSearchFeedDisabled =
+                                  !isEarned || (!isSearchFeed && searchList.length >= MAX_SEARCH_FEED_BADGES);
+                                return (
+                                  <div
+                                    key={sysBadge.id}
+                                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-xl bg-white border border-black"
+                                  >
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-black text-black flex items-center gap-1.5">
+                                        {sysBadge.name}
+                                        <span
+                                          className={cn(
+                                            "text-[9px] px-1.5 py-0.5 rounded border border-black uppercase",
+                                            isEarned ? "bg-emerald-100 text-black" : "bg-slate-100 text-slate-600"
+                                          )}
+                                        >
+                                          {isEarned ? "Earned" : "Locked"}
+                                        </span>
+                                      </p>
+                                      <p className="text-[10px] text-slate-600 font-medium mt-0.5">
+                                        {sysBadge.requirementHint}
+                                      </p>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      disabled={isSearchFeedDisabled}
+                                      onClick={() => {
+                                        if (!isEarned) return;
+                                        const nextSearch = isSearchFeed
+                                          ? searchList.filter((b) => b !== sysBadge.id)
+                                          : [...searchList, sysBadge.id].slice(0, MAX_SEARCH_FEED_BADGES);
+                                        setEditData({ ...editData, searchFeedBadges: nextSearch });
+                                      }}
+                                      className={cn(
+                                        "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 border border-black shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
+                                        isSearchFeed
+                                          ? "bg-indigo-600 text-white"
+                                          : "bg-slate-100 text-black hover:bg-slate-200"
+                                      )}
+                                      title={
+                                        !isEarned
+                                          ? "Earn this badge via verification or activity to pin on Search Card"
+                                          : isSearchFeedDisabled
+                                            ? `Max ${MAX_SEARCH_FEED_BADGES} search card badges allowed`
+                                            : "Pin earned badge to Search Card"
+                                      }
+                                    >
+                                      {isSearchFeed ? <Check className="w-3 h-3" /> : <Star className="w-3 h-3" />}
+                                      Search Card
+                                    </button>
+                                  </div>
+                                );
+                              });
+                            })()}
+                          </div>
+                        </div>
                       </div>
                     </div>
                   </>
@@ -4478,91 +4939,141 @@ export default function Profile() {
 
       <AnimatePresence>
         {isEditingMiniProfile && (
-          <motion.div 
+          <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex flex-col justify-end sm:items-center sm:justify-center"
           >
-            <motion.div 
+            <motion.div
               initial={{ y: "100%", opacity: 0 }}
               animate={{ y: 0, opacity: 1 }}
               exit={{ y: "100%", opacity: 0 }}
               transition={{ type: "spring", damping: 25, stiffness: 300 }}
-              className="bg-white rounded-t-[2rem] sm:rounded-[2rem] w-full max-w-md max-h-[90vh] flex flex-col shadow-2xl overflow-hidden"
+              className="bg-white rounded-t-[2rem] sm:rounded-[2rem] w-full max-w-md max-h-[90vh] flex flex-col shadow-2xl overflow-hidden border border-black"
             >
-              <div className="p-5 pb-4 flex items-center justify-between shrink-0 border-b border-slate-50">
-                <h3 className="text-xl font-bold text-slate-900">Mini Profile Card Settings</h3>
-                <button onClick={() => setIsEditingMiniProfile(false)} className="p-2 hover:bg-slate-100 rounded-full">
-                  <X className="w-6 h-6 text-slate-400" />
+              <div className="p-5 pb-4 flex items-center justify-between shrink-0 border-b border-black">
+                <div>
+                  <h3 className="text-xl font-black text-black">Standard Rates &amp; Mini-Profile</h3>
+                  <p className="text-xs font-medium text-black">Shown on search cards &amp; your public profile</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsEditingMiniProfile(false)}
+                  className="p-2 hover:bg-slate-100 rounded-full cursor-pointer"
+                >
+                  <X className="w-6 h-6 text-black" />
                 </button>
               </div>
 
               <div className="flex-1 overflow-y-auto p-5">
                 <div className="space-y-4 bg-slate-50 p-5 rounded-2xl border border-black">
+                  {miniProfileError && (
+                    <div className="p-3 bg-red-50 border border-black rounded-xl text-xs font-bold text-black">
+                      {miniProfileError}
+                    </div>
+                  )}
+
                   <div>
-                    <label className="text-xs font-bold text-slate-500 mb-1 block uppercase tracking-wide">Call-Out Fee (£)</label>
-                    <input 
+                    <label className="text-xs font-black text-black mb-1 block uppercase tracking-wide">
+                      Call-Out Fee (£)
+                    </label>
+                    <input
                       type="number"
-                      className="w-full p-3 rounded-xl border border-black focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all text-sm font-bold"
-                      value={editData.miniProfileSettings?.callOutFee || ''}
-                      onChange={(e) => setEditData({ 
-                        ...editData, 
-                        miniProfileSettings: { ...(editData.miniProfileSettings || {} as any), callOutFee: Number(e.target.value) } 
-                      })}
-                      placeholder="e.g. 50"
+                      min="0"
+                      max="5000"
+                      step="1"
+                      className="w-full p-3 rounded-xl border border-black bg-white focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all text-sm font-bold text-black"
+                      value={miniProfileDraft.callOutFee}
+                      onChange={(e) => {
+                        setMiniProfileError(null);
+                        setMiniProfileDraft((prev) => ({ ...prev, callOutFee: e.target.value }));
+                      }}
+                      placeholder="0 for Free call-out, or leave blank"
+                    />
+                    <p className="text-[11px] font-medium text-black/70 mt-1">
+                      Enter <strong>0</strong> to display &ldquo;Free&rdquo; call-out, or leave blank if unset.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="text-xs font-black text-black mb-1 block uppercase tracking-wide">
+                      Hourly Rate (£/hr)
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="5000"
+                      step="1"
+                      className="w-full p-3 rounded-xl border border-black bg-white focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all text-sm font-bold text-black"
+                      value={miniProfileDraft.hourlyRate}
+                      onChange={(e) => {
+                        setMiniProfileError(null);
+                        setMiniProfileDraft((prev) => ({ ...prev, hourlyRate: e.target.value }));
+                      }}
+                      placeholder="e.g. 65 (leave blank for quote on request)"
                     />
                   </div>
+
                   <div>
-                    <label className="text-xs font-bold text-slate-500 mb-1 block uppercase tracking-wide">Hourly Rate (£/hr)</label>
-                    <input 
+                    <label className="text-xs font-black text-black mb-1 block uppercase tracking-wide">
+                      Day Rate (£/day) <span className="font-medium normal-case">(optional)</span>
+                    </label>
+                    <input
                       type="number"
-                      className="w-full p-3 rounded-xl border border-black focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all text-sm font-bold"
-                      value={editData.miniProfileSettings?.hourlyRate || ''}
-                      onChange={(e) => setEditData({ 
-                        ...editData, 
-                        miniProfileSettings: { ...(editData.miniProfileSettings || {} as any), hourlyRate: Number(e.target.value) } 
-                      })}
-                      placeholder="e.g. 80"
+                      min="1"
+                      max="25000"
+                      step="1"
+                      className="w-full p-3 rounded-xl border border-black bg-white focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all text-sm font-bold text-black"
+                      value={miniProfileDraft.dayRate}
+                      onChange={(e) => {
+                        setMiniProfileError(null);
+                        setMiniProfileDraft((prev) => ({ ...prev, dayRate: e.target.value }));
+                      }}
+                      placeholder="e.g. 320"
                     />
                   </div>
+
                   <div>
-                    <label className="text-xs font-bold text-slate-500 mb-1 block uppercase tracking-wide">Extra Info</label>
-                    <textarea 
-                      className="w-full p-3 rounded-xl border border-black focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all text-sm resize-y"
-                      value={editData.miniProfileSettings?.extraInfo || ''}
-                      onChange={(e) => setEditData({ 
-                        ...editData, 
-                        miniProfileSettings: { ...(editData.miniProfileSettings || {} as any), extraInfo: e.target.value } 
-                      })}
-                      maxLength={120}
-                      placeholder="e.g. Rate excludes materials."
+                    <label className="text-xs font-black text-black mb-1 block uppercase tracking-wide">
+                      Extra Pricing Note
+                    </label>
+                    <textarea
+                      className="w-full p-3 rounded-xl border border-black bg-white focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all text-sm font-medium text-black resize-y"
+                      value={miniProfileDraft.extraInfo}
+                      onChange={(e) => {
+                        setMiniProfileError(null);
+                        setMiniProfileDraft((prev) => ({ ...prev, extraInfo: e.target.value }));
+                      }}
+                      maxLength={MAX_EXTRA_INFO_LENGTH}
+                      placeholder="e.g. Rate excludes materials. Free written quotes on all larger jobs."
                       rows={3}
                     />
                     <div className="text-right mt-1">
-                      <span className="text-[10px] font-bold text-slate-400">{(editData.miniProfileSettings?.extraInfo || '').length}/120</span>
+                      <span className="text-[10px] font-bold text-black/60">
+                        {miniProfileDraft.extraInfo.length}/{MAX_EXTRA_INFO_LENGTH}
+                      </span>
                     </div>
                   </div>
                 </div>
               </div>
 
-              <div className="p-5 pt-4 flex gap-3 shrink-0 border-t border border-black bg-white">
-                <button 
+              <div className="p-5 pt-4 flex gap-3 shrink-0 border-t border-black bg-white">
+                <button
+                  type="button"
                   onClick={() => setIsEditingMiniProfile(false)}
-                  className="flex-1 p-4 rounded-2xl font-bold text-slate-600 bg-slate-50 border border-black hover:bg-slate-100 transition-colors"
+                  className="flex-1 p-4 rounded-2xl font-bold text-black bg-slate-50 border border-black hover:bg-slate-100 transition-colors cursor-pointer"
                 >
                   Cancel
                 </button>
-                <button 
-                  onClick={async () => {
-                    await handleSave();
-                    setIsEditingMiniProfile(false);
-                  }}
-                  disabled={isSaving}
-                  className="flex-1 p-4 rounded-2xl font-bold text-white bg-blue-600 hover:bg-blue-700 transition-colors disabled:opacity-50 flex items-center justify-center gap-2 shadow-lg shadow-blue-600/20"
+                <button
+                  type="button"
+                  onClick={handleSaveMiniProfileRates}
+                  disabled={isSavingMiniProfile}
+                  className="flex-1 p-4 rounded-2xl font-black text-white bg-blue-600 hover:bg-blue-700 border border-black transition-colors disabled:opacity-50 flex items-center justify-center gap-2 shadow-lg shadow-blue-600/20 cursor-pointer"
                 >
-                  {isSaving && <Loader2 className="w-5 h-5 animate-spin" />}
-                  Save Settings
+                  {isSavingMiniProfile && <Loader2 className="w-5 h-5 animate-spin" />}
+                  Save Rates
                 </button>
               </div>
             </motion.div>
@@ -4886,12 +5397,21 @@ export default function Profile() {
       {/* Plan Confirmation & Stripe Checkout Redirect Modal */}
       <AnimatePresence>
         {showCheckoutForTier && (
-          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
+          <div
+            className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm"
+            onClick={() => !isProcessingPayment && setShowCheckoutForTier(null)}
+          >
             <motion.div
+              ref={checkoutDialogRef}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="profile-checkout-dialog-title"
+              tabIndex={-1}
+              onClick={(e) => e.stopPropagation()}
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.95 }}
-              className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden border border-black"
+              className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden border border-black outline-none"
             >
               <div className="p-5 border-b border-black bg-slate-50 flex items-center justify-between">
                 <div className="flex items-center gap-3">
@@ -4899,7 +5419,7 @@ export default function Profile() {
                     <CreditCard className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-base font-black text-black">
+                    <h3 id="profile-checkout-dialog-title" className="text-base font-black text-black">
                       {Number(showCheckoutForTier.price || 0) > 0 ? "Confirm Subscription Plan" : "Switch to Free Plan"}
                     </h3>
                     <p className="text-[11px] text-black font-bold uppercase tracking-wider">
@@ -5056,13 +5576,24 @@ export default function Profile() {
 
       {/* Cancel Subscription Confirmation Modal */}
       {showCancelSubConfirm && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-[100] flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl p-6 max-w-sm w-full shadow-2xl border border-black space-y-4">
+        <div
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-[100] flex items-center justify-center p-4"
+          onClick={() => !isCancelingSub && setShowCancelSubConfirm(false)}
+        >
+          <div
+            ref={cancelSubDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="profile-cancel-sub-title"
+            tabIndex={-1}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl p-6 max-w-sm w-full shadow-2xl border border-black space-y-4 outline-none"
+          >
             <div className="flex flex-col items-center text-center space-y-3">
               <div className="w-14 h-14 bg-amber-50 rounded-2xl flex items-center justify-center border border-black">
                 <AlertCircle className="w-7 h-7 text-amber-700" />
               </div>
-              <h3 className="text-lg font-black text-black">Cancel Subscription?</h3>
+              <h3 id="profile-cancel-sub-title" className="text-lg font-black text-black">Cancel Subscription?</h3>
               <p className="text-xs text-black leading-relaxed">
                 Are you sure you want to cancel your subscription? You will keep access to your plan features until the end of your current billing period.
               </p>

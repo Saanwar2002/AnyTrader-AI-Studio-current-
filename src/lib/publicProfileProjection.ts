@@ -3,6 +3,19 @@
  * Remediates AT-PROFILE-03, AT-PROFILE-05, AT-ACCOUNT-02, AT-ACCOUNT-03.
  */
 
+import {
+  sanitizeSearchFeedBadgeIdsShape,
+  sanitizeSelectableProfessionalBadges,
+} from "./profileOfferingsAndBadges";
+import {
+  MAX_DAY_RATE_GBP,
+  MAX_EXTRA_INFO_LENGTH,
+  MAX_STANDARD_RATE_GBP,
+  readStoredRate,
+  sanitizeFaqsList,
+  sanitizeMiniProfilePricingForPublic,
+} from "./ratesAndFaqsHelpers";
+
 export const PUBLIC_PROFILE_ALLOWED_KEYS = [
   "uid",
   "id",
@@ -67,6 +80,7 @@ export const PUBLIC_PROFILE_ALLOWED_KEYS = [
   "isNiceicApproved",
   "insuranceVerified",
   "publicLiabilityVerified",
+  "idVerified",
   "isDisabled",
   "rating",
   "trustScore",
@@ -76,7 +90,11 @@ export const PUBLIC_PROFILE_ALLOWED_KEYS = [
   "totalJobsDone",
   "totalJobsCompleted",
   "completedJobsCount",
+  "completedJobs",
+  "jobsCompleted",
+  "boostedEmergencyJobsDone",
   "responseRate",
+  "acceptanceRate",
   "availabilityStatus",
   "fairnessScore",
   "verified",
@@ -88,13 +106,19 @@ export const PUBLIC_PROFILE_ALLOWED_KEYS = [
   "isVideoVerified",
   "videoVerificationStatus",
   "videoVerificationUrl",
+  "isFoundingMember",
+  "isLocalFavorite",
   "badges",
+  "professionalBadges",
+  "searchFeedBadges",
+  "faqs",
   "tier",
   "tierId",
   "hasVerifiedVideoProSubscription",
   "recommendedCategories",
   "referralBoostUntil",
   "miniProfileSettings",
+  "miniProfilePricing",
   "createdAt",
   "updatedAt",
 ] as const;
@@ -152,7 +176,8 @@ function extractOutwardOnly(rawPostcode?: unknown): string {
 
 /**
  * Strips all PII and non-allowlisted fields from a profile payload before writing to /public_profiles/{uid}.
- * Also reduces full postcodes to outward code only so street-level residential addresses are never exposed.
+ * Also reduces full postcodes to outward code only so street-level residential addresses are never exposed,
+ * and sanitizes trader-selectable guarantee / search-feed badges against spoofing.
  */
 export function sanitizePublicProfilePayload(
   source: Record<string, any>,
@@ -168,17 +193,29 @@ export function sanitizePublicProfilePayload(
     "totalJobsDone",
     "totalJobsCompleted",
     "completedJobsCount",
+    "completedJobs",
+    "jobsCompleted",
+    "boostedEmergencyJobsDone",
     "responseRate",
+    "acceptanceRate",
     "availabilityStatus",
     "fairnessScore",
     "verified",
     "isVerified",
     "verifiedTrader",
+    "idVerified",
     "verificationStatus",
     "requiresAdminVerification",
     "videoVerified",
     "isVideoVerified",
     "videoVerificationStatus",
+    "videoVerificationUrl",
+    "isFoundingMember",
+    "isLocalFavorite",
+    "isGasSafeRegistered",
+    "isNiceicApproved",
+    "insuranceVerified",
+    "publicLiabilityVerified",
     "badges",
     "tier",
     "tierId",
@@ -204,6 +241,46 @@ export function sanitizePublicProfilePayload(
           sanitized.postcode = outward;
         }
       }
+      continue;
+    }
+
+    if (key === "professionalBadges") {
+      sanitized.professionalBadges = sanitizeSelectableProfessionalBadges(value);
+      continue;
+    }
+
+    if (key === "searchFeedBadges") {
+      sanitized.searchFeedBadges = sanitizeSearchFeedBadgeIdsShape(value);
+      continue;
+    }
+
+    if (key === "faqs") {
+      sanitized.faqs = sanitizeFaqsList(value);
+      continue;
+    }
+
+    if (key === "miniProfileSettings" || key === "miniProfilePricing") {
+      sanitized[key] = sanitizeMiniProfilePricingForPublic(value);
+      continue;
+    }
+
+    if (key === "callOutFee") {
+      sanitized.callOutFee = readStoredRate(value, { min: 0, max: MAX_STANDARD_RATE_GBP });
+      continue;
+    }
+
+    if (key === "hourlyRate") {
+      sanitized.hourlyRate = readStoredRate(value, { min: 0.01, max: MAX_STANDARD_RATE_GBP });
+      continue;
+    }
+
+    if (key === "dayRate") {
+      sanitized.dayRate = readStoredRate(value, { min: 0.01, max: MAX_DAY_RATE_GBP });
+      continue;
+    }
+
+    if (key === "extraInfo") {
+      sanitized.extraInfo = typeof value === "string" ? value.trim().slice(0, MAX_EXTRA_INFO_LENGTH) : "";
       continue;
     }
 

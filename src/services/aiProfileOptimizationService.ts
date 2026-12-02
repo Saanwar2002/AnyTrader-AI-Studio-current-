@@ -1,23 +1,47 @@
-import { db, sendNotification } from "@/src/firebase";
-import { doc, getDoc, updateDoc, collection, addDoc, serverTimestamp } from "firebase/firestore";
+import { sendNotification } from "@/src/firebase";
 import { polishBio } from "@/src/services/gemini";
 import { TRADE_CATEGORIES } from "@/src/constants";
-import { fetchUnmatchedSearches } from "./searchOptimizationService";
-import { CATEGORY_SYNONYMS, categoryMatchesSearch } from "@/src/lib/fuzzyMatch";
+import { fetchCoachDemandGaps } from "./searchOptimizationService";
+import { isTradeProviderAccount } from "@/src/lib/accountRoles";
+import { summarizeTraderDocumentHealth } from "@/src/lib/verificationComplianceHelpers";
+import { hasConfiguredStandardRates, sanitizeFaqsList } from "@/src/lib/ratesAndFaqsHelpers";
+import {
+  buildTruthfulDefaultBio,
+  filterRelevantDemandGaps,
+  getCoachPayoutStatus,
+  getCoachVideoStatus,
+  type ProfileCoachState,
+} from "@/src/lib/profileCoachHelpers";
+
+export type { ProfileCoachState };
 
 function toTitleCase(str: string): string {
-  return str.replace(/\w\S*/g, (txt) => txt.charAt(0).toUpperCase() + txt.substr(1).toLowerCase());
+  return str.replace(/\w\S*/g, (txt) => txt.charAt(0).toUpperCase() + txt.substring(1).toLowerCase());
 }
+
+export type ProfileAuditActionType =
+  | "apply_bio"
+  | "add_skill"
+  | "upload_video"
+  | "upload_portfolio"
+  | "verify_credentials"
+  | "configure_rates"
+  | "configure_faqs"
+  | "setup_payment"
+  | "update_setting"
+  | "upgrade_subscription"
+  | "explore_ads"
+  | "activate_priority_alerts";
 
 export interface ProfileAuditSuggestion {
   id: string;
-  category: "bio" | "skills" | "credentials" | "payments" | "settings" | "subscriptions";
+  category: "bio" | "skills" | "credentials" | "payments" | "settings" | "subscriptions" | "pricing";
   title: string;
   impact: "high" | "medium" | "low";
   description: string;
   currentValue?: string | string[];
   suggestedValue?: string | string[];
-  actionType: "apply_bio" | "add_skill" | "upload_media" | "setup_payment" | "update_setting" | "upgrade_subscription" | "explore_ads" | "activate_priority_alerts";
+  actionType: ProfileAuditActionType;
   actionLabel: string;
   isApplied?: boolean;
 }
@@ -35,17 +59,10 @@ export interface ProfileAuditResult {
   auditType: "initial_signup" | "periodic_audit" | "manual_request";
 }
 
-export interface ProfileCoachState {
-  acknowledgedSuggestionIds?: string[];
-  dismissedSuggestionIds?: string[];
-  lastAuditedAt?: string | null;
-  lastHealthScore?: number | null;
-}
-
 /**
  * Executes the AI Profile Optimization & Readiness Coach Agent audit.
- * Audits trader or homeowner profile completeness, professional wording,
- * category skill parity, credentials, and payment/settings readiness.
+ * Audits trader or homeowner profile completeness, truthful wording,
+ * category skill parity, demand gaps, credentials, rates/FAQs, and payment/settings readiness.
  */
 export async function auditProfileAndAccountReadiness(
   profile: any,
@@ -68,88 +85,109 @@ export async function auditProfileAndAccountReadiness(
           impact: "high",
           description: "Your profile information needs to be set up to start matching with jobs.",
           actionType: "update_setting",
-          actionLabel: "Edit Profile"
-        }
+          actionLabel: "Edit Profile",
+        },
       ],
-      auditType: "initial_signup"
+      auditType: "initial_signup",
     };
   }
 
-  // Check cached audit if not forcing fresh and last audit was within 14 days
+  // Respect cached audit if not forcing fresh and last audit was within 14 days
   const existingAudit: ProfileAuditResult | undefined = profile.aiProfileAudit;
   if (!forceFresh && existingAudit && existingAudit.lastAuditedAt) {
-    const daysSinceLastAudit = (Date.now() - new Date(existingAudit.lastAuditedAt).getTime()) / (1000 * 60 * 60 * 24);
-    if (daysSinceLastAudit < 14) {
+    const daysSinceLastAudit =
+      (Date.now() - new Date(existingAudit.lastAuditedAt).getTime()) / (1000 * 60 * 60 * 24);
+    if (Number.isFinite(daysSinceLastAudit) && daysSinceLastAudit < 14) {
       return existingAudit;
     }
   }
 
-  const isTrader = profile.role === "trader" || profile.isBusinessProfile || profile.trades?.length > 0;
-  const auditType: "initial_signup" | "periodic_audit" | "manual_request" = 
-    forceFresh ? "manual_request" : 
-    (!existingAudit ? "initial_signup" : "periodic_audit");
+  const isTrader = isTradeProviderAccount(profile);
+  const auditType: "initial_signup" | "periodic_audit" | "manual_request" = forceFresh
+    ? "manual_request"
+    : !existingAudit
+      ? "initial_signup"
+      : "periodic_audit";
 
   const suggestions: ProfileAuditSuggestion[] = [];
   let points = 100;
 
   // 1. BIO & PROFESSIONAL DESCRIPTION AUDIT
-  const rawBio = (profile.bio || profile.description || "").trim();
+  const rawBio = String(profile.bio || profile.description || "").trim();
   let professionalBioDraft = rawBio;
 
   if (isTrader) {
     if (!rawBio || rawBio.length < 30) {
-      points -= 25;
-      const generatedBio = generateDefaultProfessionalBio(profile);
+      points -= 20;
+      const generatedBio = buildTruthfulDefaultBio(profile);
       professionalBioDraft = generatedBio;
       suggestions.push({
         id: "sug_bio_short",
         category: "bio",
         title: "Enhance Professional Bio & Service Intro",
         impact: "high",
-        description: "Your bio is currently very short or empty. A clear, professional description builds instant trust with homeowners and increases job matches.",
+        description:
+          "Your bio is currently very short or empty. A clear, accurate description helps homeowners understand your trade and builds confidence when comparing quotes.",
         currentValue: rawBio || "(Empty Bio)",
         suggestedValue: generatedBio,
         actionType: "apply_bio",
-        actionLabel: "⚡ Apply Professional Bio"
+        actionLabel: "Apply Professional Bio",
       });
-    } else {
-      // Refine bio to simple, professional, plain English (remove jargon / informal phrasing)
+    } else if (forceFresh) {
+      // Only invoke live Gemini bio refinement on explicit fresh re-audits to avoid silent unnecessary AI calls
       try {
-        const tradesStr = (profile.trades || []).join(", ") || "General Trade";
-        const tagsStr = (profile.tags || []).join(", ") || "";
+        const tradesStr = (Array.isArray(profile.trades) ? profile.trades : []).join(", ") || "General Trade";
+        const tagsStr = (Array.isArray(profile.tags) ? profile.tags : []).join(", ") || "";
         const aiText = await polishBio(rawBio, tradesStr, tagsStr);
-        if (aiText && aiText.length > 20 && aiText !== rawBio) {
-          professionalBioDraft = aiText;
+        const cleanAiText = String(aiText || "").trim();
+        if (cleanAiText.length > 20 && cleanAiText.toLowerCase() !== rawBio.toLowerCase()) {
+          professionalBioDraft = cleanAiText;
           suggestions.push({
             id: "sug_bio_refine",
             category: "bio",
             title: "Upgrade to Professional Plain-English Bio",
             impact: "medium",
-            description: "AI reframed your bio to sound polished, accessible, and clear for homeowners without overly technical jargon.",
+            description:
+              "AI reframed your bio into clear, plain English for homeowners without changing your verified facts or adding unverified claims.",
             currentValue: rawBio,
-            suggestedValue: aiText,
+            suggestedValue: cleanAiText,
             actionType: "apply_bio",
-            actionLabel: "⚡ Apply Polished Bio"
+            actionLabel: "Apply Polished Bio",
           });
         }
       } catch (e) {
-        console.warn("Gemini bio refinement fallback used:", e);
+        console.warn("Gemini bio refinement skipped:", e);
       }
     }
   }
 
-  // 2. CATEGORY SKILL PARITY & KEYWORD GAP ANALYSIS
+  // 2. CATEGORY SKILL PARITY & LOCAL DEMAND GAP ANALYSIS
   const recommendedSkillsToAdd: string[] = [];
   if (isTrader) {
-    const userTrades: string[] = profile.trades || (profile.trade ? [profile.trade] : []);
-    const userServices: string[] = profile.services || profile.skills || [];
+    const userTrades: string[] = Array.isArray(profile.trades)
+      ? profile.trades.filter((t: unknown): t is string => typeof t === "string" && t.trim().length > 0)
+      : profile.trade
+        ? [String(profile.trade)]
+        : [];
+    const userServices: string[] = Array.isArray(profile.services)
+      ? profile.services
+      : Array.isArray(profile.skills)
+        ? profile.skills
+        : [];
 
-    // Match against TRADE_CATEGORIES subcategories
-    userTrades.forEach(tradeName => {
-      const categoryObj = TRADE_CATEGORIES.find(c => c.name.toLowerCase() === tradeName.toLowerCase());
-      if (categoryObj && categoryObj.subcategories) {
-        categoryObj.subcategories.forEach(subcat => {
-          if (!userServices.some(s => s.toLowerCase() === subcat.toLowerCase())) {
+    const seenRecommended = new Set<string>();
+    userTrades.forEach((tradeName) => {
+      const categoryObj = TRADE_CATEGORIES.find(
+        (c) => c.name.toLowerCase() === tradeName.toLowerCase()
+      );
+      if (categoryObj && Array.isArray(categoryObj.subcategories)) {
+        categoryObj.subcategories.forEach((subcat) => {
+          const lower = subcat.toLowerCase();
+          if (
+            !seenRecommended.has(lower) &&
+            !userServices.some((s) => String(s || "").toLowerCase() === lower)
+          ) {
+            seenRecommended.add(lower);
             recommendedSkillsToAdd.push(subcat);
           }
         });
@@ -157,87 +195,80 @@ export async function auditProfileAndAccountReadiness(
     });
 
     if (recommendedSkillsToAdd.length > 0) {
-      points -= 15;
-      const top3Recommended = recommendedSkillsToAdd.slice(0, 4);
+      points -= 12;
+      const topRecommended = recommendedSkillsToAdd.slice(0, 4);
       suggestions.push({
         id: "sug_skills_gap",
         category: "skills",
         title: "Add Missing Category Search Keywords",
         impact: "high",
-        description: `Homeowners frequently search for these sub-services in your main categories: ${top3Recommended.join(", ")}. Adding them will increase your job search visibility.`,
+        description: `Homeowners frequently search for these sub-services in your main categories: ${topRecommended.join(", ")}. Confirm and add only the services you are qualified to carry out.`,
         currentValue: userServices,
-        suggestedValue: top3Recommended,
+        suggestedValue: topRecommended,
         actionType: "add_skill",
-        actionLabel: `➕ Add ${top3Recommended.length} Recommended Skills`
+        actionLabel: `Review & Confirm (${topRecommended.length})`,
       });
     }
 
-    // 2b. UNMATCHED SEARCH DEMAND TELEMETRY AUDIT (Data-Driven Customer Search Gaps)
+    // 2b. SERVER-MEDIATED UNMATCHED SEARCH DEMAND GAPS (PII-free aggregated telemetry)
     try {
-      const unmatchedSearches = await fetchUnmatchedSearches(20);
-      const relevantUnmatched = unmatchedSearches.filter((item) => {
-        if (item.status === "ignored") return false;
-        const q = item.query.toLowerCase().trim();
-        
-        // Already in user's services or skills?
-        const alreadyHas = userServices.some(s => s.toLowerCase() === q || s.toLowerCase().includes(q));
-        if (alreadyHas) return false;
+      const demandGaps = await fetchCoachDemandGaps(25);
+      const relevantUnmatched = filterRelevantDemandGaps(demandGaps, userTrades, userServices, 3);
 
-        // Does this search match the trader's trades or categories?
-        const matchesTrade = userTrades.some((tradeName) => {
-          const catObj = TRADE_CATEGORIES.find(c => c.name.toLowerCase() === tradeName.toLowerCase()) || { name: tradeName, subcategories: [] };
-          if (categoryMatchesSearch(catObj as any, q)) return true;
-          
-          const synonymMeta = CATEGORY_SYNONYMS[q];
-          if (synonymMeta && synonymMeta.categoryName.toLowerCase() === tradeName.toLowerCase()) return true;
-
-          // Token check: e.g. "pet care" matching "Pet Services"
-          const qTokens = q.split(/\s+/);
-          const tTokens = tradeName.toLowerCase().split(/[\s,&]+/);
-          return qTokens.some(qt => qt.length >= 3 && tTokens.some(tt => tt.startsWith(qt) || qt.startsWith(tt)));
-        });
-
-        return matchesTrade;
-      });
-
-      // Add top unmet search terms as actionable profile additions
-      relevantUnmatched.slice(0, 3).forEach((item) => {
+      relevantUnmatched.forEach((item) => {
         const displayTerm = toTitleCase(item.query);
         suggestions.push({
           id: `sug_demand_${item.normalizedQuery}`,
           category: "skills",
-          title: `🔥 High Search Demand: Add "${displayTerm}"`,
+          title: `Local Search Demand: "${displayTerm}"`,
           impact: "high",
-          description: `Homeowners searched for "${item.query}" ${item.searchCount > 1 ? `(${item.searchCount} times)` : ""} in your category with zero matching traders found. Add this keyword to your profile to capture these local leads!`,
+          description: `Homeowners searched for "${item.query}"${item.searchCount > 1 ? ` (${item.searchCount} times)` : ""}${item.postcodeArea ? ` around ${item.postcodeArea}` : ""} in your trade category with limited matches. Confirm if you offer this service to capture these leads.`,
           currentValue: userServices,
           suggestedValue: [displayTerm],
           actionType: "add_skill",
-          actionLabel: `➕ Add "${displayTerm}" (+Match Leads)`
+          actionLabel: `Review "${displayTerm}"`,
         });
       });
     } catch (telemetryErr) {
-      console.warn("Telemetry search gap audit fallback:", telemetryErr);
+      console.warn("Demand gap audit skipped:", telemetryErr);
     }
   }
 
-  // 3. CREDENTIALS, MEDIA & TRUST SIGNALS
+  // 3. CREDENTIALS, VIDEO VERIFICATION & PORTFOLIO MEDIA
   if (isTrader) {
-    // Video selfie verification
-    if (!profile.videoVerificationUrl && !profile.isVideoVerified) {
-      points -= 15;
-      suggestions.push({
-        id: "sug_video_verified",
-        category: "credentials",
-        title: "Record 15-Second Video Intro (+35 Match Boost)",
-        impact: "high",
-        description: "Profiles with a verified video intro rank higher in local homeowner search results and earn a High-Trust Verified badge.",
-        actionType: "upload_media",
-        actionLabel: "📹 Record Video Intro"
-      });
+    const videoStatus = getCoachVideoStatus(profile);
+    if (!videoStatus.isVerified) {
+      points -= videoStatus.status === "pending" ? 5 : 15;
+      if (videoStatus.status === "rejected") {
+        suggestions.push({
+          id: "sug_video_rejected",
+          category: "credentials",
+          title: "Re-Record Your Video Intro Verification",
+          impact: "high",
+          description:
+            "Your previous video intro was not approved. Record a clear 15–30 second intro to unlock the Video Verified badge (+35 match points).",
+          actionType: "upload_video",
+          actionLabel: "Re-Record Video",
+        });
+      } else if (videoStatus.status === "none") {
+        suggestions.push({
+          id: "sug_video_verified",
+          category: "credentials",
+          title: "Record 15-Second Video Intro (+35 Match Boost)",
+          impact: "high",
+          description:
+            "Profiles with an admin-verified video intro build instant homeowner trust and earn +35 matching points.",
+          actionType: "upload_video",
+          actionLabel: "Record Video Intro",
+        });
+      }
     }
 
-    // Portfolio photos
-    const portfolioCount = (profile.portfolio || profile.galleryImages || []).length;
+    const portfolioCount = Array.isArray(profile.portfolio)
+      ? profile.portfolio.length
+      : Array.isArray(profile.galleryImages)
+        ? profile.galleryImages.length
+        : 0;
     if (portfolioCount < 3) {
       points -= 10;
       suggestions.push({
@@ -245,86 +276,152 @@ export async function auditProfileAndAccountReadiness(
         category: "credentials",
         title: "Upload Past Job Work Photos",
         impact: "medium",
-        description: `You currently have ${portfolioCount} portfolio photo(s). Adding 3-5 quality photos of completed work helps homeowners evaluate workmanship (illustrative platform benchmark — individual results vary by trade and region).`,
-        actionType: "upload_media",
-        actionLabel: "📷 Add Work Photos"
+        description: `You currently have ${portfolioCount} portfolio photo(s). Adding 3–5 clear photos of completed work helps homeowners evaluate workmanship.`,
+        actionType: "upload_portfolio",
+        actionLabel: "Add Work Photos",
       });
     }
 
-    // Public Liability Insurance or Gas Safe / NICEIC badges
-    if (!profile.insuranceVerified && !profile.publicLiabilityVerified) {
+    const docHealth = summarizeTraderDocumentHealth(
+      Array.isArray(profile.verificationDocs) ? profile.verificationDocs : []
+    );
+    const expiredDocsCount = docHealth.expiredDocs.length;
+    if (expiredDocsCount > 0) {
+      points -= 15;
+      suggestions.push({
+        id: "sug_docs_expired",
+        category: "credentials",
+        title: `Renew ${expiredDocsCount} Expired Verification Document(s)`,
+        impact: "high",
+        description:
+          "One or more of your compliance documents have expired. Upload a renewed certificate in Verification Center to restore full verified badges.",
+        actionType: "verify_credentials",
+        actionLabel: "Renew Documents",
+      });
+    } else if (!profile.insuranceVerified && !profile.publicLiabilityVerified) {
       points -= 10;
       suggestions.push({
         id: "sug_insurance_cert",
         category: "credentials",
         title: "Verify Public Liability Insurance",
         impact: "medium",
-        description: "Homeowners prefer traders with verified Public Liability Insurance. Upload your certificate for an instant verification badge.",
-        actionType: "upload_media",
-        actionLabel: "🛡️ Verify Insurance"
+        description:
+          "Homeowners look for verified Public Liability Insurance before accepting quotes. Upload your certificate in Verification Center for review.",
+        actionType: "verify_credentials",
+        actionLabel: "Verify Insurance",
       });
     }
   }
 
-  // 4. ACCOUNT & PAYMENT READINESS CHECK (TRADER & HOMEOWNER)
-  const hasPaymentSetup = !!(profile.stripeAccountId || profile.payoutsEnabled || profile.paymentMethodAdded || profile.bankDetails?.sortCode);
+  // 4. STANDARD RATES & CUSTOMER FAQS READINESS (PHASE C15 ALIGNMENT)
+  if (isTrader) {
+    if (!hasConfiguredStandardRates(profile)) {
+      points -= 8;
+      suggestions.push({
+        id: "sug_standard_rates",
+        category: "pricing",
+        title: "Publish Standard Call-Out & Hourly Rates",
+        impact: "medium",
+        description:
+          "Showing clear guide rates (including £0 Free call-out if applicable) reduces back-and-forth messaging and attracts higher-intent quote requests.",
+        actionType: "configure_rates",
+        actionLabel: "Set Standard Rates",
+      });
+    }
+
+    if (sanitizeFaqsList(profile.faqs).length === 0) {
+      points -= 5;
+      suggestions.push({
+        id: "sug_customer_faqs",
+        category: "pricing",
+        title: "Add 2–3 Customer FAQs to Your Public Profile",
+        impact: "low",
+        description:
+          "Answer common homeowner questions (guarantees, materials, emergency cover) upfront on your public profile.",
+        actionType: "configure_faqs",
+        actionLabel: "Add FAQs",
+      });
+    }
+  }
+
+  // 5. ACCOUNT & PAYMENT READINESS CHECK
+  const payoutStatus = getCoachPayoutStatus(profile);
+  const hasPaymentSetup = isTrader
+    ? payoutStatus.isReady
+    : Boolean(profile.stripeCustomerId || profile.paymentMethodAdded || payoutStatus.isReady);
+
   if (!hasPaymentSetup) {
-    points -= 15;
+    points -= 12;
     suggestions.push({
       id: "sug_payment_setup",
       category: "payments",
-      title: isTrader ? "Connect Payout Bank Account (Stripe Split-Pay)" : "Add Saved Payment Method",
+      title: isTrader
+        ? payoutStatus.state === "incomplete"
+          ? "Finish Stripe Payout Verification"
+          : "Connect Stripe Payout Account"
+        : "Add Saved Payment Method",
       impact: "high",
       description: isTrader
-        ? "Your account is not fully configured to receive direct customer payments or instant milestone payouts."
-        : "Add a default payment method for 1-tap booking and job deposits.",
+        ? payoutStatus.state === "incomplete"
+          ? "Your Stripe payout onboarding is still incomplete. Finish verification to receive direct milestone escrow payouts."
+          : "Connect your bank account via Stripe Connect so escrow milestone releases pay out directly to you."
+        : "Add a default payment method for quick job deposits and bookings.",
       actionType: "setup_payment",
-      actionLabel: isTrader ? "💳 Setup Stripe Payouts" : "💳 Add Payment Method"
+      actionLabel: isTrader
+        ? payoutStatus.state === "incomplete"
+          ? "Finish Payout Setup"
+          : "Setup Stripe Payouts"
+        : "Add Payment Method",
     });
   }
 
-  // 5. CONTACT & SETTINGS COMPLETENESS
-  const hasPhone = !!(profile.phone || profile.phoneNumber || profile.mobile);
-  const hasPostcode = !!(profile.postcode || profile.location?.postcode);
+  // 6. CONTACT & SERVICE POSTCODE COMPLETENESS
+  const hasPhone = Boolean(profile.phone || profile.phoneNumber || profile.mobile);
+  const hasPostcode = Boolean(profile.postcode || profile.location?.postcode);
 
   if (!hasPhone || !hasPostcode) {
     points -= 10;
     suggestions.push({
       id: "sug_settings_contact",
       category: "settings",
-      title: "Complete Primary Contact & Service Postcode",
+      title: "Complete Primary Phone & Service Postcode",
       impact: "high",
-      description: "Ensure your phone number and service postcode radius are set to receive SMS job alerts and precise distance calculations.",
+      description:
+        "Ensure your mobile number and service postcode are saved so local distance calculations and job notifications work accurately.",
       actionType: "update_setting",
-      actionLabel: "⚙️ Update Account Settings"
+      actionLabel: "Update Contact Details",
     });
   }
 
-  // 6. PAID FEATURES & SUBSCRIPTION OPTIMIZATION (TRADERS)
+  // 7. OPTIONAL GROWTH & VISIBILITY TOOLS (TRUTHFUL TO ZERO-LEAD-FEE MODEL)
   if (isTrader) {
-    const isProSubscriber = profile.subscriptionStatus === "active" || profile.isProSubscriber === true;
+    const isProSubscriber =
+      profile.subscriptionStatus === "active" ||
+      profile.isProSubscriber === true ||
+      ["pro", "elite", "business"].includes(String(profile.tierId || "").toLowerCase());
 
     if (!isProSubscriber) {
       suggestions.push({
         id: "sug_sub_tradeos_pro",
         category: "subscriptions",
-        title: "Upgrade to TradeOS PRO (+50% Match Rate & Lower Commission)",
-        impact: "high",
-        description: "Free profiles are subject to standard 12% split fees. TradeOS PRO lowers commission to 5%, grants 5-minute early access to incoming local job leads, and adds a Founding Pro Badge to your profile.",
+        title: "Explore TradeOS PRO & Priority Tools",
+        impact: "low",
+        description:
+          "AnyTrader keeps standard job quoting zero-lead-fee. Optional TradeOS PRO plans unlock higher monthly allowances, priority alerts, and business growth tools.",
         actionType: "upgrade_subscription",
-        actionLabel: "🚀 Explore TradeOS PRO"
+        actionLabel: "View Plans & Billing",
       });
     } else {
-      // Suggest Featured Directory Placement or Priority SMS Lead Alerts
-      if (!profile.priorityAlertsEnabled) {
+      if (!profile.priorityAlertsEnabled && !profile.notificationSettings?.priorityAlerts) {
         suggestions.push({
           id: "sug_sub_priority_alerts",
           category: "subscriptions",
-          title: "Activate Priority Instant SMS Lead Alerts",
+          title: "Activate Priority Urgent Job Alerts",
           impact: "medium",
-          description: "Get instant SMS/Push pings as soon as an urgent or emergency job is posted in your service postcode sector.",
+          description:
+            "Receive immediate alerts when urgent or matching jobs are posted within your local postcode coverage.",
           actionType: "activate_priority_alerts",
-          actionLabel: "⚡ Activate Priority Alerts"
+          actionLabel: "Activate Priority Alerts",
         });
       }
 
@@ -332,11 +429,12 @@ export async function auditProfileAndAccountReadiness(
         suggestions.push({
           id: "sug_sub_ad_studio",
           category: "subscriptions",
-          title: "Top-Spot Search Placement via Ad Studio",
-          impact: "medium",
-          description: "Pin your profile to the top spot in homeowner search results across your local town. Illustrative platform benchmark: sponsored placements typically gain higher profile visibility than unpromoted listings.",
+          title: "Boost Local Visibility via Ad Studio",
+          impact: "low",
+          description:
+            "Promote your profile in local homeowner search results with transparent CPC budgets and live performance reporting.",
           actionType: "explore_ads",
-          actionLabel: "📢 View Ad Studio"
+          actionLabel: "Open Ad Studio",
         });
       }
     }
@@ -365,27 +463,28 @@ export async function auditProfileAndAccountReadiness(
     summary:
       status === "optimized" || unreadSuggestions.length === 0
         ? "Your profile is fully optimized and ready for local job matching!"
-        : `AI found ${unreadSuggestions.length} suggestion(s) to improve your profile readiness.`,
+        : `AI Coach found ${unreadSuggestions.length} actionable improvement(s) for your profile readiness.`,
     suggestions: visibleSuggestions,
     professionalBioDraft,
     recommendedSkillsToAdd: recommendedSkillsToAdd.slice(0, 6),
-    auditType
+    auditType,
   };
 
-  // Dispatch In-App Notification ONLY when there are genuinely new unacknowledged suggestions
-  // and no recent audit was already acknowledged in the last 14 days
+  // Dispatch In-App Notification ONLY during automatic/periodic audits (never on manual Re-Audit)
+  // and only when >14 days have elapsed since the previous audited timestamp
   const lastAuditedMs = coachState?.lastAuditedAt ? new Date(coachState.lastAuditedAt).getTime() : 0;
   const shouldNotify =
+    !forceFresh &&
     unreadSuggestions.length > 0 &&
     Boolean(profile.uid) &&
-    (!lastAuditedMs || (Date.now() - lastAuditedMs) >= 14 * 24 * 60 * 60 * 1000);
+    (!lastAuditedMs || Date.now() - lastAuditedMs >= 14 * 24 * 60 * 60 * 1000);
 
   if (shouldNotify) {
     try {
       await sendNotification(
         profile.uid,
-        "✨ Profile Optimization Suggestions Available",
-        `Our AI Coach found ${unreadSuggestions.length} simple ways to improve your profile readiness for local jobs.`,
+        "Profile Optimization Suggestions Available",
+        `Your AI Profile Coach found ${unreadSuggestions.length} ways to strengthen your profile readiness for local jobs.`,
         "profile_optimization",
         "/profile#ai-profile-optimizer"
       );
@@ -395,15 +494,4 @@ export async function auditProfileAndAccountReadiness(
   }
 
   return auditResult;
-}
-
-/**
- * Fallback generator for clean, professional bio text
- */
-function generateDefaultProfessionalBio(profile: any): string {
-  const name = profile.name || profile.businessName || "Experienced Trader";
-  const trades = (profile.trades || [profile.trade || "Trade Professional"]).join(", ");
-  const location = profile.postcode || profile.city || "the local region";
-
-  return `Professional ${trades} serving homeowners across ${location}. Focused on delivering high-quality workmanship, transparent upfront pricing, and clean, reliable service on every project. Fully insured and available for planned works and emergency repairs.`;
 }

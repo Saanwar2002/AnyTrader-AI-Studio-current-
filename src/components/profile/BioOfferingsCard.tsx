@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { 
   FileText, Info, Pencil, CheckCircle2, Briefcase, Plus, Trash2, 
   ImageIcon, Loader2, GripVertical, Check, X, ShieldCheck, Clock, Shield,
-  CheckCircle, MapPin, Heart, Star, AlertTriangle
+  CheckCircle, MapPin, Heart, Star, AlertTriangle, Lock
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { 
@@ -22,10 +22,21 @@ import {
   useSortable
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { PROFESSIONAL_BADGES } from "@/src/constants";
 import { cn } from "@/src/lib/utils";
+import { sanitizeExternalUrl } from "@/src/lib/safeExternalUrl";
+import { getTraderBadges } from "@/src/lib/badges";
+import {
+  MAX_OFFERINGS_ITEMS,
+  MAX_PORTFOLIO_IMAGES,
+  dedupePortfolioUrls,
+  getSelectableGuaranteeCatalog,
+  getSystemEarnedCatalog,
+  normalizeOfferingsList,
+  resolveTraderCardBadges,
+} from "@/src/lib/profileOfferingsAndBadges";
 
 function SortablePortfolioItem({ url, onRemove }: any) {
+  const safeUrl = sanitizeExternalUrl(url);
   const {
     attributes,
     listeners,
@@ -42,6 +53,8 @@ function SortablePortfolioItem({ url, onRemove }: any) {
     opacity: isDragging ? 0.5 : 1,
   };
 
+  if (!safeUrl) return null;
+
   return (
     <div 
       ref={setNodeRef} 
@@ -53,8 +66,8 @@ function SortablePortfolioItem({ url, onRemove }: any) {
     >
       <div className="w-full h-full" {...attributes} {...listeners}>
         <img 
-          src={url} 
-          alt="Portfolio" 
+          src={safeUrl} 
+          alt="Portfolio work sample" 
           className="w-full h-full object-cover transition-transform group-hover:scale-110" 
           referrerPolicy="no-referrer"
         />
@@ -65,6 +78,7 @@ function SortablePortfolioItem({ url, onRemove }: any) {
       
       <div className="absolute inset-0 bg-black/40 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity flex items-center justify-center pointer-events-none">
         <button 
+          type="button"
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => {
             e.stopPropagation();
@@ -137,36 +151,27 @@ export const BioOfferingsCard: React.FC<BioOfferingsCardProps> = ({
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
 
-  // Extract all trades and skills from profile
-  const allTrades = [
-    ...(Array.isArray(profile.trades) ? profile.trades : typeof profile.trades === "string" ? profile.trades.split(",") : []),
-    ...(profile.primaryTrade ? [profile.primaryTrade] : []),
-    ...(profile.category ? [profile.category] : []),
-    ...(Array.isArray(profile.categories) ? profile.categories : []),
-    ...(Array.isArray(profile.skills) ? profile.skills : [])
-  ];
-  const cleanTrades = Array.from(
-    new Set(
-      allTrades
-        .map((t: any) => (typeof t === "string" ? t.trim() : (t?.name || t?.title || "").trim()))
-        .filter((t: string) => t.length > 0)
-    )
+  // Extract all trades and skills from profile (case-insensitively deduplicated)
+  const cleanTrades = normalizeOfferingsList(
+    [
+      ...(Array.isArray(profile.trades) ? profile.trades : typeof profile.trades === "string" ? profile.trades.split(",") : []),
+      ...(profile.primaryTrade ? [profile.primaryTrade] : []),
+      ...(profile.category ? [profile.category] : []),
+      ...(Array.isArray(profile.categories) ? profile.categories : []),
+      ...(Array.isArray(profile.skills) ? profile.skills : []),
+    ],
+    MAX_OFFERINGS_ITEMS
   );
 
-  const allTags = [
-    ...(Array.isArray(profile.tags) ? profile.tags : typeof profile.tags === "string" ? profile.tags.split(",") : []),
-    ...(Array.isArray(profile.specialistTags) ? profile.specialistTags : []),
-    ...(Array.isArray(profile.specialisms) ? profile.specialisms : [])
-  ];
-  const cleanTags = Array.from(
-    new Set(
-      allTags
-        .map((t: any) => (typeof t === "string" ? t.trim().replace(/^#+/, "") : (t?.name || t?.title || "").trim()))
-        .filter((t: string) => t.length > 0)
-    )
-  ).slice(0, 15);
+  const cleanTags = normalizeOfferingsList(
+    [
+      ...(Array.isArray(profile.tags) ? profile.tags : typeof profile.tags === "string" ? profile.tags.split(",") : []),
+      ...(Array.isArray(profile.specialistTags) ? profile.specialistTags : []),
+      ...(Array.isArray(profile.specialisms) ? profile.specialisms : []),
+    ],
+    MAX_OFFERINGS_ITEMS
+  );
 
-  // Extract additional unique services that might not be in cleanTrades
   const rawServices = (Array.isArray(profile.services) && profile.services.length > 0)
     ? profile.services
     : (Array.isArray(profile.productsAndServices) && profile.productsAndServices.length > 0)
@@ -179,33 +184,21 @@ export const BioOfferingsCard: React.FC<BioOfferingsCardProps> = ({
     ? profile.fixedServices
     : [];
 
-  const cleanServices = Array.from(
-    new Set(
-      rawServices
-        .map((s: any) => {
-          if (typeof s === "string") return s.trim();
-          if (typeof s === "object" && s !== null) return (s.name || s.title || s.label || s.service || "").trim();
-          return "";
-        })
-        .filter((s: string) => s.length > 0)
-    )
-  );
+  const cleanServices = normalizeOfferingsList(rawServices, MAX_OFFERINGS_ITEMS);
 
   // Deduplicated unified list of all offerings (Trades, Skills & Specific Services, Max 15)
-  const unifiedOfferings = Array.from(
-    new Set([
-      ...cleanTrades,
-      ...cleanServices
-    ])
-  ).slice(0, 15);
+  const unifiedOfferings = normalizeOfferingsList([...cleanTrades, ...cleanServices], MAX_OFFERINGS_ITEMS);
 
-  const activeBadges = [
-    ...(Array.isArray(profile.professionalBadges) ? profile.professionalBadges : []),
-    ...(Array.isArray(profile.badges) ? profile.badges : []),
-    ...(Array.isArray(profile.verifiedBadges) ? profile.verifiedBadges : [])
-  ];
+  // Canonical badge resolution: separate trader-selectable guarantees from read-only server-verified earned badges
+  const resolvedBadges = resolveTraderCardBadges(profile);
+  const selectableCatalog = getSelectableGuaranteeCatalog();
+  const systemEarnedCatalog = getSystemEarnedCatalog();
+  const earnedBadgesList = getTraderBadges(profile);
+  const activeSelectableSet = new Set<string>(resolvedBadges.selectableGuaranteeIds);
+  const earnedIdSet = new Set<string>(resolvedBadges.earnedBadgeIds);
+  const searchCardSet = new Set<string>(resolvedBadges.searchCardBadgeIds);
 
-  const actualPortfolioImages = (portfolioImages && portfolioImages.length > 0)
+  const rawPortfolioImages = (portfolioImages && portfolioImages.length > 0)
     ? portfolioImages
     : (Array.isArray(profile.portfolio) && profile.portfolio.length > 0)
     ? profile.portfolio
@@ -216,6 +209,9 @@ export const BioOfferingsCard: React.FC<BioOfferingsCardProps> = ({
     : (Array.isArray(profile.images) && profile.images.length > 0)
     ? profile.images
     : [];
+
+  const actualPortfolioImages = dedupePortfolioUrls(rawPortfolioImages, MAX_PORTFOLIO_IMAGES);
+  const isPortfolioAtLimit = actualPortfolioImages.length >= MAX_PORTFOLIO_IMAGES;
 
   const badgeIconMap: Record<string, any> = {
     ShieldCheck,
@@ -458,32 +454,36 @@ export const BioOfferingsCard: React.FC<BioOfferingsCardProps> = ({
         </div>
       </div>
 
-      {/* 3. Professional Trust Badges */}
-      <div className="pt-5 border-t border-black">
-        <div className="flex items-center justify-between mb-3">
+      {/* 3. Service Guarantees (Trader-Selectable) & Verified Earned Badges (Server-Awarded) */}
+      <div className="pt-5 border-t border-black space-y-4">
+        <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-xl bg-green-50 text-green-600 flex items-center justify-center border border-black">
+            <div className="w-8 h-8 rounded-xl bg-green-50 text-green-700 flex items-center justify-center border border-black">
               <CheckCircle2 className="w-4 h-4" />
             </div>
             <div>
               <h3 className="text-xs font-black text-black uppercase tracking-widest">
-                Professional Guarantees & Features
+                Service Guarantees & Features
               </h3>
-              <p className="text-[10px] text-slate-500 font-medium">Badges highlighted on your public profile & mini cards</p>
+              <p className="text-[10px] text-slate-600 font-medium">
+                Tap to toggle promises shown on your Public Profile & Search Cards
+              </p>
             </div>
           </div>
           <button 
+            type="button"
             onClick={onEditProfile}
-            className="text-[11px] font-black text-blue-600 hover:text-blue-700 uppercase tracking-wider cursor-pointer"
+            className="text-[11px] font-black text-blue-600 hover:text-blue-700 uppercase tracking-wider cursor-pointer shrink-0"
           >
-            Manage
+            Pin Search Card ({resolvedBadges.searchCardBadgeIds.length}/4)
           </button>
         </div>
+
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-          {PROFESSIONAL_BADGES.map((badge) => {
-            const isSelected = activeBadges.includes(badge.id) || (badge.id === 'local_business' && profile.role === 'business');
+          {selectableCatalog.map((badge) => {
+            const isSelected = activeSelectableSet.has(badge.id);
+            const isPinnedToSearch = searchCardSet.has(badge.id);
             const IconComponent = badgeIconMap[badge.icon] || CheckCircle2;
-            const badgeLabel = badge.name || (badge as any).label || "Feature";
 
             return (
               <button 
@@ -494,47 +494,124 @@ export const BioOfferingsCard: React.FC<BioOfferingsCardProps> = ({
                   "p-2.5 rounded-xl border border-black flex items-center gap-2 text-xs font-black transition-all cursor-pointer text-left shadow-2xs",
                   isSelected 
                     ? "bg-green-50 text-black ring-1 ring-black" 
-                    : "bg-slate-50/70 text-black hover:bg-slate-100 opacity-70 hover:opacity-100"
+                    : "bg-slate-50/70 text-black hover:bg-slate-100 opacity-80 hover:opacity-100"
                 )}
-                title={isSelected ? "Click to toggle or manage" : "Click to enable guarantee"}
+                title={isSelected ? "Click to remove guarantee" : "Click to enable guarantee"}
               >
                 <div className={cn(
                   "w-6 h-6 rounded-lg flex items-center justify-center shrink-0 text-[10px] border border-black",
-                  isSelected ? "bg-green-600 text-white" : "bg-white text-slate-400"
+                  isSelected ? "bg-green-600 text-white" : "bg-white text-slate-500"
                 )}>
-                  {isSelected ? <Check className="w-3.5 h-3.5 stroke-[3]" /> : <IconComponent className="w-3.5 h-3.5 text-slate-400" />}
+                  {isSelected ? <Check className="w-3.5 h-3.5 stroke-[3]" /> : <IconComponent className="w-3.5 h-3.5 text-slate-500" />}
                 </div>
-                <span className="text-[11px] text-black font-bold flex-1 leading-tight">{badgeLabel}</span>
+                <div className="min-w-0 flex-1">
+                  <span className="text-[11px] text-black font-bold block leading-tight truncate">{badge.name}</span>
+                  {isSelected && isPinnedToSearch && (
+                    <span className="text-[9px] font-black text-indigo-700 uppercase tracking-wider">Search Card</span>
+                  )}
+                </div>
               </button>
             );
           })}
         </div>
+
+        {/* Read-Only Server-Verified & Earned Badges (Cannot be self-toggled) */}
+        <div className="bg-slate-50 p-3.5 rounded-2xl border border-black space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4 text-blue-700 shrink-0" />
+              <span className="text-[11px] font-black text-black uppercase tracking-wider">
+                Auto-Awarded Verification & Activity Badges
+              </span>
+            </div>
+            <span className="text-[10px] font-bold text-slate-600 flex items-center gap-1">
+              <Lock className="w-3 h-3" /> Verified Only
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {systemEarnedCatalog.map((sysBadge) => {
+              const isEarned = earnedIdSet.has(sysBadge.id);
+              const IconComponent = badgeIconMap[sysBadge.icon] || ShieldCheck;
+              return (
+                <div
+                  key={sysBadge.id}
+                  title={sysBadge.requirementHint}
+                  className={cn(
+                    "p-2 rounded-xl border border-black flex items-center gap-2 text-left",
+                    isEarned ? "bg-blue-50" : "bg-white opacity-75"
+                  )}
+                >
+                  <div className={cn(
+                    "w-6 h-6 rounded-lg border border-black flex items-center justify-center shrink-0",
+                    isEarned ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-500"
+                  )}>
+                    {isEarned ? <Check className="w-3.5 h-3.5 stroke-[3]" /> : <IconComponent className="w-3.5 h-3.5" />}
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-[10.5px] font-black text-black block leading-tight truncate">{sysBadge.name}</span>
+                    <span className={cn("text-[9px] font-bold uppercase tracking-wider", isEarned ? "text-emerald-700" : "text-slate-500")}>
+                      {isEarned ? "Awarded" : "Locked"}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {earnedBadgesList.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {earnedBadgesList.map((b) => (
+                <span
+                  key={b.id}
+                  title={b.description}
+                  className={cn(
+                    "inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-black text-[10px] font-black text-black",
+                    b.bgColor
+                  )}
+                >
+                  {b.icon}
+                  {b.label}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* 4. Work Portfolio Gallery */}
-      <div className="pt-5 border-t border-black">
-        <div className="flex items-center justify-between mb-3">
+      <div id="portfolio" className="pt-5 border-t border-black">
+        <div className="flex items-center justify-between gap-2 mb-3">
           <div className="flex items-center gap-2">
             <div className="w-8 h-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center border border-black">
               <ImageIcon className="w-4 h-4" />
             </div>
             <div>
               <h3 className="text-xs font-black text-black uppercase tracking-widest">
-                Work Portfolio Gallery
+                Work Portfolio Gallery ({actualPortfolioImages.length}/{MAX_PORTFOLIO_IMAGES})
               </h3>
-              <p className="text-[10px] text-slate-500 font-medium">Showcase previous work to win 3x more bookings</p>
+              <p className="text-[10px] text-slate-600 font-medium">
+                Drag photos to reorder · JPG, PNG, WebP up to 10 MB each
+              </p>
             </div>
           </div>
-          <label className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-all text-[11px] font-black uppercase tracking-wider cursor-pointer shadow-xs border border-black">
+          <label
+            className={cn(
+              "flex items-center gap-1.5 px-3 py-1.5 rounded-xl transition-all text-[11px] font-black uppercase tracking-wider shadow-xs border border-black shrink-0",
+              isUploadingPortfolio || isPortfolioAtLimit
+                ? "bg-slate-200 text-slate-600 cursor-not-allowed"
+                : "bg-blue-600 text-white hover:bg-blue-700 cursor-pointer"
+            )}
+          >
             {isUploadingPortfolio ? <Loader2 className="w-3 h-3 animate-spin" /> : <Plus className="w-3 h-3" />}
-            {isUploadingPortfolio ? "Uploading..." : "Add Photos"}
+            {isUploadingPortfolio ? "Uploading..." : isPortfolioAtLimit ? "Limit Reached" : "Add Photos"}
             <input 
               type="file" 
               className="hidden" 
-              accept="image/*" 
+              accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif" 
               multiple 
               onChange={handlePortfolioUpload}
-              disabled={isUploadingPortfolio} 
+              disabled={isUploadingPortfolio || isPortfolioAtLimit} 
             />
           </label>
         </div>
@@ -562,9 +639,9 @@ export const BioOfferingsCard: React.FC<BioOfferingsCardProps> = ({
           </DndContext>
         ) : (
           <div className="text-center py-8 bg-slate-50 rounded-2xl border border-dashed border-black">
-            <ImageIcon className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+            <ImageIcon className="w-8 h-8 text-slate-400 mx-auto mb-2" />
             <p className="text-xs font-bold text-black">No portfolio photos uploaded yet</p>
-            <p className="text-[10px] text-slate-500 mt-0.5 font-medium">Showcase your completed jobs to build trust and win 3x more bookings.</p>
+            <p className="text-[10px] text-slate-600 mt-0.5 font-medium">Showcase your completed jobs to build trust and win 3x more bookings.</p>
           </div>
         )}
       </div>

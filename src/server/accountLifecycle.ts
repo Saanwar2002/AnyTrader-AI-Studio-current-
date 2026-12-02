@@ -14,6 +14,11 @@
 
 import { BadRequestError, ForbiddenError, NotFoundError } from "./httpErrors.ts";
 import { sanitizePublicProfilePayload } from "../lib/publicProfileProjection.ts";
+import {
+  deriveVerifiedCredentialFlags,
+  getEffectiveDocumentStatus,
+  isDocumentExpired,
+} from "../lib/verificationComplianceHelpers.ts";
 
 export function buildSanitizedPublicProfileProjection(uid: string, userData: Record<string, any>): Record<string, any> | null {
   if (!uid || !userData) return null;
@@ -36,6 +41,8 @@ export function buildSanitizedPublicProfileProjection(uid: string, userData: Rec
     subcategories: Array.isArray(userData.subcategories) ? userData.subcategories : [],
     services: Array.isArray(userData.services) ? userData.services : undefined,
     skills: Array.isArray(userData.skills) ? userData.skills : undefined,
+    tags: Array.isArray(userData.tags) ? userData.tags : undefined,
+    portfolio: Array.isArray(userData.portfolio) ? userData.portfolio : undefined,
     city: userData.city || "",
     postcodeArea: userData.postcodeArea || (typeof userData.postcode === "string" ? userData.postcode.split(" ")[0] : ""),
     postcode: userData.postcodeArea || (typeof userData.postcode === "string" ? userData.postcode.split(" ")[0] : ""),
@@ -43,10 +50,41 @@ export function buildSanitizedPublicProfileProjection(uid: string, userData: Rec
     rating: typeof userData.rating === "number" ? userData.rating : 0,
     trustScore: typeof userData.trustScore === "number" ? userData.trustScore : 0,
     totalReviews: typeof userData.totalReviews === "number" ? userData.totalReviews : 0,
+    totalJobsDone: typeof userData.totalJobsDone === "number" ? userData.totalJobsDone : 0,
+    completedJobsCount:
+      typeof userData.completedJobsCount === "number"
+        ? userData.completedJobsCount
+        : typeof userData.totalJobsDone === "number"
+          ? userData.totalJobsDone
+          : 0,
+    boostedEmergencyJobsDone:
+      typeof userData.boostedEmergencyJobsDone === "number" ? userData.boostedEmergencyJobsDone : 0,
+    responseRate: typeof userData.responseRate === "number" ? userData.responseRate : undefined,
+    acceptanceRate: typeof userData.acceptanceRate === "number" ? userData.acceptanceRate : undefined,
     verifiedTrader: isVerified,
     isVerified,
+    idVerified: Boolean(userData.idVerified || isVerified),
     videoVerified: Boolean(userData.videoVerified || userData.isVideoVerified),
+    isVideoVerified: Boolean(userData.videoVerified || userData.isVideoVerified),
+    videoVerificationStatus: userData.videoVerificationStatus || undefined,
+    videoVerificationUrl:
+      userData.videoVerificationStatus === "verified" ? userData.videoVerificationUrl || undefined : undefined,
     verificationStatus: userData.verificationStatus || (isVerified ? "verified" : "unverified"),
+    publicLiabilityVerified: Boolean(userData.publicLiabilityVerified || userData.insuranceVerified),
+    insuranceVerified: Boolean(userData.insuranceVerified || userData.publicLiabilityVerified),
+    isGasSafeRegistered: Boolean(userData.isGasSafeRegistered),
+    isNiceicApproved: Boolean(userData.isNiceicApproved),
+    isFoundingMember: Boolean(userData.isFoundingMember),
+    isLocalFavorite: Boolean(userData.isLocalFavorite),
+    professionalBadges: Array.isArray(userData.professionalBadges) ? userData.professionalBadges : undefined,
+    searchFeedBadges: Array.isArray(userData.searchFeedBadges) ? userData.searchFeedBadges : undefined,
+    faqs: Array.isArray(userData.faqs) ? userData.faqs : undefined,
+    miniProfileSettings: userData.miniProfileSettings || userData.miniProfilePricing || undefined,
+    miniProfilePricing: userData.miniProfilePricing || userData.miniProfileSettings || undefined,
+    callOutFee: userData.callOutFee !== undefined ? userData.callOutFee : undefined,
+    hourlyRate: userData.hourlyRate !== undefined ? userData.hourlyRate : undefined,
+    dayRate: userData.dayRate !== undefined ? userData.dayRate : undefined,
+    extraInfo: typeof userData.extraInfo === "string" ? userData.extraInfo : undefined,
     tierId: userData.tierId || "Free Explorer",
     acceptingNewWork: userData.acceptingNewWork !== false,
     isAvailableForEmergency: Boolean(userData.isAvailableForEmergency),
@@ -755,9 +793,14 @@ export async function reviewTraderVerificationDocument(options: ReviewTraderVeri
     const userData = (typeof userSnap.data === "function" ? userSnap.data() : userSnap.data) || {};
     traderName = String(userData.name || userData.displayName || "Tradesperson");
     const existingDocs: Record<string, any>[] = Array.isArray(userData.verificationDocs) ? userData.verificationDocs : [];
-    const matched = existingDocs.some((d) => String(d?.type || "") === cleanDocType);
-    if (!matched) {
+    const targetDoc = existingDocs.find((d) => String(d?.type || "") === cleanDocType);
+    if (!targetDoc) {
       throw new NotFoundError(`Verification document '${cleanDocType}' not found for user '${targetUid}'.`);
+    }
+    if (decision === "approved" && isDocumentExpired(targetDoc)) {
+      throw new BadRequestError(
+        `Cannot approve expired document '${cleanDocType}'. Ask the tradesperson to upload a current renewal.`
+      );
     }
 
     updatedDocs = existingDocs.map((d) => {
@@ -776,8 +819,11 @@ export async function reviewTraderVerificationDocument(options: ReviewTraderVeri
       return nextDoc;
     });
 
-    allApproved = updatedDocs.length > 0 && updatedDocs.every((d) => d.status === "approved");
+    allApproved =
+      updatedDocs.length > 0 &&
+      updatedDocs.every((d) => getEffectiveDocumentStatus(d) === "approved");
     const hasRejected = updatedDocs.some((d) => d.status === "rejected");
+    const derivedFlags = deriveVerifiedCredentialFlags(updatedDocs);
     const prevStatus = String(userData.verificationStatus || "").toLowerCase();
     const wasHigherTierApproved = prevStatus === "vetted" || prevStatus === "auditioned";
 
@@ -798,6 +844,11 @@ export async function reviewTraderVerificationDocument(options: ReviewTraderVeri
       isVerified: finalIsVerified,
       verifiedTrader: finalIsVerified,
       verified: finalIsVerified,
+      idVerified: derivedFlags.idVerified,
+      publicLiabilityVerified: derivedFlags.publicLiabilityVerified,
+      insuranceVerified: derivedFlags.insuranceVerified,
+      isGasSafeRegistered: derivedFlags.isGasSafeRegistered,
+      isNiceicApproved: derivedFlags.isNiceicApproved,
       updatedAt: nowIso,
     };
     if (finalIsVerified) {
@@ -830,6 +881,10 @@ export async function reviewTraderVerificationDocument(options: ReviewTraderVeri
           isVerified: false,
           verifiedTrader: false,
           verified: false,
+          publicLiabilityVerified: derivedFlags.publicLiabilityVerified,
+          insuranceVerified: derivedFlags.insuranceVerified,
+          isGasSafeRegistered: derivedFlags.isGasSafeRegistered,
+          isNiceicApproved: derivedFlags.isNiceicApproved,
           updatedAt: nowIso,
         },
         { merge: true }
@@ -858,7 +913,7 @@ export async function reviewTraderVerificationDocument(options: ReviewTraderVeri
       title,
       message,
       type: "verification_update",
-      link: "/profile",
+      link: "/profile#verification",
       read: false,
       createdAt: nowIso,
     });

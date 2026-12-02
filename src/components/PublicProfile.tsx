@@ -8,7 +8,7 @@ import { arrayUnion, limit } from "firebase/firestore";
 import { useAuth } from "./AuthProvider";
 import { 
   Star, MapPin, Calendar, Shield, Check, Briefcase, Clock, Zap, MessageSquare, ChevronLeft, Loader2, Image as ImageIcon, Users, ChevronDown,
-  ShieldCheck, CheckCircle, Heart, FileText, AlertTriangle, X, Send, ChevronRight, Award, Share2, UserPlus, HelpCircle, Medal, CalendarClock, Pencil
+  ShieldCheck, CheckCircle, Heart, FileText, AlertTriangle, X, Send, ChevronRight, Award, Share2, UserPlus, HelpCircle, Medal, CalendarClock, Pencil, PoundSterling
 } from "lucide-react";
 import { cn, getOutwardPostcode, getDealPricing } from "@/src/lib/utils";
 import { getApiUrl } from "@/src/lib/apiUrl";
@@ -27,6 +27,30 @@ import { DealCountdownBadge, shareDeal } from "@/src/lib/dealUtils";
 import { isDealSoldOut, isDealPaused, isDealExpired, getRemainingSlots, getDealCapacityInfo, formatDealBadgeText, formatDealScheduleText } from "@/src/lib/flashDeals";
 import { findCategoryForTrader, getCategoryHotSearches, isJobMatchingTrader, CategoryHotSearchPreset } from "@/src/utils/tradePresets";
 import { isProfileAcceptingNewWork } from "@/src/lib/marketplaceContracts";
+import { isPublicVideoShowcaseVisible } from "@/src/lib/videoVerificationHelpers";
+import {
+  getCanonicalCompletedJobsCount,
+  getCanonicalRating,
+  getCanonicalResponseRate,
+  getCanonicalReviewCount,
+  getCanonicalTrustScore,
+  getMemberSinceYear,
+  resolveTraderCardBadges,
+} from "@/src/lib/profileOfferingsAndBadges";
+import {
+  formatCallOutFeeDisplay,
+  formatDayRateDisplay,
+  formatHourlyRateDisplay,
+  hasConfiguredStandardRates,
+  resolveStandardRates,
+  sanitizeFaqsList,
+} from "@/src/lib/ratesAndFaqsHelpers";
+import {
+  buildPublicProfileSeoData,
+  getSafePublicImageUrl,
+  resolvePublicProfileDisplayHeader,
+  shareProfileWithFallback,
+} from "@/src/lib/publicProfileHelpers";
 
 export default function PublicProfile() {
   const { id } = useParams();
@@ -50,6 +74,11 @@ export default function PublicProfile() {
   const [isDocViewerOpen, setIsDocViewerOpen] = useState(false);
   const [docViewerBadgeId, setDocViewerBadgeId] = useState<string>("liability_insurance");
   const [activeDeals, setActiveDeals] = useState<any[]>([]);
+  const [selectedPortfolioPhoto, setSelectedPortfolioPhoto] = useState<{
+    url: string;
+    title?: string;
+    description?: string;
+  } | null>(null);
 
   // Instant scroll to top on mount
   useEffect(() => {
@@ -75,9 +104,20 @@ export default function PublicProfile() {
     return () => unsubscribe();
   }, [id]);
 
+  const faqSeededForIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const profileKey = String(profile?.uid || profile?.id || id || "");
+    const cleanFaqs = sanitizeFaqsList(profile?.faqs);
+    if (!profileKey || cleanFaqs.length === 0) return;
+    if (faqSeededForIdRef.current !== profileKey) {
+      faqSeededForIdRef.current = profileKey;
+      setOpenFaqIds(cleanFaqs.slice(0, 3).map((faq, idx) => faq.id || `faq_${idx}`));
+    }
+  }, [profile?.uid, profile?.id, profile?.faqs, id]);
+
   const toggleFaq = (faqId: string) => {
     setOpenFaqIds(prev => 
-      prev.includes(faqId) ? prev.filter(id => id !== faqId) : [...prev, faqId]
+      prev.includes(faqId) ? prev.filter(itemId => itemId !== faqId) : [...prev, faqId]
     );
   };
 
@@ -89,7 +129,11 @@ export default function PublicProfile() {
     }
   };
 
-  const isOwnProfile = currentUser && profile && (currentUser.uid === profile.uid || currentUser.uid === profile.id);
+  const isOwnProfile = Boolean(
+    currentUser &&
+      (currentUser.uid === id ||
+        (profile && (currentUser.uid === profile.uid || currentUser.uid === profile.id)))
+  );
 
   // Quote Request State
   const [isQuoteModalOpen, setIsQuoteModalOpen] = useState(false);
@@ -159,7 +203,7 @@ export default function PublicProfile() {
     setIsProcessing(true);
     try {
       const token = await currentUser.getIdToken();
-      const res = await fetch("/api/appointments", {
+      const res = await fetch(getApiUrl("/api/appointments"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -192,17 +236,40 @@ export default function PublicProfile() {
   };
 
   useEffect(() => {
-    const unsubConfig = onSnapshot(doc(db, "platform_config", "global"), (doc) => {
-      if (doc.exists()) {
-        setPlatformConfig(doc.data());
+    let cancelled = false;
+    const unsubConfig = onSnapshot(doc(db, "platform_config", "global"), (configDoc) => {
+      if (!cancelled && configDoc.exists()) {
+        setPlatformConfig(configDoc.data());
       }
     });
 
     const fetchProfile = async () => {
-      if (!id) return;
+      if (!id) {
+        if (!cancelled) {
+          setProfile(null);
+          setLoading(false);
+        }
+        return;
+      }
+
+      const seededProfile =
+        location.state?.initialProfile &&
+        (location.state.initialProfile.uid === id || location.state.initialProfile.id === id)
+          ? location.state.initialProfile
+          : null;
+
+      if (seededProfile) {
+        setProfile(seededProfile);
+        setLoading(false);
+      } else {
+        setProfile(null);
+        setLoading(true);
+      }
+
       try {
         const docRef = doc(db, "public_profiles", id);
         const docSnap = await getDoc(docRef);
+        if (cancelled) return;
         if (docSnap.exists()) {
           const profileData = { uid: docSnap.id, ...docSnap.data() };
           setProfile(profileData);
@@ -227,18 +294,25 @@ export default function PublicProfile() {
             console.error("Error updating recently viewed:", e);
           }
         } else {
+          setProfile(null);
           console.error("No such profile!");
         }
       } catch (error) {
+        if (cancelled) return;
         console.error("Error fetching profile:", error);
         handleFirestoreError(error, OperationType.GET, `public_profiles/${id}`);
       } finally {
-        setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+        }
       }
     };
 
     fetchProfile();
-    return () => unsubConfig();
+    return () => {
+      cancelled = true;
+      unsubConfig();
+    };
   }, [id]);
 
   useEffect(() => {
@@ -321,6 +395,10 @@ export default function PublicProfile() {
       return;
     }
     if (!id || !profile) return;
+    if (currentUser.uid === id || currentUser.uid === profile.uid || currentUser.uid === profile.id) {
+      toast.error("You cannot message your own profile.");
+      return;
+    }
 
     setIsProcessing(true);
     try {
@@ -379,6 +457,10 @@ export default function PublicProfile() {
     }
     if (!currentUser) {
       navigate("/login", { state: { redirectTo: `/profile/${id}`, activeDeal: dealToClaim || (selectedDealForQuote && !isDealSoldOut(selectedDealForQuote) ? selectedDealForQuote : null), autoOpenQuoteModal: true } });
+      return;
+    }
+    if (currentUser.uid === id || (profile && (currentUser.uid === profile.uid || currentUser.uid === profile.id))) {
+      toast.error("You cannot request a quote from your own profile.");
       return;
     }
     if (dealToClaim !== undefined) {
@@ -593,38 +675,58 @@ export default function PublicProfile() {
   // Check if profile exists, and if disabled, only show if current user is admin
   if (!profile || (profile.isDisabled && currentUserProfile?.role !== "admin")) {
     return (
-      <div className="text-center py-12">
-        <h2 className="text-2xl font-bold text-slate-900 mb-2">Profile Not Found</h2>
-        <p className="text-slate-500 mb-6">The tradesperson you are looking for does not exist or is currently unavailable.</p>
-        <button onClick={() => navigate(-1)} className="text-blue-600 font-bold hover:underline">
-          Go Back
-        </button>
+      <div className="max-w-md mx-auto text-center py-16 px-4">
+        <SEO
+          title="Profile Unavailable"
+          description="The requested AnyTrader profile is unavailable or no longer active."
+          noindex
+        />
+        <div className="bg-white rounded-3xl border border-black p-8 shadow-sm">
+          <h2 className="text-2xl font-black text-black mb-2">Profile Unavailable</h2>
+          <p className="text-sm text-black/80 mb-6">
+            The tradesperson you are looking for does not exist or is currently unavailable.
+          </p>
+          <button
+            type="button"
+            onClick={handleCloseProfile}
+            className="px-5 py-2.5 bg-blue-600 text-white rounded-xl font-bold text-sm border border-black hover:bg-blue-700 transition-colors"
+          >
+            Go Back
+          </button>
+        </div>
       </div>
     );
   }
 
+  const profileUid = String(id || profile.uid || profile.id || "").trim();
+  const displayHeader = resolvePublicProfileDisplayHeader(profile);
+  const seoData = buildPublicProfileSeoData(profileUid, profile);
+  const safeAvatarUrl = getSafePublicImageUrl(profile.photoURL || profile.avatarUrl || profile.profileImage);
+  const headerRating = getCanonicalRating(profile);
+  const headerReviewCount = getCanonicalReviewCount(profile);
+
+  const handleShareProfile = async () => {
+    if (!profileUid) return;
+    const outcome = await shareProfileWithFallback({
+      uid: profileUid,
+      displayName: displayHeader.mainHeading,
+    });
+    if (outcome.status === "copied") {
+      toast.success("Profile link copied to clipboard!");
+    } else if (outcome.status === "failed") {
+      toast.error("Unable to copy profile link automatically.");
+    }
+  };
+
   return (
     <div className={cn("max-w-2xl mx-auto pb-40 px-3 sm:px-4", !currentUser && "pt-16")}>
-      <SEO 
-        title={`${profile.name} | Verified Trader`} 
-        description={profile.bio || `View ${profile.name}'s profile on AnyTrader. See reviews, portfolio, and hire for your next project.`}
+      <SEO
+        title={seoData.title}
+        description={seoData.description}
+        canonical={seoData.canonical}
+        ogImage={seoData.ogImage}
         ogType="profile"
-        structuredData={{
-          "@context": "https://schema.org",
-          "@type": "LocalBusiness",
-          "name": profile.name,
-          "description": profile.bio,
-          "image": profile.photoURL,
-          ...(Number(profile.totalReviews || 0) > 0 && Number(profile.rating || 0) > 0
-            ? {
-                aggregateRating: {
-                  "@type": "AggregateRating",
-                  ratingValue: Number(profile.rating),
-                  reviewCount: Number(profile.totalReviews),
-                },
-              }
-            : {}),
-        }}
+        structuredData={seoData.structuredData}
       />
       {!currentUser && (
         <header className="fixed top-0 left-0 right-0 glass z-50 h-16 flex items-center px-4">
@@ -663,27 +765,9 @@ export default function PublicProfile() {
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <button 
-            onClick={async () => {
-              try {
-                if (navigator.share) {
-                  await navigator.share({
-                    title: `${profile.name} on AnyTrader`,
-                    text: `Check out ${profile.name}'s profile on AnyTrader!`,
-                    url: window.location.href,
-                  });
-                } else {
-                  await navigator.clipboard.writeText(window.location.href);
-                  toast.success("Profile link copied to clipboard!");
-                }
-              } catch (err: any) {
-                if (err.name === 'AbortError') {
-                  console.log('Sharing canceled by user');
-                  return;
-                }
-                console.error('Error sharing:', err);
-              }
-            }}
-            className="px-3 py-1.5 sm:px-4 sm:py-2 bg-white rounded-xl shadow-sm hover:bg-slate-50 transition-colors flex items-center gap-1.5 sm:gap-2 text-slate-600 border border-black shrink-0 text-xs sm:text-sm font-bold"
+            type="button"
+            onClick={handleShareProfile}
+            className="px-3 py-1.5 sm:px-4 sm:py-2 bg-white rounded-xl shadow-sm hover:bg-slate-50 transition-colors flex items-center gap-1.5 sm:gap-2 text-black border border-black shrink-0 text-xs sm:text-sm font-bold"
           >
             <Share2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-blue-600" />
             <span>Share Profile</span>
@@ -726,10 +810,10 @@ export default function PublicProfile() {
 
         <div className="flex flex-col items-center w-full">
           <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-full bg-slate-900 flex items-center justify-center text-white text-3xl sm:text-4xl font-bold overflow-hidden border-4 border-white/20 shadow-lg mb-4 shrink-0">
-            {profile.photoURL || profile.avatarUrl ? (
-              <img src={profile.photoURL || profile.avatarUrl} alt={profile.name} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+            {safeAvatarUrl ? (
+              <img src={safeAvatarUrl} alt={displayHeader.mainHeading} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
             ) : (
-              profile.name?.charAt(0).toUpperCase() || "U"
+              displayHeader.mainHeading.charAt(0).toUpperCase() || "U"
             )}
           </div>
           
@@ -740,75 +824,64 @@ export default function PublicProfile() {
               </span>
             )}
             {/* Trader / Business Display Header */}
-            {(() => {
-              const isBusinessOnly = profile.displayNamePreference === "business_only" || profile.showBusinessNameOnly;
-              const hasBusiness = !!(profile.businessName || profile.companyName);
-              const mainHeading = isBusinessOnly && hasBusiness 
-                ? (profile.businessName || profile.companyName) 
-                : (profile.name || profile.businessName || profile.companyName || "Verified Tradesperson");
-              const showSecondary = !isBusinessOnly && hasBusiness && profile.name;
-
-              return (
-                <>
-                  <div className="flex flex-wrap items-center justify-center gap-1.5 mb-1 w-full">
-                    <h2 className="text-xl sm:text-2xl font-bold text-slate-900">{mainHeading}</h2>
-                    {!isProfileAcceptingNewWork(profile) && (
-                      <span className="bg-red-600 text-white text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider border border-red-700 flex items-center gap-1 shadow-sm shrink-0">
-                        <AlertTriangle className="w-3 h-3" />
-                        Currently Unavailable
-                      </span>
-                    )}
-                    {isBusyToday() && isProfileAcceptingNewWork(profile) && (
-                      <div className="flex flex-wrap items-center justify-center gap-1.5">
-                        <span className="bg-orange-100 text-orange-600 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider border border-orange-200 flex items-center gap-1 shrink-0">
-                          <Clock className="w-3 h-3" />
-                          Busy Today
-                        </span>
-                        <div className="flex items-center gap-1.5 px-2 py-1 bg-blue-50/50 rounded-lg border border-blue-100/50">
-                          <HelpCircle className="w-3 h-3 text-blue-600 shrink-0" />
-                          <p className="text-[9px] text-blue-700 font-bold leading-none uppercase tracking-tighter">
-                            Available for Messages & Quotes
-                          </p>
-                        </div>
-                      </div>
-                    )}
-                    {profile.isDisabled && (
-                      <span className="bg-red-100 text-red-600 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider border border-red-200 shrink-0">
-                        Suspended
-                      </span>
-                    )}
-                    {(profile.recommendedCategories?.length > 0 || platformConfig?.feeTiers?.find((t: any) => t.name === (profile.tierId || "Basic"))?.includesRecommendation) && (
-                      <span className="bg-orange-100 text-orange-600 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider border border-orange-200 flex items-center gap-1 shrink-0">
-                        <Award className="w-3 h-3 fill-orange-500" />
-                        Recommended
-                      </span>
-                    )}
+            <>
+              <div className="flex flex-wrap items-center justify-center gap-1.5 mb-1 w-full">
+                <h2 className="text-xl sm:text-2xl font-bold text-black">{displayHeader.mainHeading}</h2>
+                {!isProfileAcceptingNewWork(profile) && (
+                  <span className="bg-red-600 text-white text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider border border-red-700 flex items-center gap-1 shadow-sm shrink-0">
+                    <AlertTriangle className="w-3 h-3" />
+                    Currently Unavailable
+                  </span>
+                )}
+                {isBusyToday() && isProfileAcceptingNewWork(profile) && (
+                  <div className="flex flex-wrap items-center justify-center gap-1.5">
+                    <span className="bg-orange-100 text-orange-600 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider border border-orange-200 flex items-center gap-1 shrink-0">
+                      <Clock className="w-3 h-3" />
+                      Busy Today
+                    </span>
+                    <div className="flex items-center gap-1.5 px-2 py-1 bg-blue-50/50 rounded-lg border border-blue-100/50">
+                      <HelpCircle className="w-3 h-3 text-blue-600 shrink-0" />
+                      <p className="text-[9px] text-blue-700 font-bold leading-none uppercase tracking-tighter">
+                        Available for Messages & Quotes
+                      </p>
+                    </div>
                   </div>
+                )}
+                {profile.isDisabled && (
+                  <span className="bg-red-100 text-red-600 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider border border-red-200 shrink-0">
+                    Suspended
+                  </span>
+                )}
+                {(profile.recommendedCategories?.length > 0 || platformConfig?.feeTiers?.find((t: any) => t.name === (profile.tierId || "Basic"))?.includesRecommendation) && (
+                  <span className="bg-orange-100 text-orange-600 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider border border-orange-200 flex items-center gap-1 shrink-0">
+                    <Award className="w-3 h-3 fill-orange-500" />
+                    Recommended
+                  </span>
+                )}
+              </div>
 
-                  {showSecondary && (
-                    <div className="flex items-center justify-center gap-1.5 mb-2.5 flex-wrap px-2">
-                      <span className="text-xs sm:text-sm font-extrabold text-blue-800 bg-blue-50/80 px-3 py-1 rounded-lg border border-blue-200 shadow-2xs flex items-center gap-1.5">
-                        <Briefcase className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                        <span>{profile.businessName || profile.companyName}</span>
-                        {profile.trades?.[0] && (
-                          <span className="text-blue-600/80 font-semibold">· {profile.trades[0]}</span>
-                        )}
-                      </span>
-                    </div>
-                  )}
-                  {isBusinessOnly && (
-                    <div className="flex items-center justify-center gap-1.5 mb-2.5 flex-wrap px-2">
-                      <span className="text-[10px] sm:text-xs font-bold text-slate-600 bg-slate-100 px-3 py-1 rounded-full border border-slate-200 flex items-center gap-1.5">
-                        <span>🏢 Verified Trading Business</span>
-                        {profile.trades?.[0] && (
-                          <span className="text-slate-500 font-semibold">· {profile.trades[0]}</span>
-                        )}
-                      </span>
-                    </div>
-                  )}
-                </>
-              );
-            })()}
+              {displayHeader.businessSubtitle && (
+                <div className="flex items-center justify-center gap-1.5 mb-2.5 flex-wrap px-2">
+                  <span className="text-xs sm:text-sm font-extrabold text-blue-800 bg-blue-50/80 px-3 py-1 rounded-lg border border-blue-200 shadow-2xs flex items-center gap-1.5">
+                    <Briefcase className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span>{displayHeader.businessSubtitle}</span>
+                    {profile.trades?.[0] && (
+                      <span className="text-blue-600/80 font-semibold">· {profile.trades[0]}</span>
+                    )}
+                  </span>
+                </div>
+              )}
+              {displayHeader.isBusinessOnly && (
+                <div className="flex items-center justify-center gap-1.5 mb-2.5 flex-wrap px-2">
+                  <span className="text-[10px] sm:text-xs font-bold text-black bg-slate-100 px-3 py-1 rounded-full border border-black/20 flex items-center gap-1.5">
+                    <span>🏢 {displayHeader.verifiedBusinessLabel}</span>
+                    {profile.trades?.[0] && (
+                      <span className="text-black/70 font-semibold">· {profile.trades[0]}</span>
+                    )}
+                  </span>
+                </div>
+              )}
+            </>
 
             <div className="flex flex-col items-center gap-3 mb-6 w-full">
               <div className="flex items-stretch gap-2 sm:gap-3 bg-white p-1.5 sm:p-2 rounded-[1.25rem] sm:rounded-[1.5rem] border border-black shadow-lg shadow-slate-200/50 w-full max-w-sm mx-auto">
@@ -816,11 +889,9 @@ export default function PublicProfile() {
                   <Star className="w-4 h-4 sm:w-5 sm:h-5 text-yellow-400 fill-yellow-400 shrink-0" />
                   <div className="flex flex-col items-start min-w-0">
                     <span className="font-black text-white text-base sm:text-lg leading-none">
-                      {Number(profile.totalReviews || 0) > 0 && Number(profile.rating || 0) > 0
-                        ? Number(profile.rating).toFixed(1)
-                        : "New"}
+                      {headerRating !== null ? headerRating.toFixed(1) : "New"}
                     </span>
-                    <span className="text-slate-400 text-[8px] sm:text-[9px] font-black uppercase tracking-tighter mt-0.5 truncate">{profile.totalReviews || 0} reviews</span>
+                    <span className="text-slate-400 text-[8px] sm:text-[9px] font-black uppercase tracking-tighter mt-0.5 truncate">{headerReviewCount} reviews</span>
                   </div>
                 </div>
                 
@@ -837,17 +908,17 @@ export default function PublicProfile() {
             </div>
 
             <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 my-4 max-w-full">
-              <span className="inline-flex items-center gap-1.5 bg-slate-50 px-2.5 py-1 rounded-full border border-black/10 text-xs font-semibold text-slate-700 shadow-2xs">
+              <span className="inline-flex items-center gap-1.5 bg-slate-50 px-2.5 py-1 rounded-full border border-black/10 text-xs font-semibold text-black shadow-2xs">
                 <Briefcase className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                 <span className="truncate max-w-[180px] sm:max-w-none">{profile.trades?.[0] || "Professional Tradesperson"}</span>
               </span>
-              <span className="inline-flex items-center gap-1.5 bg-slate-50 px-2.5 py-1 rounded-full border border-black/10 text-xs font-semibold text-slate-700 shadow-2xs">
+              <span className="inline-flex items-center gap-1.5 bg-slate-50 px-2.5 py-1 rounded-full border border-black/10 text-xs font-semibold text-black shadow-2xs">
                 <MapPin className="w-3.5 h-3.5 text-red-500 shrink-0" />
                 <span>{profile.postcode ? getOutwardPostcode(profile.postcode) : (profile.location || "Location not set")}</span>
               </span>
-              <span className="inline-flex items-center gap-1.5 bg-slate-50 px-2.5 py-1 rounded-full border border-black/10 text-xs font-semibold text-slate-700 shadow-2xs">
+              <span className="inline-flex items-center gap-1.5 bg-slate-50 px-2.5 py-1 rounded-full border border-black/10 text-xs font-semibold text-black shadow-2xs">
                 <Calendar className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                <span>Member since {new Date(profile.createdAt?.seconds * 1000 || Date.now()).getFullYear()}</span>
+                <span>Member since {getMemberSinceYear(profile.createdAt)}</span>
               </span>
             </div>
 
@@ -877,74 +948,102 @@ export default function PublicProfile() {
             </div>
 
             <div className="flex flex-wrap justify-center gap-1.5 sm:gap-2 mb-6 max-w-2xl mx-auto w-full">
-              {getTraderBadges(profile).map((badge: any) => (
-                <div 
-                  key={badge.id} 
-                  className={cn(
-                    "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-bold shadow-sm transition-all hover:shadow-md",
-                    badge.bgColor,
-                    badge.color,
-                    "border-current/10"
-                  )}
-                  title={badge.description}
-                >
-                  {badge.icon}
-                  {badge.label}
+              {(() => {
+                const earnedBadges = getTraderBadges(profile);
+                const earnedIdSet = new Set(earnedBadges.map((b) => b.id));
+                const { selectableGuarantees } = resolveTraderCardBadges(profile);
+                const iconMap: Record<string, any> = {
+                  ShieldCheck,
+                  Clock,
+                  FileText,
+                  Shield,
+                  CheckCircle,
+                  MapPin,
+                  Heart,
+                  Star,
+                };
+                const iconColorClasses: Record<string, string> = {
+                  blue: "text-blue-600",
+                  red: "text-red-600",
+                  green: "text-green-600",
+                  indigo: "text-indigo-600",
+                  amber: "text-amber-600",
+                  yellow: "text-amber-600",
+                  slate: "text-slate-600",
+                  rose: "text-rose-600",
+                };
+
+                return (
+                  <>
+                    {earnedBadges.map((badge) => (
+                      <div
+                        key={`earned-${badge.id}`}
+                        className={cn(
+                          "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-black text-xs font-bold shadow-sm transition-all hover:shadow-md text-black",
+                          badge.bgColor
+                        )}
+                        title={badge.description}
+                      >
+                        {badge.icon}
+                        <span>{badge.label}</span>
+                      </div>
+                    ))}
+                    {selectableGuarantees
+                      .filter((badge) => !earnedIdSet.has(badge.id))
+                      .map((badge) => {
+                        const Icon = iconMap[badge.icon] || Award;
+                        return (
+                          <div
+                            key={`guarantee-${badge.id}`}
+                            className="flex items-center gap-1.5 px-3 py-1.5 bg-white rounded-lg border border-black text-xs font-bold text-black shadow-sm transition-all hover:shadow-md"
+                          >
+                            <Icon className={cn("w-4 h-4", iconColorClasses[badge.color] || "text-slate-600")} />
+                            <span>{badge.name}</span>
+                          </div>
+                        );
+                      })}
+                  </>
+                );
+              })()}
+            </div>
+          </div>
+        </div>
+
+        {/* Performance Stats (Truthful — zero fabricated 100% / 95 defaults) */}
+        {(() => {
+          const jobsDone = getCanonicalCompletedJobsCount(profile);
+          const responseRate = getCanonicalResponseRate(profile);
+          const trustScore = getCanonicalTrustScore(profile);
+          return (
+            <div className="grid grid-cols-3 gap-2 sm:gap-4 mt-4 border-t border-black pt-6 sm:pt-8 w-full">
+              <div className="text-center min-w-0">
+                <div className="w-10 h-10 sm:w-12 sm:h-12 mx-auto bg-slate-50 rounded-full border border-black flex items-center justify-center mb-1.5">
+                  <Briefcase className="w-4 h-4 sm:w-5 sm:h-5 text-black" />
                 </div>
-              ))}
-              {profile.badges && profile.badges.length > 0 && profile.badges.map((badgeId: string) => {
-                  const badge = PROFESSIONAL_BADGES.find(b => b.id === badgeId);
-                  if (!badge) return null;
-                  const Icon = { ShieldCheck, Clock, FileText, Shield, CheckCircle, MapPin, Heart, Star }[badge.icon] as any;
-                  
-                  const iconColorClasses: Record<string, string> = {
-                    blue: "text-blue-500",
-                    red: "text-red-500",
-                    green: "text-green-500",
-                    indigo: "text-indigo-500",
-                    amber: "text-amber-500",
-                    slate: "text-slate-500",
-                    rose: "text-rose-500"
-                  };
-
-                  return (
-                    <div 
-                      key={badgeId} 
-                      className="flex items-center gap-1.5 px-3 py-1.5 bg-white rounded-lg border border-black text-xs font-bold text-slate-700 shadow-sm transition-all hover:border-black hover:shadow-md"
-                    >
-                      <Icon className={cn("w-4 h-4", iconColorClasses[badge.color] || "text-slate-500")} />
-                      {badge.name}
-                    </div>
-                  );
-                })}
+                <p className="text-base sm:text-xl font-bold text-black leading-tight">{jobsDone}</p>
+                <p className="text-[10px] sm:text-xs text-slate-600 font-medium truncate">Jobs</p>
+              </div>
+              <div className="text-center min-w-0">
+                <div className="w-10 h-10 sm:w-12 sm:h-12 mx-auto bg-slate-50 rounded-full border border-black flex items-center justify-center mb-1.5">
+                  <Clock className="w-4 h-4 sm:w-5 sm:h-5 text-black" />
+                </div>
+                <p className="text-base sm:text-xl font-bold text-black leading-tight">
+                  {responseRate !== null ? `${responseRate}%` : "—"}
+                </p>
+                <p className="text-[10px] sm:text-xs text-slate-600 font-medium truncate">Response</p>
+              </div>
+              <div className="text-center min-w-0">
+                <div className="w-10 h-10 sm:w-12 sm:h-12 mx-auto bg-slate-50 rounded-full border border-black flex items-center justify-center mb-1.5">
+                  <Shield className="w-4 h-4 sm:w-5 sm:h-5 text-black" />
+                </div>
+                <p className="text-base sm:text-xl font-bold text-black leading-tight">
+                  {trustScore !== null ? trustScore : "—"}
+                </p>
+                <p className="text-[10px] sm:text-xs text-slate-600 font-medium truncate">Trust</p>
+              </div>
             </div>
-          </div>
-        </div>
-
-        {/* Performance Stats */}
-        <div className="grid grid-cols-3 gap-2 sm:gap-4 mt-4 border-t border-black pt-6 sm:pt-8 w-full">
-          <div className="text-center min-w-0">
-            <div className="w-10 h-10 sm:w-12 sm:h-12 mx-auto bg-slate-50 rounded-full flex items-center justify-center mb-1.5">
-              <Briefcase className="w-4 h-4 sm:w-5 sm:h-5 text-slate-600" />
-            </div>
-            <p className="text-base sm:text-xl font-bold text-slate-900 leading-tight">{profile.totalJobsDone || 0}</p>
-            <p className="text-[10px] sm:text-xs text-slate-500 font-medium truncate">Jobs</p>
-          </div>
-          <div className="text-center min-w-0">
-            <div className="w-10 h-10 sm:w-12 sm:h-12 mx-auto bg-slate-50 rounded-full flex items-center justify-center mb-1.5">
-              <Clock className="w-4 h-4 sm:w-5 sm:h-5 text-slate-600" />
-            </div>
-            <p className="text-base sm:text-xl font-bold text-slate-900 leading-tight">{profile.acceptanceRate || 100}%</p>
-            <p className="text-[10px] sm:text-xs text-slate-500 font-medium truncate">Response</p>
-          </div>
-          <div className="text-center min-w-0">
-            <div className="w-10 h-10 sm:w-12 sm:h-12 mx-auto bg-slate-50 rounded-full flex items-center justify-center mb-1.5">
-              <Shield className="w-4 h-4 sm:w-5 sm:h-5 text-slate-600" />
-            </div>
-            <p className="text-base sm:text-xl font-bold text-slate-900 leading-tight">{profile.trustScore || 95}</p>
-            <p className="text-[10px] sm:text-xs text-slate-500 font-medium truncate">Trust</p>
-          </div>
-        </div>
+          );
+        })()}
       </div>
 
       {/* Active Off-Peak Weekdays Flash Deals */}
@@ -1112,8 +1211,8 @@ export default function PublicProfile() {
         </div>
       )}
 
-      {/* Video Credential Verification Showcase */}
-      {profile?.videoVerificationUrl && (
+      {/* Video Credential Verification Showcase (Verified videos only) */}
+      {isPublicVideoShowcaseVisible(profile) && (
         <TraderVideoVerificationCard profile={profile} isReadOnly={true} />
       )}
 
@@ -1132,20 +1231,33 @@ export default function PublicProfile() {
           </div>
         </div>
         
-        {isAchievementsExpanded && (
+        {isAchievementsExpanded && (() => {
+          const achTrustScore = getCanonicalTrustScore(profile);
+          const achRating = getCanonicalRating(profile);
+          const achReviews = getCanonicalReviewCount(profile);
+          const isTopRated = achRating !== null && achRating >= 4.8 && achReviews >= 3;
+          return (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4 pt-6">
-            <div className="bg-blue-50 p-3.5 sm:p-4 rounded-2xl flex items-center gap-3 border border-blue-100">
+            <div className="bg-blue-50 p-3.5 sm:p-4 rounded-2xl flex items-center gap-3 border border-black">
               <Shield className="w-7 h-7 sm:w-8 sm:h-8 text-blue-600 shrink-0" />
               <div className="min-w-0">
-                <p className="font-bold text-slate-900 text-base sm:text-lg leading-tight">{profile.trustScore || 95} Trust Score</p>
-                <p className="text-xs text-slate-600 truncate">Highly reliable professional</p>
+                <p className="font-bold text-black text-base sm:text-lg leading-tight">
+                  {achTrustScore !== null ? `${achTrustScore} Trust Score` : "Building Trust Score"}
+                </p>
+                <p className="text-xs text-black/80 truncate">
+                  {achTrustScore !== null ? "Verified platform reliability" : "Score updates as jobs complete"}
+                </p>
               </div>
             </div>
-            <div className="bg-orange-50 p-3.5 sm:p-4 rounded-2xl flex items-center gap-3 border border-orange-100">
-              <Star className="w-7 h-7 sm:w-8 sm:h-8 text-orange-500 fill-orange-500 shrink-0" />
+            <div className="bg-orange-50 p-3.5 sm:p-4 rounded-2xl flex items-center gap-3 border border-black">
+              <Star className={cn("w-7 h-7 sm:w-8 sm:h-8 shrink-0", achRating !== null ? "text-orange-500 fill-orange-500" : "text-slate-400")} />
               <div className="min-w-0">
-                <p className="font-bold text-slate-900 text-base sm:text-lg leading-tight">Top Rated</p>
-                <p className="text-xs text-slate-600 truncate">{profile.rating?.toFixed(1) || "5.0"} average rating</p>
+                <p className="font-bold text-black text-base sm:text-lg leading-tight">
+                  {isTopRated ? "Top Rated" : achRating !== null ? "Client Rating" : "New on AnyTrader"}
+                </p>
+                <p className="text-xs text-black/80 truncate">
+                  {achRating !== null ? `${achRating.toFixed(1)} average (${achReviews} review${achReviews === 1 ? "" : "s"})` : "No verified reviews yet"}
+                </p>
               </div>
             </div>
             <div className="bg-green-50 p-3.5 sm:p-4 rounded-2xl flex items-center gap-3 border border-green-100">
@@ -1165,15 +1277,27 @@ export default function PublicProfile() {
                 </p>
               </div>
             </div>
-            <div className="bg-amber-50 p-3.5 sm:p-4 rounded-2xl flex items-center gap-3 border border-amber-100">
+            <div className="bg-amber-50 p-3.5 sm:p-4 rounded-2xl flex items-center gap-3 border border-black">
               <Zap className="w-7 h-7 sm:w-8 sm:h-8 text-amber-600 shrink-0" />
               <div className="min-w-0">
-                <p className="font-bold text-slate-900 text-base sm:text-lg leading-tight">Responsive</p>
-                <p className="text-xs text-slate-600 truncate">100% response rate</p>
+                {(() => {
+                  const achResponseRate = getCanonicalResponseRate(profile);
+                  return (
+                    <>
+                      <p className="font-bold text-black text-base sm:text-lg leading-tight">
+                        {achResponseRate !== null && achResponseRate >= 90 ? "Fast Responder" : "Responsiveness"}
+                      </p>
+                      <p className="text-xs text-black/80 truncate">
+                        {achResponseRate !== null ? `${achResponseRate}% response rate` : "Tracked as quotes are answered"}
+                      </p>
+                    </>
+                  );
+                })()}
               </div>
             </div>
           </div>
-        )}
+          );
+        })()}
       </div>
 
       {/* Products and Services */}
@@ -1263,134 +1387,273 @@ export default function PublicProfile() {
       </div>
 
       {/* Portfolio Section */}
-      {((profile.portfolio && profile.portfolio.length > 0) || portfolioItems.length > 0) && (
-        <div className="bg-white rounded-3xl border border-black shadow-sm p-8 mb-8">
-          <div className="flex items-center gap-2 mb-6">
-            <div className="w-10 h-10 bg-orange-50 rounded-xl flex items-center justify-center text-orange-600">
-              <ImageIcon className="w-5 h-5" />
-            </div>
-            <h3 className="text-xl font-bold text-slate-900">Work Portfolio</h3>
-          </div>
-          <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
-            {profile.portfolio?.map((url: string, index: number) => (
-              <div key={`basic-${index}`} className="aspect-square rounded-2xl overflow-hidden border border-black bg-slate-100">
-                <img src={url} alt={`Portfolio ${index + 1}`} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
-              </div>
-            ))}
-            {portfolioItems.map((item) => (
-               <div key={`complex-${item.id}`} className="aspect-square rounded-2xl overflow-hidden border border-black bg-slate-100 relative group">
-                 {item.imageUrls?.[0] ? (
-                  <img src={item.imageUrls[0]} alt={item.title} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
-                 ) : (
-                  <div className="flex items-center justify-center h-full w-full bg-slate-100">
-                    <ImageIcon className="w-8 h-8 text-slate-300" />
-                  </div>
-                 )}
-                 <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent flex flex-col justify-end p-4">
-                    <h4 className="text-white font-bold text-sm leading-tight mb-1">{item.title}</h4>
-                    {item.description && (
-                      <p className="text-white/80 text-[10px] line-clamp-2">{item.description}</p>
-                    )}
-                 </div>
-               </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Frequently Asked Questions */}
-      {((profile.faqs && profile.faqs.length > 0) || isOwnProfile) && (
-        <div id="faqs" className="bg-white rounded-3xl border border-black shadow-sm p-6 sm:p-8 mb-8">
-          <div className="flex items-center justify-between mb-6">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-indigo-50 border border-indigo-200 flex items-center justify-center text-indigo-600 shrink-0">
-                <HelpCircle className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-xl font-bold text-slate-900">Frequently Asked Questions</h3>
-                <p className="text-xs text-slate-500 font-medium mt-0.5">Quick answers provided directly by {profile.name || "this trader"}</p>
+      {(() => {
+        const safeBasicPortfolio = Array.isArray(profile.portfolio)
+          ? profile.portfolio
+              .map((rawUrl: unknown) => getSafePublicImageUrl(rawUrl))
+              .filter((u): u is string => Boolean(u))
+          : [];
+        if (safeBasicPortfolio.length === 0 && portfolioItems.length === 0) return null;
+        return (
+          <div className="bg-white rounded-3xl border border-black shadow-sm p-6 sm:p-8 mb-8">
+            <div className="flex items-center justify-between gap-2 mb-6">
+              <div className="flex items-center gap-2">
+                <div className="w-10 h-10 bg-orange-50 rounded-xl border border-black flex items-center justify-center text-orange-600">
+                  <ImageIcon className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-xl font-black text-black">Work Portfolio</h3>
+                  <p className="text-xs text-black/70 font-medium">Tap any photo to inspect full size</p>
+                </div>
               </div>
             </div>
-            {isOwnProfile && (
-              <Link
-                to="/profile#faqs"
-                className="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold rounded-xl border border-blue-200 transition-colors flex items-center gap-1 shrink-0"
-              >
-                <Pencil className="w-3 h-3" />
-                Edit FAQs
-              </Link>
-            )}
-          </div>
-
-          {profile.faqs && profile.faqs.length > 0 ? (
-            <div className="space-y-3">
-              {profile.faqs.map((faq: any, idx: number) => {
-                const faqId = faq.id || `faq_${idx}`;
-                const isOpen = openFaqIds.includes(faqId) || (profile.faqs?.length || 0) <= 3;
+            <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+              {safeBasicPortfolio.map((safeUrl: string, index: number) => (
+                <button
+                  key={`basic-${index}`}
+                  type="button"
+                  onClick={() =>
+                    setSelectedPortfolioPhoto({
+                      url: safeUrl,
+                      title: `${displayHeader.mainHeading} — Project ${index + 1}`,
+                    })
+                  }
+                  className="aspect-square rounded-2xl overflow-hidden border border-black bg-slate-100 cursor-pointer group focus:outline-none focus:ring-2 focus:ring-blue-600"
+                >
+                  <img
+                    src={safeUrl}
+                    alt={`Portfolio ${index + 1}`}
+                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                    referrerPolicy="no-referrer"
+                  />
+                </button>
+              ))}
+              {portfolioItems.map((item) => {
+                const safeItemUrl = getSafePublicImageUrl(item.imageUrls?.[0]);
                 return (
-                  <div 
-                    key={faqId} 
-                    className="border border-black rounded-2xl overflow-hidden bg-slate-50/60 transition-all hover:bg-slate-50"
+                  <button
+                    key={`complex-${item.id}`}
+                    type="button"
+                    disabled={!safeItemUrl}
+                    onClick={() => {
+                      if (safeItemUrl) {
+                        setSelectedPortfolioPhoto({
+                          url: safeItemUrl,
+                          title: item.title,
+                          description: item.description,
+                        });
+                      }
+                    }}
+                    className="aspect-square rounded-2xl overflow-hidden border border-black bg-slate-100 relative group text-left cursor-pointer disabled:cursor-default focus:outline-none focus:ring-2 focus:ring-blue-600"
                   >
-                    <button
-                      type="button"
-                      onClick={() => toggleFaq(faqId)}
-                      className="w-full text-left p-4 flex items-center justify-between gap-3 font-bold text-sm text-slate-900 cursor-pointer"
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <span className="w-2 h-2 rounded-full bg-indigo-600 shrink-0" />
-                        <span>{faq.question}</span>
+                    {safeItemUrl ? (
+                      <img
+                        src={safeItemUrl}
+                        alt={item.title}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        referrerPolicy="no-referrer"
+                      />
+                    ) : (
+                      <div className="flex items-center justify-center h-full w-full bg-slate-100">
+                        <ImageIcon className="w-8 h-8 text-slate-300" />
                       </div>
-                      <ChevronDown className={cn("w-4 h-4 text-slate-500 shrink-0 transition-transform duration-200", isOpen && "rotate-180")} />
-                    </button>
-                    
-                    <AnimatePresence>
-                      {isOpen && (
-                        <motion.div
-                          initial={{ height: 0, opacity: 0 }}
-                          animate={{ height: "auto", opacity: 1 }}
-                          exit={{ height: 0, opacity: 0 }}
-                          transition={{ duration: 0.2 }}
-                          className="overflow-hidden"
-                        >
-                          <div className="px-4 pb-4 pt-1 border-t border-black/10 text-xs text-slate-700 leading-relaxed font-medium bg-white/80">
-                            <div className="pl-3 border-l-2 border-indigo-500/60 py-1">
-                              {faq.answer}
-                            </div>
-                          </div>
-                        </motion.div>
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent flex flex-col justify-end p-4">
+                      <h4 className="text-white font-bold text-sm leading-tight mb-1">{item.title}</h4>
+                      {item.description && (
+                        <p className="text-white/80 text-[10px] line-clamp-2">{item.description}</p>
                       )}
-                    </AnimatePresence>
-                  </div>
+                    </div>
+                  </button>
                 );
               })}
             </div>
-          ) : (
-            <div className="text-center py-8 bg-slate-50 rounded-2xl border border-dashed border-black/30 p-4">
-              <HelpCircle className="w-8 h-8 text-slate-300 mx-auto mb-2" />
-              <p className="text-xs text-slate-500 font-medium">No frequently asked questions added yet.</p>
+          </div>
+        );
+      })()}
+
+      {/* Standard Rates & Pricing Guide */}
+      {(hasConfiguredStandardRates(profile) || isOwnProfile) && (() => {
+        const standardRates = resolveStandardRates(profile);
+        const hasAnyRate = hasConfiguredStandardRates(profile);
+        return (
+          <div id="rates" className="bg-white rounded-3xl border border-black shadow-sm p-6 sm:p-8 mb-8">
+            <div className="flex items-center justify-between gap-3 mb-5">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-blue-50 border border-black flex items-center justify-center text-blue-700 shrink-0">
+                  <PoundSterling className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-xl font-black text-black">Standard Rates &amp; Pricing Guide</h3>
+                  <p className="text-xs text-black font-medium mt-0.5">
+                    Transparent guide rates published by {profile.name || "this trader"}
+                  </p>
+                </div>
+              </div>
               {isOwnProfile && (
                 <Link
-                  to="/profile#faqs"
-                  className="mt-3 inline-flex items-center gap-1.5 px-4 py-2 bg-blue-600 text-white text-xs font-bold rounded-xl hover:bg-blue-700 transition-colors shadow-sm"
+                  to="/profile#rates"
+                  className="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-black text-xs font-black rounded-xl border border-black transition-colors flex items-center gap-1 shrink-0"
                 >
-                  + Add FAQs in Business Dashboard
+                  <Pencil className="w-3 h-3" />
+                  Edit Rates
                 </Link>
               )}
             </div>
-          )}
-        </div>
-      )}
+
+            {hasAnyRate ? (
+              <div className="space-y-3">
+                <div className={cn("grid gap-3", standardRates.dayRate !== null ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-2")}>
+                  <div className="bg-slate-50 rounded-2xl border border-black p-4 text-center">
+                    <p className="text-[10px] font-black uppercase tracking-widest text-black mb-1">Call-Out Fee</p>
+                    <p className="text-xl font-black text-black">
+                      {formatCallOutFeeDisplay(standardRates.callOutFee, "Not set")}
+                    </p>
+                  </div>
+                  <div className="bg-slate-50 rounded-2xl border border-black p-4 text-center">
+                    <p className="text-[10px] font-black uppercase tracking-widest text-black mb-1">Hourly Rate</p>
+                    <p className="text-xl font-black text-black">
+                      {formatHourlyRateDisplay(standardRates.hourlyRate, "Quote on request")}
+                    </p>
+                  </div>
+                  {standardRates.dayRate !== null && (
+                    <div className="bg-slate-50 rounded-2xl border border-black p-4 text-center">
+                      <p className="text-[10px] font-black uppercase tracking-widest text-black mb-1">Day Rate</p>
+                      <p className="text-xl font-black text-black">
+                        {formatDayRateDisplay(standardRates.dayRate, "Not set")}
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {standardRates.extraInfo && (
+                  <div className="bg-slate-50 rounded-2xl border border-black p-3.5 text-xs font-medium text-black">
+                    <span className="font-black">Pricing Note: </span>
+                    {standardRates.extraInfo}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="text-center py-6 bg-slate-50 rounded-2xl border border-dashed border-black p-4">
+                <p className="text-xs text-black font-medium">No standard rates published yet.</p>
+                {isOwnProfile && (
+                  <Link
+                    to="/profile#rates"
+                    className="mt-3 inline-flex items-center gap-1.5 px-4 py-2 bg-blue-600 text-white text-xs font-black rounded-xl border border-black hover:bg-blue-700 transition-colors shadow-sm"
+                  >
+                    + Add Standard Rates in Profile
+                  </Link>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Frequently Asked Questions */}
+      {(() => {
+        const cleanFaqs = sanitizeFaqsList(profile.faqs);
+        if (cleanFaqs.length === 0 && !isOwnProfile) return null;
+        return (
+          <div id="faqs" className="bg-white rounded-3xl border border-black shadow-sm p-6 sm:p-8 mb-8">
+            <div className="flex items-center justify-between mb-6 gap-2">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-indigo-50 border border-black flex items-center justify-center text-indigo-600 shrink-0">
+                  <HelpCircle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-xl font-black text-black">Frequently Asked Questions</h3>
+                  <p className="text-xs text-black font-medium mt-0.5">Quick answers provided directly by {profile.name || "this trader"}</p>
+                </div>
+              </div>
+              {isOwnProfile && (
+                <Link
+                  to="/profile#faqs"
+                  className="px-3 py-1.5 bg-blue-50 hover:bg-blue-100 text-black text-xs font-black rounded-xl border border-black transition-colors flex items-center gap-1 shrink-0"
+                >
+                  <Pencil className="w-3 h-3" />
+                  Edit FAQs
+                </Link>
+              )}
+            </div>
+
+            {cleanFaqs.length > 0 ? (
+              <div className="space-y-3">
+                {cleanFaqs.map((faq, idx) => {
+                  const faqId = faq.id || `faq_${idx}`;
+                  const isOpen = openFaqIds.includes(faqId);
+                  return (
+                    <div
+                      key={faqId}
+                      className="border border-black rounded-2xl overflow-hidden bg-slate-50/60 transition-all hover:bg-slate-50"
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={isOpen}
+                        onClick={() => toggleFaq(faqId)}
+                        className="w-full text-left p-4 flex items-center justify-between gap-3 font-bold text-sm text-black cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2.5">
+                          <span className="w-2 h-2 rounded-full bg-indigo-600 shrink-0" />
+                          <span>{faq.question}</span>
+                        </div>
+                        <ChevronDown className={cn("w-4 h-4 text-black shrink-0 transition-transform duration-200", isOpen && "rotate-180")} />
+                      </button>
+
+                      <AnimatePresence initial={false}>
+                        {isOpen && (
+                          <motion.div
+                            initial={{ height: 0, opacity: 0 }}
+                            animate={{ height: "auto", opacity: 1 }}
+                            exit={{ height: 0, opacity: 0 }}
+                            transition={{ duration: 0.2 }}
+                            className="overflow-hidden"
+                          >
+                            <div className="px-4 pb-4 pt-2 border-t border-black/20 text-xs text-black leading-relaxed font-medium bg-white">
+                              <div className="pl-3 border-l-2 border-indigo-600 py-1 whitespace-pre-line">
+                                {faq.answer}
+                              </div>
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="text-center py-8 bg-slate-50 rounded-2xl border border-dashed border-black p-4">
+                <HelpCircle className="w-8 h-8 text-slate-400 mx-auto mb-2" />
+                <p className="text-xs text-black font-medium">No frequently asked questions added yet.</p>
+                {isOwnProfile && (
+                  <Link
+                    to="/profile#faqs"
+                    className="mt-3 inline-flex items-center gap-1.5 px-4 py-2 bg-blue-600 text-white text-xs font-black rounded-xl border border-black hover:bg-blue-700 transition-colors shadow-sm"
+                  >
+                    + Add FAQs in Business Dashboard
+                  </Link>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Reviews */}
       <div className="space-y-6 mb-24">
         <div className="flex items-center justify-between">
-          <h3 className="text-xl font-bold text-slate-900">Client Reviews</h3>
-          <div className="flex items-center gap-1 text-orange-500">
-            <Star className="w-4 h-4 fill-current" />
-            <span className="font-bold">{profile.rating?.toFixed(1) || "5.0"}</span>
-            <span className="text-slate-400 text-sm font-medium">({profile.totalReviews || 0})</span>
-          </div>
+          <h3 className="text-xl font-black text-black">Client Reviews</h3>
+          {(() => {
+            const reviewsRating = getCanonicalRating(profile);
+            const reviewsTotal = getCanonicalReviewCount(profile);
+            return (
+              <div className="flex items-center gap-1 text-orange-600">
+                <Star className={cn("w-4 h-4", reviewsRating !== null ? "fill-current" : "text-slate-400")} />
+                <span className="font-black text-black">{reviewsRating !== null ? reviewsRating.toFixed(1) : "New"}</span>
+                <span className="text-black/70 text-sm font-medium">({reviewsTotal})</span>
+              </div>
+            );
+          })()}
         </div>
 
         {loadingReviews ? (
@@ -1455,22 +1718,51 @@ export default function PublicProfile() {
         {!currentUser ? (
           <div className="max-w-2xl mx-auto">
             <button 
+              type="button"
               onClick={() => navigate("/login")}
-              className="w-full bg-blue-600 text-white py-4 rounded-2xl font-bold hover:bg-blue-700 transition-colors shadow-lg shadow-blue-200 flex items-center justify-center gap-2"
+              className="w-full bg-blue-600 text-white py-4 rounded-2xl font-bold hover:bg-blue-700 transition-colors shadow-lg shadow-blue-200 flex items-center justify-center gap-2 border border-black"
             >
               <UserPlus className="w-5 h-5" />
-              Sign In to Contact {profile.name}
+              Sign In to Contact {displayHeader.mainHeading}
             </button>
+          </div>
+        ) : isOwnProfile ? (
+          <div className="max-w-2xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="text-center sm:text-left">
+              <p className="text-xs font-black uppercase tracking-wider text-black">
+                Viewing Your Public Profile
+              </p>
+              <p className="text-xs text-black/70 font-medium">
+                This is how homeowners and clients see your profile.
+              </p>
+            </div>
+            <div className="flex items-center gap-2.5 w-full sm:w-auto">
+              <Link
+                to="/profile"
+                className="flex-1 sm:flex-initial px-4 py-3 bg-white border border-black text-black rounded-2xl text-xs font-black hover:bg-slate-50 transition-colors flex items-center justify-center gap-1.5"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                Edit Profile
+              </Link>
+              <button
+                type="button"
+                onClick={handleShareProfile}
+                className="flex-1 sm:flex-initial px-4 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl text-xs font-black border border-black transition-colors flex items-center justify-center gap-1.5 shadow-sm"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                Share Profile
+              </button>
+            </div>
           </div>
         ) : !isProfileAcceptingNewWork(profile) ? (
           <div className="max-w-2xl mx-auto">
-            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-center gap-3">
-              <div className="w-10 h-10 rounded-full bg-amber-100 flex items-center justify-center shrink-0">
-                <Clock className="w-5 h-5 text-amber-600" />
+            <div className="bg-amber-50 border border-black rounded-2xl p-4 flex items-center gap-3">
+              <div className="w-10 h-10 rounded-full bg-amber-100 border border-black flex items-center justify-center shrink-0">
+                <Clock className="w-5 h-5 text-amber-700" />
               </div>
               <div>
-                <p className="text-sm font-bold text-amber-900">{profile.name} is currently not accepting new requests</p>
-                <p className="text-xs text-amber-700">This tradesperson has paused new work. Please check back later or try another tradesperson.</p>
+                <p className="text-sm font-bold text-black">{displayHeader.mainHeading} is currently not accepting new requests</p>
+                <p className="text-xs text-black/80">This tradesperson has paused new work. Please check back later or try another tradesperson.</p>
               </div>
             </div>
           </div>
@@ -1860,6 +2152,53 @@ export default function PublicProfile() {
                 </div>
               </div>
               <div className="h-4 bg-white shrink-0 sm:hidden" />
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Portfolio Fullscreen Lightbox Modal */}
+      <AnimatePresence>
+        {selectedPortfolioPhoto && (
+          <div
+            className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm"
+            onClick={() => setSelectedPortfolioPhoto(null)}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              onClick={(e) => e.stopPropagation()}
+              className="relative max-w-3xl w-full bg-white rounded-3xl border border-black overflow-hidden shadow-2xl"
+            >
+              <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-black bg-white">
+                <p className="text-sm font-black text-black truncate">
+                  {selectedPortfolioPhoto.title || "Portfolio Photo"}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setSelectedPortfolioPhoto(null)}
+                  aria-label="Close photo preview"
+                  className="p-1.5 rounded-xl border border-black bg-slate-50 hover:bg-slate-100 text-black transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="bg-slate-950 flex items-center justify-center max-h-[70vh] overflow-hidden">
+                <img
+                  src={selectedPortfolioPhoto.url}
+                  alt={selectedPortfolioPhoto.title || "Portfolio Photo"}
+                  className="max-h-[70vh] w-auto object-contain"
+                  referrerPolicy="no-referrer"
+                />
+              </div>
+              {selectedPortfolioPhoto.description && (
+                <div className="px-5 py-3.5 border-t border-black bg-white">
+                  <p className="text-xs font-medium text-black leading-relaxed">
+                    {selectedPortfolioPhoto.description}
+                  </p>
+                </div>
+              )}
             </motion.div>
           </div>
         )}

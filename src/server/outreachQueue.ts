@@ -1,5 +1,10 @@
 import admin from "firebase-admin";
 import { BadRequestError, ForbiddenError, ServiceUnavailableError } from "./httpErrors.ts";
+import {
+  buildOutreachQueueIdempotencyKey,
+  formatUkWhatsAppNumber,
+  isValidOutreachEmail,
+} from "../lib/outreachAgentHelpers.ts";
 
 export type OutreachChannel = "email" | "whatsapp" | "sms";
 export type OutreachDeliveryStatus =
@@ -43,6 +48,7 @@ export interface OutreachQueueRecord {
   queuedByAdminEmail: string | null;
   createdAt: string;
   updatedAt: string;
+  deduplicated?: boolean;
 }
 
 const ALLOWED_CHANNELS = new Set<OutreachChannel>(["email", "whatsapp", "sms"]);
@@ -83,6 +89,7 @@ export function detectOutreachProviderConfigured(
  * AT-OUTREACH-02: Durable server-backed outreach outbound message queue.
  * Never fabricates "sent" status — persists honest `queued` (when a transport provider
  * is configured for worker dispatch) or `skipped_no_provider` when unconfigured.
+ * Enforces recipient format validation and deterministic daily idempotency per lead + channel.
  */
 export async function enqueueOutreachMessageCommand(
   input: EnqueueOutreachInput
@@ -102,13 +109,46 @@ export async function enqueueOutreachMessageCommand(
 
   const leadId = String(input.leadId || "").trim().slice(0, 120);
   const businessName = String(input.businessName || "").trim().slice(0, 160);
-  const recipient = String(input.recipient || "").trim().slice(0, 160);
+  const rawRecipient = String(input.recipient || "").trim().slice(0, 160);
   const body = String(input.body || "").trim().slice(0, 4000);
-  const subject = input.subject ? String(input.subject).trim().slice(0, 200) : null;
+  const subject = input.subject ? String(input.subject).replace(/[\r\n]+/g, " ").trim().slice(0, 200) : null;
   const campaignName = input.campaignName ? String(input.campaignName).trim().slice(0, 160) : null;
 
-  if (!leadId || !businessName || !recipient || !body) {
+  if (!leadId || !businessName || !rawRecipient || !body) {
     throw new BadRequestError("leadId, businessName, recipient, and body are required.");
+  }
+
+  if (/[\r\n\u0000-\u001F\u007F]/.test(rawRecipient)) {
+    throw new BadRequestError("Recipient contains invalid control characters.");
+  }
+
+  let normalizedRecipient = rawRecipient;
+  if (channel === "email") {
+    if (!isValidOutreachEmail(rawRecipient)) {
+      throw new BadRequestError("A valid email address is required for email outreach.");
+    }
+  } else {
+    const e164Digits = formatUkWhatsAppNumber(rawRecipient);
+    if (!e164Digits) {
+      throw new BadRequestError(`A valid UK or international phone number is required for ${channel} outreach.`);
+    }
+    normalizedRecipient = `+${e164Digits}`;
+  }
+
+  const queueDocId = buildOutreachQueueIdempotencyKey(leadId, channel, now.getTime());
+  const docRef = db.collection("outreach_outbound_queue").doc(queueDocId);
+
+  if (typeof docRef.get === "function") {
+    const existingSnap = await docRef.get();
+    if (existingSnap?.exists) {
+      const existingData =
+        typeof existingSnap.data === "function" ? existingSnap.data() : existingSnap.data;
+      return {
+        ...(existingData || {}),
+        id: docRef.id,
+        deduplicated: true,
+      } as OutreachQueueRecord;
+    }
   }
 
   const providerConfigured = detectOutreachProviderConfigured(channel, input.providerConfig);
@@ -117,7 +157,6 @@ export async function enqueueOutreachMessageCommand(
     ? `Queued for authoritative ${channel} delivery worker.`
     : `No outbound ${channel} provider configured — persisted in queue with status 'skipped_no_provider' (not delivered).`;
 
-  const docRef = db.collection("outreach_outbound_queue").doc();
   const tsIso = serverTimestampOrIso(now);
 
   const record: OutreachQueueRecord = {
@@ -125,7 +164,7 @@ export async function enqueueOutreachMessageCommand(
     leadId,
     businessName,
     channel,
-    recipient,
+    recipient: normalizedRecipient,
     subject,
     body,
     campaignName,

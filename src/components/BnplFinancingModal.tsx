@@ -1,13 +1,28 @@
 import React, { useEffect, useState } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion, AnimatePresence } from "motion/react";
 import {
-  CreditCard, ShieldCheck, ArrowRight, X, Clock, Info
+  CreditCard,
+  ShieldCheck,
+  ArrowRight,
+  X,
+  Clock,
+  Info,
 } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/src/lib/utils";
 import { useDialogA11y } from "@/src/lib/useDialogA11y";
 import { db, doc, onSnapshot } from "@/src/firebase";
 import { FlexiPayMode, resolveFlexiPayMode } from "@/src/lib/marketplaceContracts";
+import {
+  FLEXIPAY_MAX_AMOUNT,
+  FLEXIPAY_MIN_AMOUNT,
+  FLEXIPAY_TERMS,
+  FlexiPayTermMonths,
+  calculateFlexiPayPlan,
+  clampFlexiPayAmount,
+  formatGbpExact,
+  getRepresentativeAprForTerm,
+} from "@/src/lib/monetizationPerksHelpers";
 
 interface BnplFinancingModalProps {
   isOpen: boolean;
@@ -26,8 +41,10 @@ export default function BnplFinancingModal({
   onSelectPlan,
   flexiPayMode: explicitMode,
 }: BnplFinancingModalProps) {
-  const [repairAmount, setRepairAmount] = useState<number>(initialAmount >= 500 ? initialAmount : 1500);
-  const [selectedTerm, setSelectedTerm] = useState<number>(12); // 3, 6, 12, 24, 36 months
+  const initialClamped = clampFlexiPayAmount(initialAmount);
+  const [repairAmount, setRepairAmount] = useState<number>(initialClamped);
+  const [amountDraft, setAmountDraft] = useState<string>(String(initialClamped));
+  const [selectedTerm, setSelectedTerm] = useState<FlexiPayTermMonths>(12);
   const [depositAmount] = useState<number>(0);
   const [configMode, setConfigMode] = useState<FlexiPayMode>(explicitMode || "coming_soon");
   const dialogRef = useDialogA11y<HTMLDivElement>(isOpen, onClose);
@@ -53,9 +70,9 @@ export default function BnplFinancingModal({
   }, [explicitMode, isOpen]);
 
   useEffect(() => {
-    if (initialAmount >= 500) {
-      setRepairAmount(initialAmount);
-    }
+    const next = clampFlexiPayAmount(initialAmount);
+    setRepairAmount(next);
+    setAmountDraft(String(next));
   }, [initialAmount]);
 
   if (!isOpen) return null;
@@ -63,11 +80,20 @@ export default function BnplFinancingModal({
   const activeMode: FlexiPayMode = explicitMode || configMode;
   if (activeMode === "off") return null;
 
+  const handleBackdropClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.target === e.currentTarget) {
+      onClose();
+    }
+  };
+
   // Transparent "Coming Soon" mode controlled by Admin
   if (activeMode === "coming_soon") {
     return (
       <AnimatePresence>
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+        <div
+          onClick={handleBackdropClick}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
+        >
           <motion.div
             ref={dialogRef}
             role="dialog"
@@ -82,7 +108,7 @@ export default function BnplFinancingModal({
             <div className="flex items-start justify-between gap-3 border-b border-black/15 pb-4">
               <div className="space-y-1.5">
                 <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-100 border border-black text-black text-[11px] font-black uppercase tracking-wider">
-                  <Clock className="w-3.5 h-3.5 text-amber-700" />
+                  <Clock className="w-3.5 h-3.5 text-amber-800" />
                   <span>Coming Soon</span>
                 </div>
                 <h2 id="bnpl-coming-soon-title" className="text-xl font-black text-black tracking-tight">
@@ -93,7 +119,7 @@ export default function BnplFinancingModal({
                 type="button"
                 onClick={onClose}
                 aria-label="Close FlexiPay Coming Soon dialog"
-                className="p-2 text-black hover:bg-slate-100 rounded-xl border border-black/20 transition shrink-0 cursor-pointer"
+                className="p-2 text-black hover:bg-slate-100 rounded-xl border border-black transition shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -132,45 +158,50 @@ export default function BnplFinancingModal({
     );
   }
 
-  // Live Mode: Illustrative Monthly Repayment Calculator (No fake credit check or internal merchant margin copy)
-  const financedAmount = Math.max(0, repairAmount - depositAmount);
+  // Live Mode: Illustrative Monthly Repayment Calculator
+  const plan = calculateFlexiPayPlan({
+    repairAmount,
+    termMonths: selectedTerm,
+    depositAmount,
+  });
 
-  let apr = 0; // Representative illustrative 0% APR for 3 & 6 months
-  if (selectedTerm === 12) apr = 4.9;
-  if (selectedTerm === 24) apr = 7.9;
-  if (selectedTerm === 36) apr = 9.9;
+  const handleAmountInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const digitsOnly = e.target.value.replace(/[^\d]/g, "").slice(0, 6);
+    setAmountDraft(digitsOnly);
+    if (digitsOnly.length > 0) {
+      const parsed = parseInt(digitsOnly, 10);
+      if (Number.isFinite(parsed)) {
+        setRepairAmount(clampFlexiPayAmount(parsed));
+      }
+    }
+  };
 
-  const monthlyRate = apr / 100 / 12;
-  let monthlyPayment = 0;
-  if (apr === 0) {
-    monthlyPayment = financedAmount / selectedTerm;
-  } else {
-    monthlyPayment =
-      (financedAmount * monthlyRate * Math.pow(1 + monthlyRate, selectedTerm)) /
-      (Math.pow(1 + monthlyRate, selectedTerm) - 1);
-  }
+  const handleAmountInputBlur = () => {
+    const clamped = clampFlexiPayAmount(amountDraft);
+    setRepairAmount(clamped);
+    setAmountDraft(String(clamped));
+  };
 
-  const totalRepayable = monthlyPayment * selectedTerm + depositAmount;
-  const totalInterest = totalRepayable - repairAmount;
+  const handleSliderChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const clamped = clampFlexiPayAmount(parseInt(e.target.value, 10));
+    setRepairAmount(clamped);
+    setAmountDraft(String(clamped));
+  };
 
   const handleConfirmPlan = () => {
-    const plan = {
-      repairAmount,
-      depositAmount,
-      financedAmount,
-      termMonths: selectedTerm,
-      monthlyPayment: Math.round(monthlyPayment * 100) / 100,
-      apr,
-      totalRepayable: Math.round(totalRepayable * 100) / 100,
-    };
     if (onSelectPlan) onSelectPlan(plan);
-    toast.success(`Illustrative FlexiPay plan noted: £${Math.round(monthlyPayment)}/mo over ${selectedTerm} months.`);
+    toast.success(
+      `Illustrative FlexiPay plan noted: ${formatGbpExact(plan.monthlyPayment)}/mo over ${plan.termMonths} months.`
+    );
     onClose();
   };
 
   return (
     <AnimatePresence>
-      <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+      <div
+        onClick={handleBackdropClick}
+        className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
+      >
         <motion.div
           ref={dialogRef}
           role="dialog"
@@ -191,7 +222,7 @@ export default function BnplFinancingModal({
               <h2 id="bnpl-financing-modal-title" className="text-2xl font-black text-black tracking-tight">
                 Illustrative Payment Plan Calculator
               </h2>
-              <p className="text-xs text-slate-700 font-semibold">
+              <p className="text-xs text-black/80 font-semibold">
                 Estimate monthly repayments for major home repairs (£1,000–£25,000). Subject to status and lender terms.
               </p>
             </div>
@@ -199,7 +230,7 @@ export default function BnplFinancingModal({
               type="button"
               onClick={onClose}
               aria-label="Close FlexiPay financing modal"
-              className="p-2 text-black hover:bg-slate-100 rounded-xl border border-black/20 transition shrink-0 cursor-pointer"
+              className="p-2 text-black hover:bg-slate-100 rounded-xl border border-black transition shrink-0 cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
@@ -208,21 +239,22 @@ export default function BnplFinancingModal({
           <div className="bg-slate-50 p-4 rounded-2xl border border-black space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <p className="text-[10px] font-black uppercase tracking-wider text-slate-600">Repair Project</p>
+                <p className="text-[10px] font-black uppercase tracking-wider text-black/75">Repair Project</p>
                 <h4 className="text-sm font-black text-black">{jobTitle}</h4>
               </div>
               <div className="flex items-center gap-2">
-                <label htmlFor="bnpl-repair-cost-input" className="text-xs font-extrabold text-black">Cost:</label>
+                <label htmlFor="bnpl-repair-cost-input" className="text-xs font-extrabold text-black">
+                  Cost:
+                </label>
                 <div className="relative">
                   <span className="absolute left-3 top-1/2 -translate-y-1/2 font-black text-black text-sm">£</span>
                   <input
                     id="bnpl-repair-cost-input"
-                    type="number"
-                    min={1000}
-                    max={25000}
-                    step={100}
-                    value={repairAmount}
-                    onChange={(e) => setRepairAmount(Math.max(500, parseInt(e.target.value, 10) || 0))}
+                    type="text"
+                    inputMode="numeric"
+                    value={amountDraft}
+                    onChange={handleAmountInputChange}
+                    onBlur={handleAmountInputBlur}
                     className="w-32 pl-7 pr-3 py-1.5 bg-white border border-black rounded-xl text-sm font-black text-black focus:outline-none focus:ring-2 focus:ring-indigo-600"
                   />
                 </div>
@@ -231,18 +263,18 @@ export default function BnplFinancingModal({
 
             <div className="space-y-1">
               <div className="flex justify-between text-[10px] font-bold text-black">
-                <span>£1,000</span>
+                <span>£{FLEXIPAY_MIN_AMOUNT.toLocaleString("en-GB")}</span>
                 <span>£10,000</span>
-                <span>£25,000</span>
+                <span>£{FLEXIPAY_MAX_AMOUNT.toLocaleString("en-GB")}</span>
               </div>
               <input
                 type="range"
                 aria-label="Repair financing amount slider"
-                min={1000}
-                max={25000}
+                min={FLEXIPAY_MIN_AMOUNT}
+                max={FLEXIPAY_MAX_AMOUNT}
                 step={250}
-                value={repairAmount}
-                onChange={(e) => setRepairAmount(parseInt(e.target.value, 10))}
+                value={plan.repairAmount}
+                onChange={handleSliderChange}
                 className="w-full accent-indigo-600 cursor-pointer"
               />
             </div>
@@ -251,12 +283,14 @@ export default function BnplFinancingModal({
           <div className="space-y-3" role="group" aria-labelledby="bnpl-repayment-period-label">
             <p id="bnpl-repayment-period-label" className="text-xs font-black uppercase text-black flex items-center justify-between">
               <span>Select Repayment Period:</span>
-              <span className="text-indigo-700 font-black">{apr === 0 ? "0% Representative APR" : `${apr}% Representative APR`}</span>
+              <span className="text-indigo-800 font-black">
+                {plan.apr === 0 ? "0% Representative APR" : `${plan.apr}% Representative APR`}
+              </span>
             </p>
 
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-              {[3, 6, 12, 24, 36].map((months) => {
-                const termApr = months <= 6 ? 0 : months === 12 ? 4.9 : months === 24 ? 7.9 : 9.9;
+              {FLEXIPAY_TERMS.map((months) => {
+                const termApr = getRepresentativeAprForTerm(months);
                 return (
                   <button
                     key={months}
@@ -271,12 +305,16 @@ export default function BnplFinancingModal({
                     )}
                   >
                     <span className="text-xs font-black">{months} Months</span>
-                    <span className={cn(
-                      "text-[9px] font-black uppercase px-2 py-0.5 rounded-full",
-                      selectedTerm === months
-                        ? (termApr === 0 ? "bg-emerald-500/20 text-emerald-300" : "bg-indigo-500/20 text-indigo-300")
-                        : "bg-slate-100 text-black"
-                    )}>
+                    <span
+                      className={cn(
+                        "text-[9px] font-black uppercase px-2 py-0.5 rounded-full",
+                        selectedTerm === months
+                          ? termApr === 0
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : "bg-indigo-500/20 text-indigo-300"
+                          : "bg-slate-100 text-black"
+                      )}
+                    >
                       {termApr === 0 ? "0% APR" : `${termApr}% APR`}
                     </span>
                   </button>
@@ -288,18 +326,26 @@ export default function BnplFinancingModal({
           <div className="bg-slate-900 text-white p-6 rounded-3xl border border-white/20 shadow-lg space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-white/15 pb-4">
               <div>
-                <p className="text-[10px] uppercase font-extrabold text-indigo-300 tracking-wider">Estimated Monthly Payment</p>
+                <p className="text-[10px] uppercase font-extrabold text-indigo-300 tracking-wider">
+                  Estimated Monthly Payment
+                </p>
                 <div className="flex items-baseline gap-1 mt-0.5">
-                  <span className="text-3xl font-black text-amber-300">£{monthlyPayment.toFixed(2)}</span>
+                  <span className="text-3xl font-black text-amber-300">
+                    {formatGbpExact(plan.monthlyPayment)}
+                  </span>
                   <span className="text-xs font-bold text-slate-300">/ month</span>
                 </div>
               </div>
 
               <div className="bg-white/10 p-3 rounded-2xl border border-white/20 text-right text-xs">
                 <p className="text-[10px] text-slate-300 font-bold uppercase">Illustrative Total</p>
-                <p className="font-black text-white text-sm">£{totalRepayable.toFixed(2)}</p>
-                {totalInterest > 0 ? (
-                  <p className="text-[10px] text-indigo-300">Estimated Interest: £{totalInterest.toFixed(2)}</p>
+                <p className="font-black text-white text-sm">
+                  {formatGbpExact(plan.totalRepayable)}
+                </p>
+                {plan.totalInterest > 0 ? (
+                  <p className="text-[10px] text-indigo-300">
+                    Estimated Interest: {formatGbpExact(plan.totalInterest)}
+                  </p>
                 ) : (
                   <p className="text-[10px] text-emerald-400 font-bold">0% Representative APR</p>
                 )}

@@ -416,18 +416,40 @@ async function callGemini(params: {
   }
 }
 
-// Additional helper: Polish Bio
+// Additional helper: Polish Bio (Phase C17 hardened — gemini-4-hydrogen + truthful guardrails)
 export async function polishBio(bio: string, trades: string, tags: string): Promise<string> {
-  const prompt = `Rewrite the following bio to be professional and suitable for a tradesperson profile. It must be strictly under 300 characters. Keep it concise, engaging, and highlight their trades: ${trades} and tags: ${tags}.\n\nCurrent Bio:\n${bio}`;
+  const safeBio = stripControlChars(String(bio || "")).trim().slice(0, 800);
+  if (!safeBio) return "";
+  const safeTrades = stripControlChars(String(trades || "")).trim().slice(0, 200);
+  const safeTags = stripControlChars(String(tags || "")).trim().slice(0, 250);
+
+  const prompt = [
+    "Rewrite the tradesperson bio below into clear, professional plain English suitable for UK homeowners.",
+    "Rules:",
+    "- Strictly under 300 characters, plain text only (no markdown, no surrounding quotation marks).",
+    "- Only state facts supported by the provided bio, trades, and tags. Never invent insurance, Gas Safe/NICEIC accreditations, years of experience, or emergency availability unless explicitly present in the current bio.",
+    "- Never include phone numbers, email addresses, or website URLs.",
+    safeTrades ? `Trades: ${safeTrades}` : "",
+    safeTags ? `Tags/Specialties: ${safeTags}` : "",
+    `Current Bio:\n${safeBio}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
   try {
     const response = await callGemini({
       prompt,
-      model: "gemini-2.5-flash",
+      model: DEFAULT_FAST_AI_MODEL,
     });
-    return response.text?.trim() || bio;
+    const cleaned = stripControlChars(String(response.text || ""))
+      .trim()
+      .replace(/^["'`]+|["'`]+$/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return (cleaned || safeBio).slice(0, 300).trim();
   } catch (err) {
     console.error("polishBio error:", err);
-    return bio;
+    return safeBio;
   }
 }
 
@@ -3278,16 +3300,16 @@ Return a JSON object with field: conciergeSummary`;
       case "trader_outreach_pack": {
         const { lead, onboardingUrl } = payload || {};
         const prompt = `Act as Chief AI Trader Outreach & Growth Specialist for AnyTrader UK.
-Generate an irresistible, ultra-professional outreach campaign pack for this prospect sourced from ${lead?.source || "directory"}:
+Generate a professional, scope-compliant outreach campaign pack for this prospect sourced from ${lead?.source || "directory"}:
 
 STRICT PLATFORM SCOPE GUARDRAILS (MANDATORY & NON-NEGOTIABLE):
 1. NEVER promise guaranteed job numbers or fixed income amounts.
-2. NEVER offer 0% platform fees forever or custom fee waivers outside official rates (15% PAYG default, reduced to 10% Pro, 5% Premium, 3% Platinum).
+2. NEVER offer 0% platform fees forever or custom fee waivers (e.g. "0% commission on first 3 jobs") outside official rates (15% PAYG default, reduced to 10% Pro, 5% Premium, 3% Platinum).
 3. NEVER promise exclusive regional monopolies or territory rights.
 4. NEVER claim AnyTrader allows skipping statutory verification (e.g. Gas Safe, EICR, PLI insurance, or Stripe identity checks).
 5. NEVER promise free physical tools, equipment giveaways, or cash sign-up bonuses.
 6. NEVER claim AnyTrader acts as an employer, insurer, or guarantor of homeowner payments outside Stripe Escrow.
-7. ALWAYS stick strictly to AnyTrader's actual scope: £0 monthly listing, £0 upfront lead fees, pre-inspected Property Passport job specs, and 1-tap WhatsApp privacy bridge.
+7. ALWAYS stick strictly to AnyTrader's actual scope: £0 monthly listing, £0 upfront lead fees, optional Verified Video credentials (+25 reputation match score points once verified), pre-inspected Property Passport job specs, and 1-tap WhatsApp privacy bridge.
 
 Lead Details:
 - Business Name: ${lead?.businessName}
@@ -3297,10 +3319,16 @@ Lead Details:
 - Rating/Source Notes: ${lead?.rating || "Top directory listing"} ${lead?.notes || ""}
 - Onboarding URL: ${onboardingUrl}
 
-Return a JSON object with fields: whatsappDirectPitch, coldEmailPitch, smsNotificationText, headlineAngle, followUpHook`;
+Return a JSON object with EXACTLY these fields:
+- emailSubject: string
+- emailBody: string
+- whatsappMessage: string
+- callScript: { opening: string, valuePitch: string, objectionHandlers: Array<{ objection: string, response: string }>, closingCallToAction: string }
+- valueHighlights: string[]
+- onboardingStrategyBlueprint: { primaryTargetAngle: string, estimatedConversionProbability: string, recommendedSequence: string[], psychologicalTriggers: string[], competitorDifferentiator: string }`;
         const res = await callGemini({
           prompt,
-          model: "gemini-2.5-flash",
+          model: DEFAULT_FAST_AI_MODEL,
           config: { responseMimeType: "application/json" }
         });
         return res.text ? JSON.parse(res.text) : null;
@@ -3310,6 +3338,7 @@ Return a JSON object with fields: whatsappDirectPitch, coldEmailPitch, smsNotifi
         const rawText = String(payload?.rawText || "");
         const prompt = `Act as an AI Lead Data Parser for AnyTrader.
 Analyze the following raw text copied from directory listings and extract all individual trader/business listings into structured objects.
+If a phone number or email is not present in the input text, return an empty string "" instead of inventing placeholder contact data.
 
 Raw Input Text:
 """
@@ -3327,7 +3356,7 @@ Return a JSON object containing an array "leads" with objects containing:
 - notes: string or null`;
         const res = await callGemini({
           prompt,
-          model: "gemini-2.5-flash",
+          model: DEFAULT_FAST_AI_MODEL,
           config: { responseMimeType: "application/json" }
         });
         return res.text ? JSON.parse(res.text) : null;
@@ -3338,14 +3367,15 @@ Return a JSON object containing an array "leads" with objects containing:
         const prompt = `Act as Chief Consumer Growth & Community Outreach Strategist for AnyTrader UK.
 Generate a high-converting, PECR & GDPR compliant Public & Homeowner Onboarding Campaign for ${targetCityOrPostcode} focusing on ${focusCategory}.
 
-Return a JSON object with:
-- nextdoorCommunityPost: { title, body, callToAction }
-- localFacebookGroupPost: { title, body, callToAction }
-- physicalFlyerCopy: { headline, bulletPoints, callToAction }
-- recommendedHashtags: string[]`;
+Return a JSON object with EXACTLY these fields:
+- nextdoorCommunityPost: { title: string, body: string, callToAction: string }
+- propertyPassportInvite: { headline: string, emailOrLetterBody: string, valuePoints: string[] }
+- voucherReferralCampaign: { headline: string, shareableWhatsAppText: string, voucherAmount: string }
+- localPrintFlyerCopy: { frontHeadline: string, backDetails: string[], footerDisclaimer: string }
+- gdprComplianceNotice: string`;
         const res = await callGemini({
           prompt,
-          model: "gemini-2.5-flash",
+          model: DEFAULT_FAST_AI_MODEL,
           config: { responseMimeType: "application/json" }
         });
         return res.text ? JSON.parse(res.text) : null;

@@ -508,8 +508,10 @@ export async function executeJobLifecycleCommand(
             if (pubExists) {
               transaction.update(db.collection("public_profiles").doc(assignedTraderId), {
                 totalJobsDone: nextTotalJobs,
+                completedJobsCount: nextTotalJobs,
                 completedJobs: nextTotalJobs,
                 jobsCompleted: nextTotalJobs,
+                boostedEmergencyJobsDone: nextBoostedDone,
                 updatedAt: nowIso,
               });
             }

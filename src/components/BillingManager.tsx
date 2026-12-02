@@ -1,17 +1,24 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import { useAuth } from "./AuthProvider";
-import { auth, db, doc, onSnapshot, updateDoc, collection, addDoc, serverTimestamp } from "@/src/firebase";
-import { motion, AnimatePresence } from "motion/react";
-import { 
-  Check, CreditCard, ShieldCheck, Zap, Star, Award, 
-  ArrowRight, Info, Loader2, Sparkles, TrendingUp, 
-  PoundSterling, Package, Plus, Trash2, Wallet, Video, BellRing, Clock,
-  Calendar, AlertTriangle, RefreshCw, ExternalLink, Car
+import {
+  auth,
+  db,
+  doc,
+  onSnapshot,
+  collectionGroup,
+  query,
+  where,
+} from "@/src/firebase";
+import { motion } from "motion/react";
+import {
+  Check, CreditCard, ShieldCheck, Zap, Award,
+  ArrowRight, Loader2, Sparkles,
+  PoundSterling, Package, Wallet, Video, BellRing, Clock,
+  Calendar, AlertTriangle, RefreshCw, ExternalLink, Car, BarChart3, X
 } from "lucide-react";
 import { cn } from "@/src/lib/utils";
 import { useNavigate, useLocation } from "react-router-dom";
 import {
-  normalizeTraderTier,
   getStripeOnboardingLink,
   getStripeAccountStatus,
   getStripeLoginLink,
@@ -21,33 +28,51 @@ import {
   isAnyRollerDriverAccount,
   isPayoutEligibleAccount,
 } from "@/src/lib/accountRoles";
+import { getApiUrl } from "@/src/lib/apiUrl";
+import { useDialogA11y } from "@/src/lib/useDialogA11y";
+import { useEntitlements } from "@/src/lib/useEntitlements";
+import {
+  type SubscriptionPlanCardModel,
+  VIDEO_PRO_MATCH_SCORE_POINTS,
+  countPeriodQuotesSafely,
+  formatBillingPeriodDate,
+  formatQuotaDisplay,
+  isTrustedStripeOrAppRedirectUrl,
+  normalizeCanonicalTraderTier,
+  resolveAddonSubscriptionState,
+  resolveCommissionCapGbp,
+  resolveEffectiveTraderTier,
+  resolveTierQuotaConfig,
+  resolveTraderSubscriptionTiers,
+} from "@/src/lib/billingSubscriptionHelpers";
 import SavedPaymentCardsPanel from "./shared/SavedPaymentCardsPanel";
 import { toast } from "sonner";
 
-interface SubscriptionTier {
-  id: string;
-  name: string;
-  rawKey?: string;
-  price: number;
-  commission: number;
-  description: string;
-  features: string[];
-  isPopular?: boolean;
-}
+type PendingCancelRequest = {
+  subscriptionType: string;
+  label: string;
+  periodEnd?: string;
+};
 
 export default function BillingManager() {
   const { user, profile } = useAuth();
+  const { entitlements } = useEntitlements();
   const navigate = useNavigate();
   const location = useLocation();
   const [loading, setLoading] = useState(true);
   const [platformConfig, setPlatformConfig] = useState<any>(null);
   const [globalTiers, setGlobalTiers] = useState<any>(null);
-  const [selectedTier, setSelectedTier] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [pendingCancelModal, setPendingCancelModal] = useState<PendingCancelRequest | null>(null);
   const [isAddingCard, setIsAddingCard] = useState(false);
   const [savedCards, setSavedCards] = useState<any[]>([]);
   const [busyCardId, setBusyCardId] = useState<string | null>(null);
   const [busyCardAction, setBusyCardAction] = useState<"default" | "delete" | null>(null);
+  const [monthlyUsage, setMonthlyUsage] = useState<{ quotes: number; acceptedQuotes: number }>({
+    quotes: 0,
+    acceptedQuotes: 0,
+  });
+  const [loadingUsage, setLoadingUsage] = useState(false);
   const [stripeConnectStatus, setStripeConnectStatus] = useState<{
     loading: boolean;
     connected: boolean;
@@ -69,6 +94,25 @@ export default function BillingManager() {
 
   const isDriverAccount = isAnyRollerDriverAccount(profile);
   const isPayoutEligible = isPayoutEligibleAccount(profile) || Boolean(profile?.stripeAccountId);
+  const isHomeownerOrPropertyBilling =
+    (profile?.role as string) === "homeowner" ||
+    (profile?.role as string) === "customer" ||
+    isPropertyOnlyBusinessAccount(profile);
+
+  const cancelDialogRef = useDialogA11y<HTMLDivElement>(
+    Boolean(pendingCancelModal),
+    () => setPendingCancelModal(null),
+    isProcessing
+  );
+
+  const redirectSafely = (url: unknown, fallbackMessage: string): boolean => {
+    if (!isTrustedStripeOrAppRedirectUrl(url, window.location.origin)) {
+      toast.error(fallbackMessage);
+      return false;
+    }
+    window.location.href = String(url);
+    return true;
+  };
 
   const fetchStripeConnectStatus = async (showFeedback?: "return" | "refresh") => {
     if (!user?.uid || !isPayoutEligible) return;
@@ -111,7 +155,9 @@ export default function BillingManager() {
     setIsLaunchingConnect(true);
     try {
       const onboardingUrl = await getStripeOnboardingLink(user.uid, "billing");
-      window.location.href = onboardingUrl;
+      if (!redirectSafely(onboardingUrl, "Stripe Connect onboarding link was invalid.")) {
+        setIsLaunchingConnect(false);
+      }
     } catch (err: any) {
       console.error("Stripe Connect onboarding error:", err);
       toast.error(err?.message || "Unable to start Stripe Connect onboarding right now.");
@@ -128,7 +174,7 @@ export default function BillingManager() {
         toast.error("Unable to open the Stripe Express Dashboard right now. Ensure Stripe onboarding is completed.");
         return;
       }
-      window.location.href = dashboardUrl;
+      redirectSafely(dashboardUrl, "Stripe Express Dashboard link was invalid.");
     } catch (err: any) {
       console.error("Stripe Express Dashboard error:", err);
       toast.error(err?.message || "Failed to open Stripe Express Dashboard.");
@@ -138,17 +184,30 @@ export default function BillingManager() {
   };
 
   useEffect(() => {
-    const unsubGlobal = onSnapshot(doc(db, "platform_config", "global"), (doc) => {
-      if (doc.exists()) {
-        setPlatformConfig(doc.data());
+    const unsubGlobal = onSnapshot(
+      doc(db, "platform_config", "global"),
+      (snap) => {
+        if (snap.exists()) {
+          setPlatformConfig(snap.data());
+        }
+      },
+      (err) => {
+        console.error("Failed to sync platform_config/global:", err);
       }
-    });
-    const unsubTiers = onSnapshot(doc(db, "platform_config", "global_tiers"), (doc) => {
-      if (doc.exists()) {
-        setGlobalTiers(doc.data());
+    );
+    const unsubTiers = onSnapshot(
+      doc(db, "platform_config", "global_tiers"),
+      (snap) => {
+        if (snap.exists()) {
+          setGlobalTiers(snap.data());
+        }
+        setLoading(false);
+      },
+      (err) => {
+        console.error("Failed to sync platform_config/global_tiers:", err);
+        setLoading(false);
       }
-      setLoading(false);
-    });
+    );
 
     return () => {
       unsubGlobal();
@@ -156,33 +215,103 @@ export default function BillingManager() {
     };
   }, []);
 
+  const quotaConfig = useMemo(
+    () => resolveTierQuotaConfig(profile, globalTiers, platformConfig),
+    [profile, globalTiers, platformConfig]
+  );
+
+  useEffect(() => {
+    if (!user?.uid || isHomeownerOrPropertyBilling) {
+      setMonthlyUsage({ quotes: 0, acceptedQuotes: 0 });
+      setLoadingUsage(false);
+      return;
+    }
+
+    setLoadingUsage(true);
+    const q = query(
+      collectionGroup(db, "quotes"),
+      where("tradespersonId", "==", user.uid)
+    );
+
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const docs = snapshot.docs.map((d) => d.data());
+        setMonthlyUsage(
+          countPeriodQuotesSafely(docs, {
+            isLifetime: quotaConfig.limitPeriod === "lifetime",
+          })
+        );
+        setLoadingUsage(false);
+      },
+      (err) => {
+        console.error("Error fetching monthly quote usage:", err);
+        setLoadingUsage(false);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [user?.uid, isHomeownerOrPropertyBilling, quotaConfig.limitPeriod]);
+
   useEffect(() => {
     if (!user?.uid) return;
     fetchPaymentMethods(user.uid);
     const params = new URLSearchParams(location.search);
     const setupParam = params.get("setup");
+    const subParam = params.get("subscription");
+    const exclusiveParam = params.get("exclusive");
+    const videoProParam = params.get("video_pro");
+    const appointmentsParam = params.get("appointments");
+    const driverGoldParam = params.get("driver_gold");
+    let shouldCleanQuery = false;
+
     if (setupParam === "success") {
       toast.success("Payment card saved securely via Stripe.");
-      navigate("/billing", { replace: true });
+      shouldCleanQuery = true;
     }
+    if (subParam === "success") {
+      toast.success("Subscription updated! Your active plan benefits are syncing now.");
+      shouldCleanQuery = true;
+    }
+    if (exclusiveParam === "success") {
+      toast.success("Priority Exclusive Leads checkout completed.");
+      shouldCleanQuery = true;
+    }
+    if (videoProParam === "success") {
+      toast.success("Verified Video Pro checkout completed.");
+      shouldCleanQuery = true;
+    }
+    if (appointmentsParam === "success") {
+      toast.success("Automated Appointments checkout completed.");
+      shouldCleanQuery = true;
+    }
+    if (driverGoldParam === "success") {
+      toast.success("Gold Driver subscription checkout completed.");
+      shouldCleanQuery = true;
+    }
+
     if (isPayoutEligible) {
       const connectParam = params.get("stripe_connect");
       if (connectParam === "success" || connectParam === "return") {
         fetchStripeConnectStatus("return");
-        navigate("/billing", { replace: true });
+        shouldCleanQuery = true;
       } else if (connectParam === "refresh") {
         fetchStripeConnectStatus("refresh");
-        navigate("/billing", { replace: true });
+        shouldCleanQuery = true;
       } else {
         fetchStripeConnectStatus();
       }
+    }
+
+    if (shouldCleanQuery) {
+      navigate("/billing", { replace: true });
     }
   }, [user?.uid, profile?.role, profile?.businessLayer, profile?.stripeAccountId, isPayoutEligible, location.search]);
 
   const fetchPaymentMethods = async (userId: string) => {
     try {
       const token = await auth.currentUser?.getIdToken();
-      const res = await fetch(`/api/payment-methods/${userId}`, {
+      const res = await fetch(getApiUrl(`/api/payment-methods/${encodeURIComponent(userId)}`), {
         headers: {
            ...(token ? { 'Authorization': `Bearer ${token}` } : {})
         }
@@ -211,7 +340,7 @@ export default function BillingManager() {
     }
   };
 
-  const handleSelectPlan = async (tier: SubscriptionTier) => {
+  const handleSelectPlan = async (tier: SubscriptionPlanCardModel) => {
     if (!user) return;
     setIsProcessing(true);
 
@@ -222,11 +351,11 @@ export default function BillingManager() {
         return;
       }
 
-      const canonicalTier = normalizeTraderTier(tier.rawKey || tier.name);
+      const canonicalTier = normalizeCanonicalTraderTier(tier.rawKey || tier.name);
       const isFreeTier = Number(tier.price || 0) <= 0 || canonicalTier === "payg" || tier.id === "price_payg";
 
       if (isFreeTier) {
-        const response = await fetch("/api/select-free-tier", {
+        const response = await fetch(getApiUrl("/api/select-free-tier"), {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -243,7 +372,7 @@ export default function BillingManager() {
         return;
       }
 
-      const response = await fetch("/api/create-checkout-session", {
+      const response = await fetch(getApiUrl("/api/create-checkout-session"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -264,7 +393,7 @@ export default function BillingManager() {
             }
           },
           priceId: `price_${canonicalTier}`,
-          successUrl: `${window.location.origin}/dashboard?subscription=success`,
+          successUrl: `${window.location.origin}/billing?subscription=success`,
           cancelUrl: `${window.location.origin}/billing`,
           metadata: {
             tierName: tier.name,
@@ -275,7 +404,7 @@ export default function BillingManager() {
 
       const data = await response.json().catch(() => ({}));
       if (response.ok && data.url) {
-        window.location.href = data.url;
+        redirectSafely(data.url, "Stripe Checkout URL was invalid. Your plan was not changed.");
       } else if (response.ok && data.upgraded) {
         toast.success(data.message || `Successfully switched to ${tier.name}!`);
       } else if (response.ok && data.mock) {
@@ -301,7 +430,7 @@ export default function BillingManager() {
         toast.error("Please sign in again to add a payment method.");
         return;
       }
-      const response = await fetch("/api/create-setup-session", {
+      const response = await fetch(getApiUrl("/api/create-setup-session"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -319,7 +448,7 @@ export default function BillingManager() {
         return;
       }
       if (data.url) {
-        window.location.href = data.url;
+        redirectSafely(data.url, "Card setup URL returned by Stripe was invalid.");
       } else {
         toast.error("Card setup URL was not returned by payment provider.");
       }
@@ -341,13 +470,16 @@ export default function BillingManager() {
         toast.error("Please sign in again to update your default card.");
         return;
       }
-      const res = await fetch(`/api/payment-methods/${user.uid}/${paymentMethodId}/default`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-      });
+      const res = await fetch(
+        getApiUrl(`/api/payment-methods/${encodeURIComponent(user.uid)}/${encodeURIComponent(paymentMethodId)}/default`),
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast.error(data.error || "Unable to set default payment card right now.");
@@ -379,12 +511,15 @@ export default function BillingManager() {
         toast.error("Please sign in again to remove a payment card.");
         return;
       }
-      const res = await fetch(`/api/payment-methods/${user.uid}/${paymentMethodId}`, {
-        method: "DELETE",
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
+      const res = await fetch(
+        getApiUrl(`/api/payment-methods/${encodeURIComponent(user.uid)}/${encodeURIComponent(paymentMethodId)}`),
+        {
+          method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         toast.error(data.error || "Unable to remove payment card right now.");
@@ -410,27 +545,22 @@ export default function BillingManager() {
     }
   };
 
-  const formatPeriodDate = (isoString?: string) => {
-    if (!isoString) return "End of current period";
-    try {
-      const d = new Date(isoString);
-      if (isNaN(d.getTime())) return "End of current period";
-      return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
-    } catch {
-      return "End of current period";
-    }
-  };
+  const formatPeriodDate = formatBillingPeriodDate;
 
   const handleOpenCustomerPortal = async () => {
     if (!user) return;
     setIsProcessing(true);
     try {
       const token = await auth.currentUser?.getIdToken();
-      const response = await fetch("/api/create-customer-portal-session", {
+      if (!token) {
+        toast.error("Please sign in again to open the Stripe billing portal.");
+        return;
+      }
+      const response = await fetch(getApiUrl("/api/create-customer-portal-session"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "Authorization": `Bearer ${token}` } : {})
+          "Authorization": `Bearer ${token}`
         },
         body: JSON.stringify({
           returnUrl: `${window.location.origin}/billing`
@@ -442,9 +572,9 @@ export default function BillingManager() {
         return;
       }
       if (data.url) {
-        window.location.href = data.url;
-      } else if (data.error) {
-        toast.error(data.error);
+        redirectSafely(data.url, "Stripe Billing Portal URL was invalid.");
+      } else {
+        toast.error(data.error || "Billing portal URL was not returned.");
       }
     } catch (e) {
       console.error(e);
@@ -454,27 +584,41 @@ export default function BillingManager() {
     }
   };
 
-  const handleCancelSubscription = async (subscriptionType: 'tier' | 'exclusive_leads' | 'video_pro' | 'driver_gold' | 'landlord' | 'appointments' | string) => {
-    if (!user) return;
+  const requestCancelSubscription = (
+    subscriptionType: 'tier' | 'exclusive_leads' | 'video_pro' | 'driver_gold' | 'landlord' | 'appointments' | string,
+    label: string,
+    periodEnd?: string
+  ) => {
+    setPendingCancelModal({ subscriptionType, label, periodEnd });
+  };
+
+  const executeCancelSubscription = async () => {
+    if (!user || !pendingCancelModal) return;
+    const { subscriptionType, label } = pendingCancelModal;
     setIsProcessing(true);
     try {
       const token = await auth.currentUser?.getIdToken();
-      const response = await fetch("/api/cancel-subscription", {
+      if (!token) {
+        toast.error("Please sign in again to cancel your subscription.");
+        return;
+      }
+      const response = await fetch(getApiUrl("/api/cancel-subscription"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "Authorization": `Bearer ${token}` } : {})
+          "Authorization": `Bearer ${token}`
         },
         body: JSON.stringify({ subscriptionType })
       });
-      const data = await response.json();
-      if (data.success) {
-        const formattedDate = formatPeriodDate(data.currentPeriodEnd);
-        toast.success("Subscription scheduled to cancel", {
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.success) {
+        const formattedDate = formatPeriodDate(data.currentPeriodEnd || pendingCancelModal.periodEnd);
+        toast.success(`${label} scheduled to cancel`, {
           description: `Your subscription will cancel on ${formattedDate}. You will keep all benefits until then with no further charges.`
         });
-      } else if (data.error) {
-        toast.error(data.error);
+        setPendingCancelModal(null);
+      } else {
+        toast.error(data.error || "Unable to cancel subscription right now.");
       }
     } catch (e) {
       console.error(e);
@@ -489,21 +633,25 @@ export default function BillingManager() {
     setIsProcessing(true);
     try {
       const token = await auth.currentUser?.getIdToken();
-      const response = await fetch("/api/reactivate-subscription", {
+      if (!token) {
+        toast.error("Please sign in again to resume auto-renewal.");
+        return;
+      }
+      const response = await fetch(getApiUrl("/api/reactivate-subscription"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "Authorization": `Bearer ${token}` } : {})
+          "Authorization": `Bearer ${token}`
         },
         body: JSON.stringify({ subscriptionType })
       });
-      const data = await response.json();
-      if (data.success) {
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.success) {
         toast.success("Subscription reactivated!", {
           description: "Your subscription has been renewed and will continue auto-renewing normally."
         });
-      } else if (data.error) {
-        toast.error(data.error);
+      } else {
+        toast.error(data.error || "Unable to reactivate subscription right now.");
       }
     } catch (e) {
       console.error(e);
@@ -513,64 +661,129 @@ export default function BillingManager() {
     }
   };
 
+  const renderCancelConfirmModal = () => {
+    if (!pendingCancelModal) return null;
+    const cancelDateLabel = formatPeriodDate(pendingCancelModal.periodEnd);
+    return (
+      <div
+        className="fixed inset-0 z-[100] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4"
+        onClick={() => !isProcessing && setPendingCancelModal(null)}
+      >
+        <div
+          ref={cancelDialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="billing-cancel-dialog-title"
+          tabIndex={-1}
+          onClick={(e) => e.stopPropagation()}
+          className="bg-white rounded-2xl border border-black shadow-2xl max-w-md w-full p-6 space-y-4 outline-none"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-xl bg-amber-50 border border-black flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5 text-amber-700" />
+              </div>
+              <div>
+                <h3 id="billing-cancel-dialog-title" className="text-base font-black text-black">
+                  Cancel {pendingCancelModal.label}?
+                </h3>
+                <p className="text-xs font-bold text-black">
+                  Scheduled cancellation at period end
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={isProcessing}
+              onClick={() => setPendingCancelModal(null)}
+              aria-label="Close cancellation dialog"
+              className="p-1.5 rounded-lg border border-black hover:bg-slate-100 text-black cursor-pointer disabled:opacity-50"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <p className="text-xs text-black font-medium leading-relaxed">
+            Your <strong>{pendingCancelModal.label}</strong> subscription will stay active until{" "}
+            <strong>{cancelDateLabel}</strong>, and you will not be charged again. You can resume auto-renewal at any time before that date.
+          </p>
+
+          <div className="flex items-center gap-3 pt-2">
+            <button
+              type="button"
+              disabled={isProcessing}
+              onClick={() => setPendingCancelModal(null)}
+              className="flex-1 py-2.5 px-4 rounded-xl bg-white hover:bg-slate-100 text-black text-xs font-black border border-black transition cursor-pointer disabled:opacity-50"
+            >
+              Keep Subscription
+            </button>
+            <button
+              type="button"
+              disabled={isProcessing}
+              onClick={executeCancelSubscription}
+              className="flex-1 py-2.5 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-black border border-black transition cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5"
+            >
+              {isProcessing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>Confirm Cancellation</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   if (loading) return (
     <div className="min-h-screen flex items-center justify-center bg-slate-50">
       <Loader2 className="w-8 h-8 animate-spin text-blue-600" />
     </div>
   );
 
+  const addonStates = resolveAddonSubscriptionState(profile);
+
   // -------------------------------------------------------------
   // CUSTOMER / LANDLORD / PROPERTY BUSINESS BILLING UI
   // -------------------------------------------------------------
-  if (
-    (profile?.role as string) === "homeowner" ||
-    (profile?.role as string) === "customer" ||
-    isPropertyOnlyBusinessAccount(profile)
-  ) {
+  if (isHomeownerOrPropertyBilling) {
     const landlordPrice = Number(globalTiers?.providerModels?.homeowners?.tiers?.landlord?.price ?? platformConfig?.landlordProPrice ?? 19);
-    const homeownerSubStatus = String(profile?.homeownerSubscriptionStatus || "").toLowerCase();
-    const isLandlordTerminal = ["canceled", "cancelled", "unpaid", "incomplete_expired", "free"].includes(homeownerSubStatus);
-    const isLandlordPro = Boolean(
-      (profile?.isLandlord || profile?.homeownerTierId === "landlord" || profile?.tier === "landlord") &&
-      !isLandlordTerminal
-    );
-    const isCanceling = Boolean(profile?.homeownerCancelAtPeriodEnd ?? (profile?.subscriptionType === "landlord" && profile?.cancelAtPeriodEnd));
-    const renewalDate = formatPeriodDate(profile?.homeownerCurrentPeriodEnd || (profile?.subscriptionType === "landlord" ? profile?.currentPeriodEnd : undefined));
+    const isLandlordPro = addonStates.isLandlordProActive;
+    const isCanceling = addonStates.isLandlordCanceling;
+    const rawLandlordPeriodEnd = profile?.homeownerCurrentPeriodEnd || (profile?.subscriptionType === "landlord" ? profile?.currentPeriodEnd : undefined);
+    const renewalDate = formatPeriodDate(rawLandlordPeriodEnd);
 
     return (
       <div className="min-h-screen bg-slate-50 pb-20">
         <div className="max-w-3xl mx-auto px-6 pt-8 space-y-8">
           <div>
-            <h1 className="text-3xl font-black text-slate-900 tracking-tight mb-2">Billing & Subscriptions</h1>
-            <p className="text-slate-500 font-medium">Manage your membership plan, payment methods, and invoice history.</p>
+            <h1 className="text-3xl font-black text-black tracking-tight mb-2">Billing & Subscriptions</h1>
+            <p className="text-black font-medium text-sm">Manage your membership plan, payment methods, and invoice history.</p>
           </div>
 
           {/* Landlord Pro Subscription Card */}
-          <div className="bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 text-white rounded-[2rem] border border-black shadow-2xl p-6 sm:p-8 relative overflow-hidden">
+          <div className="bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 text-white rounded-2xl border border-white/20 shadow-2xl p-6 sm:p-8 relative overflow-hidden">
             <div className="absolute top-0 right-0 w-64 h-64 bg-indigo-500/10 rounded-full blur-3xl pointer-events-none" />
             
-            <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6 mb-6 pb-6 border-b border-white/10">
+            <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6 mb-6 pb-6 border-b border-white/20">
               <div>
-                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-400/10 text-amber-300 border border-amber-400/20 text-xs font-bold uppercase tracking-wider mb-3">
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-400/10 text-amber-300 border border-amber-400/30 text-xs font-bold uppercase tracking-wider mb-3">
                   <Sparkles className="w-3.5 h-3.5 text-amber-400" /> Landlord Portfolio Plan
                 </div>
                 <h2 className="text-2xl font-black tracking-tight text-white flex items-center gap-2">
                   Premium Landlord Membership
                 </h2>
-                <p className="text-xs text-slate-300 font-medium mt-1 max-w-lg leading-relaxed">
+                <p className="text-xs text-slate-200 font-medium mt-1 max-w-lg leading-relaxed">
                   Full multi-property automated passport management, CP12 & EICR compliance expiration alerts, tenant repair bridge, and 1-tap bulk trade dispatch.
                 </p>
               </div>
 
               <div className="text-right shrink-0">
                 <span className="text-3xl font-black text-white">£{landlordPrice.toFixed(2)}</span>
-                <span className="text-xs text-slate-400 font-bold"> / month</span>
+                <span className="text-xs text-slate-300 font-bold"> / month</span>
               </div>
             </div>
 
             {/* Current Status Badge & Action Controls */}
             {isLandlordPro ? (
-              <div className="bg-white/10 rounded-2xl p-5 border border-white/15 space-y-4">
+              <div className="bg-white/10 rounded-2xl p-5 border border-white/20 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div>
                     <div className="flex items-center gap-2">
@@ -583,7 +796,7 @@ export default function BillingManager() {
                         </span>
                       )}
                     </div>
-                    <p className="text-xs text-slate-300 font-semibold mt-2">
+                    <p className="text-xs text-slate-200 font-semibold mt-2">
                       {isCanceling 
                         ? `Your subscription will remain fully active until ${renewalDate}. You won't be charged again.`
                         : `Your subscription auto-renews on ${renewalDate} for £${landlordPrice.toFixed(2)}/mo.`}
@@ -593,18 +806,20 @@ export default function BillingManager() {
                   <div className="flex items-center gap-2">
                     {isCanceling ? (
                       <button
+                        type="button"
                         onClick={() => handleReactivateSubscription('landlord')}
                         disabled={isProcessing}
-                        className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition shadow-sm"
+                        className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition shadow-sm cursor-pointer"
                       >
                         {isProcessing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
                         Resume Auto-Renewal
                       </button>
                     ) : (
                       <button
-                        onClick={() => handleCancelSubscription('landlord')}
+                        type="button"
+                        onClick={() => requestCancelSubscription('landlord', 'Landlord Pro Membership', rawLandlordPeriodEnd)}
                         disabled={isProcessing}
-                        className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-rose-500/30 text-rose-200 border border-rose-300/30 font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition"
+                        className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-rose-500/30 text-rose-200 border border-white/20 font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition cursor-pointer"
                       >
                         {isProcessing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <AlertTriangle className="w-3.5 h-3.5" />}
                         Cancel at Renewal
@@ -612,9 +827,10 @@ export default function BillingManager() {
                     )}
 
                     <button
+                      type="button"
                       onClick={handleOpenCustomerPortal}
                       disabled={isProcessing}
-                      className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition"
+                      className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition cursor-pointer"
                     >
                       <ExternalLink className="w-3.5 h-3.5 text-blue-200" />
                       Stripe Portal
@@ -629,7 +845,7 @@ export default function BillingManager() {
                     "Unlimited Property Passports & Digital Twins",
                     "Automated CP12 Gas & EICR Compliance Expiration Alerts",
                     "Tenant Repair Portal & In-App WhatsApp Sharing Bridge",
-                    "⚡ 1-Tap Bulk Compliance & Emergency Trade Dispatch",
+                    "1-Tap Bulk Compliance & Emergency Trade Dispatch",
                     "Dedicated Portfolio Analytics & Insurance Risk Reports"
                   ].map((feature, idx) => (
                     <div key={idx} className="flex items-center gap-2.5 text-xs font-semibold text-slate-200">
@@ -641,19 +857,24 @@ export default function BillingManager() {
                   ))}
                 </div>
 
-                <div className="flex items-center justify-between pt-2">
-                  <p className="text-[11px] text-slate-400 font-medium">Cancel anytime in 1-click. Instant activation.</p>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
+                  <p className="text-[11px] text-slate-300 font-medium">Cancel anytime in 1-click. Instant activation.</p>
                   <button
+                    type="button"
                     onClick={async () => {
                       if (!user) return;
                       setIsProcessing(true);
                       try {
                         const token = await auth.currentUser?.getIdToken();
-                        const response = await fetch("/api/create-checkout-session", {
+                        if (!token) {
+                          toast.error("Please sign in again to upgrade your plan.");
+                          return;
+                        }
+                        const response = await fetch(getApiUrl("/api/create-checkout-session"), {
                           method: "POST",
                           headers: {
                             "Content-Type": "application/json",
-                            ...(token ? { "Authorization": `Bearer ${token}` } : {}),
+                            "Authorization": `Bearer ${token}`,
                             "Idempotency-Key": crypto.randomUUID()
                           },
                           body: JSON.stringify({
@@ -679,9 +900,12 @@ export default function BillingManager() {
                             cancelUrl: `${window.location.origin}/billing`
                           })
                         });
-                        const data = await response.json();
-                        if (data.url) {
-                          window.location.href = data.url;
+                        const data = await response.json().catch(() => ({}));
+                        if (response.ok && data.url) {
+                          redirectSafely(data.url, "Stripe Checkout URL was invalid. Landlord Pro was not activated.");
+                        } else if (response.ok && data.mock) {
+                          toast.success("Landlord Pro membership activated!");
+                          navigate("/portfolio");
                         } else {
                           toast.error(data.error || "Failed to start checkout session");
                         }
@@ -693,7 +917,7 @@ export default function BillingManager() {
                       }
                     }}
                     disabled={isProcessing}
-                    className="px-6 py-3 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-black text-xs uppercase tracking-wider flex items-center gap-2 shadow-lg transition"
+                    className="px-6 py-3 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 border border-white/20 shadow-lg transition cursor-pointer"
                   >
                     {isProcessing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Zap className="w-4 h-4 text-amber-300" />}
                     Upgrade to Landlord Pro (£{landlordPrice.toFixed(2)}/mo)
@@ -716,46 +940,61 @@ export default function BillingManager() {
             emptyDescription="No payment methods saved yet. Link a card inside Stripe's PCI-DSS Level 1 Vault to pay for home repairs, property management subscriptions, or rides."
           />
         </div>
+        {renderCancelConfirmModal()}
       </div>
     );
   }
 
-  const terminalSubStatuses = ["canceled", "cancelled", "unpaid", "incomplete_expired", "free"];
-  const isTraderSubTerminal = terminalSubStatuses.includes(String(profile?.subscriptionStatus || "").toLowerCase());
-  const effectiveTraderTierCanonical = isTraderSubTerminal ? "payg" : normalizeTraderTier(profile?.tierId || profile?.tier);
+  const effectiveTier = resolveEffectiveTraderTier(profile);
+  const isTraderSubTerminal = effectiveTier.isTerminal;
+  const effectiveTraderTierCanonical = effectiveTier.canonicalTier;
 
-  const isCurrentPlan = (tier: SubscriptionTier) => {
-    const tierCanonical = normalizeTraderTier(tier.rawKey || tier.name);
+  const isCurrentPlan = (tier: SubscriptionPlanCardModel) => {
+    const tierCanonical = normalizeCanonicalTraderTier(tier.rawKey || tier.name);
     return effectiveTraderTierCanonical === tierCanonical;
   };
 
+  const isFounding = Boolean(profile?.isFoundingMember);
+  const activeTiers = resolveTraderSubscriptionTiers(globalTiers, platformConfig, isFounding);
+  const activeCommissionCapGbp = resolveCommissionCapGbp(globalTiers, platformConfig);
+  const currentTierModel = activeTiers.find((t) => isCurrentPlan(t)) || activeTiers[0];
+
+  const exclusivePrice = Number(platformConfig?.paidAddons?.exclusiveLeads?.price ?? 29.00);
+  const videoProMonthly = Number(platformConfig?.paidAddons?.verifiedVideoPro?.monthlyPrice ?? 15.00);
+  const appointmentsPrice = Number(platformConfig?.paidAddons?.appointments?.price ?? 9.99);
+
+  const isExclusiveActive = addonStates.isExclusiveActive;
+  const isVideoProActive = addonStates.isVideoProActive;
+  const isAppointmentsActive = addonStates.isAppointmentsActive;
+  const isGoldDriverActive = addonStates.isGoldDriverActive;
+  const showGoldDriverCard = isDriverAccount || isGoldDriverActive;
+
+  const quotesQuotaDisplay = formatQuotaDisplay(monthlyUsage.quotes, quotaConfig.maxQuotes);
+  const acceptedQuotaDisplay = formatQuotaDisplay(monthlyUsage.acceptedQuotes, quotaConfig.maxAcceptedQuotes);
+
   const handleToggleExclusiveLeads = async () => {
     if (!user || !profile) return;
-    const isCurrentlyActive = Boolean(
-      profile?.hasExclusiveAddon &&
-      profile?.isExclusiveActive !== false &&
-      !terminalSubStatuses.includes(String(profile?.exclusiveSubscriptionStatus || "").toLowerCase())
-    );
-    const isCanceling = Boolean(profile?.exclusiveCancelAtPeriodEnd);
-
-    if (isCurrentlyActive && isCanceling) {
+    if (isExclusiveActive && addonStates.isExclusiveCanceling) {
       await handleReactivateSubscription('exclusive_leads');
       return;
     }
-
-    if (isCurrentlyActive) {
-      await handleCancelSubscription('exclusive_leads');
+    if (isExclusiveActive) {
+      requestCancelSubscription('exclusive_leads', 'Priority Exclusive Leads', profile?.exclusiveCurrentPeriodEnd);
       return;
     }
 
     setIsProcessing(true);
     try {
       const token = await auth.currentUser?.getIdToken();
-      const response = await fetch("/api/create-checkout-session", {
+      if (!token) {
+        toast.error("Please sign in again to manage add-ons.");
+        return;
+      }
+      const response = await fetch(getApiUrl("/api/create-checkout-session"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "Authorization": `Bearer ${token}` } : {}),
+          "Authorization": `Bearer ${token}`,
           "Idempotency-Key": crypto.randomUUID()
         },
         body: JSON.stringify({
@@ -782,13 +1021,13 @@ export default function BillingManager() {
         })
       });
 
-      const data = await response.json();
-      if (data.url) {
-        window.location.href = data.url;
-      } else if (data.error) {
-        toast.error(data.error);
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.url) {
+        redirectSafely(data.url, "Stripe Checkout URL was invalid. Exclusive Leads was not activated.");
+      } else if (response.ok && data.mock) {
+        toast.success(`Priority Exclusive Leads activated! (£${exclusivePrice.toFixed(2)}/mo)`);
       } else {
-        toast.success(`⚡ Priority Exclusive Offers Active! (£${exclusivePrice.toFixed(2)}/mo)`);
+        toast.error(data.error || "Unable to start Stripe Checkout. Exclusive Leads was not activated.");
       }
     } catch (e) {
       console.error(e);
@@ -800,30 +1039,27 @@ export default function BillingManager() {
 
   const handleToggleVideoPro = async () => {
     if (!user || !profile) return;
-    const isCurrentlyActive = Boolean(
-      profile?.hasVerifiedVideoProSubscription &&
-      !terminalSubStatuses.includes(String(profile?.videoProSubscriptionStatus || "").toLowerCase())
-    );
-    const isCanceling = Boolean(profile?.videoProCancelAtPeriodEnd);
-
-    if (isCurrentlyActive && isCanceling) {
+    if (isVideoProActive && addonStates.isVideoProCanceling) {
       await handleReactivateSubscription('video_pro');
       return;
     }
-
-    if (isCurrentlyActive) {
-      await handleCancelSubscription('video_pro');
+    if (isVideoProActive) {
+      requestCancelSubscription('video_pro', 'Verified Video Pro', profile?.videoProCurrentPeriodEnd);
       return;
     }
 
     setIsProcessing(true);
     try {
       const token = await auth.currentUser?.getIdToken();
-      const response = await fetch("/api/create-checkout-session", {
+      if (!token) {
+        toast.error("Please sign in again to manage add-ons.");
+        return;
+      }
+      const response = await fetch(getApiUrl("/api/create-checkout-session"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "Authorization": `Bearer ${token}` } : {}),
+          "Authorization": `Bearer ${token}`,
           "Idempotency-Key": crypto.randomUUID()
         },
         body: JSON.stringify({
@@ -837,7 +1073,7 @@ export default function BillingManager() {
             recurring: { interval: 'month' },
             product_data: {
               name: "Verified Video Pro Add-on",
-              description: "Verified video intro badge, priority placement, and +35 AI match score boost."
+              description: `Verified video intro badge, priority placement, and +${VIDEO_PRO_MATCH_SCORE_POINTS} reputation match score points.`
             }
           },
           successUrl: `${window.location.origin}/billing?video_pro=success`,
@@ -850,13 +1086,13 @@ export default function BillingManager() {
         })
       });
 
-      const data = await response.json();
-      if (data.url) {
-        window.location.href = data.url;
-      } else if (data.error) {
-        toast.error(data.error);
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.url) {
+        redirectSafely(data.url, "Stripe Checkout URL was invalid. Verified Video Pro was not activated.");
+      } else if (response.ok && data.mock) {
+        toast.success(`Verified Video Pro activated! (£${videoProMonthly.toFixed(2)}/mo)`);
       } else {
-        toast.success(`⚡ Verified Video Pro Active! (£${videoProMonthly.toFixed(2)}/mo)`);
+        toast.error(data.error || "Unable to start Stripe Checkout. Verified Video Pro was not activated.");
       }
     } catch (e) {
       console.error(e);
@@ -868,30 +1104,27 @@ export default function BillingManager() {
 
   const handleToggleAppointments = async () => {
     if (!user || !profile) return;
-    const isCurrentlyActive = Boolean(
-      (profile?.hasAppointmentsAddon || profile?.appointmentSettings?.enabled) &&
-      !terminalSubStatuses.includes(String(profile?.appointmentsSubscriptionStatus || "").toLowerCase())
-    );
-    const isCanceling = Boolean(profile?.appointmentsCancelAtPeriodEnd);
-
-    if (isCurrentlyActive && isCanceling) {
+    if (isAppointmentsActive && addonStates.isAppointmentsCanceling) {
       await handleReactivateSubscription('appointments');
       return;
     }
-
-    if (isCurrentlyActive) {
-      await handleCancelSubscription('appointments');
+    if (isAppointmentsActive) {
+      requestCancelSubscription('appointments', 'Automated Appointments', profile?.appointmentsCurrentPeriodEnd);
       return;
     }
 
     setIsProcessing(true);
     try {
       const token = await auth.currentUser?.getIdToken();
-      const response = await fetch("/api/create-checkout-session", {
+      if (!token) {
+        toast.error("Please sign in again to manage add-ons.");
+        return;
+      }
+      const response = await fetch(getApiUrl("/api/create-checkout-session"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "Authorization": `Bearer ${token}` } : {}),
+          "Authorization": `Bearer ${token}`,
           "Idempotency-Key": crypto.randomUUID()
         },
         body: JSON.stringify({
@@ -918,13 +1151,13 @@ export default function BillingManager() {
         })
       });
 
-      const data = await response.json();
-      if (data.url) {
-        window.location.href = data.url;
-      } else if (data.error) {
-        toast.error(data.error);
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.url) {
+        redirectSafely(data.url, "Stripe Checkout URL was invalid. Appointment System was not activated.");
+      } else if (response.ok && data.mock) {
+        toast.success(`Appointment System activated! (£${appointmentsPrice.toFixed(2)}/mo)`);
       } else {
-        toast.success(`Appointment System Active! (£${appointmentsPrice.toFixed(2)}/mo)`);
+        toast.error(data.error || "Unable to start Stripe Checkout. Appointment System was not activated.");
       }
     } catch (e) {
       console.error(e);
@@ -936,32 +1169,31 @@ export default function BillingManager() {
 
   const handleToggleGoldDriver = async () => {
     if (!user || !profile) return;
-    const isCurrentlyActive = Boolean(profile?.isGoldDriver || profile?.driverTier === "gold");
-    const isCanceling = Boolean(profile?.driverCancelAtPeriodEnd);
-
-    if (!isDriverAccount && !isCurrentlyActive) {
+    if (!isDriverAccount && !isGoldDriverActive) {
       toast.error("Gold Driver Tier is only available for registered driver accounts.");
       return;
     }
-
-    if (isCurrentlyActive && isCanceling) {
+    if (isGoldDriverActive && addonStates.isGoldDriverCanceling) {
       await handleReactivateSubscription('driver_gold');
       return;
     }
-
-    if (isCurrentlyActive) {
-      await handleCancelSubscription('driver_gold');
+    if (isGoldDriverActive) {
+      requestCancelSubscription('driver_gold', 'Gold Driver Tier', profile?.driverCurrentPeriodEnd);
       return;
     }
 
     setIsProcessing(true);
     try {
       const token = await auth.currentUser?.getIdToken();
-      const response = await fetch("/api/create-checkout-session", {
+      if (!token) {
+        toast.error("Please sign in again to manage subscriptions.");
+        return;
+      }
+      const response = await fetch(getApiUrl("/api/create-checkout-session"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "Authorization": `Bearer ${token}` } : {}),
+          "Authorization": `Bearer ${token}`,
           "Idempotency-Key": crypto.randomUUID()
         },
         body: JSON.stringify({
@@ -971,7 +1203,7 @@ export default function BillingManager() {
           mode: "subscription",
           price_data: {
             currency: 'gbp',
-            unit_amount: 4999, // £49.99
+            unit_amount: 4999,
             recurring: { interval: 'month' },
             product_data: {
               name: "Gold Driver Subscription",
@@ -988,13 +1220,13 @@ export default function BillingManager() {
         })
       });
 
-      const data = await response.json();
-      if (data.url) {
-        window.location.href = data.url;
-      } else if (data.error) {
-        toast.error(data.error);
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.url) {
+        redirectSafely(data.url, "Stripe Checkout URL was invalid. Gold Driver has not been activated.");
+      } else if (response.ok && data.mock) {
+        toast.success("Gold Driver subscription activated!");
       } else {
-        toast.error("Checkout did not return a payment URL. Gold Driver has not been activated.");
+        toast.error(data.error || "Checkout did not return a payment URL. Gold Driver has not been activated.");
       }
     } catch (e) {
       console.error(e);
@@ -1003,158 +1235,6 @@ export default function BillingManager() {
       setIsProcessing(false);
     }
   };
-
-  // -------------------------------------------------------------
-  // TRADESPERSON / BUSINESS BILLING UI (SUBSCRIPTIONS)
-  // -------------------------------------------------------------
-
-  const isFounding = profile?.isFoundingMember;
-
-  // Phase 2 Tiers directly mapped from Firestore
-  let standardTiers: SubscriptionTier[] = [];
-  
-  if (globalTiers?.providerModels?.one_off_trades?.tiers) {
-    const rawTiers = globalTiers.providerModels.one_off_trades.tiers;
-    standardTiers = Object.entries(rawTiers).map(([tierKey, tier]: [string, any]) => {
-      let displayName = tierKey;
-      const lower = tierKey.toLowerCase();
-      if (lower === 'payg' || lower.includes('free')) displayName = "Free Explorer";
-      else if (lower === 'pro' || lower.includes('silver')) displayName = "Silver Professional";
-      else if (lower === 'premium' || lower === 'gold' || lower.includes('elite')) displayName = "Gold Elite";
-      else if (lower === 'platinum' || lower.includes('enterprise')) displayName = "Platinum Enterprise";
-      else displayName = tierKey.charAt(0).toUpperCase() + tierKey.slice(1);
-
-      const rawComm = Number(tier.commission) || 0;
-      const pctComm = Number((rawComm > 1 ? rawComm : rawComm * 100).toFixed(2));
-      return {
-        id: `price_${tierKey.toLowerCase()}`,
-        name: displayName,
-        rawKey: tierKey,
-        price: Number(tier.price) || 0,
-        commission: pctComm, // DB stores as 0.05, UI displays clean 5
-        description: tier.description || "",
-        features: Array.isArray(tier.features) ? tier.features : [],
-        isPopular: lower === "pro" || lower.includes("silver")
-      };
-    }).sort((a, b) => a.price - b.price);
-  } else if (platformConfig?.feeTiers && Array.isArray(platformConfig.feeTiers) && platformConfig.feeTiers.length > 0) {
-    standardTiers = platformConfig.feeTiers.map((ft: any) => ({
-      id: `price_${normalizeTraderTier(ft.name)}`,
-      name: ft.name,
-      rawKey: normalizeTraderTier(ft.name),
-      price: Number(ft.price) || 0,
-      commission: Number((Number(ft.commission) || 0).toFixed(2)),
-      description: ft.description || "",
-      features: Array.isArray(ft.features) ? ft.features : (ft.description ? [ft.description] : []),
-      isPopular: normalizeTraderTier(ft.name) === "pro"
-    })).sort((a: any, b: any) => a.price - b.price);
-  } else {
-    // Fallback canonical tiers
-    standardTiers = [
-      {
-        id: "price_payg",
-        name: "Free Explorer",
-        rawKey: "payg",
-        price: 0,
-        commission: 5,
-        description: "Start risk-free. 5% Platform Commission.",
-        features: [
-          "Unlimited Lead Browsing",
-          "5% Platform Commission",
-          "Standard Profile Visibility",
-          "Digital Quotes & Invoicing"
-        ]
-      },
-      {
-        id: "price_pro",
-        name: "Silver Professional",
-        rawKey: "pro",
-        price: 19.99,
-        commission: 3.5,
-        description: "Built for active independent tradespeople.",
-        isPopular: true,
-        features: [
-          "Priority Lead Alerts",
-          "Reduced 3.5% Commission",
-          "Enhanced Verification Badge",
-          "AI Material Sourcing Assistant",
-          "Priority Search Ranking"
-        ]
-      },
-      {
-        id: "price_premium",
-        name: "Gold Elite",
-        rawKey: "premium",
-        price: 49.99,
-        commission: 2.5,
-        description: "Top professional tier for high-volume trades.",
-        features: [
-          "Ultra-low 2.5% Commission",
-          "Unlimited Open Quotes",
-          "Verified Video Pro Placement",
-          "Client SMS Notifications",
-          "Dedicated Phone Support"
-        ]
-      },
-      {
-        id: "price_platinum",
-        name: "Platinum Enterprise",
-        rawKey: "platinum",
-        price: 99.99,
-        commission: 1.5,
-        description: "Scale your business with the lowest commission.",
-        features: [
-          "Lowest 1.5% Commission",
-          "Multi-seat Team Management",
-          "Automated CP12/EICR Dispatch",
-          "Custom API & Accounting Integration",
-          "24/7 Priority Emergency Support"
-        ]
-      }
-    ];
-  }
-
-  const rawCapVal =
-    globalTiers?.providerModels?.one_off_trades?.commissionCapGbp ??
-    globalTiers?.commissionCapGbp ??
-    platformConfig?.commissionCapGbp;
-  const parsedCapVal = rawCapVal === undefined || rawCapVal === null || rawCapVal === "" ? 250 : Number(rawCapVal);
-  const activeCommissionCapGbp = Number.isFinite(parsedCapVal) && parsedCapVal >= 0 ? parsedCapVal : 250;
-
-  // Modified Tiers for Founding Members
-  const foundingTiers = standardTiers.map(t => {
-    if (t.rawKey === "pro" || t.name.includes("Professional") || t.name === "PRO Trader") {
-      return {
-        ...t,
-        name: "Founding PRO",
-        price: 9.99,
-        description: "Your exclusive founding reward. Lifetime price locked.",
-        features: [...t.features, "Lifetime Discount Locked"]
-      };
-    }
-    return t;
-  });
-
-  const activeTiers = isFounding ? foundingTiers : standardTiers;
-
-  const exclusivePrice = Number(platformConfig?.paidAddons?.exclusiveLeads?.price ?? 29.00);
-  const videoProMonthly = Number(platformConfig?.paidAddons?.verifiedVideoPro?.monthlyPrice ?? 15.00);
-  const appointmentsPrice = Number(platformConfig?.paidAddons?.appointments?.price ?? 9.99);
-  const isExclusiveActive = Boolean(
-    profile?.hasExclusiveAddon &&
-    profile?.isExclusiveActive !== false &&
-    !terminalSubStatuses.includes(String(profile?.exclusiveSubscriptionStatus || "").toLowerCase())
-  );
-  const isVideoProActive = Boolean(
-    profile?.hasVerifiedVideoProSubscription &&
-    !terminalSubStatuses.includes(String(profile?.videoProSubscriptionStatus || "").toLowerCase())
-  );
-  const isAppointmentsActive = Boolean(
-    (profile?.hasAppointmentsAddon || profile?.appointmentSettings?.enabled) &&
-    !terminalSubStatuses.includes(String(profile?.appointmentsSubscriptionStatus || "").toLowerCase())
-  );
-  const isGoldDriverActive = Boolean(profile?.isGoldDriver || profile?.driverTier === "gold");
-  const showGoldDriverCard = isDriverAccount || isGoldDriverActive;
 
   return (
     <div className="min-h-screen bg-slate-50 pb-20">
@@ -1198,21 +1278,21 @@ export default function BillingManager() {
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0.2 }}
-          className="bg-[#1e3a5f] p-8 rounded-[2.5rem] text-white mb-12 shadow-xl shadow-blue-900/10 flex flex-col md:flex-row items-start md:items-center justify-between gap-8 relative overflow-hidden"
+          className="bg-[#1e3a5f] p-8 rounded-2xl border border-white/20 text-white mb-6 shadow-xl shadow-blue-900/10 flex flex-col md:flex-row items-start md:items-center justify-between gap-8 relative overflow-hidden"
         >
           <div className="absolute top-0 right-0 w-64 h-64 bg-white/5 rounded-full blur-3xl -mr-32 -mt-32" />
           
           <div className="relative z-10 flex items-center gap-6">
-            <div className="w-16 h-16 rounded-2xl bg-white/10 backdrop-blur-md flex items-center justify-center border border-black/20 shrink-0">
+            <div className="w-16 h-16 rounded-2xl bg-white/10 backdrop-blur-md flex items-center justify-center border border-white/20 shrink-0">
               <Package className="w-8 h-8 text-blue-300" />
             </div>
             <div>
               <p className="text-[10px] font-black text-blue-200 uppercase tracking-widest">Your Current Plan</p>
-              <h2 className="text-3xl font-black">{isTraderSubTerminal ? "Free Explorer" : (profile?.tierId || "Free Explorer")}</h2>
+              <h2 className="text-3xl font-black">{effectiveTier.displayName}</h2>
               <div className="flex flex-wrap items-center gap-3 mt-1.5">
                 <span className="flex items-center gap-1.5 text-xs font-bold text-emerald-400">
                   <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                  {profile?.subscriptionStatus === "active" && effectiveTraderTierCanonical !== "payg" ? "Active Subscription" : "Pay-As-You-Go"}
+                  {effectiveTier.isPaidActive ? "Active Subscription" : "Pay-As-You-Go"}
                 </span>
 
                 {profile?.cancelAtPeriodEnd && !isTraderSubTerminal ? (
@@ -1220,7 +1300,7 @@ export default function BillingManager() {
                     <AlertTriangle className="w-3 h-3 text-amber-300" />
                     Cancels on {formatPeriodDate(profile?.currentPeriodEnd)} (Benefits Active)
                   </span>
-                ) : profile?.currentPeriodEnd && profile?.subscriptionStatus === "active" && effectiveTraderTierCanonical !== "payg" ? (
+                ) : profile?.currentPeriodEnd && effectiveTier.isPaidActive ? (
                   <span className="flex items-center gap-1 text-xs text-blue-200 font-medium">
                     <Calendar className="w-3 h-3 text-blue-300" />
                     Renews on {formatPeriodDate(profile?.currentPeriodEnd)}
@@ -1235,18 +1315,20 @@ export default function BillingManager() {
               <>
                 {profile?.cancelAtPeriodEnd ? (
                   <button
+                    type="button"
                     onClick={() => handleReactivateSubscription('tier')}
                     disabled={isProcessing}
-                    className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition shadow-sm"
+                    className="px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition shadow-sm cursor-pointer"
                   >
                     {isProcessing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
                     Resume Auto-Renewal
                   </button>
                 ) : (
                   <button
-                    onClick={() => handleCancelSubscription('tier')}
+                    type="button"
+                    onClick={() => requestCancelSubscription('tier', effectiveTier.displayName, profile?.currentPeriodEnd)}
                     disabled={isProcessing}
-                    className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-rose-500/30 text-rose-200 border border-rose-300/30 font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition"
+                    className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-rose-500/30 text-rose-200 border border-white/20 font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition cursor-pointer"
                   >
                     {isProcessing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <AlertTriangle className="w-3.5 h-3.5" />}
                     Cancel at Renewal
@@ -1254,9 +1336,10 @@ export default function BillingManager() {
                 )}
 
                 <button
+                  type="button"
                   onClick={handleOpenCustomerPortal}
                   disabled={isProcessing}
-                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition"
+                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/20 font-black text-xs uppercase tracking-wider flex items-center justify-center gap-1.5 transition cursor-pointer"
                 >
                   <ExternalLink className="w-3.5 h-3.5 text-blue-200" />
                   Stripe Portal
@@ -1264,12 +1347,115 @@ export default function BillingManager() {
               </>
             )}
 
-            <div className="bg-white/5 p-3 px-4 rounded-2xl border border-black/10 text-right">
+            <div className="bg-white/5 p-3 px-4 rounded-2xl border border-white/20 text-right">
               <p className="text-[9px] font-black text-blue-200 uppercase tracking-widest mb-0.5">Credits Saved</p>
               <p className="text-lg font-black">£{(profile?.phantomFeesSaved || 0).toFixed(2)}</p>
             </div>
           </div>
         </motion.div>
+
+        {/* Live Monthly Usage & Active Plan Quotas */}
+        <div className="bg-white rounded-2xl border border-black p-5 sm:p-6 mb-10 shadow-sm">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 mb-4 border-b border-black">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-blue-50 border border-black flex items-center justify-center shrink-0">
+                <BarChart3 className="w-4 h-4 text-blue-700" />
+              </div>
+              <div>
+                <h3 className="text-base font-black text-black leading-tight">
+                  Usage Quotas &amp; Plan Entitlements
+                </h3>
+                <p className="text-xs font-medium text-black">
+                  Live {quotaConfig.limitPeriod === "lifetime" ? "lifetime" : "monthly"} allowances for your {effectiveTier.displayName} plan.
+                </p>
+              </div>
+            </div>
+            {platformConfig?.paywallEnabled === false && (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-100 border border-black text-[10px] font-black uppercase tracking-wider text-black">
+                <Sparkles className="w-3 h-3" /> Beta Mode: Fees &amp; Limits Waived
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* Quotes Sent Quota */}
+            <div className="bg-slate-50 rounded-xl border border-black p-4 space-y-2">
+              <div className="flex items-center justify-between text-xs font-black text-black">
+                <span>Quotes Sent ({quotaConfig.limitPeriod === "lifetime" ? "Lifetime" : "This Month"})</span>
+                <span className={cn(quotesQuotaDisplay.isAtLimit ? "text-red-700" : "text-blue-700")}>
+                  {loadingUsage ? "Syncing..." : quotesQuotaDisplay.text}
+                </span>
+              </div>
+              <div className="h-2 bg-white border border-black rounded-full overflow-hidden">
+                <div
+                  className={cn(
+                    "h-full transition-all",
+                    quotesQuotaDisplay.isAtLimit ? "bg-red-600" : "bg-blue-600"
+                  )}
+                  style={{ width: `${quotesQuotaDisplay.isUnlimited ? 100 : quotesQuotaDisplay.percent}%` }}
+                />
+              </div>
+              <p className="text-[11px] font-medium text-black">
+                {quotesQuotaDisplay.isUnlimited
+                  ? "Unlimited quotes included on your active tier."
+                  : quotesQuotaDisplay.isAtLimit
+                  ? "Monthly quote limit reached — upgrade to unlock more quotes."
+                  : "Resets automatically on the 1st of each month."}
+              </p>
+            </div>
+
+            {/* Accepted Quotes Quota */}
+            <div className="bg-slate-50 rounded-xl border border-black p-4 space-y-2">
+              <div className="flex items-center justify-between text-xs font-black text-black">
+                <span>Accepted Quotes</span>
+                <span className={cn(acceptedQuotaDisplay.isAtLimit ? "text-red-700" : "text-emerald-700")}>
+                  {loadingUsage ? "Syncing..." : acceptedQuotaDisplay.text}
+                </span>
+              </div>
+              <div className="h-2 bg-white border border-black rounded-full overflow-hidden">
+                <div
+                  className={cn(
+                    "h-full transition-all",
+                    acceptedQuotaDisplay.isAtLimit ? "bg-red-600" : "bg-emerald-600"
+                  )}
+                  style={{ width: `${acceptedQuotaDisplay.isUnlimited ? 100 : acceptedQuotaDisplay.percent}%` }}
+                />
+              </div>
+              <p className="text-[11px] font-medium text-black">
+                {acceptedQuotaDisplay.isUnlimited
+                  ? "No cap on accepted bookings this period."
+                  : "Tracks homeowner-accepted quotes in the current period."}
+              </p>
+            </div>
+
+            {/* Commission & Team Entitlements */}
+            <div className="bg-slate-50 rounded-xl border border-black p-4 flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between text-xs font-black text-black">
+                <span>Active Platform Fee</span>
+                <span className="text-blue-700">{currentTierModel?.commission ?? 5}%</span>
+              </div>
+              <div className="text-[11px] font-medium text-black space-y-1">
+                <p>
+                  Cap:{" "}
+                  <strong>
+                    {activeCommissionCapGbp > 0
+                      ? `£${activeCommissionCapGbp.toFixed(0)} max per job`
+                      : "No per-job cap"}
+                  </strong>
+                </p>
+                <p>
+                  Portfolio photos:{" "}
+                  <strong>
+                    {entitlements.portfolioPhotoLimit === "unlimited"
+                      ? "Unlimited"
+                      : `${entitlements.portfolioPhotoLimit} photos`}
+                  </strong>{" "}
+                  · Team seats: <strong>{entitlements.teamSeats}</strong>
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
 
         {/* Tier Cards */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 max-w-7xl mx-auto">
@@ -1296,19 +1482,21 @@ export default function BillingManager() {
 
                 <div className="space-y-5">
                   <div>
-                    <h3 className="text-xl font-black text-slate-900 leading-tight">{tier.name}</h3>
-                    <p className="text-xs text-slate-500 mt-1 font-medium min-h-[32px]">{tier.description}</p>
+                    <h3 className="text-xl font-black text-black leading-tight">{tier.name}</h3>
+                    <p className="text-xs text-black mt-1 font-medium min-h-[32px]">{tier.description}</p>
                   </div>
 
                   <div className="flex items-baseline gap-1">
-                    <span className="text-3xl font-black text-slate-900 tracking-tight">£{tier.price}</span>
-                    <span className="text-slate-400 font-bold text-xs">/mo</span>
+                    <span className="text-3xl font-black text-black tracking-tight">
+                      {tier.price === 0 ? "Free" : `£${tier.price}`}
+                    </span>
+                    {tier.price > 0 && <span className="text-black font-bold text-xs">/mo</span>}
                   </div>
 
-                  <div className="bg-slate-50 p-3 rounded-xl border border-black/10">
+                  <div className="bg-slate-50 p-3 rounded-xl border border-black">
                     <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Platform Fee</span>
-                      <span className="text-sm font-black text-blue-600">{tier.commission}%</span>
+                      <span className="text-[10px] font-black text-black uppercase tracking-widest">Platform Fee</span>
+                      <span className="text-sm font-black text-blue-700">{tier.commission}%</span>
                     </div>
                     <div className="w-full h-1.5 bg-slate-200 rounded-full mt-2 overflow-hidden">
                       <div className="h-full bg-blue-600 rounded-full" style={{ width: `${Math.max(5, 100 - (tier.commission * 5))}%` }} />
@@ -1318,15 +1506,21 @@ export default function BillingManager() {
                         ? `Capped at £${activeCommissionCapGbp.toFixed(0)} max per job`
                         : "No maximum commission cap"}
                     </p>
+                    <p className="text-[10px] font-bold text-black mt-1">
+                      Quota:{" "}
+                      {tier.maxQuotes === null
+                        ? "Unlimited quotes"
+                        : `${tier.maxQuotes} quotes / ${tier.limitPeriod === "lifetime" ? "lifetime" : "mo"}`}
+                    </p>
                   </div>
 
-                  <div className="space-y-3 pt-3 border-t border-slate-100">
-                    <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Included Features</p>
+                  <div className="space-y-3 pt-3 border-t border-black/15">
+                    <p className="text-[9px] font-black text-black uppercase tracking-widest">Included Features</p>
                     <ul className="space-y-2">
                       {tier.features.map(feature => (
-                        <li key={feature} className="flex items-start gap-2 text-xs text-slate-600 font-medium">
-                          <div className="w-4 h-4 rounded-full bg-emerald-50 flex items-center justify-center flex-shrink-0 mt-0.5">
-                            <Check className="w-2.5 h-2.5 text-emerald-600 stroke-[3]" />
+                        <li key={feature} className="flex items-start gap-2 text-xs text-black font-medium">
+                          <div className="w-4 h-4 rounded-full bg-emerald-50 border border-black flex items-center justify-center flex-shrink-0 mt-0.5">
+                            <Check className="w-2.5 h-2.5 text-emerald-700 stroke-[3]" />
                           </div>
                           <span>{feature}</span>
                         </li>
@@ -1336,15 +1530,16 @@ export default function BillingManager() {
                 </div>
 
                 <button 
+                  type="button"
                   onClick={() => handleSelectPlan(tier)}
                   disabled={isProcessing || currentPlan}
                   className={cn(
-                    "w-full py-3.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all duration-300 flex items-center justify-center gap-2 mt-6 shadow-md",
+                    "w-full py-3.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all duration-300 flex items-center justify-center gap-2 mt-6 border border-black shadow-md",
                     currentPlan 
-                      ? "bg-slate-100 text-slate-400 cursor-not-allowed shadow-none border border-slate-200" 
+                      ? "bg-slate-100 text-black cursor-not-allowed shadow-none" 
                       : tier.isPopular 
-                        ? "bg-blue-600 text-white hover:bg-blue-700 shadow-blue-200 active:scale-[0.98]" 
-                        : "bg-slate-900 text-white hover:bg-slate-800 active:scale-[0.98]"
+                        ? "bg-blue-600 text-white hover:bg-blue-700 shadow-blue-200 active:scale-[0.98] cursor-pointer" 
+                        : "bg-slate-900 text-white hover:bg-slate-800 active:scale-[0.98] cursor-pointer"
                   )}
                 >
                   {isProcessing ? (
@@ -1507,14 +1702,14 @@ export default function BillingManager() {
                     </div>
                   )}
                 </div>
-                <p className="text-xs text-slate-600 leading-relaxed">
+                <p className="text-xs text-black leading-relaxed">
                   Host an authentic 15-30s video intro showcasing your skills, vehicle, and credentials. Includes our gold verification shield.
                 </p>
-                <div className="text-[11px] font-bold text-slate-700 space-y-1 pt-2">
-                  <div className="flex items-center gap-1.5 text-purple-700">
-                    <Award className="w-3.5 h-3.5" /> +35 AI Match Score Boost
+                <div className="text-[11px] font-bold text-black space-y-1 pt-2">
+                  <div className="flex items-center gap-1.5 text-purple-800">
+                    <Award className="w-3.5 h-3.5" /> +{VIDEO_PRO_MATCH_SCORE_POINTS} Reputation Match Score Points
                   </div>
-                  <div className="flex items-center gap-1.5 text-purple-700">
+                  <div className="flex items-center gap-1.5 text-purple-800">
                     <Check className="w-3.5 h-3.5" /> Priority Quote Box Placement
                   </div>
                 </div>
@@ -1915,16 +2110,17 @@ export default function BillingManager() {
             transition={{ delay: 0.6 }}
             className="mt-16 text-center"
         >
-            <div className="inline-flex items-center gap-2 text-slate-500 text-xs bg-white px-6 py-3 rounded-2xl border border-black shadow-sm">
-                <ShieldCheck className="w-4 h-4 text-emerald-500" />
-                Payments secured by <span className="font-bold text-slate-900">Stripe</span>. Cancel anytime.
+            <div className="inline-flex items-center gap-2 text-black text-xs bg-white px-6 py-3 rounded-2xl border border-black shadow-sm">
+                <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                Payments secured by <span className="font-black text-black">Stripe</span>. Cancel anytime.
             </div>
-            <p className="text-[10px] text-slate-400 mt-6 max-w-md mx-auto italic">
+            <p className="text-[11px] text-black mt-6 max-w-md mx-auto italic">
               * Success fees are automatically deducted from job payouts or calculated at job completion. 
               Founding rewards are valid as long as the subscription remains active.
             </p>
         </motion.div>
       </div>
+      {renderCancelConfirmModal()}
     </div>
   );
 }

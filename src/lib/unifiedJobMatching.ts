@@ -18,6 +18,7 @@ import {
 import { getOutwardPostcode } from "./utils.ts";
 import { isProfileAcceptingNewWork, normalizeJobUrgency } from "./marketplaceContracts.ts";
 import { getRequiredCertificationsForTrades, isCategoryRegulated } from "./traderCompliance.ts";
+import { isCanonicalTraderVideoVerified } from "./videoVerificationHelpers.ts";
 
 export interface UnifiedMatchFactor {
   name: string;
@@ -271,8 +272,7 @@ export function extractTraderRadiusMiles(
 }
 
 export function isTraderVideoVerified(trader: Record<string, any> | null | undefined): boolean {
-  if (!trader || typeof trader !== "object") return false;
-  return trader.videoVerificationStatus === "verified" || trader.isVideoVerified === true;
+  return isCanonicalTraderVideoVerified(trader);
 }
 
 export function isTraderFullyVerified(trader: Record<string, any> | null | undefined): boolean {

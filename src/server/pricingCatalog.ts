@@ -109,7 +109,7 @@ export const SERVER_PRICING_CATALOG: Record<string, CatalogItem> = {
     currency: "gbp",
     mode: "subscription",
     interval: "month",
-    description: "+35 match score points and verified video selfie badge",
+    description: "+25 reputation match score points and verified video selfie badge",
   },
   price_video_pro_annual: {
     id: "price_video_pro_annual",

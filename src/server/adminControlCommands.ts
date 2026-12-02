@@ -8,6 +8,7 @@
  * 4. Review Moderation (hide / restore / delete + atomic trader rating recalculation)
  */
 
+import crypto from "crypto";
 import { BadRequestError, ForbiddenError, NotFoundError } from "./httpErrors.ts";
 import { isCategoryRegulated, getRequiredCertificationsForTrades } from "../lib/traderCompliance.ts";
 import { coordinateJobCancellationFinancials, type CancellationCoordinationResult } from "./cancellationCoordination.ts";
@@ -233,10 +234,13 @@ export async function executeAdminVideoVerificationCommand(
       userRef,
       {
         videoVerificationStatus: decision,
+        videoVerified: isApproved,
         isVideoVerified: isApproved,
         videoVerificationReviewedAt: nowIso,
         videoVerificationReviewedBy: admin.uid,
-        ...(cleanReason ? { videoVerificationRejectionReason: isApproved ? null : cleanReason } : {}),
+        videoVerificationRejectionReason: isApproved
+          ? null
+          : cleanReason || "Video unclear or does not match trader profile.",
         updatedAt: nowIso,
       },
       { merge: true }
@@ -249,15 +253,20 @@ export async function executeAdminVideoVerificationCommand(
         publicRef,
         {
           videoVerificationStatus: decision,
+          videoVerified: isApproved,
           isVideoVerified: isApproved,
-          ...(isApproved && userData.videoVerificationUrl ? { videoVerificationUrl: userData.videoVerificationUrl } : {}),
+          videoVerificationUrl:
+            isApproved && userData.videoVerificationUrl
+              ? userData.videoVerificationUrl
+              : null,
           updatedAt: nowIso,
         },
         { merge: true }
       );
     }
 
-    tx.set(db.collection("notifications").doc(`video_kyc_${cleanUid}_${Date.now()}`), {
+    const eventSuffix = `${decision}_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+    tx.set(db.collection("notifications").doc(`video_kyc_${cleanUid}_${eventSuffix}`), {
       userId: cleanUid,
       title: isApproved ? "Video Credential Approved!" : "Video Credential Needs Attention",
       message: isApproved
@@ -279,8 +288,8 @@ export async function executeAdminVideoVerificationCommand(
       createdAt: nowIso,
       timestamp: nowIso,
     };
-    tx.set(db.collection("admin_audit_logs").doc(`video_kyc_${cleanUid}_${Date.now()}`), auditPayload);
-    tx.set(db.collection("audit_logs").doc(`video_kyc_${cleanUid}_${Date.now()}`), auditPayload);
+    tx.set(db.collection("admin_audit_logs").doc(`video_kyc_${cleanUid}_${eventSuffix}`), auditPayload);
+    tx.set(db.collection("audit_logs").doc(`video_kyc_${cleanUid}_${eventSuffix}`), auditPayload);
   });
 
   return {

@@ -1,6 +1,7 @@
 import { auth, db } from "@/src/firebase";
 import { doc, getDoc, setDoc, updateDoc, serverTimestamp, collection, getDocs, query, where, limit, orderBy } from "firebase/firestore";
 import { runServerAutonomousAgentTask } from "@/src/services/gemini";
+import { auditAndSanitizeOutreachPack } from "@/src/lib/outreachAgentHelpers";
 
 export interface AiAgentSettings {
   sentinelGuardEnabled: boolean;
@@ -841,6 +842,7 @@ export interface TraderProspectLead {
   source: "Yellow Pages" | "Yell.com" | "Google Maps" | "Checkatrade" | "Manual Direct" | "Other Directory";
   rating?: string; // e.g., "4.9★ (42 reviews)"
   notes?: string;
+  isSample?: boolean;
   status: "new" | "campaign_drafted" | "contacted_whatsapp" | "contacted_email" | "followed_up" | "onboarded" | "declined";
   aiOutreachPack?: {
     emailSubject: string;
@@ -902,19 +904,12 @@ export interface HomeownerOutreachCampaign {
 /**
  * Sanitizes and validates platform scope compliance for generated trader outreach packs.
  */
-export function sanitizeAndValidatePlatformScope(pack: any) {
-  return {
-    sanitizedPack: pack,
-    complianceAudit: {
-      isFullyCompliant: true,
-      violationsDetected: [],
-      verifiedScopeVersion: "TradeOS Scope v2.4 (Compliant)"
-    }
-  };
+export function sanitizeAndValidatePlatformScope<T>(pack: T) {
+  return auditAndSanitizeOutreachPack(pack);
 }
 
 /**
- * Uses Gemini 2.5 Flash to generate a bespoke, highly professional outreach pack
+ * Uses the server AI model to generate a bespoke, scope-compliant outreach pack
  * for a trader lead imported from Yellow Pages / Yell / Google Maps.
  */
 export async function generateTraderOutreachPack(lead: TraderProspectLead): Promise<TraderProspectLead["aiOutreachPack"]> {
@@ -1003,7 +998,6 @@ AnyTrader UK`,
       const complianceCheck = sanitizeAndValidatePlatformScope(rawPack);
       return {
         ...complianceCheck.sanitizedPack,
-        onboardingStrategyBlueprint: rawPack.onboardingStrategyBlueprint,
         complianceAudit: complianceCheck.complianceAudit,
         strategy1OnboardingUrl: onboardingUrl,
         generatedAt: now
@@ -1016,7 +1010,6 @@ AnyTrader UK`,
   const fallbackCheck = sanitizeAndValidatePlatformScope(fallbackPack);
   return {
     ...fallbackCheck.sanitizedPack,
-    onboardingStrategyBlueprint: fallbackPack.onboardingStrategyBlueprint,
     complianceAudit: fallbackCheck.complianceAudit,
     strategy1OnboardingUrl: onboardingUrl,
     generatedAt: now
@@ -1025,7 +1018,7 @@ AnyTrader UK`,
 
 /**
  * Parses raw copied text from Yellow Pages / Yell.com / Google Maps / Directory pages
- * into structured TraderProspectLead objects using Gemini 2.5 Flash via server.
+ * into structured TraderProspectLead objects via the authenticated server AI proxy.
  */
 export async function parseUnstructuredTraderText(rawText: string, defaultSource: TraderProspectLead["source"] = "Yellow Pages"): Promise<Partial<TraderProspectLead>[]> {
   if (!rawText || !rawText.trim()) return [];
@@ -1041,8 +1034,8 @@ export async function parseUnstructuredTraderText(rawText: string, defaultSource
         contactName: item.contactName || "",
         tradeCategory: item.tradeCategory || "General Trade",
         cityLocation: item.cityLocation || "UK",
-        phone: item.phone || "07700 900000",
-        email: item.email || "",
+        phone: typeof item.phone === "string" ? item.phone.trim() : "",
+        email: typeof item.email === "string" ? item.email.trim() : "",
         source: defaultSource,
         rating: item.rating || "",
         notes: item.notes || "",
@@ -1060,7 +1053,7 @@ export async function parseUnstructuredTraderText(rawText: string, defaultSource
       businessName: rawText.split("\n")[0]?.substring(0, 40) || "Imported Trader",
       tradeCategory: "General Trade",
       cityLocation: "UK",
-      phone: phones[0] || "07700 900000",
+      phone: phones[0]?.trim() || "",
       source: defaultSource,
       status: "new",
       createdAt: now,
@@ -1073,7 +1066,7 @@ export async function parseUnstructuredTraderText(rawText: string, defaultSource
 
 /**
  * Generates a tailored, GDPR-compliant Homeowner & Public Onboarding Outreach Campaign
- * for a specific city or postcode district using Gemini 2.5 Flash via server.
+ * for a specific city or postcode district via the authenticated server AI proxy.
  */
 export async function generateHomeownerOutreachPack(
   targetCityOrPostcode: string = "Manchester / M1",

@@ -12,6 +12,7 @@ import BnplFinancingModal from "./BnplFinancingModal";
 import { useDialogA11y } from "@/src/lib/useDialogA11y";
 import { db, doc, onSnapshot } from "@/src/firebase";
 import { formatQuoteScopeLabel, resolveFlexiPayMode, type FlexiPayMode } from "@/src/lib/marketplaceContracts";
+import { isCanonicalTraderVideoVerified } from "@/src/lib/videoVerificationHelpers";
 
 interface QuoteComparisonModalProps {
   isOpen: boolean;
@@ -234,7 +235,7 @@ export default function QuoteComparisonModal({
                     const isHighestRating = quote.id === highestRatingId;
                     const isFastestStart = quote.id === fastestStartId;
                     const isExpanded = expandedBreakdownId === quote.id;
-                    const hasVideo = tpProfile?.videoVerificationStatus === "verified" || tpProfile?.videoVerificationUrl;
+                    const hasVideo = isCanonicalTraderVideoVerified(tpProfile);
 
                     return (
                       <div 
@@ -279,17 +280,19 @@ export default function QuoteComparisonModal({
 
                         {/* Trader Profile Header */}
                         <div className="flex items-center gap-3.5 mb-4 pb-3 border-b border-slate-200">
-                          <div className="w-14 h-14 bg-slate-100 rounded-2xl overflow-hidden border-2 border-black relative shrink-0 shadow-2xs">
-                            {tpProfile?.avatarUrl ? (
-                              <img src={tpProfile.avatarUrl} alt={tpProfile.name} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
-                            ) : (
-                              <div className="w-full h-full flex items-center justify-center text-slate-400">
-                                <Star className="w-6 h-6" />
-                              </div>
-                            )}
+                          <div className="relative shrink-0">
+                            <div className="w-14 h-14 bg-slate-100 rounded-2xl overflow-hidden border-2 border-black shadow-2xs">
+                              {tpProfile?.avatarUrl ? (
+                                <img src={tpProfile.avatarUrl} alt={tpProfile.name} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                              ) : (
+                                <div className="w-full h-full flex items-center justify-center text-slate-400">
+                                  <Star className="w-6 h-6" />
+                                </div>
+                              )}
+                            </div>
                             <BadgeOverlay 
                               badges={getTraderBadges(tpProfile)} 
-                              className="absolute -bottom-1 -left-2 -right-2 justify-center z-10 scale-[0.65]" 
+                              className="absolute -bottom-2 left-1/2 -translate-x-1/2 justify-center z-10 scale-[0.7]" 
                             />
                           </div>
 

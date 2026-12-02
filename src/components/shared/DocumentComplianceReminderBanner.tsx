@@ -8,6 +8,7 @@ import {
   DEFAULT_PROVISIONAL_MAX_QUOTES,
   evaluateTraderDocumentCompliance,
 } from "@/src/lib/traderCompliance";
+import { summarizeTraderDocumentHealth } from "@/src/lib/verificationComplianceHelpers";
 
 interface DocumentComplianceReminderBannerProps {
   profile: any;
@@ -29,22 +30,28 @@ export default function DocumentComplianceReminderBanner({
 
   useEffect(() => {
     if (!isProvider) return;
-    const unsub = onSnapshot(doc(db, "platform_config", "global"), (snap) => {
-      if (snap.exists()) {
-        const data = snap.data();
-        const rawDays = Number(data?.documentGracePeriodDays);
-        if (Number.isFinite(rawDays) && rawDays >= 0) {
-          setGracePeriodDays(Math.floor(rawDays));
+    const unsub = onSnapshot(
+      doc(db, "platform_config", "global"),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          const rawDays = Number(data?.documentGracePeriodDays);
+          if (Number.isFinite(rawDays) && rawDays >= 0) {
+            setGracePeriodDays(Math.floor(rawDays));
+          }
+          if (typeof data?.enforceDocumentGracePeriod === "boolean") {
+            setEnforceGracePeriod(data.enforceDocumentGracePeriod);
+          }
+          const rawMaxQuotes = Number(data?.provisionalMaxQuotes);
+          if (Number.isFinite(rawMaxQuotes) && rawMaxQuotes >= 0) {
+            setProvisionalMaxQuotes(Math.floor(rawMaxQuotes));
+          }
         }
-        if (typeof data?.enforceDocumentGracePeriod === "boolean") {
-          setEnforceGracePeriod(data.enforceDocumentGracePeriod);
-        }
-        const rawMaxQuotes = Number(data?.provisionalMaxQuotes);
-        if (Number.isFinite(rawMaxQuotes) && rawMaxQuotes >= 0) {
-          setProvisionalMaxQuotes(Math.floor(rawMaxQuotes));
-        }
+      },
+      (err) => {
+        console.warn("Platform compliance config snapshot skipped:", err?.message || err);
       }
-    });
+    );
     return () => unsub();
   }, [isProvider]);
 
@@ -56,7 +63,7 @@ export default function DocumentComplianceReminderBanner({
     provisionalMaxQuotes,
   });
 
-  if (!compliance.needsDocumentReminder) return null;
+  const docHealth = summarizeTraderDocumentHealth(profile?.verificationDocs || []);
 
   const handleAction = () => {
     if (onOpenVerification) {
@@ -65,6 +72,73 @@ export default function DocumentComplianceReminderBanner({
       navigate("/profile#verification");
     }
   };
+
+  // Surface Expired or Expiring-Soon certificate alerts even for previously verified accounts
+  if (!compliance.needsDocumentReminder) {
+    if (docHealth.expiredDocs.length > 0) {
+      const expiredNames = docHealth.expiredDocs
+        .map((d: any) => d.type || "Certificate")
+        .join(", ");
+      return (
+        <div className="bg-red-50 rounded-2xl border border-black p-4 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-xl bg-red-600 text-white border border-black flex items-center justify-center shrink-0">
+              <ShieldAlert className="w-5 h-5" />
+            </div>
+            <div>
+              <h4 className="text-sm font-black text-black leading-tight">
+                Expired Compliance Document{docHealth.expiredDocs.length > 1 ? "s" : ""} — Renewal Required
+              </h4>
+              <p className="text-xs font-medium text-black mt-0.5 leading-relaxed">
+                Expired: {expiredNames}. Upload renewed paperwork in your Verification Center to maintain verified status and quoting access.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleAction}
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white border border-black text-xs font-black shrink-0 cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>Renew Document</span>
+          </button>
+        </div>
+      );
+    }
+
+    if (docHealth.expiringSoonDocs.length > 0) {
+      const expiringNames = docHealth.expiringSoonDocs
+        .map((d: any) => d.type || "Certificate")
+        .join(", ");
+      return (
+        <div className="bg-amber-50 rounded-2xl border border-black p-4 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-xl bg-white text-amber-700 border border-black flex items-center justify-center shrink-0">
+              <Clock className="w-5 h-5" />
+            </div>
+            <div>
+              <h4 className="text-sm font-black text-black leading-tight">
+                Certificate Expiring Within 30 Days
+              </h4>
+              <p className="text-xs font-medium text-black mt-0.5 leading-relaxed">
+                Expiring soon: {expiringNames}. Upload your renewed document early to keep your Verified Pro status uninterrupted.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleAction}
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white border border-black text-xs font-black shrink-0 cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>Upload Renewal</span>
+          </button>
+        </div>
+      );
+    }
+
+    return null;
+  }
 
   const formattedDeadline = compliance.graceDeadlineIso
     ? new Date(compliance.graceDeadlineIso).toLocaleDateString("en-GB", {
