@@ -30,8 +30,7 @@ describe("Firestore Security Rules Second-Pass Comprehensive Audit & Verificatio
       const block = match![1];
       expect(block).not.toContain("allow list: if isSignedIn();");
       expect(block).toContain("resource.data.get('homeownerId', '') == request.auth.uid");
-      expect(block).toContain("payoutStatus");
-      expect(block).toContain("payoutTransferred");
+      expect(block).toContain("allow create, update, delete: if isAdmin();");
     });
 
     it("SCOPES /live_tracking to driver, passenger, rider, or admin (no global streaming)", () => {

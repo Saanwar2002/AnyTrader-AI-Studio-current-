@@ -449,10 +449,9 @@ describe("Phase B9: Availability Manager & Trader Calendar Hardening", () => {
 
     it("locks appointments client writes and public_profiles.appointmentSettings in firestore.rules", () => {
       const rules = read("firestore.rules");
-      const pubSection = rules.slice(
-        rules.indexOf("match /public_profiles/{userId}"),
-        rules.indexOf("match /public_profiles/{userId}") + 3700
-      );
+      const pubStart = rules.indexOf("match /public_profiles/{userId}");
+      const pubEnd = rules.indexOf("match /users/{userId}", pubStart);
+      const pubSection = rules.slice(pubStart, pubEnd > pubStart ? pubEnd : pubStart + 8000);
       expect(pubSection).toContain("'dateOverrides'");
       expect(pubSection).toContain("'appointmentSettings'");
 

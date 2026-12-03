@@ -243,7 +243,7 @@ describe("Pre-Production Security Audit Safeguards", () => {
 
       const passengerBookingCode = readRepoFile("src/components/passenger/PassengerBooking.tsx");
       expect(passengerBookingCode).not.toContain("pendingCharges: 0,");
-      expect(passengerBookingCode).toContain("/api/create-customer-portal-session");
+      expect(passengerBookingCode).toContain("/api/passenger/settle-pending-charges");
     });
 
     it("prevents client self-verification in TraderVideoVerificationCard", () => {

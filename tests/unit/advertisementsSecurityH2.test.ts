@@ -78,7 +78,7 @@ describe("Security Remediation H2 — Advertisements Budget & State Integrity Au
       expect(partnerAdCode).not.toContain("updateData.prepaidBalance");
       expect(partnerAdCode).not.toContain("prepaidBalance: increment");
       expect(partnerAdCode).not.toContain("lastAutoTopUpAt");
-      expect(partnerAdCode).toContain('/api/ads/${encodeURIComponent(clickedAd.id)}/track');
+      expect(partnerAdCode).toContain('/api/ads/${encodeURIComponent(adId)}/track');
     });
 
     it("FindTrades.tsx routes promoted card clicks to server /api/ads/:id/track", () => {
@@ -92,8 +92,8 @@ describe("Security Remediation H2 — Advertisements Budget & State Integrity Au
     });
 
     it("TraderAdStudio.tsx uses /api/ads/:id/topup and /api/ads/:id/toggle-active", () => {
-      expect(traderAdStudioCode).toContain('fetch(`/api/ads/${adId}/topup`');
-      expect(traderAdStudioCode).toContain('fetch(`/api/ads/${ad.id}/toggle-active`');
+      expect(traderAdStudioCode).toContain('fetch(`/api/ads/${encodeURIComponent(adId)}/topup`');
+      expect(traderAdStudioCode).toContain('fetch(`/api/ads/${encodeURIComponent(ad.id)}/toggle-active`');
     });
   });
 });

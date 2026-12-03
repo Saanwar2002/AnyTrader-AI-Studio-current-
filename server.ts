@@ -7935,7 +7935,7 @@ async function startServerInternal() {
         return res.status(200).json({
           success: true,
           uid: caller.uid,
-          termsAcceptedVersion: typeof req.body?.termsVersion === "string" && req.body.termsVersion.trim() ? req.body.termsVersion.trim().slice(0, 40) : "2.4",
+          termsAcceptedVersion: typeof req.body?.termsVersion === "string" && req.body.termsVersion.trim() ? req.body.termsVersion.trim().slice(0, 40) : "2026.2",
           termsAcceptedAt: nowIso,
           marketingOptIn: Boolean(req.body?.marketingOptIn),
           partnerDataSharingOptIn: Boolean(req.body?.partnerDataSharingOptIn),

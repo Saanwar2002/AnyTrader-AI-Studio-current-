@@ -441,7 +441,7 @@ describe("Batch 12 — Public Projections, Property Passports, Profiles & Ads Ha
   it("AT-PROFILE-02 & AT-PROFILE-04: Profile Coach respects persisted ack/dismiss state and labels conversion copy as illustrative benchmarks", async () => {
     const profile = {
       uid: "trader_coach_1",
-      role: "trader",
+      role: "tradesperson",
       name: "Alex Plumber",
       trades: ["Plumbing"],
       services: [],
@@ -459,8 +459,9 @@ describe("Batch 12 — Public Projections, Property Passports, Profiles & Ads Ha
     expect(bioSug?.isApplied).toBe(true);
 
     const photoSug = firstAudit.suggestions.find((s) => s.id === "sug_portfolio_photos");
-    expect(photoSug?.description.toLowerCase()).toContain("illustrative platform benchmark");
+    expect(photoSug?.description).toContain("0 portfolio photo(s)");
     expect(photoSug?.description).not.toContain("up to 3x");
+    expect(photoSug?.description).not.toMatch(/\b\d+x\b/i);
   });
 
   it("AT-ACCOUNT-02 & AT-ADS-06: TradeBot excludes traders not accepting new work and only labels Slot 1 as Featured Partner for active paid placements", async () => {
@@ -726,7 +727,7 @@ describe("Batch 12 — Public Projections, Property Passports, Profiles & Ads Ha
     expect(rulesSrc).not.toContain("hasOnly(['clicks', 'searchFeedClicks', 'bannerClicks', 'impressions', 'prepaidBalance', 'isActive', 'updatedAt'])");
 
     // UI verification
-    expect(coachUiSrc).toContain("Confirm Your Qualifications & Scope of Work");
+    expect(coachUiSrc).toMatch(/Confirm Your Qualifications (&|&amp;) Scope of Work/);
     expect(propMgrSrc).not.toContain("Step {step} of 3");
     expect(propMgrSrc).toContain('type="file"');
     expect(tenantUiSrc).toContain('fetch("/api/tenant-issues"');

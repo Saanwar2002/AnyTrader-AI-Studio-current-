@@ -148,7 +148,8 @@ describe("Batch 15 — Scheduling, Calendar, Chat Safety, Google Docs & Accessib
 
       expect(traderCalendarSrc).not.toContain('collection(db, "bidding_jobs")');
       expect(traderCalendarSrc).toContain('collection(db, "jobs")');
-      expect(traderCalendarSrc).toContain('where("assignedTradespersonId", "==", user.uid)');
+      expect(traderCalendarSrc).toContain('where("acceptedTradespersonId", "==", user.uid)');
+      expect(traderCalendarSrc).toContain('where("assignedTraderId", "==", user.uid)');
 
       expect(availabilitySrc).not.toContain('collection(db, "bidding_jobs")');
       expect(availabilitySrc).not.toMatch(/\balert\(/);

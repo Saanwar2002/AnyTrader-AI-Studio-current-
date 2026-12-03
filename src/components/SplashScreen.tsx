@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { Logo, AnyTraderWordmark } from "./Logo";
 
-const SPLASH_DURATION_MS = 2200;
+const SPLASH_DURATION_MS = 3000;
 
 // In-memory per-page-load flag (immune to StrictMode double-init and stale sessionStorage)
 let splashDismissedForLoad = false;

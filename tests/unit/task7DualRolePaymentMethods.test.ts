@@ -232,8 +232,8 @@ describe("Task 7 — Authoritative Stripe Saved Payment Methods (src/server/stri
 describe("Task 7 — Source Regression Checks (server.ts, BillingManager.tsx, Profile.tsx)", () => {
   it("server.ts exposes rate-limited default-card route and handles setup checkout webhooks", () => {
     const src = readSource("server.ts");
-    expect(src).toContain('app.post("/api/payment-methods/:userId/:paymentMethodId/default", requireAuth, paymentLimiter, paymentAttemptAbuseLimiter');
-    expect(src).toContain('app.delete("/api/payment-methods/:userId/:paymentMethodId", requireAuth, paymentLimiter, paymentAttemptAbuseLimiter');
+    expect(src).toContain('app.post("/api/payment-methods/:userId/:paymentMethodId/default", requireAppCheck, requireAuth, paymentLimiter, paymentAttemptAbuseLimiter');
+    expect(src).toContain('app.delete("/api/payment-methods/:userId/:paymentMethodId", requireAppCheck, requireAuth, paymentLimiter, paymentAttemptAbuseLimiter');
     expect(src).toContain("syncDefaultPaymentMethodFromSetupSession");
     expect(src).toContain("if (session.mode === 'setup')");
     expect(src).toContain("listCustomerPaymentMethods");
@@ -252,7 +252,7 @@ describe("Task 7 — Source Regression Checks (server.ts, BillingManager.tsx, Pr
     expect(src).toContain("const isDriverAccount = isAnyRollerDriverAccount(profile);");
     expect(src).toContain("const showGoldDriverCard = isDriverAccount || isGoldDriverActive;");
     expect(src).toContain("{showGoldDriverCard && (");
-    expect(src).toContain("if (!isDriverAccount && !isCurrentlyActive)");
+    expect(src).toContain("if (!isDriverAccount && !isGoldDriverActive)");
   });
 
   it("Profile.tsx uses SavedPaymentCardsPanel, supports real Stripe default card, checks res.ok on delete, and handles setup=success", () => {

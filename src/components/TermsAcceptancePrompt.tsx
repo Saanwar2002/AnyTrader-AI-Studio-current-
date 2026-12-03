@@ -32,8 +32,8 @@ import { cn } from "@/src/lib/utils";
 export const TermsAcceptancePrompt: React.FC = () => {
   const { user, profile, setProfile } = useAuth();
   const [compulsoryAgreed, setCompulsoryAgreed] = useState(false);
-  const [marketingOptIn, setMarketingOptIn] = useState(true);
-  const [partnerSharingOptIn, setPartnerSharingOptIn] = useState(true);
+  const [marketingOptIn, setMarketingOptIn] = useState(false);
+  const [partnerSharingOptIn, setPartnerSharingOptIn] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showFullTermsModal, setShowFullTermsModal] = useState(false);
   const [hasScrolledTerms, setHasScrolledTerms] = useState(false);
@@ -205,42 +205,42 @@ export const TermsAcceptancePrompt: React.FC = () => {
 
               <div className="grid grid-cols-1 gap-2.5">
                 <div className="bg-slate-50 p-3.5 rounded-2xl border border-black space-y-1">
-                  <span className="font-black text-slate-900 text-xs flex items-center gap-1.5">
+                  <span className="font-black text-black text-xs flex items-center gap-1.5">
                     <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                    1. Software Intermediary Role & Liability Exemption
+                    1. Software Intermediary Role & UK Statutory Rights
                   </span>
-                  <p className="text-slate-600 text-[11px]">
-                    AnyTrader is a pure software platform. All contracts are directly between Customers and Independent Service Providers. AnyTrader is not liable for work quality, damages, or personal injury.
+                  <p className="text-black/80 text-[11px]">
+                    AnyTrader is an independent UK software marketplace. Service contracts are directly between Customers and independent Service Providers, preserving all mandatory UK statutory consumer rights.
                   </p>
                 </div>
 
                 <div className="bg-slate-50 p-3.5 rounded-2xl border border-black space-y-1">
-                  <span className="font-black text-slate-900 text-xs flex items-center gap-1.5">
+                  <span className="font-black text-black text-xs flex items-center gap-1.5">
                     <DollarSign className="w-4 h-4 text-emerald-600" />
-                    2. Unilateral Pricing, Tier & Fee Adjustments
+                    2. Stripe Connect Zero-Custody Payments & 30-Day Pricing Notice
                   </span>
-                  <p className="text-slate-600 text-[11px]">
-                    AnyTrader reserves the right to modify pricing tiers, subscription rates, B2B SaaS per-door fees, and split-payment commissions without individual prior notice.
+                  <p className="text-black/80 text-[11px]">
+                    Milestone escrow and payouts are processed directly by Stripe UK (zero platform fund custody). Recurring plan changes include at least 30 days' advance notice and 1-click cancellation.
                   </p>
                 </div>
 
                 <div className="bg-slate-50 p-3.5 rounded-2xl border border-black space-y-1">
-                  <span className="font-black text-slate-900 text-xs flex items-center gap-1.5">
+                  <span className="font-black text-black text-xs flex items-center gap-1.5">
                     <Building2 className="w-4 h-4 text-emerald-600" />
-                    3. Multi-Portal Scope (Trades, Taxi, Food, Pets, Delivery & Care)
+                    3. Verification, Provisional Grace, BOM, Ads & Dispute Protection
                   </span>
-                  <p className="text-slate-600 text-[11px]">
-                    Specific rules govern Property Passports, Gas Safe/CP12 compliance, AnyRoller PHV licensing, FSA food hygiene, animal welfare, and DBS carer disclosures.
+                  <p className="text-black/80 text-[11px]">
+                    Covers trader document compliance, regulated trade approvals, recurring contracts, BOM merchant orders, Ad Studio moderation, Property Passports, and impartial dispute mediation.
                   </p>
                 </div>
 
                 <div className="bg-slate-50 p-3.5 rounded-2xl border border-black space-y-1">
-                  <span className="font-black text-slate-900 text-xs flex items-center gap-1.5">
+                  <span className="font-black text-black text-xs flex items-center gap-1.5">
                     <Lock className="w-4 h-4 text-emerald-600" />
-                    4. UK GDPR Privacy & Marketing Preferences
+                    4. UK GDPR Privacy, KYC Protection & AI Controls
                   </span>
-                  <p className="text-slate-600 text-[11px]">
-                    Your data is stored securely under UK GDPR rules. You control marketing and partner data sharing preferences via checkboxes below.
+                  <p className="text-black/80 text-[11px]">
+                    KYC IDs and verification videos are never sold or used for external AI training. AI price guides are non-binding estimates, and marketing/partner sharing below is strictly opt-in.
                   </p>
                 </div>
               </div>

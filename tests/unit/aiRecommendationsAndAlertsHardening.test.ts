@@ -178,8 +178,14 @@ describe("Phase A5: AI Recommended Jobs & Background Match Notifications Hardeni
       expect(dashSrc).toContain("[AI Recommendations] Cache write skipped:");
       expect(dashSrc).toContain("parseTimestampToMs(job.boostExpiresAt)");
 
-      expect(modalSrc).toContain("notifiedEmergencyJobIds");
-      expect(modalSrc).toContain("lastNotifiedAt");
+      const notifHelpersSrc = fs.readFileSync(
+        path.resolve(process.cwd(), "src/lib/notificationPreferencesHelpers.ts"),
+        "utf8"
+      );
+
+      expect(modalSrc).toContain("normalizeMatchNotificationSettings");
+      expect(notifHelpersSrc).toContain("notifiedEmergencyJobIds");
+      expect(notifHelpersSrc).toContain("lastNotifiedAt");
       expect(modalSrc).toContain("Alert Sound & Vibration");
       expect(modalSrc).toContain('url: "/job-feed"');
 

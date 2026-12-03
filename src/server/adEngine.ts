@@ -97,9 +97,15 @@ function resolveEffectiveAdCpc(adData: Record<string, any>): number {
   return 1.0;
 }
 
-function syncPublicAdInTransaction(tx: any, db: any, adId: string, mergedAdData: Record<string, any>): void {
+function syncPublicAdInTransaction(
+  tx: any,
+  db: any,
+  adId: string,
+  mergedAdData: Record<string, any>,
+  nowMs?: number
+): void {
   const publicRef = db.collection("public_ads").doc(adId);
-  if (isAdEligibleForPublicProjection(mergedAdData)) {
+  if (isAdEligibleForPublicProjection(mergedAdData, nowMs)) {
     tx.set(publicRef, sanitizeAdToPublicAd(adId, mergedAdData), { merge: true });
   } else if (typeof tx.delete === "function") {
     tx.delete(publicRef);
@@ -1001,7 +1007,7 @@ export async function trackSponsoredAdEventCommand({
         updatedAt: serverTimestampOrNow(),
       };
       tx.update(adRef, expireUpdate);
-      syncPublicAdInTransaction(tx, db, adId, { ...adData, ...expireUpdate });
+      syncPublicAdInTransaction(tx, db, adId, { ...adData, ...expireUpdate }, nowMs);
       result = {
         ...result,
         tracked: false,
@@ -1024,7 +1030,7 @@ export async function trackSponsoredAdEventCommand({
         ...adData,
         dailyClicks: currentDailyClicks,
         dailyResetDate: todayUtc,
-      });
+      }, nowMs);
       result = {
         ...result,
         tracked: false,
@@ -1181,7 +1187,7 @@ export async function trackSponsoredAdEventCommand({
     const hitDailyCapOnThisClick = dailyDisplayLimit > 0 && nextDailyClicks >= dailyDisplayLimit;
     tx.update(adRef, adUpdate);
     if (pausedByCap || hitDailyCapOnThisClick) {
-      syncPublicAdInTransaction(tx, db, adId, { ...adData, ...adUpdate });
+      syncPublicAdInTransaction(tx, db, adId, { ...adData, ...adUpdate }, nowMs);
     }
 
     if (clickDedupRef && dedupActor) {

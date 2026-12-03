@@ -30,7 +30,7 @@ import { cn } from "@/src/lib/utils";
 interface TermsModalProps {
   isOpen: boolean;
   onClose: () => void;
-  initialTab?: "all" | "general" | "privacy" | "trades" | "rides" | "food" | "pets" | "delivery" | "pricing";
+  initialTab?: "all" | "general" | "privacy" | "trades" | "payments" | "rides" | "food" | "pets" | "delivery" | "pricing";
 }
 
 export const TermsModal: React.FC<TermsModalProps> = ({
@@ -53,10 +53,11 @@ export const TermsModal: React.FC<TermsModalProps> = ({
 
   const categories = [
     { id: "all", label: "All Terms", icon: FileText },
-    { id: "general", label: "Core Platform & Intermediary", icon: ShieldCheck },
-    { id: "pricing", label: "Fees & Pricing Tiers", icon: DollarSign },
-    { id: "privacy", label: "Privacy & UK GDPR", icon: Lock },
-    { id: "trades", label: "Trades & Gotham B2B", icon: Building2 },
+    { id: "general", label: "Core Platform & Disputes", icon: ShieldCheck },
+    { id: "payments", label: "Stripe & Escrow", icon: DollarSign },
+    { id: "pricing", label: "Fees & Subscriptions", icon: DollarSign },
+    { id: "privacy", label: "Privacy, AI & UK GDPR", icon: Lock },
+    { id: "trades", label: "Trades, BOM, Ads & B2B", icon: Building2 },
     { id: "rides", label: "AnyRoller Rides", icon: Car },
     { id: "food", label: "Food Safety & Prep", icon: Utensils },
     { id: "pets", label: "Pet Care & Boarding", icon: Dog },
@@ -64,7 +65,10 @@ export const TermsModal: React.FC<TermsModalProps> = ({
   ];
 
   const filteredSections = TERMS_AND_PRIVACY_SECTIONS.filter((sec) => {
-    const matchesCategory = selectedCategory === "all" || sec.category === selectedCategory;
+    const matchesCategory =
+      selectedCategory === "all" ||
+      sec.category === selectedCategory ||
+      (Array.isArray(sec.categories) && sec.categories.includes(selectedCategory as any));
     const matchesQuery = searchQuery === "" || 
       sec.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
       sec.content.some(line => line.toLowerCase().includes(searchQuery.toLowerCase()));
@@ -150,19 +154,19 @@ export const TermsModal: React.FC<TermsModalProps> = ({
             <ul className="grid grid-cols-1 md:grid-cols-2 gap-2 text-emerald-950 font-medium text-[11px] sm:text-xs">
               <li className="flex items-start gap-1.5">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                <span>Pure technology venue: Direct contracts between Users & Independent Service Providers.</span>
+                <span>Independent UK digital venue: direct contracts between Customers & Service Providers, with full UK statutory rights preserved.</span>
               </li>
               <li className="flex items-start gap-1.5">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                <span>Unilateral right to adjust pricing tiers, subscriptions & commissions without prior notice.</span>
+                <span>Stripe Connect zero-custody escrow & 30 days' advance notice before recurring subscription price changes.</span>
               </li>
               <li className="flex items-start gap-1.5">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                <span>UK GDPR Compliant: Granular controls over marketing & partner data sharing in settings.</span>
+                <span>UK GDPR & PECR compliant: opt-in marketing unchecked by default, KYC/video privacy protection & self-service export/deletion.</span>
               </li>
               <li className="flex items-start gap-1.5">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                <span>Coverage across all verticals: Trades, AnyRoller Taxi, Food, Pets, Delivery & Care.</span>
+                <span>Full coverage across Trades, Verification, Recurring Contracts, BOM Orders, Ad Studio, Disputes, Passports & Governance.</span>
               </li>
             </ul>
           </div>
