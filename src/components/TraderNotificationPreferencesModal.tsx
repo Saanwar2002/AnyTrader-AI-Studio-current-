@@ -1,19 +1,34 @@
 import React, { useEffect, useState } from "react";
-import { 
-  Bell, Clock, ShieldAlert, Volume2, VolumeX, MapPin, 
-  Check, X, Smartphone, Send
+import {
+  Bell,
+  Clock,
+  ShieldAlert,
+  Volume2,
+  VolumeX,
+  MapPin,
+  Check,
+  X,
+  Smartphone,
+  Send,
 } from "lucide-react";
 import { motion } from "motion/react";
 import { cn } from "@/src/lib/utils";
-import { 
-  TraderMatchNotificationSettings, 
-  DEFAULT_NOTIFICATION_SETTINGS, 
+import {
+  TraderMatchNotificationSettings,
+  DEFAULT_NOTIFICATION_SETTINGS,
   MatchNotificationSchedule,
   triggerDeviceNotification,
 } from "@/src/services/traderNotificationEngine";
 import { extractTraderCategories } from "@/src/lib/unifiedJobMatching";
 import { db, doc, updateDoc } from "@/src/firebase";
 import { toast } from "sonner";
+import { useAuth } from "./AuthProvider";
+import { useDialogA11y } from "@/src/lib/useDialogA11y";
+import { enableWebPushNotifications } from "@/src/lib/pushNotifications";
+import {
+  ALLOWED_MATCH_RADII,
+  normalizeMatchNotificationSettings,
+} from "@/src/lib/notificationPreferencesHelpers";
 
 interface TraderNotificationPreferencesModalProps {
   isOpen: boolean;
@@ -28,6 +43,9 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
   traderProfile,
   onSaved,
 }) => {
+  const { user } = useAuth();
+  const resolvedUid = user?.uid || traderProfile?.uid || "";
+
   const currentSettings: TraderMatchNotificationSettings = {
     ...DEFAULT_NOTIFICATION_SETTINGS,
     ...(traderProfile?.matchNotificationSettings || {}),
@@ -35,13 +53,18 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
 
   const [schedule, setSchedule] = useState<MatchNotificationSchedule>(currentSettings.schedule);
   const [radiusMiles, setRadiusMiles] = useState<number>(currentSettings.radiusMiles || 25);
-  const [bypassEmergency, setBypassEmergency] = useState<boolean>(currentSettings.bypassEmergency ?? true);
+  const [bypassEmergency, setBypassEmergency] = useState<boolean>(
+    currentSettings.bypassEmergency ?? true
+  );
   const [soundEnabled, setSoundEnabled] = useState<boolean>(currentSettings.soundEnabled ?? true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [enablingPush, setEnablingPush] = useState(false);
   const [permissionStatus, setPermissionStatus] = useState<NotificationPermission>(
     typeof window !== "undefined" && "Notification" in window ? Notification.permission : "default"
   );
+
+  const dialogRef = useDialogA11y<HTMLDivElement>(isOpen, onClose, saving);
 
   // Sync local form state whenever modal opens or profile settings update remotely
   useEffect(() => {
@@ -64,44 +87,64 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
   const registeredCategories = extractTraderCategories(traderProfile || {});
 
   const requestPermissionIfNeeded = async () => {
-    if (typeof window !== "undefined" && "Notification" in window) {
-      try {
-        const res = await Notification.requestPermission();
-        setPermissionStatus(res);
-        if (res === "granted") {
-          toast.success("Push notifications enabled on your device!");
-        } else if (res === "denied") {
-          toast.error("Notifications are blocked in your browser/device settings.");
+    if (typeof window === "undefined" || !("Notification" in window)) return;
+    setEnablingPush(true);
+    try {
+      if (resolvedUid) {
+        const regResult = await enableWebPushNotifications(resolvedUid);
+        if (typeof Notification !== "undefined") {
+          setPermissionStatus(Notification.permission);
         }
-      } catch (e) {
-        console.warn("Notification request error:", e);
+        if (regResult.enabled) {
+          toast.success("Push notifications enabled and synced with this device.");
+          return;
+        }
+        if (regResult.status === "denied") {
+          toast.error("Notifications are blocked in your browser/device settings.");
+          return;
+        }
+        if (regResult.status === "ios_needs_install") {
+          toast.info("Install AnyTrader to your iPhone Home Screen to enable lock-screen push alerts.");
+          return;
+        }
       }
+
+      // Fallback when VAPID key is unconfigured in local dev so local test alerts can still run
+      const res = await Notification.requestPermission();
+      setPermissionStatus(res);
+      if (res === "granted") {
+        toast.success("Device notification permission granted.");
+      } else if (res === "denied") {
+        toast.error("Notifications are blocked in your browser/device settings.");
+      }
+    } catch (e) {
+      console.warn("Notification request error:", e);
+    } finally {
+      setEnablingPush(false);
     }
   };
 
   const handleSave = async () => {
+    if (!resolvedUid) {
+      toast.error("Sign in required to save notification preferences.");
+      return;
+    }
     setSaving(true);
     const existing = traderProfile?.matchNotificationSettings || {};
-    const updated: TraderMatchNotificationSettings = {
-      ...existing,
-      schedule,
-      radiusMiles,
-      bypassEmergency,
-      soundEnabled: schedule === "silent_in_app_only" ? false : soundEnabled,
-      lastCheckedAt: Date.now(),
-      // Preserve lastNotifiedAt & notifiedEmergencyJobIds so saving settings never triggers duplicate spam
-      ...(typeof existing.lastNotifiedAt === "number" ? { lastNotifiedAt: existing.lastNotifiedAt } : {}),
-      ...(Array.isArray(existing.notifiedEmergencyJobIds)
-        ? { notifiedEmergencyJobIds: existing.notifiedEmergencyJobIds }
-        : {}),
-    };
+    const updated: TraderMatchNotificationSettings = normalizeMatchNotificationSettings(
+      {
+        schedule,
+        radiusMiles,
+        bypassEmergency,
+        soundEnabled,
+      },
+      existing
+    );
 
     try {
-      if (traderProfile?.uid) {
-        await updateDoc(doc(db, "users", traderProfile.uid), {
-          matchNotificationSettings: updated,
-        });
-      }
+      await updateDoc(doc(db, "users", resolvedUid), {
+        matchNotificationSettings: updated,
+      });
       toast.success("Notification preferences saved!");
       if (onSaved) onSaved(updated);
       onClose();
@@ -115,67 +158,84 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
 
   const handleSendTestNotification = async () => {
     setTesting(true);
-    await requestPermissionIfNeeded();
+    try {
+      await requestPermissionIfNeeded();
 
-    const isSilent = schedule === "silent_in_app_only" || !soundEnabled;
-    const sampleCategory = registeredCategories[0] || "Local Trade";
-    const title = `🔔 AnyTrader: Sample Match Alert (${radiusMiles}mi)`;
-    const body = `New ${sampleCategory} request posted within ${radiusMiles} miles of your coverage area. Tap to view Job Feed.`;
+      const isSilent = schedule === "silent_in_app_only" || !soundEnabled;
+      const sampleCategory = registeredCategories[0] || "Local Trade";
+      const title = `🔔 AnyTrader: Sample Match Alert (${radiusMiles}mi)`;
+      const body = `New ${sampleCategory} request posted within ${radiusMiles} miles of your coverage area. Tap to view Job Feed.`;
 
-    const sent = await triggerDeviceNotification({
-      title,
-      body,
-      tag: "test-match-notification",
-      silent: isSilent,
-      data: { url: "/job-feed" },
-    });
+      const sent = await triggerDeviceNotification({
+        title,
+        body,
+        tag: "test-match-notification",
+        silent: isSilent,
+        data: { url: "/job-feed" },
+      });
 
-    if (sent) {
-      toast.success("Test notification delivered to your device banner!");
-    } else {
-      toast.info("In-app test notification triggered (enable OS permissions for phone bar banner).");
+      if (sent) {
+        toast.success("Test notification delivered to your device banner!");
+      } else {
+        toast.info("In-app test notification triggered (enable OS permissions for phone bar banner).");
+      }
+    } finally {
+      setTesting(false);
     }
-    setTesting(false);
   };
 
   const scheduleOptions = [
     {
       id: "every_5_hours" as MatchNotificationSchedule,
       title: "Every 5 Hours (Periodic Digest)",
-      description: "Smart background summary of all newly matched jobs in your trade & radius every 5 hours.",
+      description:
+        "Smart background summary of all newly matched jobs in your trade & radius every 5 hours.",
       badge: "Recommended",
-      badgeColor: "bg-blue-100 text-blue-800 border-blue-300",
+      badgeColor: "bg-blue-100 text-black border-black",
     },
     {
       id: "morning_8am" as MatchNotificationSchedule,
       title: "Morning Digest (8:00 AM)",
-      description: "Receive a concentrated morning notification with jobs posted overnight before starting your day.",
+      description:
+        "Receive a concentrated morning notification with jobs posted overnight before starting your day.",
       badge: "8:00 AM",
-      badgeColor: "bg-amber-100 text-amber-900 border-amber-300",
+      badgeColor: "bg-amber-100 text-black border-black",
     },
     {
       id: "afternoon_2pm" as MatchNotificationSchedule,
       title: "Afternoon Digest (2:00 PM)",
-      description: "Mid-day summary of fresh customer requests, afternoon bookings, and next-day scheduled quotes.",
+      description:
+        "Mid-day summary of fresh customer requests, afternoon bookings, and next-day scheduled quotes.",
       badge: "2:00 PM",
-      badgeColor: "bg-emerald-100 text-emerald-900 border-emerald-300",
+      badgeColor: "bg-emerald-100 text-black border-black",
     },
     {
       id: "silent_in_app_only" as MatchNotificationSchedule,
       title: "Don't Send Push (Silent In-App Only)",
-      description: "No phone pop-ups or sounds. Matched jobs will still be highlighted inside your in-app ALERTS hub & dashboard.",
+      description:
+        "No phone pop-ups or sounds. Matched jobs will still be highlighted inside your in-app ALERTS hub & dashboard.",
       badge: "Silent Mode",
-      badgeColor: "bg-slate-200 text-slate-800 border-slate-400",
+      badgeColor: "bg-slate-200 text-black border-black",
     },
   ];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/70 backdrop-blur-sm overflow-y-auto animate-fadeIn">
-      <motion.div 
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/70 backdrop-blur-sm overflow-y-auto animate-fadeIn"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !saving) onClose();
+      }}
+    >
+      <motion.div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="match-notif-modal-title"
+        tabIndex={-1}
         initial={{ opacity: 0, scale: 0.95, y: 10 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.95 }}
-        className="bg-white rounded-[2rem] border border-black shadow-2xl max-w-lg w-full overflow-hidden my-auto"
+        className="bg-white rounded-[2rem] border border-black shadow-2xl max-w-lg w-full overflow-hidden my-auto focus:outline-none"
       >
         {/* Header */}
         <div className="bg-[#002B5C] text-white p-5 sm:p-6 relative border-b border-black">
@@ -185,7 +245,10 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
                 <Bell className="w-5 h-5 stroke-[2.5]" />
               </div>
               <div>
-                <h3 className="text-base sm:text-lg font-black leading-tight text-white">
+                <h3
+                  id="match-notif-modal-title"
+                  className="text-base sm:text-lg font-black leading-tight text-white"
+                >
                   Match Notification Timing
                 </h3>
                 <p className="text-xs text-blue-200 font-medium">
@@ -195,8 +258,11 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
             </div>
 
             <button
+              type="button"
               onClick={onClose}
-              className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors border border-white/20 shrink-0 cursor-pointer"
+              disabled={saving}
+              aria-label="Close notification timing modal"
+              className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors border border-white/20 shrink-0 cursor-pointer disabled:opacity-50"
             >
               <X className="w-4 h-4 stroke-[2.5]" />
             </button>
@@ -210,10 +276,12 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
                 <span>Device notifications not yet authorized</span>
               </div>
               <button
+                type="button"
                 onClick={requestPermissionIfNeeded}
-                className="px-3 py-1 bg-amber-400 hover:bg-amber-300 text-black text-[11px] font-black uppercase tracking-wider rounded-lg transition-all shrink-0 cursor-pointer"
+                disabled={enablingPush}
+                className="px-3 py-1 bg-amber-400 hover:bg-amber-300 text-black text-[11px] font-black uppercase tracking-wider rounded-lg transition-all shrink-0 cursor-pointer disabled:opacity-60"
               >
-                Enable
+                {enablingPush ? "Enabling..." : "Enable"}
               </button>
             </div>
           )}
@@ -221,50 +289,59 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
 
         {/* Modal Body */}
         <div className="p-5 sm:p-6 space-y-6 max-h-[70vh] overflow-y-auto">
-          
           {/* Section 1: Timing Options */}
           <div className="space-y-3">
             <div className="flex items-center justify-between">
-              <label className="text-xs font-black text-black uppercase tracking-wider flex items-center gap-1.5">
+              <span className="text-xs font-black text-black uppercase tracking-wider flex items-center gap-1.5">
                 <Clock className="w-3.5 h-3.5 text-blue-600" />
                 Notification Schedule
-              </label>
-              <span className="text-[10px] text-slate-500 font-bold">Pick 1 of 4 options</span>
+              </span>
+              <span className="text-[10px] text-black font-bold">Pick 1 of 4 options</span>
             </div>
 
-            <div className="space-y-2.5">
+            <div className="space-y-2.5" role="radiogroup" aria-label="Notification Schedule">
               {scheduleOptions.map((opt) => {
                 const isSelected = schedule === opt.id;
                 return (
-                  <div
+                  <button
                     key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
                     onClick={() => setSchedule(opt.id)}
                     className={cn(
-                      "p-3.5 rounded-2xl border transition-all cursor-pointer text-left flex items-start gap-3 relative",
+                      "w-full p-3.5 rounded-2xl border transition-all cursor-pointer text-left flex items-start gap-3 relative",
                       isSelected
                         ? "bg-blue-50/70 border-black ring-2 ring-blue-600 shadow-sm"
                         : "bg-slate-50 border-black hover:bg-slate-100"
                     )}
                   >
-                    <div className={cn(
-                      "w-5 h-5 rounded-full border border-black flex items-center justify-center shrink-0 mt-0.5",
-                      isSelected ? "bg-blue-600 text-white" : "bg-white"
-                    )}>
+                    <div
+                      className={cn(
+                        "w-5 h-5 rounded-full border border-black flex items-center justify-center shrink-0 mt-0.5",
+                        isSelected ? "bg-blue-600 text-white" : "bg-white"
+                      )}
+                    >
                       {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
                     </div>
 
                     <div className="flex-1 min-w-0 space-y-1">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-black text-black">{opt.title}</span>
-                        <span className={cn("text-[9px] font-black px-2 py-0.5 rounded-md border", opt.badgeColor)}>
+                        <span
+                          className={cn(
+                            "text-[9px] font-black px-2 py-0.5 rounded-md border",
+                            opt.badgeColor
+                          )}
+                        >
                           {opt.badge}
                         </span>
                       </div>
-                      <p className="text-[11px] text-slate-700 font-medium leading-relaxed">
+                      <p className="text-[11px] text-black font-medium leading-relaxed">
                         {opt.description}
                       </p>
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -273,17 +350,17 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
           {/* Section 2: Matching Radius Selector */}
           <div className="space-y-3 pt-4 border-t border-black">
             <div className="flex items-center justify-between">
-              <label className="text-xs font-black text-black uppercase tracking-wider flex items-center gap-1.5">
+              <span className="text-xs font-black text-black uppercase tracking-wider flex items-center gap-1.5">
                 <MapPin className="w-3.5 h-3.5 text-red-600" />
                 Coverage Radius
-              </label>
-              <span className="text-xs font-black text-blue-700 bg-blue-50 px-2.5 py-0.5 rounded-md border border-blue-200">
+              </span>
+              <span className="text-xs font-black text-black bg-blue-50 px-2.5 py-0.5 rounded-md border border-black">
                 {radiusMiles} Miles
               </span>
             </div>
 
             <div className="grid grid-cols-5 gap-2">
-              {[5, 10, 15, 25, 50].map((miles) => (
+              {ALLOWED_MATCH_RADII.map((miles) => (
                 <button
                   key={miles}
                   type="button"
@@ -299,12 +376,12 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
                 </button>
               ))}
             </div>
-            <p className="text-[10px] text-slate-600 font-medium">
+            <p className="text-[10px] text-black font-medium">
               Only notify jobs posted within <strong className="text-black">{radiusMiles} miles</strong> of your registered postcode/location.
             </p>
           </div>
 
-          {/* Section 3: Emergency Bypass Toggle */}
+          {/* Section 3: Emergency Bypass & Sound Toggles */}
           <div className="pt-4 border-t border-black space-y-3">
             <div className="flex items-center justify-between p-3.5 bg-amber-50/80 rounded-2xl border border-black">
               <div className="flex items-center gap-3 pr-2">
@@ -313,8 +390,8 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
                 </div>
                 <div>
                   <h4 className="text-xs font-black text-black">Bypass for Emergency Leads</h4>
-                  <p className="text-[10px] text-slate-800 font-medium leading-tight mt-0.5">
-                    Deliver urgent plumbing bursts, boiler breakdowns & roof leaks immediately without waiting for periodic timers.
+                  <p className="text-[10px] text-black font-medium leading-tight mt-0.5">
+                    Deliver urgent plumbing bursts, boiler breakdowns & roof leaks immediately without waiting for periodic timers or Quiet Hours.
                   </p>
                 </div>
               </div>
@@ -322,6 +399,7 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
               <button
                 type="button"
                 role="switch"
+                aria-label="Toggle Emergency Lead Bypass"
                 aria-checked={bypassEmergency}
                 onClick={() => setBypassEmergency(!bypassEmergency)}
                 className={cn(
@@ -337,6 +415,7 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
                 />
               </button>
             </div>
+
             {/* Notification Sound Toggle */}
             <div className="flex items-center justify-between p-3.5 bg-slate-50 rounded-2xl border border-black">
               <div className="flex items-center gap-3 pr-2">
@@ -344,12 +423,12 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
                   {soundEnabled && schedule !== "silent_in_app_only" ? (
                     <Volume2 className="w-4 h-4 text-blue-600" />
                   ) : (
-                    <VolumeX className="w-4 h-4 text-slate-500" />
+                    <VolumeX className="w-4 h-4 text-slate-600" />
                   )}
                 </div>
                 <div>
                   <h4 className="text-xs font-black text-black">Alert Sound & Vibration</h4>
-                  <p className="text-[10px] text-black/80 font-medium leading-tight mt-0.5">
+                  <p className="text-[10px] text-black font-medium leading-tight mt-0.5">
                     {schedule === "silent_in_app_only"
                       ? "Automatically muted while Silent Mode is selected."
                       : "Play notification sound & vibration when matched job alerts arrive."}
@@ -360,6 +439,7 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
               <button
                 type="button"
                 role="switch"
+                aria-label="Toggle Alert Sound and Vibration"
                 disabled={schedule === "silent_in_app_only"}
                 aria-checked={schedule !== "silent_in_app_only" && soundEnabled}
                 onClick={() => setSoundEnabled(!soundEnabled)}
@@ -385,7 +465,6 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
               <strong className="font-black text-black">Strict Trade Matching:</strong> Notifications only trigger for your registered trades ({registeredCategories.slice(0, 3).join(", ") || "General Trade"}) and never repeat alerts for jobs you already quoted or dismissed.
             </p>
           </div>
-
         </div>
 
         {/* Footer Actions */}
@@ -393,18 +472,19 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
           <button
             type="button"
             onClick={handleSendTestNotification}
-            disabled={testing}
+            disabled={testing || enablingPush}
             className="px-3.5 py-2.5 bg-white border border-black rounded-xl text-xs font-black text-black hover:bg-slate-100 active:scale-95 transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             <Send className="w-3.5 h-3.5" />
-            <span>Test Notification</span>
+            <span>{testing ? "Testing..." : "Test Notification"}</span>
           </button>
 
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2.5 bg-white border border-black rounded-xl text-xs font-black text-black hover:bg-slate-100 transition-all cursor-pointer"
+              disabled={saving}
+              className="px-4 py-2.5 bg-white border border-black rounded-xl text-xs font-black text-black hover:bg-slate-100 transition-all cursor-pointer disabled:opacity-50"
             >
               Cancel
             </button>
@@ -418,7 +498,6 @@ export const TraderNotificationPreferencesModal: React.FC<TraderNotificationPref
             </button>
           </div>
         </div>
-
       </motion.div>
     </div>
   );

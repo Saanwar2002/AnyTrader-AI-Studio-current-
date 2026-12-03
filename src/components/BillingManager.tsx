@@ -31,6 +31,7 @@ import {
 import { getApiUrl } from "@/src/lib/apiUrl";
 import { useDialogA11y } from "@/src/lib/useDialogA11y";
 import { useEntitlements } from "@/src/lib/useEntitlements";
+import { formatPhantomFeesSaved } from "@/src/lib/profileUtilitiesHelpers";
 import {
   type SubscriptionPlanCardModel,
   VIDEO_PRO_MATCH_SCORE_POINTS,
@@ -1349,7 +1350,7 @@ export default function BillingManager() {
 
             <div className="bg-white/5 p-3 px-4 rounded-2xl border border-white/20 text-right">
               <p className="text-[9px] font-black text-blue-200 uppercase tracking-widest mb-0.5">Credits Saved</p>
-              <p className="text-lg font-black">£{(profile?.phantomFeesSaved || 0).toFixed(2)}</p>
+              <p className="text-lg font-black">{formatPhantomFeesSaved(profile?.phantomFeesSaved).formatted}</p>
             </div>
           </div>
         </motion.div>

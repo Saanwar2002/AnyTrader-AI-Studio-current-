@@ -207,35 +207,38 @@ body.keyboard-is-open {
 
 @keyframes slowScrollMarquee {
   0% {
-    transform: translateX(0%);
+    transform: translate3d(0%, 0, 0);
   }
   100% {
-    transform: translateX(-50%);
+    transform: translate3d(-50%, 0, 0);
   }
 }
 
 .animate-slow-scroll {
   display: flex;
   width: max-content;
+  will-change: transform;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
   animation: slowScrollMarquee 45s linear infinite;
-}
-
-.animate-slow-scroll:hover,
-.animate-slow-scroll:active,
-.animate-slow-scroll:focus-within {
-  animation-play-state: paused;
 }
 
 /* Dedicated relaxed, slow reading pace for Illustrated Ad Ticker */
 .animate-ticker-slow {
   display: flex;
   width: max-content;
+  will-change: transform;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
   animation: slowScrollMarquee 200s linear infinite;
 }
 
-.animate-ticker-slow:hover,
-.animate-ticker-slow:active,
-.animate-ticker-slow:focus-within {
-  animation-play-state: paused;
+@media (hover: hover) and (pointer: fine) {
+  .animate-slow-scroll:hover,
+  .animate-slow-scroll:focus-within,
+  .animate-ticker-slow:hover,
+  .animate-ticker-slow:focus-within {
+    animation-play-state: paused;
+  }
 }
 

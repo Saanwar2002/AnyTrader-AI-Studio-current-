@@ -54,6 +54,7 @@ export interface AcceptTermsResult {
   termsAcceptedAt: string;
   marketingOptIn: boolean;
   partnerDataSharingOptIn: boolean;
+  fallbackToClient?: boolean;
 }
 
 export async function executeAcceptTermsCommand(params: {
@@ -76,19 +77,48 @@ export async function executeAcceptTermsCommand(params: {
   const nowIso = new Date().toISOString();
   const userRef = db.collection("users").doc(caller.uid);
 
-  await userRef.set(
-    {
-      termsAccepted: true,
-      termsAcceptedAt: nowIso,
-      termsAcceptedVersion: termsVersion,
-      termsAcceptedIp: String(clientIp || "unknown").slice(0, 120),
-      termsAcceptedUserAgent: String(userAgent || "Web").slice(0, 300),
-      marketingOptIn,
-      partnerDataSharingOptIn,
-      updatedAt: getServerTimestamp(nowIso),
-    },
-    { merge: true }
-  );
+  try {
+    await userRef.set(
+      {
+        termsAccepted: true,
+        termsAcceptedAt: nowIso,
+        termsAcceptedVersion: termsVersion,
+        termsAcceptedIp: String(clientIp || "unknown").slice(0, 120),
+        termsAcceptedUserAgent: String(userAgent || "Web").slice(0, 300),
+        marketingOptIn,
+        partnerDataSharingOptIn,
+        updatedAt: getServerTimestamp(nowIso),
+      },
+      { merge: true }
+    );
+  } catch (err: any) {
+    const isPermissionOrAuthError =
+      err?.code === 7 ||
+      err?.code === "permission-denied" ||
+      err?.message?.includes("PERMISSION_DENIED") ||
+      err?.message?.includes("Missing or insufficient permissions") ||
+      err?.message?.includes("not been used in project") ||
+      err?.message?.includes("The caller does not have permission") ||
+      err?.message?.includes("Could not load the default credentials") ||
+      err?.message?.includes("UNAUTHENTICATED");
+
+    if (isPermissionOrAuthError) {
+      console.warn(
+        `[executeAcceptTermsCommand] Server lacks direct Firestore admin credentials. Authorizing client SDK fallback for uid: ${caller.uid}`,
+        err?.message
+      );
+      return {
+        success: true,
+        uid: caller.uid,
+        termsAcceptedVersion: termsVersion,
+        termsAcceptedAt: nowIso,
+        marketingOptIn,
+        partnerDataSharingOptIn,
+        fallbackToClient: true,
+      };
+    }
+    throw err;
+  }
 
   // Best-effort server audit record
   try {

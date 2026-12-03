@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { db, doc, onSnapshot } from "@/src/firebase";
 import { resolveFlexiPayMode, type FlexiPayMode } from "@/src/lib/marketplaceContracts";
@@ -492,7 +492,22 @@ function shuffleArray<T>(array: T[]): T[] {
   return shuffled;
 }
 
-export function IllustratedAdTicker({
+function serializePromotedAds(ads: TickerPromotedAd[] = []): string {
+  return ads
+    .filter((ad) => ad && ad.id && ad.title)
+    .slice(0, 3)
+    .map(
+      (ad) =>
+        `${ad.id}|${ad.title}|${ad.trade || ""}|${ad.postcodeArea || ""}|${ad.targetProfileId || ""}|${
+          typeof ad.distanceMiles === "number" && Number.isFinite(ad.distanceMiles)
+            ? ad.distanceMiles.toFixed(1)
+            : ""
+        }`
+    )
+    .join("||");
+}
+
+function IllustratedAdTickerInner({
   role = "homeowner",
   promotedAds = [],
   onPromotedAdClick,
@@ -500,6 +515,20 @@ export function IllustratedAdTicker({
   const navigate = useNavigate();
   const [flexiPayMode, setFlexiPayMode] = useState<FlexiPayMode>("coming_soon");
   const [taxiPortalMode, setTaxiPortalMode] = useState<string>("off");
+
+  // Compute randomized base order ONCE per mount so parent carousel ticks never re-shuffle items mid-scroll.
+  const [stableShuffledPools] = useState(() => ({
+    categories: shuffleArray(CATEGORY_POOL),
+    features: shuffleArray(FEATURE_POOL),
+    functions: shuffleArray(FUNCTION_POOL),
+  }));
+
+  const onPromotedAdClickRef = useRef(onPromotedAdClick);
+  onPromotedAdClickRef.current = onPromotedAdClick;
+
+  const promotedAdsRef = useRef(promotedAds);
+  promotedAdsRef.current = promotedAds;
+  const promotedAdsKey = serializePromotedAds(promotedAds);
 
   useEffect(() => {
     const unsub = onSnapshot(
@@ -521,21 +550,18 @@ export function IllustratedAdTicker({
 
   const isTrader = role === "tradesperson";
 
-  // Dynamically assemble and randomize categories, features, and functions (respecting launch controls)
+  // Assemble stable categories, features, and functions (respecting launch controls without mid-scroll re-shuffling)
   const tickerItems: TickerItem[] = useMemo(() => {
-    const allowedFeatures = FEATURE_POOL.filter((item) => {
+    const shuffledCategories = stableShuffledPools.categories;
+    const shuffledFeatures = stableShuffledPools.features.filter((item) => {
       if (item.id === "feat-flexipay") return flexiPayMode === "live";
       if (item.id === "feat-rides") return taxiPortalMode === "live";
       return true;
     });
-    const allowedFunctions = FUNCTION_POOL.filter((item) => {
+    const shuffledFunctions = stableShuffledPools.functions.filter((item) => {
       if (item.id === "func-driver-ratings") return taxiPortalMode === "live";
       return true;
     });
-
-    const shuffledCategories = shuffleArray(CATEGORY_POOL);
-    const shuffledFeatures = shuffleArray(allowedFeatures);
-    const shuffledFunctions = shuffleArray(allowedFunctions);
 
     // Trader-specific priority items if in tradesperson mode
     const traderCallouts: TickerItem[] = isTrader
@@ -568,7 +594,7 @@ export function IllustratedAdTicker({
       : [];
 
     // Live verified paid trader spotlights (interleaved at front & intervals for bonus top-strip exposure)
-    const promotedTickerItems: Array<TickerItem & { promotedAdId?: string; promotedProfileId?: string }> = (promotedAds || [])
+    const promotedTickerItems: Array<TickerItem & { promotedAdId?: string; promotedProfileId?: string }> = (promotedAdsRef.current || [])
       .filter((ad) => ad && ad.id && ad.title)
       .slice(0, 3)
       .map((ad) => {
@@ -593,7 +619,7 @@ export function IllustratedAdTicker({
         };
       });
 
-    // Interleave randomized items for a balanced showcase: Promoted -> Category -> Feature -> Function
+    // Interleave items for a balanced showcase: Promoted -> Category -> Feature -> Function
     const combinedList: Array<TickerItem & { promotedAdId?: string; promotedProfileId?: string }> = [...traderCallouts];
     const maxLength = Math.max(shuffledCategories.length, shuffledFeatures.length, shuffledFunctions.length);
 
@@ -610,12 +636,12 @@ export function IllustratedAdTicker({
     }
 
     return combinedList;
-  }, [isTrader, flexiPayMode, taxiPortalMode, promotedAds]);
+  }, [isTrader, flexiPayMode, taxiPortalMode, promotedAdsKey, stableShuffledPools]);
 
   const handleItemClick = (item: TickerItem & { promotedAdId?: string; promotedProfileId?: string }, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (item.promotedAdId && onPromotedAdClick) {
-      onPromotedAdClick(item.promotedAdId, item.promotedProfileId);
+    if (item.promotedAdId && onPromotedAdClickRef.current) {
+      onPromotedAdClickRef.current(item.promotedAdId, item.promotedProfileId);
       return;
     }
     if (item.link) {
@@ -627,6 +653,7 @@ export function IllustratedAdTicker({
     <div 
       className="w-full overflow-hidden select-none py-1 mb-0 relative pointer-events-auto group/ticker"
       style={{
+        contain: "layout style",
         maskImage: "linear-gradient(to right, transparent, black 24px, black calc(100% - 24px), transparent)",
         WebkitMaskImage: "linear-gradient(to right, transparent, black 24px, black calc(100% - 24px), transparent)",
       }}
@@ -706,3 +733,10 @@ export function IllustratedAdTicker({
     </div>
   );
 }
+
+export const IllustratedAdTicker = React.memo(
+  IllustratedAdTickerInner,
+  (prevProps, nextProps) =>
+    prevProps.role === nextProps.role &&
+    serializePromotedAds(prevProps.promotedAds) === serializePromotedAds(nextProps.promotedAds)
+);

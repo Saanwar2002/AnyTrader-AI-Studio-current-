@@ -30,7 +30,7 @@ import {
   isRunningInEmbeddedIframe,
   validateEmailPasswordInput,
 } from "@/src/lib/authHelpers";
-import { Logo } from "./Logo";
+import { Logo, AnyTraderWordmark } from "./Logo";
 import { TermsModal } from "./TermsModal";
 import { extractRedirectFromSearch, savePendingLoginRedirect } from "@/src/lib/authRedirect";
 
@@ -252,13 +252,9 @@ export default function Login() {
           <aside className="hidden lg:flex lg:col-span-5 flex-col justify-between bg-slate-950 text-white border border-white/20 rounded-2xl p-8">
             <div className="space-y-8">
               <div className="flex items-center gap-3.5">
-                <div className="w-12 h-12 rounded-xl bg-primary flex items-center justify-center shrink-0">
-                  <Logo size={28} className="text-white" />
-                </div>
+                <Logo size={46} />
                 <div>
-                  <span className="font-display font-bold text-xl tracking-tight text-white block leading-none">
-                    AnyTrader
-                  </span>
+                  <AnyTraderWordmark theme="dark" className="text-xl block" />
                   <span className="text-xs text-slate-300 mt-1 block">
                     Verified UK Marketplace · TradeOS
                   </span>
@@ -308,12 +304,10 @@ export default function Login() {
               {/* Mobile Brand Header */}
               <div className="flex items-center justify-between lg:hidden pb-4 border-b border-black/10">
                 <div className="flex items-center gap-3">
-                  <div className="w-11 h-11 rounded-xl bg-primary flex items-center justify-center shrink-0">
-                    <Logo size={26} className="text-white" />
-                  </div>
+                  <Logo size={44} />
                   <div>
-                    <h1 className="font-display font-bold text-xl text-black leading-none tracking-tight">
-                      AnyTrader
+                    <h1 className="leading-none">
+                      <AnyTraderWordmark theme="light" className="text-xl" />
                     </h1>
                     <p className="text-xs text-slate-600 mt-1">
                       Verified UK Marketplace · TradeOS

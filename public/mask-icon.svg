@@ -1,21 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
-  <defs>
-    <linearGradient id="navyBg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#002B5C"/>
-      <stop offset="100%" stop-color="#0F172A"/>
-    </linearGradient>
-    <linearGradient id="goldAccent" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#F59E0B"/>
-      <stop offset="100%" stop-color="#D97706"/>
-    </linearGradient>
-  </defs>
-  <rect width="512" height="512" rx="128" fill="url(#navyBg)"/>
-  <g transform="translate(106, 96)">
-    <!-- Stylized A emblem -->
-    <path d="M150 40 L250 250 H195 L150 145 L105 250 H50 Z" fill="url(#goldAccent)"/>
-    <!-- Crossbar -->
-    <rect x="90" y="180" width="120" height="30" rx="8" fill="#2563EB"/>
-    <!-- Center Wrench / Shield Detail -->
-    <circle cx="150" cy="115" r="22" fill="#F59E0B"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 100 100" fill="none">
+  <rect x="2" y="2" width="96" height="96" rx="22" fill="#7DD3FC" stroke="#38BDF8" stroke-width="2.5"/>
+  <path d="M21 46 L50 20 L79 46" stroke="#FFFFFF" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M31 42 L50 25.5 L69 42 V58.5 C64 59.2 59.8 61.8 57.2 65.5 H33.5 C32.1 65.5 31 64.4 31 63 Z" fill="#1D4ED8"/>
+  <rect x="44.5" y="38.5" width="11" height="10" rx="2.2" fill="#FFFFFF"/>
+  <path fill-rule="evenodd" clip-rule="evenodd" d="M26 70.5 H59.5 C61.8 65.8 66.8 62.8 72.4 63.4 C76.1 63.8 79.3 65.8 81.2 68.7 C81.6 69.3 81.2 70.1 80.5 70.1 H72.5 L69.5 74.8 L72.5 79.5 H80.5 C81.2 79.5 81.6 80.3 81.2 80.9 C79.3 83.8 76.1 85.8 72.4 86.2 C66.8 86.8 61.8 83.8 59.5 79.1 H26 C23.6 79.1 21.7 77.2 21.7 74.8 C21.7 72.4 23.6 70.5 26 70.5 Z" fill="#F59E0B"/>
 </svg>

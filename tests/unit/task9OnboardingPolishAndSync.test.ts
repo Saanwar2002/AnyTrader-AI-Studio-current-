@@ -261,5 +261,14 @@ describe("Task 9 — Onboarding Flow Polish & Server/Client Sync", () => {
         expect(allowedKeys.has(key)).toBe(true);
       }
     });
+
+    it("gates client-side platform_counters generateMemberId behind isAuthorizedAdmin so non-admin signups do not hit PERMISSION_DENIED", () => {
+      expect(onboardingSource).toMatch(
+        /if\s*\(isAuthorizedAdmin\)\s*\{[\s\S]{0,180}generateMemberId\(/
+      );
+      expect(onboardingSource).not.toMatch(
+        /const\s*\{\s*memberId,\s*memberSequence\s*\}\s*=\s*await\s+generateMemberId\(/
+      );
+    });
   });
 });

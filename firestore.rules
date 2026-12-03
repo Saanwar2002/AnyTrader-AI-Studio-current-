@@ -499,6 +499,26 @@ service cloud.firestore {
             request.resource.data.extraInfo == null ||
             (request.resource.data.extraInfo is string && request.resource.data.extraInfo.size() <= 160)
           ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['termsAccepted']) ||
+            request.resource.data.termsAccepted == true
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['termsAcceptedVersion']) ||
+            (request.resource.data.termsAcceptedVersion is string && request.resource.data.termsAcceptedVersion.size() >= 1 && request.resource.data.termsAcceptedVersion.size() <= 40)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['termsAcceptedAt']) ||
+            (request.resource.data.termsAcceptedAt is string && request.resource.data.termsAcceptedAt.size() <= 64)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['marketingOptIn']) ||
+            request.resource.data.marketingOptIn is bool
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['partnerDataSharingOptIn']) ||
+            request.resource.data.partnerDataSharingOptIn is bool
+          ) &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'id', 'uid', 'name', 'displayName', 'email', 'phone', 'phoneNumber',
             'photoURL', 'avatarUrl', 'profileImage', 'avatar',
@@ -528,6 +548,7 @@ service cloud.firestore {
             'uiMode', 'requirePasscode',
             'soundEnabled', 'hapticsEnabled', 'emailNotifications', 'smsNotifications', 'pushNotifications',
             'fcmToken', 'pushToken', 'notificationToken',
+            'termsAccepted', 'termsAcceptedAt', 'termsAcceptedVersion', 'marketingOptIn', 'partnerDataSharingOptIn',
             'updatedAt', 'createdAt', 'lastLoginAt', 'lastActiveAt',
             'completedOnboarding', 'onboardingStep'
           ]) &&

@@ -732,12 +732,13 @@ export default function PublicProfile() {
         <header className="fixed top-0 left-0 right-0 glass z-50 h-16 flex items-center px-4">
           <div className="max-w-4xl mx-auto w-full flex items-center justify-between">
             <Link to="/" className="flex items-center gap-3 group">
-              <div className="w-10 h-10 bg-primary rounded-xl flex items-center justify-center shadow-lg shadow-primary/20 group-hover:scale-105 transition-transform duration-500">
-                <Logo size={28} className="text-white" />
-              </div>
+              <Logo size={40} className="group-hover:scale-105 transition-transform duration-300" />
               <div className="hidden sm:block">
-                <span className="text-lg font-display font-black text-slate-900 tracking-tight">AnyTrader</span>
-                <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest -mt-1">Every Skill</p>
+                <span className="text-lg font-display font-black tracking-tight leading-none block">
+                  <span className="text-[#0F294A]">Any</span>
+                  <span className="text-[#2563EB]">Trader</span>
+                </span>
+                <p className="text-[9px] font-bold text-slate-500 uppercase tracking-widest mt-0.5">Every Skill</p>
               </div>
             </Link>
             <Link 

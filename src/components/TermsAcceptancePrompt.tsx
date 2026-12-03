@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { useAuth } from "./AuthProvider";
-import { db, doc, setDoc } from "@/src/firebase";
+import { db, doc, setDoc, serverTimestamp } from "@/src/firebase";
 import { 
   ShieldCheck, 
   Lock, 
@@ -58,36 +58,76 @@ export const TermsAcceptancePrompt: React.FC = () => {
 
     setIsSubmitting(true);
     try {
-      const idToken = await user.getIdToken();
-      const response = await fetch("/api/account/accept-terms", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          termsVersion: CURRENT_TERMS_VERSION,
-          compulsoryAgreed: true,
-          marketingOptIn,
-          partnerDataSharingOptIn: partnerSharingOptIn,
-        }),
-      });
+      const nowIso = new Date().toISOString();
+      let savedServerSide = false;
+      let resolvedAcceptedAt = nowIso;
+      let resolvedVersion = CURRENT_TERMS_VERSION;
+      let resolvedMarketingOptIn = Boolean(marketingOptIn);
+      let resolvedPartnerOptIn = Boolean(partnerSharingOptIn);
 
-      const data = await response.json().catch(() => ({} as any));
-      if (!response.ok || !data?.success) {
-        throw new Error(data?.error || "Failed to save agreement.");
+      try {
+        const idToken = await user.getIdToken();
+        const response = await fetch("/api/account/accept-terms", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            termsVersion: CURRENT_TERMS_VERSION,
+            compulsoryAgreed: true,
+            marketingOptIn,
+            partnerDataSharingOptIn: partnerSharingOptIn,
+          }),
+        });
+
+        const data = await response.json().catch(() => ({} as any));
+        if (response.ok && data?.success) {
+          resolvedAcceptedAt = data.termsAcceptedAt || nowIso;
+          resolvedVersion = data.termsAcceptedVersion || CURRENT_TERMS_VERSION;
+          resolvedMarketingOptIn = Boolean(data.marketingOptIn);
+          resolvedPartnerOptIn = Boolean(data.partnerDataSharingOptIn);
+          savedServerSide = !data.fallbackToClient;
+        } else if (
+          response.status === 500 ||
+          response.status === 503 ||
+          data?.fallbackToClient ||
+          data?.code === "FIRESTORE_ACCESS_RESTRICTED"
+        ) {
+          console.warn("[TermsAcceptancePrompt] Server persistence restricted; falling back to authenticated client SDK update:", data);
+          savedServerSide = false;
+        } else {
+          throw new Error(data?.error || "Failed to save agreement.");
+        }
+      } catch (reqErr: any) {
+        if (reqErr?.message && reqErr.message !== "Failed to fetch" && !reqErr.message.includes("NetworkError")) {
+          throw reqErr;
+        }
+        console.warn("[TermsAcceptancePrompt] Server API unreachable; falling back to client SDK update:", reqErr);
+        savedServerSide = false;
       }
 
-      const updateData: any = {
+      const updateData = {
         termsAccepted: true,
-        termsAcceptedAt: data.termsAcceptedAt || new Date().toISOString(),
-        termsAcceptedVersion: data.termsAcceptedVersion || CURRENT_TERMS_VERSION,
-        marketingOptIn: Boolean(data.marketingOptIn),
-        partnerDataSharingOptIn: Boolean(data.partnerDataSharingOptIn),
+        termsAcceptedAt: resolvedAcceptedAt,
+        termsAcceptedVersion: resolvedVersion,
+        marketingOptIn: resolvedMarketingOptIn,
+        partnerDataSharingOptIn: resolvedPartnerOptIn,
       };
 
+      if (!savedServerSide) {
+        await setDoc(
+          doc(db, "users", user.uid),
+          {
+            ...updateData,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+
       // Update local profile state immediately (Firestore onSnapshot will also confirm)
-      setProfile((prev) => (prev ? { ...prev, ...updateData } : updateData));
+      setProfile((prev) => (prev ? { ...prev, ...updateData } : (updateData as any)));
 
       toast.success("Terms & Conditions successfully accepted!", {
         description: `Agreed to Version ${CURRENT_TERMS_VERSION} on ${new Date().toLocaleDateString("en-GB")}`

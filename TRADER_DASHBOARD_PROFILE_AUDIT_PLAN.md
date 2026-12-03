@@ -52,8 +52,8 @@
 | **D19** | **Trader Monetization Banners & Partner Perks** | `src/lib/monetizationPerksHelpers.ts`, `TraderMonetizationBanners.tsx`, `PartnerPerks.tsx`, `BnplFinancingModal.tsx`, `TradesDashboard.tsx`, `server.ts` | **COMPLETED (Dec 2, 2026)** |
 | **D20** | **Trader Outreach Agent (`/trader/outreach`)** | `src/lib/outreachAgentHelpers.ts`, `TraderOutreachAgent.tsx`, `src/server/outreachQueue.ts`, `geminiServer.ts`, `aiAgentEcosystemService.ts`, `App.tsx` | **COMPLETED (Dec 2, 2026)** |
 | **D21** | **Subscription Tier Selector, Usage Quotas & Billing Manager (`/billing`)** | `src/lib/billingSubscriptionHelpers.ts`, `BillingManager.tsx`, `Profile.tsx`, `src/server/pricingCatalog.ts`, `server.ts` | **COMPLETED (Dec 2, 2026)** |
-| **D22** | **Hybrid Offline Alerts, Quiet Hours & Notification Preferences** | `OfflineAlertsCard.tsx`, `GrowthNotificationsCard.tsx`, `Notifications.tsx`, `pushNotifications.ts` | **NEXT** |
-| **D23** | **Minor Profile Utilities & Account Settings** | Biometrics pref, Classic/Mobile UI toggle, User Guide, Help & Support tickets, `phantomFeesSaved` counter, `My Hiring Projects` | `PENDING` |
+| **D22** | **Hybrid Offline Alerts, Quiet Hours & Notification Preferences** | `src/lib/notificationPreferencesHelpers.ts`, `OfflineAlertsCard.tsx`, `GrowthNotificationsCard.tsx`, `Notifications.tsx`, `TraderNotificationPreferencesModal.tsx`, `Profile.tsx`, `pushNotifications.ts`, `src/server/notificationEngine.ts`, `src/server/whatsappNotificationEngine.ts`, `server.ts` | **COMPLETED (Dec 3, 2026)** |
+| **D23** | **Minor Profile Utilities & Account Settings** | `src/lib/profileUtilitiesHelpers.ts`, `src/services/biometricService.ts`, `src/components/profile/SupportTicketPanel.tsx`, `src/components/common/AppUpdateModal.tsx`, `Profile.tsx`, `TradesDashboard.tsx`, `BillingManager.tsx` | **COMPLETED (Dec 3, 2026) — 23/23 COMPLETE** |
 
 ---
 
@@ -355,3 +355,44 @@
 - Confirmed `BillingTab.tsx` is an unused AnyRoller passenger `ride_requests` tab -> left untouched per AnyTrader-only scope.
 - Verified with `/tests/unit/billingAndQuotasHardening.test.ts` (15/15 passing; 61/61 across billing, entitlements, Stripe Connect financial audit, Stripe redirect integrity, and monetization suites).
 
+---
+
+## Completed Summary — Phase D22: Hybrid Offline Alerts, Quiet Hours & Notification Preferences (Dec 3, 2026)
+- Created `/src/lib/notificationPreferencesHelpers.ts` as the single canonical pure helper module shared by frontend components and Node.js server engines:
+  - Unified `notificationSettings` (`quietHoursEnabled`, `quietHoursStart`, `quietHoursEnd`, `pushEnabled`, `emailEnabled`) with legacy top-level `pushNotifications` / `emailNotifications` user fields (`normalizeUserNotificationSettings`), including `isDomOrSyntheticEvent` protection against accidental React event writes.
+  - Strict `HH:MM` Quiet Hours validation (`isValidQuietHourTime`), degenerate equal-start/end window detection (`isQuietHoursWindowDegenerate`), and half-open `[start, end)` overnight/daytime evaluation (`isQuietHoursActiveNow`).
+  - Server-side alert suppression (`shouldSuppressAlertForPreferences`) enforcing push opt-out and Quiet Hours while preserving emergency bypass opt-in and never suppressing AnyRoller ride notifications.
+  - Open-redirect / XSS-safe notification route sanitization (`sanitizeNotificationTargetRoute`), client UK mobile phone validation (`validateWhatsAppMobileInput`), and trader match settings normalization (`normalizeMatchNotificationSettings`).
+- Hardened backend alert engines (`/src/server/notificationEngine.ts`, `/src/server/whatsappNotificationEngine.ts`, `/server.ts`, `/src/lib/pushNotifications.ts`):
+  - `dispatchAuthoritativeFcmPush` now checks recipient push opt-out and Quiet Hours before sending FCM messages (logging `skipped_preferences` receipts while still allowing emergency bypass and AnyRoller rides).
+  - `enqueueWhatsAppFallback` and `processWhatsAppFallbackQueue` now respect Quiet Hours (`quiet_hours_active` / `skipped_quiet_hours`, persisting `urgent` on queued items while leaving `anyroller_ride` untouched).
+  - `getUserNotificationPreferences` and `updateUserNotificationPreferences` reconcile `notificationSettings` with top-level `pushNotifications`/`emailNotifications`, expose Quiet Hours fields, validate `HH:MM` inputs strictly, and fix the `snap.exists` function/boolean check.
+  - Added `fetchNotificationPreferencesResult()` in `pushNotifications.ts` so UI can surface network/auth load failures cleanly.
+- Hardened frontend notification UI (`/src/components/shared/OfflineAlertsCard.tsx`, `/src/components/profile/GrowthNotificationsCard.tsx`, `/src/components/TraderNotificationPreferencesModal.tsx`, `/src/components/Notifications.tsx`, `/src/components/Profile.tsx`):
+  - **Profile.tsx**: Fixed critical `onClick={handleSaveNotifications}` bug passing a React `MouseEvent` into Firestore `updateDoc`, synced `notificationSettings` on async profile load, wrote unified `notificationSettings` + `pushNotifications` + `emailNotifications` fields with toast feedback, and added Quiet Hours start/end selectors in the Profile accordion.
+  - **OfflineAlertsCard.tsx**: Separated **Update Number** from **Pause WhatsApp** when typing a new mobile while enabled, added client UK mobile validation, surfaced fetch errors with **Retry**, added **Sync This Device** when browser permission is granted with 0 registered devices, added Quiet Hours status banner, and added 1-tap Copy for activation codes.
+  - **GrowthNotificationsCard.tsx**: Bound Quiet Hours `<label htmlFor>` selects, added `aria-label` to all switches, disabled controls while saving, flagged equal start/end times with a warning, showed live Quiet Hours active/scheduled badge, and aligned contrast to `AGENTS.md`.
+  - **TraderNotificationPreferencesModal.tsx**: Added `useDialogA11y`, resolved `uid` via `useAuth().user?.uid || traderProfile?.uid`, upgraded **Enable** to register real FCM tokens via `enableWebPushNotifications`, converted schedule cards to accessible `role="radio"` buttons, and normalized saved settings.
+  - **Notifications.tsx**: Sanitized all notification target links via `sanitizeNotificationTargetRoute`, fixed the Settings button role gate to `isTradeProviderAccount(profile)`, fixed `!user` infinite loading spinner, added safe history back fallback, added All / Unread filter tabs, and replaced uncaught `handleFirestoreError` delete throws with clean error toasts.
+- Confirmed `firestore.rules` already enforces server-only notification creation, owner-only read/delete/read-status update, and protected WhatsApp verification timestamps -> no rules change needed.
+- Verified with `/tests/unit/notificationPreferencesHardening.test.ts` (22/22 passing; 82/82 across all 7 notification, push, WhatsApp, and matching regression suites).
+
+---
+
+## Completed Summary — Phase D23: Minor Profile Utilities & Account Settings (Dec 3, 2026) — *All 23/23 Phases Complete*
+- Created `/src/lib/profileUtilitiesHelpers.ts` as the canonical pure helper module for Profile utilities and dashboard counters:
+  - Safe `localStorage` guards (`readSafeLocalStorage`, `writeSafeLocalStorage`, `removeSafeLocalStorage`) so private browsing and restricted iframe contexts never throw uncaught `SecurityError`s.
+  - Display mode normalization (`normalizeUiMode`), federated vs. email/password provider detection (`hasPasswordAuthProvider`), NaN-safe GBP formatting for `phantomFeesSaved` (`formatPhantomFeesSaved`), null-safe multi-underscore job status formatting (`formatHiringProjectStatus`), Firestore-safe `support_tickets` payload validation (`validateAndBuildSupportTicketPayload`, guaranteeing zero admin-protected fields), and UK GDPR account deletion confirmation validation (`validateGdprDeleteConfirmation`).
+- Hardened `/src/services/biometricService.ts` and `BiometricSettings` in `/src/components/Profile.tsx`:
+  - Replaced raw `localStorage` calls with safe wrappers and email validation in `BiometricService`.
+  - Fixed federated/Google Sign-In accounts being blocked by an unreachable password re-authentication prompt via `hasPasswordAuthProvider` (email/password accounts still re-authenticate with bound `<label htmlFor>`), and added `aria-label="Toggle Device Quick-Sign-In Preference"`.
+- Added in-app Help & Support ticket submission and live owner-scoped history (`/src/components/profile/SupportTicketPanel.tsx`, mounted inside `Profile.tsx` `#help`):
+  - Queries `support_tickets` scoped strictly to `where("userId", "==", user.uid)` with `limit(20)`, client-side timestamp sorting (no missing composite index), explicit `onSnapshot` error handling, and validated ticket creation with zero admin-protected fields (`priority`, `adminAssigned`, `internalNotes`).
+- Hardened App Updates, UI Mode Selector, Rate App, GDPR Controls & Profile Modals (`/src/components/common/AppUpdateModal.tsx`, `/src/components/Profile.tsx`):
+  - Fixed `AppUpdateModal` manual update check lying `"Update Available v1.0.0 -> v1.0.0"` by rendering a truthful **"You're on the Latest Version"** state when up to date, plus `useDialogA11y` (`role="dialog"`, `aria-modal="true"`, Escape & backdrop dismiss) and safe storage guards.
+  - Hardened `uiMode` state & persistence with safe storage wrappers, toast confirmation, `aria-pressed` layout buttons, and working web feedback toast on **Rate App**.
+  - Wrapped `/api/account/gdpr/export` and `/api/account/gdpr/delete-account` with `getApiUrl(...)`, validated confirmation via `validateGdprDeleteConfirmation`, cleared saved biometric email via `BiometricService.disable()` on permanent deletion, and wired `useDialogA11y` + crisp `AGENTS.md` borders/contrast on the **Platform User Guide**, **UK GDPR Delete Account**, and **Logout Confirmation** modals.
+- Hardened `phantomFeesSaved` & `My Hiring Projects` (`/src/components/TradesDashboard.tsx`, `/src/components/BillingManager.tsx`):
+  - Replaced uncaught `handleFirestoreError` in `unsubscribePostedJobs` with clean state reset, upgraded `phantomFeesSaved` on both `TradesDashboard` and `BillingManager` to use `formatPhantomFeesSaved` with truthful zero-savings copy and accessible `aria-expanded` toggle, and upgraded `My Hiring Projects` to use `formatHiringProjectStatus`, live project count, fallback titles, and crisp `AGENTS.md` contrast/borders.
+- Confirmed `firestore.rules` already enforces owner-scoped `support_tickets` access and protects `phantomFeesSaved` -> no rules change needed.
+- Verified with `/tests/unit/profileUtilitiesAndSettingsHardening.test.ts` (14/14 passing; 51/51 across D21–D23 suites) and co-executed `compile_applet` + `lint_applet` (0 errors).

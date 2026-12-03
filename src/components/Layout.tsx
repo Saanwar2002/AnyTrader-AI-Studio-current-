@@ -659,13 +659,13 @@ export default function Layout() {
 
                 if (isTaxiHidden && activePortal === "anytrader") {
                   return (
-                    <div className="flex items-center gap-2 sm:gap-3 text-left">
-                      <div className="w-10 h-10 sm:w-12 sm:h-12 bg-blue-600 rounded-[14px] sm:rounded-[16px] flex flex-col items-center justify-center shadow-lg shadow-blue-600/20 shrink-0">
-                        <Hammer className="w-4 h-4 sm:w-5 sm:h-5 text-white" />
-                        <span className="text-[7.5px] sm:text-[10px] font-black text-white leading-none mt-0.5">TRADES</span>
-                      </div>
+                    <div className="flex items-center gap-2.5 sm:gap-3 text-left">
+                      <Logo size={42} className="sm:w-12 sm:h-12" />
                       <div className="hidden sm:block">
-                        <span className="text-xl font-display font-black text-slate-900 tracking-tight leading-none block">AnyTrader</span>
+                        <span className="text-xl font-display font-black tracking-tight leading-none block">
+                          <span className="text-[#0F294A]">Any</span>
+                          <span className="text-[#2563EB]">Trader</span>
+                        </span>
                         <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mt-0.5">UK's #1 Platform</p>
                       </div>
                     </div>
@@ -1151,7 +1151,7 @@ export default function Layout() {
           >
             <div className="p-3 space-y-5">
                 <div className="flex items-center justify-between">
-                  <Logo className="h-6" />
+                  <Logo size={28} showWordmark wordmarkClassName="text-base" />
                   <button onClick={() => setIsMenuOpen(false)} className="p-2 hover:bg-slate-50 rounded-xl transition-colors">
                     <X className="w-5 h-5 text-slate-400" />
                   </button>

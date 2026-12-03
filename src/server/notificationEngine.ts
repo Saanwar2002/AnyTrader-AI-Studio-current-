@@ -19,6 +19,7 @@
 import crypto from "crypto";
 import { UnauthorizedError, ForbiddenError, BadRequestError, NotFoundError } from "./httpErrors.ts";
 import { authorizeNotificationRequest, isUserAdminClaim, AuthenticatedUser } from "./authorization.ts";
+import { shouldSuppressAlertForPreferences } from "../lib/notificationPreferencesHelpers.ts";
 
 export interface ListNotificationsOptions {
   targetUserId?: string;
@@ -71,6 +72,8 @@ export interface DispatchFcmPushInput {
   channelId?: string;
   notificationId?: string;
   eventType?: string;
+  urgent?: boolean;
+  nowDate?: Date;
 }
 
 export interface FcmDeliveryReceipt {
@@ -78,7 +81,13 @@ export interface FcmDeliveryReceipt {
   recipientId: string;
   notificationId: string | null;
   eventType: string;
-  status: "sent" | "partial" | "failed" | "skipped_no_tokens" | "skipped_no_provider";
+  status:
+    | "sent"
+    | "partial"
+    | "failed"
+    | "skipped_no_tokens"
+    | "skipped_no_provider"
+    | "skipped_preferences";
   targetDeviceCount: number;
   deliveredCount: number;
   failedCount: number;
@@ -595,10 +604,10 @@ export async function unregisterAuthoritativePushToken(
  * Loads all active deduplicated device tokens for a recipient from `users/{uid}/push_devices`
  * plus legacy fallback `users/{uid}.fcmToken` / `pushToken`.
  */
-async function collectActiveRecipientTokens(
+async function collectActiveRecipientTokensAndProfile(
   db: any,
   recipientId: string
-): Promise<Array<{ token: string; deviceId?: string }>> {
+): Promise<{ targets: Array<{ token: string; deviceId?: string }>; userData: Record<string, any> | null }> {
   const tokenMap = new Map<string, { token: string; deviceId?: string }>();
 
   const pushDevicesCol = getPushDevicesSubcollection(db, recipientId);
@@ -634,11 +643,12 @@ async function collectActiveRecipientTokens(
     tokenMap.set(legacyToken, { token: legacyToken });
   }
 
-  return Array.from(tokenMap.values());
+  return { targets: Array.from(tokenMap.values()), userData };
 }
 
 /**
  * Real Firebase Cloud Messaging (`admin.messaging()`) multi-device dispatch engine (AT-CJ-NOTIF-06).
+ * - Enforces recipient push opt-out & Quiet Hours preferences (preserving AnyRoller rides & emergency bypass).
  * - Enforces strict config gate: if `messagingClient` is absent or lacks FCM methods, writes a
  *   `skipped_no_provider` receipt and returns `success: false` (NEVER reports fake success).
  * - Uses `sendEachForMulticast` when available (native multi-device batching) or `.send()` fallback.
@@ -672,7 +682,44 @@ export async function dispatchAuthoritativeFcmPush(
   const eventType = input.eventType || input.data?.type || "notification";
   const notificationId = input.notificationId || null;
 
-  const targets = await collectActiveRecipientTokens(db, recipientId);
+  const { targets, userData } = await collectActiveRecipientTokensAndProfile(db, recipientId);
+
+  // Respect recipient push channel opt-out & Quiet Hours (preserving AnyRoller rides & emergency bypass)
+  const suppression = shouldSuppressAlertForPreferences(userData, {
+    channel: "push",
+    eventType,
+    urgent: input.urgent,
+    rideId: input.data?.rideId,
+    nowDate: input.nowDate,
+  });
+  if (suppression.suppressed) {
+    const receipt: FcmDeliveryReceipt = {
+      receiptId,
+      recipientId,
+      notificationId,
+      eventType,
+      status: "skipped_preferences",
+      targetDeviceCount: targets.length,
+      deliveredCount: 0,
+      failedCount: 0,
+      prunedTokensCount: 0,
+      messageIds: [],
+      errors: [suppression.reason || "suppressed_by_preferences"],
+      createdAt: nowIso,
+    };
+    await safeWriteReceipt(db, receipt);
+    return {
+      success: false,
+      status: "skipped_preferences",
+      recipientId,
+      receiptId,
+      deliveredCount: 0,
+      failedCount: 0,
+      prunedTokensCount: 0,
+      messageIds: [],
+    };
+  }
+
   if (targets.length === 0) {
     const receipt: FcmDeliveryReceipt = {
       receiptId,

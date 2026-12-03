@@ -19,7 +19,7 @@ export default defineConfig(({mode}) => {
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
-          navigateFallbackDenylist: [/^\/api/, /^\/\.well-known\//],
+          navigateFallbackDenylist: [/^\/api/, /^\/\.well-known\//, /^\/__cookie_check\.html/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -86,7 +86,7 @@ export default defineConfig(({mode}) => {
             }
           ]
         },
-        includeAssets: ['app-icon.jpg', 'apple-touch-icon.jpg', 'pwa-192.jpg', 'pwa-512.jpg', 'mask-icon.svg'],
+        includeAssets: ['favicon.svg', 'app-icon.jpg', 'apple-touch-icon.jpg', 'pwa-192.jpg', 'pwa-512.jpg', 'mask-icon.svg'],
         // Single authoritative Web App Manifest served via /manifest.json linked in index.html
         manifest: false,
       })

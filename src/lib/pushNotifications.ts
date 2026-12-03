@@ -27,6 +27,9 @@ export interface NotificationPreferencesDTO {
   whatsappWindowExpiresAt: string | null;
   emailNotifications: boolean;
   pushNotifications: boolean;
+  quietHoursEnabled?: boolean;
+  quietHoursStart?: string;
+  quietHoursEnd?: string;
   activePushDevicesCount: number;
   businessWhatsAppConfigured: boolean;
   metaApiConfigured: boolean;
@@ -291,16 +294,42 @@ export async function unregisterCurrentDevicePushToken(explicitIdToken?: string 
   }
 }
 
+export async function fetchNotificationPreferencesResult(): Promise<{
+  preferences: NotificationPreferencesDTO | null;
+  error?: string;
+}> {
+  try {
+    const headers = await getBearerHeaders();
+    if (!headers) {
+      return { preferences: null, error: "Sign in required to load alert preferences." };
+    }
+    const res = await fetch(getApiUrl("/api/notifications/preferences"), {
+      method: "GET",
+      headers,
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      return {
+        preferences: null,
+        error: data?.error || `Unable to load alert preferences (HTTP ${res.status}).`,
+      };
+    }
+    const data = await res.json().catch(() => null);
+    if (!data?.preferences) {
+      return { preferences: null, error: "Alert preferences response was empty." };
+    }
+    return { preferences: data.preferences };
+  } catch (err: any) {
+    return {
+      preferences: null,
+      error: err?.message || "Network error loading alert preferences.",
+    };
+  }
+}
+
 export async function fetchNotificationPreferences(): Promise<NotificationPreferencesDTO | null> {
-  const headers = await getBearerHeaders();
-  if (!headers) return null;
-  const res = await fetch(getApiUrl("/api/notifications/preferences"), {
-    method: "GET",
-    headers,
-  });
-  if (!res.ok) return null;
-  const data = await res.json().catch(() => null);
-  return data?.preferences || null;
+  const { preferences } = await fetchNotificationPreferencesResult();
+  return preferences;
 }
 
 export async function updateNotificationPreferences(patch: {
@@ -308,6 +337,9 @@ export async function updateNotificationPreferences(patch: {
   whatsappPhone?: string | null;
   emailNotifications?: boolean;
   pushNotifications?: boolean;
+  quietHoursEnabled?: boolean;
+  quietHoursStart?: string;
+  quietHoursEnd?: string;
 }): Promise<{ preferences?: NotificationPreferencesDTO; error?: string }> {
   const headers = await getBearerHeaders();
   if (!headers) return { error: "Sign in required." };

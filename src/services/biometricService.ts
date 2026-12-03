@@ -1,3 +1,9 @@
+import {
+  readSafeLocalStorage,
+  removeSafeLocalStorage,
+  writeSafeLocalStorage,
+} from "@/src/lib/profileUtilitiesHelpers";
+
 export interface BiometricStatus {
   available: boolean;
   type: "face" | "fingerprint" | "none" | "biometric";
@@ -14,7 +20,7 @@ const SKIP_KEY = "anytrader_biometric_prompt_skipped";
 
 export const BiometricService = {
   /**
-   * Checks if browser WebAuthn / biometric support is available.
+   * Checks if browser WebAuthn / biometric quick-fill support is available.
    */
   async checkAvailability(): Promise<BiometricStatus> {
     const hasWebAuthn = typeof window !== "undefined" && !!window.PublicKeyCredential;
@@ -32,32 +38,36 @@ export const BiometricService = {
   },
 
   isEnabled(): boolean {
-    return localStorage.getItem(ENABLE_KEY) === "true";
+    return readSafeLocalStorage(ENABLE_KEY) === "true";
   },
 
   isPromptSkipped(): boolean {
-    return localStorage.getItem(SKIP_KEY) === "true";
+    return readSafeLocalStorage(SKIP_KEY) === "true";
   },
 
   setPromptSkipped(skipped: boolean): void {
     if (skipped) {
-      localStorage.setItem(SKIP_KEY, "true");
+      writeSafeLocalStorage(SKIP_KEY, "true");
     } else {
-      localStorage.removeItem(SKIP_KEY);
+      removeSafeLocalStorage(SKIP_KEY);
     }
   },
 
   async enroll(email: string): Promise<boolean> {
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes("@")) {
+      return false;
+    }
     try {
-      localStorage.setItem(ENABLE_KEY, "true");
-      localStorage.removeItem(CRED_KEY);
+      const enabledOk = writeSafeLocalStorage(ENABLE_KEY, "true");
+      removeSafeLocalStorage(CRED_KEY);
 
       const payload: BiometricCredentials = {
-        email: email.trim().toLowerCase(),
+        email: cleanEmail,
         enrolledAt: Date.now(),
       };
-      localStorage.setItem(CRED_KEY, JSON.stringify(payload));
-      return true;
+      const credOk = writeSafeLocalStorage(CRED_KEY, JSON.stringify(payload));
+      return enabledOk && credOk;
     } catch (err) {
       console.error("[BiometricService] Enrollment failed:", err);
       return false;
@@ -65,22 +75,30 @@ export const BiometricService = {
   },
 
   disable(): void {
-    localStorage.removeItem(ENABLE_KEY);
-    localStorage.removeItem(CRED_KEY);
+    removeSafeLocalStorage(ENABLE_KEY);
+    removeSafeLocalStorage(CRED_KEY);
   },
 
   getCredentials(): BiometricCredentials | null {
     if (!this.isEnabled()) return null;
 
-    const stored = localStorage.getItem(CRED_KEY);
+    const stored = readSafeLocalStorage(CRED_KEY);
     if (!stored) return null;
 
     try {
       if (!stored.startsWith("{")) {
-        localStorage.removeItem(CRED_KEY);
+        removeSafeLocalStorage(CRED_KEY);
         return null;
       }
-      return JSON.parse(stored) as BiometricCredentials;
+      const parsed = JSON.parse(stored) as Partial<BiometricCredentials>;
+      if (typeof parsed?.email !== "string" || !parsed.email.includes("@")) {
+        removeSafeLocalStorage(CRED_KEY);
+        return null;
+      }
+      return {
+        email: parsed.email,
+        enrolledAt: typeof parsed.enrolledAt === "number" ? parsed.enrolledAt : Date.now(),
+      };
     } catch (err) {
       console.error("[BiometricService] Read credentials failed:", err);
       return null;

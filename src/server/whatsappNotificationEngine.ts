@@ -18,6 +18,11 @@ import {
   ForbiddenError,
   UnauthorizedError,
 } from "./httpErrors.ts";
+import {
+  isValidQuietHourTime,
+  normalizeUserNotificationSettings,
+  shouldSuppressAlertForPreferences,
+} from "../lib/notificationPreferencesHelpers.ts";
 
 export const WHATSAPP_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes per (recipient, conversation/context)
 export const WHATSAPP_CHAT_UNREAD_DELAY_MS = 45 * 1000; // 45s delay for standard chat messages
@@ -50,6 +55,7 @@ export interface WhatsAppDeliveryResult {
     | "skipped_daily_cap"
     | "skipped_no_opt_in"
     | "skipped_blocked"
+    | "skipped_quiet_hours"
     | "failed";
   mode?: "service_window" | "utility_template";
   metaMessageId?: string | null;
@@ -547,6 +553,17 @@ export async function enqueueWhatsAppFallback(
     return { queued: false, reason: "not_opted_in" };
   }
 
+  // Respect recipient Quiet Hours for non-ride, non-emergency AnyTrader alerts
+  const suppression = shouldSuppressAlertForPreferences(userData, {
+    channel: "whatsapp",
+    contextType: input.contextType,
+    urgent: input.urgent,
+    nowDate: new Date(nowMs),
+  });
+  if (suppression.suppressed) {
+    return { queued: false, reason: "quiet_hours_active" };
+  }
+
   const phoneE164 = normalizeUkPhoneToE164(
     userData.whatsappPhoneE164 || userData.phone || userData.phoneNumber
   );
@@ -574,6 +591,7 @@ export async function enqueueWhatsAppFallback(
         contextSummary: String(input.contextSummary || "You have a new update.").slice(0, 140),
         deepLinkPath: sanitizeDeepLinkPath(input.deepLinkPath),
         notificationId: input.notificationId || null,
+        urgent: Boolean(input.urgent),
         status: "pending",
         createdAtMs: nowMs,
         scheduledForMs,
@@ -734,6 +752,22 @@ export async function processWhatsAppFallbackQueue(
     if (userData?.whatsappOptIn !== true || !toE164) {
       await queueRef.set(
         { status: "skipped_no_opt_in", processedAtMs: nowMs, updatedAt: new Date(nowMs).toISOString() },
+        { merge: true }
+      );
+      summary.skippedOther++;
+      continue;
+    }
+
+    // Re-check Quiet Hours right before sending (handles Quiet Hours starting during 45s grace window)
+    const quietCheck = shouldSuppressAlertForPreferences(userData, {
+      channel: "whatsapp",
+      contextType: item.contextType,
+      urgent: item.urgent === true,
+      nowDate: new Date(nowMs),
+    });
+    if (quietCheck.suppressed) {
+      await queueRef.set(
+        { status: "skipped_quiet_hours", processedAtMs: nowMs, updatedAt: new Date(nowMs).toISOString() },
         { merge: true }
       );
       summary.skippedOther++;
@@ -913,6 +947,10 @@ export async function getUserNotificationPreferences(
   );
   const windowExpiresAtMs =
     typeof data?.whatsappWindowExpiresAtMs === "number" ? data.whatsappWindowExpiresAtMs : null;
+  const unifiedSettings = normalizeUserNotificationSettings(data?.notificationSettings, {
+    pushNotifications: data?.pushNotifications,
+    emailNotifications: data?.emailNotifications,
+  });
 
   return {
     whatsappOptIn: data?.whatsappOptIn === true,
@@ -921,8 +959,11 @@ export async function getUserNotificationPreferences(
     whatsappVerified: Boolean(data?.whatsappVerifiedAt),
     whatsappWindowActive: Boolean(windowExpiresAtMs && windowExpiresAtMs > nowMs),
     whatsappWindowExpiresAt: windowExpiresAtMs ? new Date(windowExpiresAtMs).toISOString() : null,
-    emailNotifications: data?.emailNotifications !== false,
-    pushNotifications: data?.pushNotifications !== false,
+    emailNotifications: unifiedSettings.emailEnabled,
+    pushNotifications: unifiedSettings.pushEnabled,
+    quietHoursEnabled: unifiedSettings.quietHoursEnabled,
+    quietHoursStart: unifiedSettings.quietHoursStart,
+    quietHoursEnd: unifiedSettings.quietHoursEnd,
     activePushDevicesCount,
     businessWhatsAppConfigured: Boolean(cfg.businessPhoneDigits),
     metaApiConfigured: Boolean(cfg.accessToken && cfg.phoneNumberId),
@@ -941,6 +982,9 @@ export async function updateUserNotificationPreferences(
     whatsappPhone?: string | null;
     emailNotifications?: boolean;
     pushNotifications?: boolean;
+    quietHoursEnabled?: boolean;
+    quietHoursStart?: string;
+    quietHoursEnd?: string;
   }
 ) {
   if (!caller?.uid) {
@@ -967,12 +1011,25 @@ export async function updateUserNotificationPreferences(
     patch.whatsappPhoneE164 = null;
   }
 
+  const needsExistingDoc =
+    (typeof body.whatsappOptIn === "boolean" && body.whatsappOptIn && !patch.whatsappPhoneE164) ||
+    typeof body.emailNotifications === "boolean" ||
+    typeof body.pushNotifications === "boolean" ||
+    typeof body.quietHoursEnabled === "boolean" ||
+    body.quietHoursStart !== undefined ||
+    body.quietHoursEnd !== undefined;
+
+  let existing: Record<string, any> = {};
+  if (needsExistingDoc) {
+    const snap = await db.collection("users").doc(caller.uid).get();
+    const snapExists = snap && (typeof snap.exists === "function" ? snap.exists() : Boolean(snap.exists));
+    existing = snapExists ? (typeof snap.data === "function" ? snap.data() : snap.data) || {} : {};
+  }
+
   if (typeof body.whatsappOptIn === "boolean") {
     if (body.whatsappOptIn) {
       // Ensure user either provided a valid phone in this request or already has one saved
       if (!patch.whatsappPhoneE164) {
-        const snap = await db.collection("users").doc(caller.uid).get();
-        const existing = snap?.exists ? (typeof snap.data === "function" ? snap.data() : snap.data) : {};
         const existingNormalized = normalizeUkPhoneToE164(
           existing?.whatsappPhoneE164 || existing?.phone || existing?.phoneNumber
         );
@@ -991,11 +1048,38 @@ export async function updateUserNotificationPreferences(
     }
   }
 
-  if (typeof body.emailNotifications === "boolean") {
-    patch.emailNotifications = body.emailNotifications;
-  }
-  if (typeof body.pushNotifications === "boolean") {
-    patch.pushNotifications = body.pushNotifications;
+  const hasChannelOrQuietPatch =
+    typeof body.emailNotifications === "boolean" ||
+    typeof body.pushNotifications === "boolean" ||
+    typeof body.quietHoursEnabled === "boolean" ||
+    body.quietHoursStart !== undefined ||
+    body.quietHoursEnd !== undefined;
+
+  if (hasChannelOrQuietPatch) {
+    if (body.quietHoursStart !== undefined && !isValidQuietHourTime(body.quietHoursStart)) {
+      throw new BadRequestError("Quiet Hours start time must be in 24-hour HH:MM format.");
+    }
+    if (body.quietHoursEnd !== undefined && !isValidQuietHourTime(body.quietHoursEnd)) {
+      throw new BadRequestError("Quiet Hours end time must be in 24-hour HH:MM format.");
+    }
+
+    const currentNormalized = normalizeUserNotificationSettings(existing?.notificationSettings, {
+      pushNotifications: existing?.pushNotifications,
+      emailNotifications: existing?.emailNotifications,
+    });
+
+    const nextSettings = {
+      ...currentNormalized,
+      ...(typeof body.emailNotifications === "boolean" ? { emailEnabled: body.emailNotifications } : {}),
+      ...(typeof body.pushNotifications === "boolean" ? { pushEnabled: body.pushNotifications } : {}),
+      ...(typeof body.quietHoursEnabled === "boolean" ? { quietHoursEnabled: body.quietHoursEnabled } : {}),
+      ...(typeof body.quietHoursStart === "string" ? { quietHoursStart: body.quietHoursStart.trim() } : {}),
+      ...(typeof body.quietHoursEnd === "string" ? { quietHoursEnd: body.quietHoursEnd.trim() } : {}),
+    };
+
+    patch.notificationSettings = nextSettings;
+    patch.emailNotifications = nextSettings.emailEnabled;
+    patch.pushNotifications = nextSettings.pushEnabled;
   }
 
   await db.collection("users").doc(caller.uid).set(patch, { merge: true });

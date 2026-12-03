@@ -22,6 +22,7 @@ import { ReviewForm } from "./ReviewForm";
 import { AnimatePresence } from "motion/react";
 import MediaGalleryModal from "./MediaGalleryModal";
 import QuoteComparisonModal from "./QuoteComparisonModal";
+import { Logo } from "./Logo";
 import { 
   createQuoteViaCommand, 
   updateQuoteViaCommand, 
@@ -2429,7 +2430,7 @@ const libraries: any[] = ['places', 'geometry'];
           "hiringOrganization": {
             "@type": "Organization",
             "name": "AnyTrader",
-            "logo": `${window.location.origin}/logo.png`
+            "logo": `${window.location.origin}/app-icon.jpg`
           },
           "jobLocation": {
             "@type": "Place",
@@ -6979,13 +6980,8 @@ const libraries: any[] = ['places', 'geometry'];
               <div className="flex-1 p-3 bg-slate-50/50 flex flex-col items-center justify-center overflow-y-auto">
                 <div className="w-full bg-white rounded-2xl border-[3px] border-[#1e40af] shadow-sm overflow-hidden flex flex-col my-1 shrink-0">
                   {/* AnyTrader Logo Header */}
-                  <div className="py-2.5 flex items-center justify-center gap-1.5 border-b border-slate-50">
-                    <span className="text-blue-700 font-black text-[14px] italic tracking-tight flex items-center">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" className="mr-1">
-                        <path d="M12 4L4 20H8.5L12 13L15.5 20H20L12 4Z" fill="currentColor"/>
-                      </svg>
-                      AnyTrader
-                    </span>
+                  <div className="py-2.5 flex items-center justify-center border-b border-slate-100">
+                    <Logo size={24} showWordmark wordmarkClassName="text-[15px]" />
                   </div>
 
                   {/* Profile Header */}

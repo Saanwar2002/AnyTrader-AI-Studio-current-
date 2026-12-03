@@ -55,6 +55,10 @@ import {
 } from "@/src/lib/directRequests";
 import { getApiUrl } from "@/src/lib/apiUrl";
 import { shareProfileWithFallback } from "@/src/lib/publicProfileHelpers";
+import {
+  formatHiringProjectStatus,
+  formatPhantomFeesSaved,
+} from "@/src/lib/profileUtilitiesHelpers";
 
 const iconMap: Record<string, any> = {
   Briefcase, Clock, MessageSquare, CheckCircle2, ChevronRight, Star, Search, BarChart3, PoundSterling, ShieldCheck, Zap, UserPlus, ImageIcon, VideoIcon
@@ -391,7 +395,8 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
       setStats(prev => ({ ...prev, postedJobs: snapshot.size }));
     }, (error) => {
       console.error("Error fetching posted jobs:", error);
-      handleFirestoreError(error, OperationType.LIST, "jobs");
+      setPostedJobs([]);
+      setStats(prev => ({ ...prev, postedJobs: 0 }));
     });
 
     // Fetch my flash_deals
@@ -690,15 +695,29 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
               </div>
               
               <h3 className="text-base md:text-lg font-display font-black tracking-tight leading-snug">
-                You've saved <span className="text-orange-400">£{(profile?.phantomFeesSaved || 0).toFixed(2)}</span> in platform fees!
+                {(() => {
+                  const savings = formatPhantomFeesSaved(profile?.phantomFeesSaved);
+                  return savings.hasSavings ? (
+                    <>
+                      You&apos;ve saved <span className="text-orange-400">{savings.formatted}</span> in platform fees!
+                    </>
+                  ) : (
+                    <>
+                      Zero lead fees — <span className="text-orange-400">{savings.formatted}</span> saved so far
+                    </>
+                  );
+                })()}
               </h3>
             </div>
 
-            <button 
+            <button
+              type="button"
+              aria-expanded={showSavingsInfo}
+              aria-label={showSavingsInfo ? "Hide platform fee savings details" : "Show platform fee savings details"}
               onClick={() => {
                 setShowSavingsInfo(!showSavingsInfo);
               }}
-              className="p-1.5 bg-white/10 hover:bg-white/20 rounded-full transition-all shrink-0"
+              className="p-1.5 bg-white/10 hover:bg-white/20 border border-white/20 rounded-full transition-all shrink-0 cursor-pointer"
             >
               {showSavingsInfo ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
             </button>
@@ -714,11 +733,11 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
                 className="overflow-hidden"
               >
                 <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
-                  <p className="text-blue-100/70 text-sm font-medium max-w-md">
+                  <p className="text-blue-100/90 text-sm font-medium max-w-md">
                     Zero lead fees and no pay-per-click bidding. Only pay when you win and complete work through AnyTrader.
                   </p>
                   
-                  <div className="bg-white/10 backdrop-blur-md p-4 rounded-3xl border border-black/10 flex items-center gap-4 shrink-0">
+                  <div className="bg-white/10 backdrop-blur-md p-4 rounded-2xl border border-white/20 flex items-center gap-4 shrink-0">
                     <div className="w-12 h-12 rounded-2xl bg-orange-400 flex items-center justify-center shadow-lg shadow-orange-500/20">
                       <Award className="w-6 h-6 text-white" />
                     </div>
@@ -2241,42 +2260,55 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
       {postedJobs.length > 0 && (
         <div className="space-y-4 mt-8">
           <div className="flex items-center justify-between">
-            <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
+            <h2 className="text-xl font-black text-black flex items-center gap-2">
               <UserPlus className="w-5 h-5 text-orange-600" />
-              My Hiring Projects
+              My Hiring Projects ({postedJobs.length})
             </h2>
-            <Link to="/my-jobs" className="text-sm font-bold text-blue-600 hover:underline">Manage all</Link>
+            <Link to="/my-jobs" className="text-sm font-black text-blue-700 hover:underline">
+              Manage all
+            </Link>
           </div>
-          
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {postedJobs.slice(0, 4).map((job) => (
-              <Link
-                key={job.id}
-                to={`/job/${job.id}`}
-                className="bg-white p-4 rounded-2xl border border-black shadow-sm hover:border-blue-200 transition-all flex items-center gap-4 group"
-              >
-                <div className="w-12 h-12 bg-orange-50 rounded-xl flex items-center justify-center text-orange-600 shrink-0">
-                  <Briefcase className="w-6 h-6" />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <h4 className="font-bold text-slate-900 truncate">{job.title}</h4>
-                  <div className="flex items-center gap-2 mt-1">
-                    <span className={cn(
-                      "text-[10px] font-bold uppercase px-2 py-0.5 rounded-full",
-                      isOpenJobStatus(job.status) ? "bg-blue-50 text-blue-600" :
-                      job.status === "in_progress" ? "bg-amber-50 text-amber-600" :
-                      job.status === "completed" ? "bg-green-50 text-green-600" :
-                      "bg-slate-100 text-slate-600"
-                    )}>
-                      {job.status.replace('_', ' ')}
-                    </span>
-                    <span className="text-xs text-slate-400">•</span>
-                    <span className="text-xs text-slate-500">{job.quoteCount ?? job.quotesCount ?? 0} quotes</span>
+            {postedJobs.slice(0, 4).map((job) => {
+              const statusInfo = formatHiringProjectStatus(job.status);
+              const quoteCount = Number(job.quoteCount ?? job.quotesCount ?? 0) || 0;
+              return (
+                <Link
+                  key={job.id}
+                  to={`/job/${job.id}`}
+                  className="bg-white p-4 rounded-2xl border border-black shadow-sm hover:bg-slate-50 transition-all flex items-center gap-4 group"
+                >
+                  <div className="w-12 h-12 bg-orange-50 rounded-xl border border-black flex items-center justify-center text-orange-700 shrink-0">
+                    <Briefcase className="w-6 h-6" />
                   </div>
-                </div>
-                <ChevronRight className="w-5 h-5 text-slate-300 group-hover:text-blue-600 transition-colors" />
-              </Link>
-            ))}
+                  <div className="flex-1 min-w-0">
+                    <h4 className="font-black text-black truncate">{job.title || "Untitled Project"}</h4>
+                    <div className="flex items-center gap-2 mt-1">
+                      <span
+                        className={cn(
+                          "text-[10px] font-black uppercase px-2 py-0.5 rounded-full border border-black",
+                          isOpenJobStatus(statusInfo.normalized)
+                            ? "bg-blue-50 text-black"
+                            : statusInfo.normalized === "in_progress"
+                            ? "bg-amber-50 text-black"
+                            : statusInfo.normalized === "completed"
+                            ? "bg-emerald-50 text-black"
+                            : "bg-slate-100 text-black"
+                        )}
+                      >
+                        {statusInfo.label}
+                      </span>
+                      <span className="text-xs text-black">•</span>
+                      <span className="text-xs font-bold text-black">
+                        {quoteCount} {quoteCount === 1 ? "quote" : "quotes"}
+                      </span>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-5 h-5 text-black group-hover:translate-x-0.5 transition-transform shrink-0" />
+                </Link>
+              );
+            })}
           </div>
         </div>
       )}

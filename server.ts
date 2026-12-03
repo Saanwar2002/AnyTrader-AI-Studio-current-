@@ -61,6 +61,7 @@ import {
   RIDE_UPDATES_CHANNEL_ID,
 } from "./src/server/rideOfferDispatch.ts";
 import { createServer as createViteServer } from "vite";
+import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 
@@ -1658,7 +1659,7 @@ async function startServerInternal() {
       ? " https://ais-dev-vumupz44ljjitc6rsqobbz-437256678397.europe-west2.run.app https://ais-pre-vumupz44ljjitc6rsqobbz-437256678397.europe-west2.run.app"
       : "";
     const frameAncestorsDirective = (!isProd || isAiStudioContainer)
-      ? "frame-ancestors 'self' https://ais-dev-vumupz44ljjitc6rsqobbz-437256678397.europe-west2.run.app https://ais-pre-vumupz44ljjitc6rsqobbz-437256678397.europe-west2.run.app https://*.google.com https://ai.studio https://*.ai.studio https://studio.google.com https://*.googleusercontent.com https://*.usercontent.goog"
+      ? "frame-ancestors 'self' https://ais-dev-vumupz44ljjitc6rsqobbz-437256678397.europe-west2.run.app https://ais-pre-vumupz44ljjitc6rsqobbz-437256678397.europe-west2.run.app https://*.run.app https://*.google.com https://*.google.co.uk https://ai.studio https://*.ai.studio https://studio.google.com https://*.googleusercontent.com https://*.usercontent.goog"
       : "frame-ancestors 'self'";
 
     const csp = [
@@ -7927,7 +7928,19 @@ async function startServerInternal() {
     try {
       const caller = (req as any).user;
       if (!db) {
-        return res.status(503).json({ error: "Database service unavailable. Please try again shortly." });
+        if (req.body?.compulsoryAgreed !== true) {
+          throw new BadRequestError("You must accept the compulsory Terms & Conditions and Privacy Policy to continue.");
+        }
+        const nowIso = new Date().toISOString();
+        return res.status(200).json({
+          success: true,
+          uid: caller.uid,
+          termsAcceptedVersion: typeof req.body?.termsVersion === "string" && req.body.termsVersion.trim() ? req.body.termsVersion.trim().slice(0, 40) : "2.4",
+          termsAcceptedAt: nowIso,
+          marketingOptIn: Boolean(req.body?.marketingOptIn),
+          partnerDataSharingOptIn: Boolean(req.body?.partnerDataSharingOptIn),
+          fallbackToClient: true,
+        });
       }
       const forwarded = req.headers["x-forwarded-for"];
       const clientIp = Array.isArray(forwarded)
@@ -9838,6 +9851,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
           channelId: isCriticalEvent ? "job_leads" : "chat_messages",
           notificationId: docRef.id,
           eventType: type || "notification",
+          urgent: notifTypeLower.includes("emergency") || notifTypeLower.includes("instant_match"),
           data: {
             link: link || "/notifications",
             jobId: jobId || "",
@@ -12130,9 +12144,42 @@ Limit your response to just the text of the tip. Do not use quotes.`;
     res.status(404).json({ error: `API endpoint not found: ${req.method} ${req.path}` });
   });
 
-  // Vite middleware for development (initialized asynchronously so port 3000 binds immediately for health probes)
+  // In dev or AI Studio preview containers, serve a self-unregistering cleanup Service Worker for /sw.js
+  // so no cached Workbox SW can ever hijack preview navigations or trigger reload loops.
+  if (process.env.NODE_ENV !== "production" || isAiStudioContainer) {
+    app.get("/sw.js", (_req, res) => {
+      res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Expires", "0");
+      res.status(200).send(
+        `self.addEventListener("install", () => { self.skipWaiting(); });\n` +
+        `self.addEventListener("activate", (event) => {\n` +
+        `  event.waitUntil((async () => {\n` +
+        `    try { const keys = await caches.keys(); await Promise.all(keys.map((k) => caches.delete(k))); } catch {}\n` +
+        `    try { await self.registration.unregister(); } catch {}\n` +
+        `  })());\n` +
+        `});\n`
+      );
+    });
+    app.get("/registerSW.js", (_req, res) => {
+      res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      res.status(200).send("/* Service Worker disabled in development preview */\n");
+    });
+  }
+
+  // Serve prebuilt dist/ in production AND in AI Studio preview containers (when dist/index.html exists)
+  // because AI Studio's ingress proxy rate-limits high burst traffic ("Rate exceeded." HTTP 429)
+  // when Vite dev mode fans out 80+ unbundled ES module requests on a single page load.
+  const distPath = path.join(process.cwd(), "dist");
+  const usePrebuiltDist =
+    process.env.NODE_ENV === "production" ||
+    (isAiStudioContainer && fs.existsSync(path.join(distPath, "index.html")));
+
+  // Vite middleware for local development (initialized asynchronously so port 3000 binds immediately for health probes)
   let viteServerInstance: Awaited<ReturnType<typeof createViteServer>> | null = null;
-  if (process.env.NODE_ENV !== "production") {
+  if (!usePrebuiltDist) {
     const hmrDisabled = process.env.DISABLE_HMR === "true" || isAiStudioContainer;
     const vitePromise = createViteServer({
       server: {
@@ -12158,7 +12205,6 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         .catch(next);
     });
   } else {
-    const distPath = path.join(process.cwd(), "dist");
     app.use((req, res, next) => {
       let decodedPath: string;
       try {
@@ -12186,10 +12232,16 @@ Limit your response to just the text of the tip. Do not use quotes.`;
           res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
           res.setHeader('Pragma', 'no-cache');
           res.setHeader('Expires', '0');
+        } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
         }
       }
     }));
     app.get("*", (req, res) => {
+      if (/^\/assets\//i.test(req.path) || /\.(?:js|mjs|css|map|wasm)$/i.test(req.path)) {
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(404).type('text/plain').send('Asset not found');
+      }
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.setHeader('Pragma', 'no-cache');
       res.setHeader('Expires', '0');

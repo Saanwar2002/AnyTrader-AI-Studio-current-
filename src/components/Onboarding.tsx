@@ -22,6 +22,7 @@ import {
 } from "@/src/lib/traderCompliance";
 import { CURRENT_TERMS_VERSION } from "@/src/constants/termsAndPrivacy";
 import { TermsModal } from "./TermsModal";
+import { Logo } from "./Logo";
 
 const PROPERTY_BUSINESS_CATEGORIES = [
   { id: "private_landlord", name: "Private Landlord", icon: "🏠", description: "Manage 1–5 residential rental properties" },
@@ -444,8 +445,29 @@ export default function Onboarding() {
         `${navigator.userAgent}|${navigator.language}|${screen.width}x${screen.height}`
       ).slice(0, 256);
 
-      // Generate Member ID (validated and persisted server-side)
-      const { memberId, memberSequence } = await generateMemberId(isBusiness ? "business" : "homeowner");
+      // Derive a non-privileged Member ID without writing to admin-only platform_counters/member_id.
+      // Only verified admins can increment platform_counters from the client; non-admin accounts
+      // get a deterministic role-prefixed ID (validated/persisted server-side when Admin SDK is available).
+      const memberPrefix =
+        finalRole === "tradesperson"
+          ? "T"
+          : finalRole === "business"
+          ? "B"
+          : finalRole === "fleet_driver"
+          ? "D"
+          : "H";
+      const sanitizedUidSuffix = user.uid.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8).toUpperCase() || "USER0001";
+      let memberId = `${memberPrefix}-${sanitizedUidSuffix}`;
+      let memberSequence: number | undefined = undefined;
+      if (isAuthorizedAdmin) {
+        try {
+          const generated = await generateMemberId(isBusiness ? "business" : "homeowner");
+          memberId = generated.memberId;
+          memberSequence = generated.memberSequence;
+        } catch (memberIdErr) {
+          console.warn("[Onboarding] Counter-backed memberId unavailable; using fallback ID:", memberIdErr);
+        }
+      }
 
       // Fraud/duplicate checks run authoritatively server-side inside /api/account/bootstrap-profile
       const accountFlags: string[] = [];
@@ -641,7 +663,6 @@ export default function Onboarding() {
           vehicleCategories: profile.vehicleCategories,
           isPetFriendly: profile.isPetFriendly,
           referralCode: profile.referralCode,
-          verificationDocs: profile.verificationDocs,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
@@ -744,9 +765,7 @@ export default function Onboarding() {
           className="relative z-10 space-y-4 max-w-2xl"
         >
           <div className="flex justify-center mb-2">
-            <div className="w-14 h-14 bg-white/10 backdrop-blur-md rounded-2xl flex items-center justify-center border border-black/20">
-              <Shield className="w-7 h-7 text-white" />
-            </div>
+            <Logo size={56} className="shadow-lg rounded-2xl" />
           </div>
           <div className="space-y-1">
             <p className="text-orange-500 font-black uppercase tracking-[0.3em] text-[10px]">Welcome to AnyTrader</p>

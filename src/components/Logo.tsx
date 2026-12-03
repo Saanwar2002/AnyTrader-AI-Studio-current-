@@ -3,93 +3,94 @@ import React from "react";
 interface LogoProps {
   className?: string;
   size?: number;
+  showWordmark?: boolean;
+  theme?: "light" | "dark";
+  wordmarkClassName?: string;
 }
 
-export function Logo({ className, size = 32 }: LogoProps) {
+export function AnyTraderWordmark({
+  theme = "light",
+  className = "text-xl",
+}: {
+  theme?: "light" | "dark";
+  className?: string;
+}) {
   return (
+    <span
+      className={`font-display font-black tracking-tight leading-none select-none inline-flex items-baseline ${className}`}
+    >
+      <span className={theme === "dark" ? "text-white" : "text-[#0F294A]"}>Any</span>
+      <span className={theme === "dark" ? "text-[#7DD3FC]" : "text-[#2563EB]"}>Trader</span>
+    </span>
+  );
+}
+
+export function Logo({
+  className = "",
+  size = 36,
+  showWordmark = false,
+  theme = "light",
+  wordmarkClassName = "text-xl",
+}: LogoProps) {
+  const icon = (
     <svg
       width={size}
       height={size}
       viewBox="0 0 100 100"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
-      className={className}
+      className={showWordmark ? "shrink-0" : `shrink-0 ${className}`.trim()}
+      aria-label="AnyTrader"
+      role="img"
     >
-      <defs>
-        <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
-          <feGaussianBlur in="SourceAlpha" stdDeviation="2" />
-          <feOffset dx="1" dy="1" result="offsetblur" />
-          <feComponentTransfer>
-            <feFuncA type="linear" slope="0.3" />
-          </feComponentTransfer>
-          <feMerge>
-            <feMergeNode />
-            <feMergeNode in="SourceGraphic" />
-          </feMerge>
-        </filter>
-      </defs>
+      {/* Bright Sky Blue Tile (Option B) */}
+      <rect
+        x="2"
+        y="2"
+        width="96"
+        height="96"
+        rx="22"
+        fill="#7DD3FC"
+        stroke="#38BDF8"
+        strokeWidth="2.5"
+      />
 
-      <g filter="url(#shadow)" transform="translate(5, 5)">
-        {/* The Main Ribbon Spiral "9" */}
-        <path
-          d="M35 85C55 85 88 72 88 45C88 18 65 8 45 8C25 8 8 25 8 45C8 62 22 78 38 82C48 85 78 75 78 45C78 25 62 15 45 15C30 15 18 28 18 45C18 55 22 65 32 72"
-          stroke="white"
-          strokeWidth="7"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
+      {/* Crisp Pure White Symmetrical Pitched Roofline */}
+      <path
+        d="M21 46 L50 20 L79 46"
+        stroke="#FFFFFF"
+        strokeWidth="7.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
 
-        {/* The Gear */}
-        <g transform="translate(28, 80) scale(0.95)">
-          <circle cx="0" cy="0" r="13" fill="#F59E0B" />
-          {[0, 45, 90, 135, 180, 225, 270, 315].map((angle) => (
-            <rect
-              key={angle}
-              x="-3.5"
-              y="-17"
-              width="7"
-              height="7"
-              rx="1.5"
-              fill="#F59E0B"
-              transform={`rotate(${angle})`}
-            />
-          ))}
-          <circle cx="0" cy="0" r="5" fill="white" />
-        </g>
+      {/* Vivid Cobalt Blue House Body with negative-space clearance above spanner jaw */}
+      <path
+        d="M31 42 L50 25.5 L69 42 V58.5 C64 59.2 59.8 61.8 57.2 65.5 H33.5 C32.1 65.5 31 64.4 31 63 Z"
+        fill="#1D4ED8"
+      />
 
-        {/* The Wrench Head (Integrated into the ribbon end) */}
-        <path
-          d="M20 78C20 72 26 68 32 68L44 80L32 92C26 92 20 88 20 82"
-          fill="white"
-        />
-        <path
-          d="M20 80L32 80"
-          stroke="#CBD5E1"
-          strokeWidth="5"
-          strokeLinecap="round"
-        />
+      {/* Optically Centered House Window */}
+      <rect x="44.5" y="38.5" width="11" height="10" rx="2.2" fill="#FFFFFF" />
 
-        {/* The House */}
-        <g transform="translate(52, 32) scale(1.15)">
-          <path
-            d="M-9 9V-2L0 -9L9 -2V9H-9Z"
-            fill="#10B981"
-          />
-          <path
-            d="M-11 0L0 -10L11 0"
-            stroke="#059669"
-            strokeWidth="3"
-            strokeLinecap="round"
-          />
-        </g>
-
-        {/* The Orange Arrow */}
-        <path
-          d="M44 54L54 42L46 42L44 54Z"
-          fill="#F59E0B"
-          transform="rotate(-12, 45, 45)"
-        />
-      </g>
+      {/* Warm Amber Horizontal Open-End Trade Spanner */}
+      <path
+        fillRule="evenodd"
+        clipRule="evenodd"
+        d="M26 70.5 H59.5 C61.8 65.8 66.8 62.8 72.4 63.4 C76.1 63.8 79.3 65.8 81.2 68.7 C81.6 69.3 81.2 70.1 80.5 70.1 H72.5 L69.5 74.8 L72.5 79.5 H80.5 C81.2 79.5 81.6 80.3 81.2 80.9 C79.3 83.8 76.1 85.8 72.4 86.2 C66.8 86.8 61.8 83.8 59.5 79.1 H26 C23.6 79.1 21.7 77.2 21.7 74.8 C21.7 72.4 23.6 70.5 26 70.5 Z"
+        fill="#F59E0B"
+      />
     </svg>
+  );
+
+  if (!showWordmark) {
+    return icon;
+  }
+
+  return (
+    <span className={`inline-flex items-center gap-2.5 ${className}`.trim()}>
+      {icon}
+      <AnyTraderWordmark theme={theme} className={wordmarkClassName} />
+    </span>
   );
 }

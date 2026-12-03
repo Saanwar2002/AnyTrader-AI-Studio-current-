@@ -7,7 +7,6 @@ import React, { useState, useEffect, Suspense } from "react";
 import { BrowserRouter, Routes, Route, useNavigate, useLocation, Navigate, Link } from "react-router-dom";
 import { consumePendingLoginRedirect, extractRedirectFromSearch } from "./lib/authRedirect";
 import { CategoryProvider } from "./lib/CategoryProvider";
-import Layout from "./components/Layout";
 import { useAuth } from "./components/AuthProvider";
 import { Toaster, toast } from "sonner";
 import { ReviewReminder } from "./components/ReviewReminder";
@@ -45,14 +44,15 @@ function lazyWithRetry<T extends React.ComponentType<any>>(componentImport: () =
         await new Promise((r) => setTimeout(r, 600));
         return await componentImport();
       } catch (retryError) {
-        console.error("Second dynamic import attempt failed:", retryError);
         const key = "vite_lazy_reload";
         const lastReload = sessionStorage.getItem(key);
         if (!lastReload || Date.now() - parseInt(lastReload, 10) > 30000) {
+          console.warn("Refreshing page to load updated application bundle...");
           sessionStorage.setItem(key, Date.now().toString());
           window.location.reload();
           return new Promise<{ default: T }>(() => {});
         }
+        console.error("Second dynamic import attempt failed:", retryError);
         throw retryError;
       }
     }
@@ -60,10 +60,13 @@ function lazyWithRetry<T extends React.ComponentType<any>>(componentImport: () =
 }
 
 import Login from "./components/Login";
-import Onboarding from "./components/Onboarding";
-import Dashboard from "./components/Dashboard";
-import TradesDashboard from "./components/TradesDashboard";
-import BusinessDashboard from "./components/BusinessDashboard";
+
+// Lazy-load authenticated route views so initial landing only downloads what is needed
+const Layout = lazyWithRetry(() => import("./components/Layout"));
+const Onboarding = lazyWithRetry(() => import("./components/Onboarding"));
+const Dashboard = lazyWithRetry(() => import("./components/Dashboard"));
+const TradesDashboard = lazyWithRetry(() => import("./components/TradesDashboard"));
+const BusinessDashboard = lazyWithRetry(() => import("./components/BusinessDashboard"));
 
 // Lazy loaded secondary & route components
 const Profile = lazyWithRetry(() => import("./components/Profile"));
@@ -109,8 +112,6 @@ const TenantReportPortal = lazyWithRetry(() => import("./components/TenantReport
 const PublicPropertyPassportView = lazyWithRetry(() => import("./components/property/PublicPropertyPassportView"));
 const MoveInLanding = lazyWithRetry(() => import("./components/property/MoveInLanding"));
 const ClaimPassportPage = lazyWithRetry(() => import("./components/property/ClaimPassportPage"));
-
-import SplashScreen from "./components/SplashScreen";
 
 const PageSkeleton = () => (
   <div className="flex h-[50vh] items-center justify-center">
@@ -380,7 +381,16 @@ export default function App() {
     };
   }, []);
 
-  if (!isAuthReady) return null;
+  if (!isAuthReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50">
+        <div className="flex flex-col items-center gap-3">
+          <Loader2 className="w-8 h-8 animate-spin text-blue-700" />
+          <p className="text-xs font-bold text-black">Loading AnyTrader…</p>
+        </div>
+      </div>
+    );
+  }
 
   // Maintenance Mode Check
   const isMaintenanceMode = platformConfig?.maintenanceMode;
@@ -419,7 +429,6 @@ export default function App() {
       />
       <BrowserRouter>
         <Suspense fallback={<PageSkeleton />}>
-          <SplashScreen />
           <AppUpdateModal platformConfig={platformConfig} />
           <ShareGlobalContainer />
           <WebPushRuntimeBridge />

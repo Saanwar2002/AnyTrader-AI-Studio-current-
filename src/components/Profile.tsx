@@ -26,8 +26,16 @@ import { GrowthNotificationsCard } from "./profile/GrowthNotificationsCard";
 import { RecurringContractsCard } from "./profile/RecurringContractsCard";
 import { HomeownerIdentityCard } from "./profile/HomeownerIdentityCard";
 import { SafetyEmergencyCard } from "./profile/SafetyEmergencyCard";
+import { SupportTicketPanel } from "./profile/SupportTicketPanel";
 import { getApiUrl } from "@/src/lib/apiUrl";
 import { useDialogA11y } from "@/src/lib/useDialogA11y";
+import {
+  hasPasswordAuthProvider,
+  normalizeUiMode,
+  readSafeLocalStorage,
+  validateGdprDeleteConfirmation,
+  writeSafeLocalStorage,
+} from "@/src/lib/profileUtilitiesHelpers";
 import {
   countPeriodQuotesSafely,
   formatBillingPeriodDate,
@@ -39,6 +47,11 @@ import {
   resolveTraderSubscriptionTiers,
 } from "@/src/lib/billingSubscriptionHelpers";
 import type { RecurringAction } from "@/src/lib/recurringContractsHelpers";
+import {
+  isDomOrSyntheticEvent,
+  isQuietHoursWindowDegenerate,
+  normalizeUserNotificationSettings,
+} from "@/src/lib/notificationPreferencesHelpers";
 import TraderNotificationPreferencesModal from "./TraderNotificationPreferencesModal";
 import { OfflineAlertsCard } from "./shared/OfflineAlertsCard";
 import SavedPaymentCardsPanel from "./shared/SavedPaymentCardsPanel";
@@ -298,14 +311,23 @@ const BiometricSettings: React.FC<{ user: any }> = ({ user }) => {
   const [success, setSuccess] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const requiresPasswordReauth = hasPasswordAuthProvider(
+    auth.currentUser?.providerData || user?.providerData
+  );
+
   useEffect(() => {
+    let active = true;
     async function checkSupport() {
       const status = await BiometricService.checkAvailability();
+      if (!active) return;
       setAvailable(status.available);
       setBiometricType(status.type);
       setEnabled(BiometricService.isEnabled());
     }
     checkSupport();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleToggle = async () => {
@@ -314,6 +336,8 @@ const BiometricSettings: React.FC<{ user: any }> = ({ user }) => {
     if (enabled) {
       BiometricService.disable();
       setEnabled(false);
+      setShowEnrollForm(false);
+      setPassword("");
       setSuccess("Saved device email preference disabled.");
     } else {
       setShowEnrollForm(true);
@@ -330,14 +354,14 @@ const BiometricSettings: React.FC<{ user: any }> = ({ user }) => {
       setError("Please ensure you are signed in with a valid email account.");
       return;
     }
-    if (!password.trim()) {
+    if (requiresPasswordReauth && !password.trim()) {
       setError("Please enter your account password to confirm saving your email on this device.");
       return;
     }
 
     setLoading(true);
     try {
-      if (auth.currentUser && password.trim()) {
+      if (requiresPasswordReauth && auth.currentUser && password.trim()) {
         const cred = EmailAuthProvider.credential(email, password.trim());
         await reauthenticateWithCredential(auth.currentUser, cred);
       }
@@ -354,6 +378,8 @@ const BiometricSettings: React.FC<{ user: any }> = ({ user }) => {
     } catch (err: any) {
       if (err?.code === "auth/wrong-password" || err?.code === "auth/invalid-credential") {
         setError("Incorrect password entered. Please try again.");
+      } else if (err?.code === "auth/too-many-requests") {
+        setError("Too many attempts. Please wait a moment and try again.");
       } else {
         setError(err?.message || "Verification failed.");
       }
@@ -363,20 +389,20 @@ const BiometricSettings: React.FC<{ user: any }> = ({ user }) => {
   };
 
   return (
-    <div className="p-6 md:p-5 bg-slate-50/50 font-sans">
-      <div className="p-6 bg-white border border-black rounded-2xl shadow-sm">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-4">
-            <div className="w-12 h-12 bg-blue-50 rounded-xl flex items-center justify-center shrink-0 border border-black/10">
+    <div className="p-5 bg-slate-50/70 font-sans">
+      <div className="p-5 bg-white border border-black rounded-2xl shadow-sm">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-4 min-w-0">
+            <div className="w-12 h-12 bg-blue-50 rounded-xl flex items-center justify-center shrink-0 border border-black">
               {biometricType === "face" ? (
-                <ScanFace className="w-6 h-6 text-blue-600" />
+                <ScanFace className="w-6 h-6 text-blue-700" />
               ) : (
-                <Fingerprint className="w-6 h-6 text-blue-600" />
+                <Fingerprint className="w-6 h-6 text-blue-700" />
               )}
             </div>
-            <div>
+            <div className="min-w-0">
               <h3 className="font-extrabold text-sm text-black leading-tight">Device Quick-Sign-In Preference</h3>
-              <p className="text-xs text-black/80 mt-1 max-w-sm font-medium">
+              <p className="text-xs text-black mt-1 max-w-sm font-medium">
                 {!available
                   ? "Device quick-sign-in is not available in this browser environment."
                   : "Remember your account email on this device so you can pre-fill the sign-in screen in one tap. Your password is never stored locally."}
@@ -388,9 +414,10 @@ const BiometricSettings: React.FC<{ user: any }> = ({ user }) => {
               type="button"
               role="switch"
               aria-checked={enabled}
+              aria-label="Toggle Device Quick-Sign-In Preference"
               onClick={handleToggle}
               className={cn(
-                "relative inline-flex h-5 w-10 shrink-0 cursor-pointer items-center rounded-full border border-black transition-colors duration-200 ease-in-out focus:outline-none",
+                "relative inline-flex h-5 w-10 shrink-0 cursor-pointer items-center rounded-full border border-black transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-blue-600",
                 enabled ? "bg-emerald-600" : "bg-slate-200"
               )}
             >
@@ -405,43 +432,62 @@ const BiometricSettings: React.FC<{ user: any }> = ({ user }) => {
         </div>
 
         {error && (
-          <div className="mt-4 p-3.5 bg-red-50 border border-red-200 text-red-800 text-xs font-bold rounded-xl flex items-center gap-2">
+          <div className="mt-4 p-3.5 bg-red-50 border border-black text-red-900 text-xs font-bold rounded-xl flex items-center gap-2">
             <p className="flex-1">{error}</p>
           </div>
         )}
 
         {success && (
-          <div className="mt-4 p-3.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold rounded-xl flex items-center gap-2">
+          <div className="mt-4 p-3.5 bg-emerald-50 border border-black text-emerald-900 text-xs font-bold rounded-xl flex items-center gap-2">
             <p className="flex-1">{success}</p>
           </div>
         )}
 
         {showEnrollForm && (
-          <form onSubmit={handleEnroll} className="mt-6 pt-5 border-t border-slate-100 flex flex-col gap-4 text-left">
-            <div>
-              <label className="block text-[10px] font-black text-slate-700 uppercase tracking-wider mb-2">
-                Verify Account Password
-              </label>
-              <input
-                type="password"
-                placeholder="Enter password..."
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full px-4 py-3 bg-slate-50 border border-black rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all text-xs font-medium text-slate-900"
-                required
-              />
-              <p className="text-[10px] text-slate-600 mt-2 font-bold">
-                Confirm your password to remember your email on this browser for faster sign-in pre-fill. Your password is never stored locally.
-              </p>
-            </div>
-            
+          <form onSubmit={handleEnroll} className="mt-5 pt-4 border-t border-black flex flex-col gap-4 text-left">
+            {requiresPasswordReauth ? (
+              <div>
+                <label
+                  htmlFor="biometric-verify-password"
+                  className="block text-[10px] font-black text-black uppercase tracking-wider mb-2"
+                >
+                  Verify Account Password
+                </label>
+                <input
+                  id="biometric-verify-password"
+                  type="password"
+                  placeholder="Enter password..."
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="w-full px-4 py-3 bg-slate-50 border border-black rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white transition-all text-xs font-medium text-black"
+                  required
+                />
+                <p className="text-[11px] text-black mt-2 font-medium">
+                  Confirm your password to remember your email on this browser for faster sign-in pre-fill. Your password is never stored locally.
+                </p>
+              </div>
+            ) : (
+              <div className="p-3.5 bg-slate-50 border border-black rounded-xl">
+                <p className="text-xs font-black text-black">Confirm Device Email Quick-Fill</p>
+                <p className="text-[11px] text-black mt-1 font-medium leading-relaxed">
+                  You signed in with a connected account ({user?.email}). Tap confirm below to remember your email on this browser for faster sign-in. No password or token is stored locally.
+                </p>
+              </div>
+            )}
+
             <div className="flex gap-2.5">
               <button
                 type="submit"
                 disabled={loading}
-                className="flex-1 px-5 py-3 bg-black text-white text-[11px] font-black uppercase tracking-wider rounded-xl hover:bg-slate-800 active:scale-[0.98] transition-all disabled:opacity-50"
+                className="flex-1 px-5 py-3 bg-black text-white text-[11px] font-black uppercase tracking-wider rounded-xl border border-black hover:bg-slate-800 active:scale-[0.98] transition-all disabled:opacity-50 cursor-pointer"
               >
-                {loading ? <Loader2 className="w-4 h-4 animate-spin mx-auto" /> : "Verify & Enable"}
+                {loading ? (
+                  <Loader2 className="w-4 h-4 animate-spin mx-auto" />
+                ) : requiresPasswordReauth ? (
+                  "Verify & Enable"
+                ) : (
+                  "Confirm & Enable"
+                )}
               </button>
               <button
                 type="button"
@@ -450,7 +496,7 @@ const BiometricSettings: React.FC<{ user: any }> = ({ user }) => {
                   setPassword("");
                   setError(null);
                 }}
-                className="px-5 py-3 bg-slate-100 border border-black/10 text-slate-700 text-[11px] font-black uppercase tracking-wider rounded-xl hover:bg-slate-200 active:scale-[0.98] transition-all"
+                className="px-5 py-3 bg-white border border-black text-black text-[11px] font-black uppercase tracking-wider rounded-xl hover:bg-slate-100 active:scale-[0.98] transition-all cursor-pointer"
               >
                 Cancel
               </button>
@@ -478,28 +524,55 @@ export default function Profile() {
   const { isInstallable, installApp } = usePWAInstall();
 
   const [showManualUpdateModal, setShowManualUpdateModal] = useState(false);
-  const [uiMode, setUiMode] = useState<"classic" | "mobile">(
-    profile?.uiMode || (localStorage.getItem("app_ui_mode") as "classic" | "mobile") || "mobile"
+  const [uiMode, setUiMode] = useState<"classic" | "mobile">(() =>
+    normalizeUiMode(profile?.uiMode ?? readSafeLocalStorage("app_ui_mode"), "mobile")
   );
 
   useEffect(() => {
-    if (profile?.uiMode && profile.uiMode !== uiMode) {
-      setUiMode(profile.uiMode);
-      localStorage.setItem("app_ui_mode", profile.uiMode);
+    if (profile?.uiMode) {
+      const normalized = normalizeUiMode(profile.uiMode, "mobile");
+      if (normalized !== uiMode) {
+        setUiMode(normalized);
+        writeSafeLocalStorage("app_ui_mode", normalized);
+      }
     }
   }, [profile?.uiMode]);
 
   const handleUiModeChange = async (mode: "classic" | "mobile") => {
-    setUiMode(mode);
-    localStorage.setItem("app_ui_mode", mode);
+    const normalized = normalizeUiMode(mode, "mobile");
+    setUiMode(normalized);
+    writeSafeLocalStorage("app_ui_mode", normalized);
+    setProfile((prev: any) => ({ ...prev, uiMode: normalized }));
     if (user?.uid) {
       try {
-        await updateDoc(doc(db, "users", user.uid), { uiMode: mode });
+        await updateDoc(doc(db, "users", user.uid), { uiMode: normalized });
+        toast.success(
+          normalized === "mobile"
+            ? "Switched to Mobile Friendly layout."
+            : "Switched to Classic layout."
+        );
       } catch (e) {
         console.error("Error updating UI mode in Firestore:", e);
+        toast.info(
+          "Layout updated on this device. Cloud sync will retry next time you sign in."
+        );
       }
+    } else {
+      toast.success(
+        normalized === "mobile"
+          ? "Switched to Mobile Friendly layout."
+          : "Switched to Classic layout."
+      );
     }
-    setProfile((prev: any) => ({ ...prev, uiMode: mode }));
+  };
+
+  const handleRateApp = async () => {
+    const nativeTriggered = await requestStoreReview();
+    if (!nativeTriggered) {
+      toast.info(
+        "Thanks for using AnyTrader! On the web, share your feedback anytime in Help & Support below."
+      );
+    }
   };
 
   const renderUiModeSelector = () => (
@@ -507,10 +580,10 @@ export default function Profile() {
       <div className="bg-white p-4 rounded-2xl border border-black shadow-sm space-y-3">
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h4 className="text-sm font-black text-slate-900 leading-tight">Display Layout Mode</h4>
-            <p className="text-[11px] text-slate-500 font-medium mt-0.5">Choose your preferred layout experience for mobile and desktop screens.</p>
+            <h4 className="text-sm font-black text-black leading-tight">Display Layout Mode</h4>
+            <p className="text-[11px] text-black font-medium mt-0.5">Choose your preferred layout experience for mobile and desktop screens.</p>
           </div>
-          <span className="px-2.5 py-1 bg-blue-50 text-blue-700 text-[10px] font-black uppercase tracking-wider rounded-full border border-blue-100 shrink-0">
+          <span className="px-2.5 py-1 bg-blue-50 text-black text-[10px] font-black uppercase tracking-wider rounded-full border border-black shrink-0">
             {uiMode === "mobile" ? "Mobile Friendly" : "Classic"}
           </span>
         </div>
@@ -518,48 +591,50 @@ export default function Profile() {
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
           <button
             type="button"
+            aria-pressed={uiMode === "mobile"}
             onClick={() => handleUiModeChange("mobile")}
             className={cn(
-              "p-3.5 rounded-xl border-2 text-left transition-all flex items-start gap-3 relative overflow-hidden",
-              uiMode === "mobile" 
-                ? "bg-slate-900 text-white border-black shadow-md" 
-                : "bg-white text-slate-800 border-slate-200 hover:border-slate-400"
+              "p-3.5 rounded-xl border text-left transition-all flex items-start gap-3 relative overflow-hidden cursor-pointer",
+              uiMode === "mobile"
+                ? "bg-slate-900 text-white border-black shadow-md"
+                : "bg-white text-black border-black hover:bg-slate-50"
             )}
           >
-            <div className={cn("w-9 h-9 rounded-lg flex items-center justify-center shrink-0 mt-0.5", uiMode === "mobile" ? "bg-blue-500/20 text-blue-400" : "bg-slate-100 text-slate-600")}>
+            <div className={cn("w-9 h-9 rounded-lg flex items-center justify-center shrink-0 mt-0.5 border", uiMode === "mobile" ? "bg-blue-500/20 text-blue-300 border-white/20" : "bg-slate-100 text-black border-black")}>
               <Smartphone className="w-5 h-5" />
             </div>
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-1.5">
                 <span className="font-bold text-xs">Mobile Friendly</span>
-                {uiMode === "mobile" && <Check className="w-3.5 h-3.5 text-blue-400" />}
+                {uiMode === "mobile" && <Check className="w-3.5 h-3.5 text-blue-300" />}
               </div>
-              <p className={cn("text-[10px] leading-tight mt-1", uiMode === "mobile" ? "text-slate-300" : "text-slate-500")}>
-                Bottom sticky action bars, 48px touch targets, swipe sheets & haptic feedback.
+              <p className={cn("text-[10px] leading-tight mt-1", uiMode === "mobile" ? "text-slate-200" : "text-black")}>
+                Bottom sticky action bars, 48px touch targets, swipe sheets &amp; haptic feedback.
               </p>
             </div>
           </button>
 
           <button
             type="button"
+            aria-pressed={uiMode === "classic"}
             onClick={() => handleUiModeChange("classic")}
             className={cn(
-              "p-3.5 rounded-xl border-2 text-left transition-all flex items-start gap-3 relative overflow-hidden",
-              uiMode === "classic" 
-                ? "bg-slate-900 text-white border-black shadow-md" 
-                : "bg-white text-slate-800 border-slate-200 hover:border-slate-400"
+              "p-3.5 rounded-xl border text-left transition-all flex items-start gap-3 relative overflow-hidden cursor-pointer",
+              uiMode === "classic"
+                ? "bg-slate-900 text-white border-black shadow-md"
+                : "bg-white text-black border-black hover:bg-slate-50"
             )}
           >
-            <div className={cn("w-9 h-9 rounded-lg flex items-center justify-center shrink-0 mt-0.5", uiMode === "classic" ? "bg-blue-500/20 text-blue-400" : "bg-slate-100 text-slate-600")}>
+            <div className={cn("w-9 h-9 rounded-lg flex items-center justify-center shrink-0 mt-0.5 border", uiMode === "classic" ? "bg-blue-500/20 text-blue-300 border-white/20" : "bg-slate-100 text-black border-black")}>
               <Monitor className="w-5 h-5" />
             </div>
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-1.5">
                 <span className="font-bold text-xs">Classic</span>
-                {uiMode === "classic" && <Check className="w-3.5 h-3.5 text-blue-400" />}
+                {uiMode === "classic" && <Check className="w-3.5 h-3.5 text-blue-300" />}
               </div>
-              <p className={cn("text-[10px] leading-tight mt-1", uiMode === "classic" ? "text-slate-300" : "text-slate-500")}>
-                Standard desktop layout with classic top controls & traditional modals.
+              <p className={cn("text-[10px] leading-tight mt-1", uiMode === "classic" ? "text-slate-200" : "text-black")}>
+                Standard desktop layout with classic top controls &amp; traditional modals.
               </p>
             </div>
           </button>
@@ -568,31 +643,33 @@ export default function Profile() {
 
       {/* App Version & OTA Updates Section */}
       <div className="bg-white p-4 rounded-2xl border border-black shadow-sm space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-600 shrink-0">
+            <div className="w-10 h-10 rounded-xl bg-blue-50 border border-black flex items-center justify-center text-blue-700 shrink-0">
               <Sparkles className="w-5 h-5 stroke-[2.5]" />
             </div>
             <div>
-              <h4 className="text-sm font-black text-slate-900 leading-tight">App Information & Version</h4>
-              <p className="text-[11px] text-slate-500 font-medium mt-0.5">
-                Installed Version: <span className="font-mono font-bold text-slate-800">v{CURRENT_APP_VERSION}</span>
+              <h4 className="text-sm font-black text-black leading-tight">App Information &amp; Version</h4>
+              <p className="text-[11px] text-black font-medium mt-0.5">
+                Installed Version: <span className="font-mono font-bold text-black">v{CURRENT_APP_VERSION}</span>
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={() => requestStoreReview()}
-              className="px-3 py-2 bg-amber-500 hover:bg-amber-600 text-black text-[11px] font-black uppercase tracking-wider rounded-xl transition-all active:scale-95 shadow-sm flex items-center gap-1.5"
+              type="button"
+              onClick={handleRateApp}
+              className="px-3 py-2 bg-amber-400 hover:bg-amber-500 text-black text-[11px] font-black uppercase tracking-wider rounded-xl border border-black transition-all active:scale-95 shadow-sm flex items-center gap-1.5 cursor-pointer"
             >
               <Star className="w-3.5 h-3.5 fill-black" />
               <span>Rate App</span>
             </button>
 
             <button
+              type="button"
               onClick={() => setShowManualUpdateModal(true)}
-              className="px-3 py-2 bg-black hover:bg-slate-800 text-white text-[11px] font-black uppercase tracking-wider rounded-xl transition-all active:scale-95 shadow-sm flex items-center gap-1.5"
+              className="px-3 py-2 bg-black hover:bg-slate-800 text-white text-[11px] font-black uppercase tracking-wider rounded-xl border border-black transition-all active:scale-95 shadow-sm flex items-center gap-1.5 cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>Check for Updates</span>
@@ -681,13 +758,31 @@ export default function Profile() {
     isAvailableForInstantMatch: profile?.isAvailableForInstantMatch || false,
     instantMatchPricing: profile?.instantMatchPricing || { callOutFee: 0, hourlyRate: 0, terms: "" }
   });
-  const [notificationSettings, setNotificationSettings] = useState(profile?.notificationSettings || {
-    quietHoursEnabled: false,
-    quietHoursStart: "22:00",
-    quietHoursEnd: "07:00",
-    pushEnabled: true,
-    emailEnabled: true
-  });
+  const [notificationSettings, setNotificationSettings] = useState(() =>
+    normalizeUserNotificationSettings(profile?.notificationSettings, {
+      pushNotifications: profile?.pushNotifications,
+      emailNotifications: profile?.emailNotifications,
+    })
+  );
+
+  useEffect(() => {
+    if (!profile) return;
+    setNotificationSettings(
+      normalizeUserNotificationSettings(profile?.notificationSettings, {
+        pushNotifications: profile?.pushNotifications,
+        emailNotifications: profile?.emailNotifications,
+      })
+    );
+  }, [
+    profile?.uid,
+    profile?.pushNotifications,
+    profile?.emailNotifications,
+    profile?.notificationSettings?.quietHoursEnabled,
+    profile?.notificationSettings?.quietHoursStart,
+    profile?.notificationSettings?.quietHoursEnd,
+    profile?.notificationSettings?.pushEnabled,
+    profile?.notificationSettings?.emailEnabled,
+  ]);
   const [newEmergencyContact, setNewEmergencyContact] = useState({ name: "", phone: "" });
   const [isAddingEmergency, setIsAddingEmergency] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -713,6 +808,19 @@ export default function Profile() {
     showCancelSubConfirm,
     () => setShowCancelSubConfirm(false),
     isCancelingSub
+  );
+  const userGuideDialogRef = useDialogA11y<HTMLDivElement>(
+    showUserGuide,
+    () => setShowUserGuide(false)
+  );
+  const deleteAccountDialogRef = useDialogA11y<HTMLDivElement>(
+    showDeleteAccountModal,
+    () => setShowDeleteAccountModal(false),
+    isDeletingAccount
+  );
+  const logoutDialogRef = useDialogA11y<HTMLDivElement>(
+    showLogoutConfirm,
+    () => setShowLogoutConfirm(false)
   );
   const [savedCards, setSavedCards] = useState<any[]>([]);
   const [isProcessingSetup, setIsProcessingSetup] = useState(false);
@@ -1705,16 +1813,43 @@ export default function Profile() {
     }
   }, [location.hash, profileLoadedForHash]);
 
-  const handleSaveNotifications = async (settings: any) => {
+  const handleSaveNotifications = async (settingsOverride?: any) => {
     if (!user) return;
+    const rawCandidate =
+      settingsOverride && !isDomOrSyntheticEvent(settingsOverride)
+        ? settingsOverride
+        : notificationSettings;
+    const normalized = normalizeUserNotificationSettings(rawCandidate, {
+      pushNotifications: profile?.pushNotifications,
+      emailNotifications: profile?.emailNotifications,
+    });
+
+    if (
+      normalized.quietHoursEnabled &&
+      isQuietHoursWindowDegenerate(normalized.quietHoursStart, normalized.quietHoursEnd)
+    ) {
+      toast.error("Quiet Hours start and end times cannot be the same.");
+      return;
+    }
+
     setIsSaving(true);
     try {
       await updateDoc(doc(db, "users", user.uid), {
-        notificationSettings: settings
+        notificationSettings: normalized,
+        pushNotifications: normalized.pushEnabled,
+        emailNotifications: normalized.emailEnabled,
       });
-      setProfile((prev: any) => ({ ...prev, notificationSettings: settings }));
+      setNotificationSettings(normalized);
+      setProfile((prev: any) => ({
+        ...prev,
+        notificationSettings: normalized,
+        pushNotifications: normalized.pushEnabled,
+        emailNotifications: normalized.emailEnabled,
+      }));
+      toast.success("Notification settings saved.");
     } catch (err) {
       console.error("Error saving notification settings:", err);
+      toast.error("Could not save notification settings.");
       try {
         handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
       } catch (e: any) {
@@ -2696,7 +2831,7 @@ export default function Profile() {
     try {
       const token = await user.getIdToken();
       if (!token) throw new Error("Your sign-in session has expired. Please sign in again.");
-      const response = await fetch("/api/account/gdpr/export", {
+      const response = await fetch(getApiUrl("/api/account/gdpr/export"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -2729,8 +2864,12 @@ export default function Profile() {
   const handleConfirmDeleteAccount = async () => {
     if (!user || isDeletingAccount) return;
     setDeleteAccountError(null);
-    if (deleteConfirmText.trim().toUpperCase() !== "DELETE") {
-      setDeleteAccountError('Please type "DELETE" in the box below to confirm.');
+    const confirmation = validateGdprDeleteConfirmation({
+      confirmationText: deleteConfirmText,
+      reason: deleteReason,
+    });
+    if (!confirmation.valid) {
+      setDeleteAccountError(confirmation.error || 'Please type "DELETE" in the box below to confirm.');
       return;
     }
 
@@ -2738,21 +2877,22 @@ export default function Profile() {
     try {
       const token = await user.getIdToken();
       if (!token) throw new Error("Your sign-in session has expired. Please sign in again.");
-      const response = await fetch("/api/account/gdpr/delete-account", {
+      const response = await fetch(getApiUrl("/api/account/gdpr/delete-account"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          confirmationText: deleteConfirmText.trim(),
-          reason: deleteReason.trim() || undefined,
+          confirmationText: confirmation.confirmationText,
+          reason: confirmation.reason,
         }),
       });
       const result = await response.json().catch(() => ({}));
       if (!response.ok || !result.success) {
         throw new Error(result.error || "Unable to delete your account right now.");
       }
+      BiometricService.disable();
       setShowDeleteAccountModal(false);
       toast.success("Your account has been permanently closed and personal details erased.");
       await logout();
@@ -3546,6 +3686,7 @@ export default function Profile() {
           notificationSettings={notificationSettings}
           setNotificationSettings={setNotificationSettings}
           handleSaveNotifications={handleSaveNotifications}
+          isSavingNotifications={isSaving}
           loadingRecurring={loadingRecurring}
           recurringSchedules={recurringSchedules}
           currentUserId={user?.uid}
@@ -4183,24 +4324,61 @@ export default function Profile() {
                                             />
                                           </label>
 
-                                          <label className="flex items-center justify-between p-3 bg-slate-50 rounded-xl border border-black cursor-pointer">
-                                            <div>
-                                              <p className="text-xs font-black text-black">Quiet Hours ({notificationSettings.quietHoursStart || "22:00"} – {notificationSettings.quietHoursEnd || "07:00"})</p>
-                                              <p className="text-[11px] text-black">Mute non-urgent job alerts overnight</p>
-                                            </div>
-                                            <input
-                                              type="checkbox"
-                                              checked={Boolean(notificationSettings.quietHoursEnabled)}
-                                              onChange={(e) => setNotificationSettings({ ...notificationSettings, quietHoursEnabled: e.target.checked })}
-                                              className="w-4 h-4 accent-blue-600"
-                                            />
-                                          </label>
+                                          <div className="p-3 bg-slate-50 rounded-xl border border-black space-y-2.5">
+                                            <label className="flex items-center justify-between cursor-pointer">
+                                              <div>
+                                                <p className="text-xs font-black text-black">Quiet Hours ({notificationSettings.quietHoursStart || "22:00"} – {notificationSettings.quietHoursEnd || "07:00"})</p>
+                                                <p className="text-[11px] text-black">Mute non-urgent push & WhatsApp alerts during set hours</p>
+                                              </div>
+                                              <input
+                                                type="checkbox"
+                                                checked={Boolean(notificationSettings.quietHoursEnabled)}
+                                                onChange={(e) => setNotificationSettings({ ...notificationSettings, quietHoursEnabled: e.target.checked })}
+                                                className="w-4 h-4 accent-blue-600"
+                                              />
+                                            </label>
+
+                                            {notificationSettings.quietHoursEnabled && (
+                                              <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-black/15">
+                                                <div>
+                                                  <label htmlFor="profile-quiet-start" className="block text-[10px] font-black text-black uppercase mb-1">
+                                                    Start
+                                                  </label>
+                                                  <select
+                                                    id="profile-quiet-start"
+                                                    value={notificationSettings.quietHoursStart || "22:00"}
+                                                    onChange={(e) => setNotificationSettings({ ...notificationSettings, quietHoursStart: e.target.value })}
+                                                    className="w-full px-2.5 py-1.5 bg-white border border-black rounded-lg text-xs font-bold text-black cursor-pointer"
+                                                  >
+                                                    {Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, "0")}:00`).map((t) => (
+                                                      <option key={t} value={t}>{t}</option>
+                                                    ))}
+                                                  </select>
+                                                </div>
+                                                <div>
+                                                  <label htmlFor="profile-quiet-end" className="block text-[10px] font-black text-black uppercase mb-1">
+                                                    End
+                                                  </label>
+                                                  <select
+                                                    id="profile-quiet-end"
+                                                    value={notificationSettings.quietHoursEnd || "07:00"}
+                                                    onChange={(e) => setNotificationSettings({ ...notificationSettings, quietHoursEnd: e.target.value })}
+                                                    className="w-full px-2.5 py-1.5 bg-white border border-black rounded-lg text-xs font-bold text-black cursor-pointer"
+                                                  >
+                                                    {Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, "0")}:00`).map((t) => (
+                                                      <option key={t} value={t}>{t}</option>
+                                                    ))}
+                                                  </select>
+                                                </div>
+                                              </div>
+                                            )}
+                                          </div>
                                         </div>
 
                                         <div className="flex flex-wrap items-center gap-2 pt-1">
                                           <button
                                             type="button"
-                                            onClick={handleSaveNotifications}
+                                            onClick={() => handleSaveNotifications(notificationSettings)}
                                             disabled={isSaving}
                                             className="px-4 py-2 bg-blue-600 text-white text-xs font-black rounded-xl border border-black hover:bg-blue-700 disabled:opacity-50 cursor-pointer"
                                           >
@@ -4385,6 +4563,7 @@ export default function Profile() {
                                             </div>
                                           </button>
                                         </div>
+                                        <SupportTicketPanel user={user} profile={profile} />
                                       </div>
                                     </div>
                                   ) : item.path === "#data-privacy" ? (
@@ -5311,83 +5490,83 @@ export default function Profile() {
       {/* User Guide Modal */}
       <AnimatePresence>
         {showUserGuide && (
-          <motion.div 
+          <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
+            onClick={() => setShowUserGuide(false)}
             className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm"
           >
-            <motion.div 
+            <motion.div
+              ref={userGuideDialogRef}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="profile-user-guide-title"
+              tabIndex={-1}
+              onClick={(e) => e.stopPropagation()}
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="bg-white rounded-[2rem] p-6 max-w-md w-full shadow-2xl max-h-[80vh] overflow-y-auto custom-scrollbar"
+              className="bg-white rounded-2xl border border-black p-6 max-w-md w-full shadow-2xl max-h-[82vh] overflow-y-auto custom-scrollbar outline-none"
             >
-              <div className="flex items-center justify-between mb-6 sticky top-0 bg-white pt-2 pb-4 border-b border border-black z-10">
-                <h3 className="text-xl font-bold text-slate-900 flex items-center gap-2">
-                  <BookOpen className="w-6 h-6 text-blue-600" />
-                  Platform User Guide
+              <div className="flex items-center justify-between mb-5 sticky top-0 bg-white pt-1 pb-4 border-b border-black z-10">
+                <h3 id="profile-user-guide-title" className="text-lg font-black text-black flex items-center gap-2">
+                  <BookOpen className="w-5 h-5 text-blue-700" />
+                  AnyTrader Platform Guide
                 </h3>
-                <button 
+                <button
+                  type="button"
+                  aria-label="Close platform user guide"
                   onClick={() => setShowUserGuide(false)}
-                  className="p-2 hover:bg-slate-100 rounded-full transition-colors"
+                  className="p-2 hover:bg-slate-100 rounded-xl border border-transparent hover:border-black transition-colors cursor-pointer"
                 >
-                  <X className="w-5 h-5 text-slate-400" />
+                  <X className="w-5 h-5 text-black" />
                 </button>
               </div>
-              
-              <div className="space-y-6">
-                <div className="space-y-2">
-                  <h4 className="font-bold text-slate-900 flex items-center gap-2">
-                    <span>🤖</span> AI Price Chatbot
-                  </h4>
-                  <p className="text-sm text-slate-600 leading-relaxed">
-                    Use our smart chatbot to get instant, accurate price estimates for various jobs based on current market rates.
+
+              <div className="space-y-4">
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-black space-y-1">
+                  <h4 className="font-black text-sm text-black">Escrow &amp; Direct Job Management</h4>
+                  <p className="text-xs text-black leading-relaxed">
+                    Submit quotes with zero lead fees, track direct 1-to-1 invitations, manage active jobs, and receive protected milestone payouts directly to your Stripe bank account.
                   </p>
                 </div>
 
-                <div className="space-y-2">
-                  <h4 className="font-bold text-slate-900 flex items-center gap-2">
-                    <span>📅</span> Availability Calendar
-                  </h4>
-                  <p className="text-sm text-slate-600 leading-relaxed">
-                    Set your standard working hours and block out days when you're busy. This helps homeowners know when you're free to take on new jobs.
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-black space-y-1">
+                  <h4 className="font-black text-sm text-black">Offline Push &amp; WhatsApp Job Alerts</h4>
+                  <p className="text-xs text-black leading-relaxed">
+                    Enable instant Web Push and WhatsApp notifications with custom quiet hours and match timing so you never miss urgent jobs in your area.
                   </p>
                 </div>
 
-                <div className="space-y-2">
-                  <h4 className="font-bold text-slate-900 flex items-center gap-2">
-                    <span>💼</span> Job Management
-                  </h4>
-                  <p className="text-sm text-slate-600 leading-relaxed">
-                    Track all your active, completed, and cancelled jobs in the "My Jobs" section. Keep your workflow organized and efficient.
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-black space-y-1">
+                  <h4 className="font-black text-sm text-black">Availability Calendar &amp; Emergency Mode</h4>
+                  <p className="text-xs text-black leading-relaxed">
+                    Set your working hours, block off busy days, or toggle 24/7 emergency availability so homeowners know exactly when you can attend.
                   </p>
                 </div>
 
-                <div className="space-y-2">
-                  <h4 className="font-bold text-slate-900 flex items-center gap-2">
-                    <span>📸</span> Portfolio & Profile
-                  </h4>
-                  <p className="text-sm text-slate-600 leading-relaxed">
-                    Upload high-quality photos of your past work and write a detailed bio. A strong profile builds trust and wins more jobs!
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-black space-y-1">
+                  <h4 className="font-black text-sm text-black">TradeBot Price Guide &amp; TradeOS</h4>
+                  <p className="text-xs text-black leading-relaxed">
+                    Use TradeBot for UK benchmark job estimates, and manage invoices, materials, and recurring maintenance contracts directly from your dashboard.
                   </p>
                 </div>
 
-                <div className="space-y-2">
-                  <h4 className="font-bold text-slate-900 flex items-center gap-2">
-                    <span>🛡️</span> Verification Center
-                  </h4>
-                  <p className="text-sm text-slate-600 leading-relaxed">
-                    Upload your certifications and ID to get the "Verified" badge. Verified tradespeople get significantly more job offers.
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-black space-y-1">
+                  <h4 className="font-black text-sm text-black">Verification Center &amp; Portfolio</h4>
+                  <p className="text-xs text-black leading-relaxed">
+                    Upload your ID, insurance, trade certifications, and past work photos to earn Verified status and stand out to homeowners.
                   </p>
                 </div>
               </div>
 
-              <button 
+              <button
+                type="button"
                 onClick={() => setShowUserGuide(false)}
-                className="w-full mt-8 bg-blue-600 text-white p-4 rounded-2xl font-bold hover:bg-blue-700 transition-colors"
+                className="w-full mt-6 bg-blue-600 text-white p-3.5 rounded-xl border border-black font-black text-sm hover:bg-blue-700 transition-colors cursor-pointer"
               >
-                Awesome, got it!
+                Got it
               </button>
             </motion.div>
           </motion.div>
@@ -5660,23 +5839,37 @@ export default function Profile() {
 
       {/* UK GDPR Self-Service Account Deletion Modal */}
       {showDeleteAccountModal && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[110] flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl p-6 max-w-md w-full shadow-2xl border border-black space-y-4">
+        <div
+          className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[110] flex items-center justify-center p-4"
+          onClick={() => !isDeletingAccount && setShowDeleteAccountModal(false)}
+        >
+          <div
+            ref={deleteAccountDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="profile-delete-account-title"
+            tabIndex={-1}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-black space-y-4 outline-none"
+          >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
                 <div className="w-11 h-11 bg-red-50 rounded-2xl flex items-center justify-center border border-black shrink-0">
                   <Trash2 className="w-5 h-5 text-red-600" />
                 </div>
                 <div>
-                  <h3 className="text-base font-black text-black">Permanently Delete Account</h3>
+                  <h3 id="profile-delete-account-title" className="text-base font-black text-black">
+                    Permanently Delete Account
+                  </h3>
                   <p className="text-[11px] font-bold text-red-700">UK GDPR Article 17 Right to Erasure</p>
                 </div>
               </div>
               <button
                 type="button"
+                aria-label="Close permanent account deletion dialog"
                 disabled={isDeletingAccount}
                 onClick={() => setShowDeleteAccountModal(false)}
-                className="p-1.5 rounded-xl border border-black hover:bg-slate-100 cursor-pointer"
+                className="p-1.5 rounded-xl border border-black hover:bg-slate-100 cursor-pointer disabled:opacity-50"
               >
                 <X className="w-4 h-4 text-black" />
               </button>
@@ -5693,8 +5886,11 @@ export default function Profile() {
 
             <div className="space-y-3">
               <div>
-                <label className="block text-xs font-black text-black mb-1">Optional reason for leaving</label>
+                <label htmlFor="gdpr-delete-reason" className="block text-xs font-black text-black mb-1">
+                  Optional reason for leaving
+                </label>
                 <input
+                  id="gdpr-delete-reason"
                   type="text"
                   value={deleteReason}
                   onChange={(e) => setDeleteReason(e.target.value)}
@@ -5704,10 +5900,11 @@ export default function Profile() {
                 />
               </div>
               <div>
-                <label className="block text-xs font-black text-black mb-1">
+                <label htmlFor="gdpr-delete-confirm" className="block text-xs font-black text-black mb-1">
                   Type <span className="text-red-700 font-mono">DELETE</span> to confirm
                 </label>
                 <input
+                  id="gdpr-delete-confirm"
                   type="text"
                   value={deleteConfirmText}
                   onChange={(e) => {
@@ -5751,28 +5948,43 @@ export default function Profile() {
 
       {/* Double Confirmation Logout Modal */}
       {showLogoutConfirm && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-[100] flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl p-6 max-w-sm w-full shadow-2xl border border-black">
+        <div
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-[100] flex items-center justify-center p-4"
+          onClick={() => setShowLogoutConfirm(false)}
+        >
+          <div
+            ref={logoutDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="profile-logout-title"
+            tabIndex={-1}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl p-6 max-w-sm w-full shadow-2xl border border-black outline-none"
+          >
             <div className="flex flex-col items-center text-center space-y-4">
-              <div className="w-16 h-16 bg-red-50 rounded-full flex items-center justify-center border border-black/10">
-                <LogOut className="w-8 h-8 text-red-500" />
+              <div className="w-16 h-16 bg-red-50 rounded-2xl flex items-center justify-center border border-black">
+                <LogOut className="w-8 h-8 text-red-600" />
               </div>
               <div>
-                <h3 className="text-xl font-bold text-slate-900">Log Out</h3>
-                <p className="text-slate-500 mt-2 text-sm">Are you sure you want to log out of your account?</p>
+                <h3 id="profile-logout-title" className="text-xl font-black text-black">
+                  Log Out
+                </h3>
+                <p className="text-black mt-2 text-sm font-medium">
+                  Are you sure you want to log out of your account?
+                </p>
               </div>
               <div className="flex gap-3 w-full pt-4">
                 <button
                   type="button"
                   onClick={() => setShowLogoutConfirm(false)}
-                  className="flex-1 p-3 rounded-xl border border-black text-slate-700 font-bold hover:bg-slate-50 transition-colors cursor-pointer"
+                  className="flex-1 p-3 rounded-xl border border-black text-black font-bold hover:bg-slate-50 transition-colors cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
                   onClick={handleLogout}
-                  className="flex-1 p-3 rounded-xl bg-red-500 text-white font-bold hover:bg-red-600 transition-colors shadow-lg shadow-red-500/20 cursor-pointer"
+                  className="flex-1 p-3 rounded-xl bg-red-600 text-white font-black border border-black hover:bg-red-700 transition-colors shadow-sm cursor-pointer"
                 >
                   Log Out
                 </button>
