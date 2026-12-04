@@ -273,6 +273,14 @@ describe('Task 16 — Durable Tier-B Raw Intelligence Storage Verification Suite
   describe('B. Property Raw Artifact Persistence', () => {
     it('persists compressed property rollup artifact to Firebase Storage and records manifest in Firestore', async () => {
       const propertyId = 'prop_tierb_001';
+      await adminDb.collection('properties').doc(propertyId).set({
+        id: propertyId,
+        ownerId: 'owner_tierb_001',
+        propertyType: 'Semi-Detached',
+        epcRating: 'B',
+        constructionYear: 1995,
+        createdAt: new Date().toISOString(),
+      });
       const provider = new ControlledTestProvider();
       jobIntelligenceService.setProvider(provider);
       propertyIntelligenceService.setProvider(provider);

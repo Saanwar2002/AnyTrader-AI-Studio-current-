@@ -14,7 +14,10 @@ import {
   assertSucceeds,
   RulesTestEnvironment,
 } from "@firebase/rules-unit-testing";
-import { initializeNamedDbTestEnvironment } from "./helpers/namedDbEmulator";
+import {
+  initializeNamedDbTestEnvironment,
+  getNamedAdminFirestore,
+} from "./helpers/namedDbEmulator";
 import {
   doc,
   getDoc,
@@ -499,22 +502,32 @@ describe("Comprehensive Firebase Security Rules Regression Suite (Firestore & St
     const mockFileBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]); // PNG header
 
     beforeEach(async () => {
-      // Seed job and property records in Firestore so Storage rules' firestore.get() queries resolve
+      // Seed job and property records in both default and named Firestore databases
+      // so storage.rules cross-service firestore.get(/databases/<named-db>/...) resolves cleanly.
+      const jobSeed = {
+        id: "job_media_100",
+        homeownerId: "user_alice",
+        userId: "user_alice",
+        acceptedTradespersonId: "trader_tom",
+        status: "in_progress",
+      };
+      const propSeed = {
+        id: "prop_media_100",
+        ownerId: "user_alice",
+        userId: "user_alice",
+      };
       await testEnv.withSecurityRulesDisabled(async (context) => {
         const adminDb = context.firestore();
-        await setDoc(doc(adminDb, "jobs", "job_media_100"), {
-          id: "job_media_100",
-          homeownerId: "user_alice",
-          userId: "user_alice",
-          acceptedTradespersonId: "trader_tom",
-          status: "in_progress",
-        });
-        await setDoc(doc(adminDb, "properties", "prop_media_100"), {
-          id: "prop_media_100",
-          ownerId: "user_alice",
-          userId: "user_alice",
-        });
+        await setDoc(doc(adminDb, "jobs", "job_media_100"), jobSeed);
+        await setDoc(doc(adminDb, "properties", "prop_media_100"), propSeed);
       });
+      const storageSeedAppName = "storage-named-db-seed-app";
+      const storageSeedApp =
+        admin.apps.find((app) => app?.name === storageSeedAppName) ??
+        admin.initializeApp({ projectId: PROJECT_ID }, storageSeedAppName);
+      const namedAdminDb = getNamedAdminFirestore(storageSeedApp);
+      await namedAdminDb.collection("jobs").doc("job_media_100").set(jobSeed);
+      await namedAdminDb.collection("properties").doc("prop_media_100").set(propSeed);
     });
 
     it("21. Anonymous private Job media read fails", async () => {
@@ -1364,24 +1377,35 @@ describe("Comprehensive Firebase Security Rules Regression Suite (Firestore & St
       }));
     });
 
-    it("65. H2 Test 9 — valid engagement counter increments pass (+1 monotonic step) (PASS)", async () => {
+    it("65. H2/AT-ADS-11 Test 9 — direct client engagement counter writes are denied; server/admin tracking succeeds", async () => {
       const viewerDb = testEnv.authenticatedContext("viewer_user").firestore();
-      
-      // Step 1: Single counter increment (+1)
-      await assertSucceeds(updateDoc(doc(viewerDb, "advertisements", "ad_userA_1"), {
+      const ownerDb = testEnv.authenticatedContext("userA").firestore();
+
+      // Phase AT-ADS-11 hardened advertisements so ALL engagement counters (clicks, bannerClicks, impressions)
+      // must flow through server-authoritative POST /api/ads/:id/track (never direct client Firestore writes).
+      await assertFails(updateDoc(doc(viewerDb, "advertisements", "ad_userA_1"), {
         clicks: 11,
       }));
-
-      // Step 2: Multi-counter increment (+1 clicks, +1 bannerClicks)
-      await assertSucceeds(updateDoc(doc(viewerDb, "advertisements", "ad_userA_1"), {
+      await assertFails(updateDoc(doc(viewerDb, "advertisements", "ad_userA_1"), {
         clicks: 12,
         bannerClicks: 6,
       }));
-
-      // Step 3: Impression increment (+1 impressions)
-      await assertSucceeds(updateDoc(doc(viewerDb, "advertisements", "ad_userA_1"), {
+      await assertFails(updateDoc(doc(viewerDb, "advertisements", "ad_userA_1"), {
         impressions: 51,
       }));
+      await assertFails(updateDoc(doc(ownerDb, "advertisements", "ad_userA_1"), {
+        clicks: 11,
+      }));
+
+      // Server/Admin SDK updates succeed
+      await testEnv.withSecurityRulesDisabled(async (context) => {
+        const adminDb = context.firestore();
+        await assertSucceeds(updateDoc(doc(adminDb, "advertisements", "ad_userA_1"), {
+          clicks: 11,
+          bannerClicks: 6,
+          impressions: 51,
+        }));
+      });
     });
 
     it("66. H2 Test 10 — counter decrease is rejected (PERMISSION_DENIED)", async () => {
@@ -2596,7 +2620,7 @@ describe("Comprehensive Firebase Security Rules Regression Suite (Firestore & St
   // Category 14: Pre-Live Audit Security Remediations (PL-03 to PL-08, PL-14, PL-15)
   // =========================================================================
   describe("Category 14: Pre-Live Audit Security Remediations", () => {
-    it("88. PL-03: Advertisements - pending ads hidden from unauthenticated callers, approved ads readable", async () => {
+    it("88. PL-03/AT-ADS-13: Advertisements - raw billing docs hidden from unauthenticated callers; sanitized public_ads readable", async () => {
       await testEnv.withSecurityRulesDisabled(async (context) => {
         const adminDb = context.firestore();
         await setDoc(doc(adminDb, "advertisements", "ad_pending_secret"), {
@@ -2609,11 +2633,25 @@ describe("Comprehensive Firebase Security Rules Regression Suite (Firestore & St
           isActive: true,
           approvalStatus: "approved",
         });
+        await setDoc(doc(adminDb, "public_ads", "ad_approved_public"), {
+          id: "ad_approved_public",
+          title: "Approved Public Showcase",
+          isActive: true,
+        });
       });
 
       const unauthDb = testEnv.unauthenticatedContext().firestore();
+      // Private billing source-of-truth collection denies unauthenticated reads for both pending and approved docs
       await assertFails(getDoc(doc(unauthDb, "advertisements", "ad_pending_secret")));
-      await assertSucceeds(getDoc(doc(unauthDb, "advertisements", "ad_approved_public")));
+      await assertFails(getDoc(doc(unauthDb, "advertisements", "ad_approved_public")));
+
+      // Advertiser owner can read their own private campaign record
+      const ownerDb = testEnv.authenticatedContext("user_adv_1").firestore();
+      await assertSucceeds(getDoc(doc(ownerDb, "advertisements", "ad_approved_public")));
+
+      // Public callers read sanitized active placements exclusively from public_ads (read-only)
+      await assertSucceeds(getDoc(doc(unauthDb, "public_ads", "ad_approved_public")));
+      await assertFails(setDoc(doc(unauthDb, "public_ads", "ad_approved_public"), { title: "Tampered" }));
     });
 
     it("89. PL-10: Advertisements - ad owner cannot tamper with endDate or financial schedule", async () => {

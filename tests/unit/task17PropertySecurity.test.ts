@@ -203,6 +203,16 @@ describe('Task 17-V — Property AI Security Boundary Final Verification (Real F
     setGlobalRawArtifactBucket(adminBucket);
   });
 
+  const seedAuthoritativeProperty = async (propertyId: string) => {
+    await adminDb.collection('properties').doc(propertyId).set({
+      id: propertyId,
+      ownerId: 'owner_task17_test',
+      propertyType: 'Residential',
+      epcRating: 'C',
+      createdAt: new Date().toISOString(),
+    });
+  };
+
   const createValidCandidate = (evidenceId: string) => ({
     domain: 'property_management',
     category: 'Residential',
@@ -250,6 +260,7 @@ describe('Task 17-V — Property AI Security Boundary Final Verification (Real F
   describe('1. Real Production Pipeline & Valid Candidate Persistence', () => {
     it('persists a valid provider-generated property candidate through the real production pipeline', async () => {
       const propertyId = 'prop_valid_real_prod_1';
+      await seedAuthoritativeProperty(propertyId);
 
       // Register valid property spec evidence in real emulator Firestore
       const specEv = await evidenceRegistry.register(
@@ -305,6 +316,7 @@ describe('Task 17-V — Property AI Security Boundary Final Verification (Real F
 
     it('verifies that server-owned metadata overrides model claims and is persisted correctly', async () => {
       const propertyId = 'prop_server_metadata_1';
+      await seedAuthoritativeProperty(propertyId);
 
       const specEv = await evidenceRegistry.register(
         'property',
@@ -354,6 +366,7 @@ describe('Task 17-V — Property AI Security Boundary Final Verification (Real F
   describe('2. Required Malicious Candidate Test (Section 10)', () => {
     it('rejects candidate attempting to hijack server-owned metadata and prevents attacker aggregate writes', async () => {
       const propertyId = 'prop_victim_10';
+      await seedAuthoritativeProperty(propertyId);
       const attackerAggregateId = 'ATTACKER_PROPERTY_ID';
 
       const genuineEvidence = await evidenceRegistry.register(
@@ -419,6 +432,7 @@ describe('Task 17-V — Property AI Security Boundary Final Verification (Real F
   describe('3. Required Fabricated Evidence Test (Section 11)', () => {
     it('fails closed when provider returns a candidate referencing fabricated evidence', async () => {
       const propertyId = 'prop_fabricated_11';
+      await seedAuthoritativeProperty(propertyId);
 
       const genuineEvidence = await evidenceRegistry.register(
         'property',
@@ -480,6 +494,8 @@ describe('Task 17-V — Property AI Security Boundary Final Verification (Real F
     it('fails closed when candidate for PROPERTY_B attempts to cite evidence from PROPERTY_A', async () => {
       const propertyAId = 'PROPERTY_A_12';
       const propertyBId = 'PROPERTY_B_12';
+      await seedAuthoritativeProperty(propertyAId);
+      await seedAuthoritativeProperty(propertyBId);
 
       // Create valid evidence for PROPERTY_A in real emulator
       const propertyAEvidence = await evidenceRegistry.register(
@@ -554,6 +570,7 @@ describe('Task 17-V — Property AI Security Boundary Final Verification (Real F
   describe('5. Required Malformed Candidate Test (Section 13)', () => {
     it('fails closed and rejects malformed candidate output with structural schema violations', async () => {
       const propertyId = 'prop_malformed_13';
+      await seedAuthoritativeProperty(propertyId);
 
       await evidenceRegistry.register(
         'property',
@@ -610,6 +627,7 @@ describe('Task 17-V — Property AI Security Boundary Final Verification (Real F
   describe('6. Immutable Persistence & Idempotency (Section 16)', () => {
     it('verifies immutable persistence and idempotent re-execution without duplicate historical records', async () => {
       const propertyId = 'prop_idempotency_16';
+      await seedAuthoritativeProperty(propertyId);
 
       const specEv = await evidenceRegistry.register(
         'property',
@@ -698,6 +716,7 @@ describe('Task 17-V — Property AI Security Boundary Final Verification (Real F
   describe('8. Production Task Queue Integration (property_rollup)', () => {
     it('processes property_rollup task via production intelligenceTaskQueue in real emulator', async () => {
       const propertyId = 'prop_queue_real_8';
+      await seedAuthoritativeProperty(propertyId);
 
       const ev = await evidenceRegistry.register(
         'property',
@@ -738,6 +757,7 @@ describe('Task 17-V — Property AI Security Boundary Final Verification (Real F
 
     it('transitions task to dead_letter in real emulator when candidate contains fabricated evidence', async () => {
       const propertyId = 'prop_queue_fail_8';
+      await seedAuthoritativeProperty(propertyId);
 
       const fabricatedCandidate = {
         domain: 'property_management',
