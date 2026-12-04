@@ -2874,6 +2874,9 @@ export async function runServerMaterialsArbitrage(
   region: string = "Greater Manchester",
   observedDemandSignals: any[] = []
 ): Promise<any> {
+  if (!(process.env.GEMINI_API_KEY || "").trim()) {
+    throw new Error("GEMINI_API_KEY is not configured");
+  }
   const genAI = getGenAI();
   const model = await getGlobalAiModel();
 
@@ -2926,6 +2929,9 @@ export async function runServerTraderChurnPredictor(sampleTraders: any[] = []): 
     };
   }
 
+  if (!(process.env.GEMINI_API_KEY || "").trim()) {
+    throw new Error("GEMINI_API_KEY is not configured");
+  }
   const genAI = getGenAI();
   const model = await getGlobalAiModel();
 
@@ -3007,6 +3013,9 @@ Return JSON matching the schema:
 }
 
 export async function runServerPlatformMisuseDeepScan(telemetrySummary: any): Promise<any> {
+  if (!(process.env.GEMINI_API_KEY || "").trim()) {
+    throw new Error("GEMINI_API_KEY is not configured");
+  }
   const genAI = getGenAI();
   const model = "gemini-2.5-flash";
 
