@@ -9,12 +9,14 @@
 export interface UkTaxEstimatorInput {
   grossPaidGbp: number;
   expenseRatioPct?: number;
+  actualExpensesGbp?: number;
   personalAllowanceGbp?: number;
   applyAllowanceTaper?: boolean;
 }
 
 export interface UkTaxEstimatorResult {
   grossPaidGbp: number;
+  expenseMode: "actual" | "estimated";
   expenseRatioPct: number;
   estimatedExpensesGbp: number;
   estimatedTaxableProfitGbp: number;
@@ -53,10 +55,15 @@ export function estimateUkSoleTraderTaxReserve(
     0,
     Number.isFinite(Number(input.grossPaidGbp)) ? Number(input.grossPaidGbp) : 0
   );
+  const useActualExpenses =
+    input.actualExpensesGbp !== undefined &&
+    input.actualExpensesGbp !== null &&
+    Number.isFinite(Number(input.actualExpensesGbp));
+
   const rawExpensePct = Number.isFinite(Number(input.expenseRatioPct))
     ? Number(input.expenseRatioPct)
     : 25;
-  const expenseRatioPct = Math.max(0, Math.min(85, rawExpensePct));
+  const clampedRatioPct = Math.max(0, Math.min(85, rawExpensePct));
 
   const basePersonalAllowance = Math.max(
     0,
@@ -69,7 +76,16 @@ export function estimateUkSoleTraderTaxReserve(
   );
   const applyTaper = input.applyAllowanceTaper !== false;
 
-  const estimatedExpensesGbp = round2(grossPaidGbp * (expenseRatioPct / 100));
+  const estimatedExpensesGbp = useActualExpenses
+    ? Math.max(0, round2(Number(input.actualExpensesGbp)))
+    : round2(grossPaidGbp * (clampedRatioPct / 100));
+
+  const expenseRatioPct = useActualExpenses
+    ? grossPaidGbp > 0
+      ? Math.min(100, round1((estimatedExpensesGbp / grossPaidGbp) * 100))
+      : 0
+    : clampedRatioPct;
+
   const estimatedTaxableProfitGbp = Math.max(0, round2(grossPaidGbp - estimatedExpensesGbp));
 
   let effectivePersonalAllowanceGbp = basePersonalAllowance;
@@ -128,6 +144,7 @@ export function estimateUkSoleTraderTaxReserve(
 
   return {
     grossPaidGbp: round2(grossPaidGbp),
+    expenseMode: useActualExpenses ? "actual" : "estimated",
     expenseRatioPct: round1(expenseRatioPct),
     estimatedExpensesGbp,
     estimatedTaxableProfitGbp,

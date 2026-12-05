@@ -89,6 +89,70 @@ import {
 } from "./src/server/appointmentsEngine.ts";
 import { executeSubmitVerificationDocumentCommand } from "./src/server/verificationLifecycle.ts";
 import { executeSubmitVideoVerificationCommand } from "./src/server/videoVerificationLifecycle.ts";
+import {
+  getSiteVisitEntitlementsCommand,
+  startSiteVisitTrialCommand,
+  activatePlatinumIncludedSoloCommand,
+  updateSiteVisitCompanySettingsCommand,
+} from "./src/server/siteVisitFoundation.ts";
+import {
+  normalizeSiteVisitCompanySettings,
+  resolveSiteVisitPlanKeyFromPriceId,
+  SITE_VISIT_PLAN_SPECS,
+} from "./src/lib/siteVisitEntitlements.ts";
+import {
+  listSiteVisitCustomersCommand,
+  createSiteVisitCustomerCommand,
+  updateSiteVisitCustomerCommand,
+  listPriceBookItemsCommand,
+  createPriceBookItemCommand,
+  updatePriceBookItemCommand,
+  archivePriceBookItemCommand,
+  listSiteVisitTeamMembersCommand,
+  upsertSiteVisitTeamMemberCommand,
+  removeSiteVisitTeamMemberCommand,
+  listSiteVisitsCommand,
+  createSiteVisitCommand,
+  updateSiteVisitCommand,
+  completeSiteVisitCommand,
+  listSiteVisitInvoicesCommand,
+  approveSiteVisitInvoiceCommand,
+  rejectSiteVisitInvoiceCommand,
+  voidSiteVisitInvoiceCommand,
+  recordSiteVisitManualPaymentCommand,
+} from "./src/server/siteVisitOperations.ts";
+import {
+  createSiteVisitPayLinkCommand,
+  getPublicSiteVisitInvoiceCommand,
+  createPublicSiteVisitCheckoutCommand,
+  fulfillSiteVisitInvoicePaymentCommand,
+  sendSiteVisitInvoiceCommand,
+  syncSiteVisitToPropertyPassportCommand,
+  runSiteVisitOverdueRemindersCron,
+  recordSiteVisitOverageUsage,
+  reconcileSiteVisitTierDiscount,
+} from "./src/server/siteVisitSprint3.ts";
+import {
+  draftSiteVisitLinesWithAiCommand,
+  getXeroIntegrationStatusCommand,
+  createXeroAuthUrlCommand,
+  handleXeroOAuthCallbackCommand,
+  disconnectXeroIntegrationCommand,
+  syncSiteVisitInvoiceToXeroCommand,
+  exportSiteVisitAccountingCsvCommand,
+  getSiteVisitAdminAnalyticsCommand,
+} from "./src/server/siteVisitSprint4.ts";
+import {
+  startBookkeepingTrialCommand,
+  createBookkeepingEntryCommand,
+  updateBookkeepingEntryCommand,
+  deleteBookkeepingEntryCommand,
+  getBookkeepingLedgerCommand,
+  getLiveTaxYearSummaryCommand,
+  exportBookkeepingAccountantCsvCommand,
+  scanBookkeepingReceiptWithAiCommand,
+  recordPlatformBillingChargeForBookkeeping,
+} from "./src/server/bookkeepingService.ts";
 
 const requireAppCheck = createAppCheckMiddleware();
 import { buildClaimPropertyTransferUpdate } from "./src/server/propertyTransferCommand.ts";
@@ -1935,6 +1999,43 @@ async function startServerInternal() {
           return res.status(200).json({ received: true, status: 'skipped_unpaid' });
         }
 
+        // Sprint 3: Direct-to-Trader Private Site Visit Invoice Stripe Connect Pay Link Fulfillment
+        if (db && session.metadata?.type === "site_visit_invoice_payment" && session.metadata?.invoiceId) {
+          const svInvoiceId = String(session.metadata.invoiceId).trim();
+          const svBusinessId = String(session.metadata.businessId || "").trim();
+          const svSnap = await db.collection("invoices").doc(svInvoiceId).get();
+          const svData = svSnap.exists ? svSnap.data() || {} : null;
+          if (
+            !svData ||
+            svData.source !== "site_visit" ||
+            (svBusinessId && svData.businessId !== svBusinessId && svData.traderId !== svBusinessId)
+          ) {
+            throw new Error("Site Visit invoice payment fulfillment rejected: authoritative invoice binding mismatch.");
+          }
+          const amountPaidPence = Number(session.amount_total || session.metadata.amountPence || 0);
+          await fulfillSiteVisitInvoicePaymentCommand({
+            db,
+            invoiceId: svInvoiceId,
+            sessionId: session.id,
+            amountPaidPence,
+            paymentIntentId: typeof session.payment_intent === "string" ? session.payment_intent : "",
+            eventId: event.id,
+          });
+          await db.runTransaction(async (tx: any) => {
+            const claimSnap = await tx.get(eventRef);
+            const claimData = claimSnap.data() || {};
+            if (!ownsStripeWebhookClaim(claimData, claimToken)) {
+              throw new Error("Webhook claim lost before Site Visit invoice payment completion.");
+            }
+            tx.update(eventRef, {
+              status: "completed",
+              siteVisitInvoiceId: svInvoiceId,
+              claimToken: admin.firestore.FieldValue.delete(),
+            });
+          });
+          return res.status(200).json({ received: true, status: "site_visit_invoice_paid" });
+        }
+
         // Checkout fulfillment must be backed by the exact server-created intent.
         // Never fall back to Stripe session metadata when the authoritative record is absent.
         if (!db || !session.metadata?.intentId || !session.client_reference_id) {
@@ -2119,6 +2220,118 @@ async function startServerInternal() {
                 });
               }
               tx.create(markerRef, { eventId: event.id, sessionId: session.id, subscriptionId, userId, type: "appointments", createdAt: admin.firestore.FieldValue.serverTimestamp() });
+            });
+          }
+          else if ((meta?.type === "site_visit_subscription" || meta?.subscriptionType === "site_visit") && userId && db) {
+            if (session.mode !== "subscription" || typeof session.subscription !== "string" || !session.subscription) {
+              throw new Error("Site Visit to Invoice fulfilment requires a valid Stripe Subscription ID.");
+            }
+            const subscriptionId = session.subscription;
+            const resolvedPlanKey = resolveSiteVisitPlanKeyFromPriceId(meta?.siteVisitPlan) || "solo";
+            const planSpec = SITE_VISIT_PLAN_SPECS[resolvedPlanKey];
+            const appliedDiscountPct = Math.max(0, Math.min(100, Number(meta?.appliedDiscountPct || 0)));
+            const periodEndIso = await resolveSubscriptionPeriodEndIso(stripeClient, subscriptionId);
+            const userRef = db.collection("users").doc(userId);
+            const markerRef = db.collection("stripe_fulfillments").doc(`site_visit_${session.id}`);
+            await db.runTransaction(async (tx: any) => {
+              const claimSnap = await tx.get(eventRef);
+              const claimData = claimSnap.data() || {};
+              if (!ownsStripeWebhookClaim(claimData, claimToken)) {
+                throw new Error('Webhook claim lost before checkout fulfillment mutation.');
+              }
+              const [userSnap, markerSnap] = await Promise.all([tx.get(userRef), tx.get(markerRef)]);
+              if (!userSnap.exists) throw new Error("Site Visit subscription user does not exist.");
+              if (markerSnap.exists) return;
+              const current = userSnap.data() || {};
+              if (
+                current.siteVisitSubscriptionId &&
+                current.siteVisitSubscriptionId !== subscriptionId &&
+                !canReplaceLinkedSubscription({
+                  existingSubscriptionId: current.siteVisitSubscriptionId,
+                  incomingSubscriptionId: subscriptionId,
+                  existingStatus: current.siteVisitStatus,
+                  isCurrentlyActive: current.hasSiteVisitAddon && current.siteVisitPlan === resolvedPlanKey,
+                })
+              ) {
+                throw new Error("A different Site Visit subscription is already linked; manual reconciliation required.");
+              }
+              const companySettings = normalizeSiteVisitCompanySettings(current.siteVisitCompanySettings, current);
+              const isTransitionFromTrialOrInactive = current.siteVisitPlan === "trial" || current.siteVisitPlan === "none" || !current.siteVisitPlan;
+              tx.update(userRef, {
+                hasSiteVisitAddon: true,
+                siteVisitPlan: resolvedPlanKey,
+                siteVisitStatus: "active",
+                siteVisitIncludedViaPlatinum: false,
+                siteVisitSubscriptionId: subscriptionId,
+                siteVisitCancelAtPeriodEnd: false,
+                siteVisitAppliedDiscountPct: appliedDiscountPct,
+                siteVisitInvoiceLimit: planSpec.monthlyInvoiceLimit,
+                siteVisitSeatLimit: planSpec.seatLimit,
+                ...(isTransitionFromTrialOrInactive ? { siteVisitInvoicesCreatedThisPeriod: 0 } : {}),
+                siteVisitSubscribedAt: current.siteVisitSubscribedAt || new Date().toISOString(),
+                ...(periodEndIso ? { siteVisitCurrentPeriodEnd: periodEndIso } : {}),
+                siteVisitCompanySettings: companySettings,
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              });
+              tx.create(markerRef, {
+                eventId: event.id,
+                sessionId: session.id,
+                subscriptionId,
+                userId,
+                plan: resolvedPlanKey,
+                type: "site_visit_subscription",
+                createdAt: admin.firestore.FieldValue.serverTimestamp(),
+              });
+            });
+          }
+          else if ((meta?.type === "bookkeeping_subscription" || meta?.subscriptionType === "bookkeeping") && userId && db) {
+            if (session.mode !== "subscription" || typeof session.subscription !== "string" || !session.subscription) {
+              throw new Error("Bookkeeping add-on fulfilment requires a valid Stripe Subscription ID.");
+            }
+            const subscriptionId = session.subscription;
+            const periodEndIso = await resolveSubscriptionPeriodEndIso(stripeClient, subscriptionId);
+            const userRef = db.collection("users").doc(userId);
+            const markerRef = db.collection("stripe_fulfillments").doc(`bookkeeping_${session.id}`);
+            await db.runTransaction(async (tx: any) => {
+              const claimSnap = await tx.get(eventRef);
+              const claimData = claimSnap.data() || {};
+              if (!ownsStripeWebhookClaim(claimData, claimToken)) {
+                throw new Error('Webhook claim lost before checkout fulfillment mutation.');
+              }
+              const [userSnap, markerSnap] = await Promise.all([tx.get(userRef), tx.get(markerRef)]);
+              if (!userSnap.exists) throw new Error("Bookkeeping add-on user does not exist.");
+              if (markerSnap.exists) return;
+              const current = userSnap.data() || {};
+              if (
+                current.bookkeepingStripeSubscriptionId &&
+                current.bookkeepingStripeSubscriptionId !== subscriptionId &&
+                !canReplaceLinkedSubscription({
+                  existingSubscriptionId: current.bookkeepingStripeSubscriptionId,
+                  incomingSubscriptionId: subscriptionId,
+                  existingStatus: current.bookkeepingSubscriptionStatus,
+                  isCurrentlyActive: Boolean(current.hasBookkeepingAddon),
+                })
+              ) {
+                throw new Error("A different Bookkeeping subscription is already linked; manual reconciliation required.");
+              }
+              tx.update(userRef, {
+                hasBookkeepingAddon: true,
+                bookkeepingSubscriptionStatus: "active",
+                bookkeepingStripeSubscriptionId: subscriptionId,
+                bookkeepingCancelAtPeriodEnd: false,
+                bookkeepingPricePence: Number(session.amount_total || 999),
+                bookkeepingSubscribedAt: current.bookkeepingSubscribedAt || new Date().toISOString(),
+                ...(periodEndIso ? { bookkeepingCurrentPeriodEnd: periodEndIso } : {}),
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              });
+              tx.create(markerRef, {
+                eventId: event.id,
+                sessionId: session.id,
+                subscriptionId,
+                userId,
+                type: "bookkeeping_subscription",
+                createdAt: admin.firestore.FieldValue.serverTimestamp(),
+              });
             });
           }
           else if (meta?.type === "driver_gold" || meta?.subscriptionType === "driver_gold") {
@@ -2845,6 +3058,8 @@ async function startServerInternal() {
             { key: "exclusive_leads", idField: "exclusiveSubscriptionId", lastCreated: "exclusiveSubscriptionLastEventCreated", lastId: "exclusiveSubscriptionLastEventId" },
             { key: "video_pro", idField: "videoProSubscriptionId", lastCreated: "videoProSubscriptionLastEventCreated", lastId: "videoProSubscriptionLastEventId" },
             { key: "appointments", idField: "appointmentsSubscriptionId", lastCreated: "appointmentsSubscriptionLastEventCreated", lastId: "appointmentsSubscriptionLastEventId" },
+            { key: "site_visit", idField: "siteVisitSubscriptionId", lastCreated: "siteVisitSubscriptionLastEventCreated", lastId: "siteVisitSubscriptionLastEventId" },
+            { key: "bookkeeping", idField: "bookkeepingStripeSubscriptionId", lastCreated: "bookkeepingSubscriptionLastEventCreated", lastId: "bookkeepingSubscriptionLastEventId" },
             { key: "gotham_saas", idField: "gothamSubscriptionId", lastCreated: "gothamSubscriptionLastEventCreated", lastId: "gothamSubscriptionLastEventId" }
           ];
           const matches = await Promise.all(products.map(async (product) => {
@@ -2906,6 +3121,44 @@ async function startServerInternal() {
                 }
               } catch { /* non-fatal public profile sync */ }
             }
+            if (product.key === "membership") {
+              try {
+                const refreshed = await userDoc.ref.get();
+                const refreshedData = refreshed.exists ? refreshed.data() || {} : {};
+                const nextTier = String(refreshedData.tier || refreshedData.tierId || "payg");
+                await reconcileSiteVisitTierDiscount({
+                  db,
+                  stripe: stripeClient,
+                  uid: userDoc.id,
+                  newCoreTier: nextTier,
+                });
+              } catch { /* non-fatal site visit tier discount reconciliation */ }
+            }
+            // Non-blocking AnyTrader Bookkeeping renewal expense capture (strictly excludes AnyRoller gold_driver)
+            if (
+              event.type === "invoice.payment_succeeded" &&
+              product.key !== "gold_driver" &&
+              payload?.id &&
+              Number(payload?.amount_paid || 0) > 0
+            ) {
+              const firstLineDesc =
+                Array.isArray(payload?.lines?.data) && payload.lines.data[0]?.description
+                  ? String(payload.lines.data[0].description)
+                  : `AnyTrader ${product.key.replace(/_/g, " ")} Renewal`;
+              await recordPlatformBillingChargeForBookkeeping({
+                db,
+                ownerUid: userDoc.id,
+                stripeInvoiceId: String(payload.id),
+                stripeSubscriptionId: subscriptionId,
+                amountPence: Number(payload.amount_paid || 0),
+                vatPence: Number(payload.tax || 0),
+                chargeType: product.key,
+                description: firstLineDesc,
+                paidAtIso: payload.status_transitions?.paid_at
+                  ? new Date(Number(payload.status_transitions.paid_at) * 1000).toISOString()
+                  : new Date().toISOString(),
+              });
+            }
           }
         }
       }
@@ -2961,7 +3214,7 @@ async function startServerInternal() {
   const defaultJsonParser = express.json({ limit: "1mb" });
   const geminiJsonParser = express.json({ limit: "10mb" });
   app.use((req, res, next) => {
-    if (req.path === "/api/gemini/call") {
+    if (req.path === "/api/gemini/call" || req.path === "/api/bookkeeping/ai/scan-receipt") {
       return next();
     }
     return defaultJsonParser(req, res, next);
@@ -3286,6 +3539,39 @@ async function startServerInternal() {
                 updatedAt: admin.firestore.FieldValue.serverTimestamp(),
               });
             }
+          } else if (meta.type === 'site_visit_subscription' || meta.subscriptionType === 'site_visit') {
+            const existingSnap = await db.collection("users").doc(userId).get();
+            const existingData = existingSnap.exists ? (existingSnap.data() || {}) : {};
+            const resolvedPlanKey = resolveSiteVisitPlanKeyFromPriceId(meta.siteVisitPlan) || "solo";
+            const planSpec = SITE_VISIT_PLAN_SPECS[resolvedPlanKey];
+            const companySettings = normalizeSiteVisitCompanySettings(existingData.siteVisitCompanySettings, existingData);
+            await db.collection("users").doc(userId).set({
+              hasSiteVisitAddon: true,
+              siteVisitPlan: resolvedPlanKey,
+              siteVisitStatus: "active",
+              siteVisitIncludedViaPlatinum: false,
+              siteVisitCancelAtPeriodEnd: false,
+              siteVisitAppliedDiscountPct: Math.max(0, Math.min(100, Number(meta.appliedDiscountPct || 0))),
+              siteVisitInvoiceLimit: planSpec.monthlyInvoiceLimit,
+              siteVisitSeatLimit: planSpec.seatLimit,
+              siteVisitInvoicesCreatedThisPeriod: 0,
+              siteVisitSubscribedAt: new Date().toISOString(),
+              siteVisitSubscriptionId: "mock_sub_sv_" + Math.random().toString(36).substring(7),
+              siteVisitCurrentPeriodEnd: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+              siteVisitCompanySettings: companySettings,
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            }, { merge: true });
+          } else if (meta.type === 'bookkeeping_subscription' || meta.subscriptionType === 'bookkeeping') {
+            await db.collection("users").doc(userId).set({
+              hasBookkeepingAddon: true,
+              bookkeepingSubscriptionStatus: "active",
+              bookkeepingCancelAtPeriodEnd: false,
+              bookkeepingPricePence: Number(authoritativeResult.authoritativeAmountPence || 999),
+              bookkeepingSubscribedAt: new Date().toISOString(),
+              bookkeepingStripeSubscriptionId: "mock_sub_bk_" + Math.random().toString(36).substring(7),
+              bookkeepingCurrentPeriodEnd: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            }, { merge: true });
           } else if (meta.subscriptionType === 'gotham_saas' || meta.type === 'gotham_saas') {
             const mockGothamSubscriptionId = "mock_sub_gotham_" + Math.random().toString(36).substring(7);
             const mockGothamPeriodEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -3613,6 +3899,20 @@ async function startServerInternal() {
               label: "Automated Appointments",
               subId: userData.appointmentsSubscriptionId,
               status: userData.appointmentsSubscriptionStatus || (userData.hasAppointmentsAddon ? "active" : undefined),
+            },
+            {
+              match:
+                (meta.type === "site_visit_subscription" || meta.subscriptionType === "site_visit") &&
+                userData.siteVisitPlan === meta.siteVisitPlan,
+              label: "Site Visit to Invoice",
+              subId: userData.siteVisitSubscriptionId,
+              status: userData.siteVisitStatus || (userData.hasSiteVisitAddon ? "active" : undefined),
+            },
+            {
+              match: meta.type === "bookkeeping_subscription" || meta.subscriptionType === "bookkeeping",
+              label: "AnyTrader Bookkeeping Add-On",
+              subId: userData.bookkeepingStripeSubscriptionId,
+              status: userData.bookkeepingSubscriptionStatus || (userData.hasBookkeepingAddon ? "active" : undefined),
             },
             {
               match: meta.type === "gotham_saas" || meta.subscriptionType === "gotham_saas",
@@ -3961,6 +4261,14 @@ async function startServerInternal() {
         const currentEnd = userData.appointmentsCurrentPeriodEnd;
         fieldUpdates.appointmentsCancelAtPeriodEnd = true;
         if (currentEnd) fieldUpdates.appointmentsCurrentPeriodEnd = currentEnd;
+      } else if (subscriptionType === "site_visit") {
+        const currentEnd = userData.siteVisitCurrentPeriodEnd;
+        fieldUpdates.siteVisitCancelAtPeriodEnd = true;
+        if (currentEnd) fieldUpdates.siteVisitCurrentPeriodEnd = currentEnd;
+      } else if (subscriptionType === "bookkeeping") {
+        const currentEnd = userData.bookkeepingCurrentPeriodEnd;
+        fieldUpdates.bookkeepingCancelAtPeriodEnd = true;
+        if (currentEnd) fieldUpdates.bookkeepingCurrentPeriodEnd = currentEnd;
       } else if (subscriptionType === "gotham_saas") {
         fieldUpdates.gothamCancelAtPeriodEnd = true;
         const currentEnd = userData.gothamCurrentPeriodEnd || userData.currentPeriodEnd;
@@ -4001,7 +4309,7 @@ async function startServerInternal() {
           success: true,
           mock: true,
           cancelAtPeriodEnd: true,
-          currentPeriodEnd: fieldUpdates.currentPeriodEnd || fieldUpdates.homeownerCurrentPeriodEnd || fieldUpdates.exclusiveCurrentPeriodEnd || fieldUpdates.videoProCurrentPeriodEnd || fieldUpdates.appointmentsCurrentPeriodEnd || fieldUpdates.gothamCurrentPeriodEnd || fieldUpdates.driverCurrentPeriodEnd,
+          currentPeriodEnd: fieldUpdates.currentPeriodEnd || fieldUpdates.homeownerCurrentPeriodEnd || fieldUpdates.exclusiveCurrentPeriodEnd || fieldUpdates.videoProCurrentPeriodEnd || fieldUpdates.appointmentsCurrentPeriodEnd || fieldUpdates.siteVisitCurrentPeriodEnd || fieldUpdates.bookkeepingCurrentPeriodEnd || fieldUpdates.gothamCurrentPeriodEnd || fieldUpdates.driverCurrentPeriodEnd,
           message: "Subscription set to cancel at the end of the current billing cycle without renewing."
         });
       }
@@ -4033,6 +4341,12 @@ async function startServerInternal() {
         } else if (subscriptionType === "appointments") {
           fieldUpdates.appointmentsCancelAtPeriodEnd = true;
           fieldUpdates.appointmentsCurrentPeriodEnd = periodEndIso;
+        } else if (subscriptionType === "site_visit") {
+          fieldUpdates.siteVisitCancelAtPeriodEnd = true;
+          fieldUpdates.siteVisitCurrentPeriodEnd = periodEndIso;
+        } else if (subscriptionType === "bookkeeping") {
+          fieldUpdates.bookkeepingCancelAtPeriodEnd = true;
+          fieldUpdates.bookkeepingCurrentPeriodEnd = periodEndIso;
         } else if (subscriptionType === "gotham_saas") {
           fieldUpdates.gothamCancelAtPeriodEnd = true;
           fieldUpdates.gothamCurrentPeriodEnd = periodEndIso;
@@ -4050,7 +4364,7 @@ async function startServerInternal() {
       res.json({
         success: true,
         cancelAtPeriodEnd: true,
-        currentPeriodEnd: fieldUpdates.currentPeriodEnd || fieldUpdates.homeownerCurrentPeriodEnd || fieldUpdates.exclusiveCurrentPeriodEnd || fieldUpdates.videoProCurrentPeriodEnd || fieldUpdates.appointmentsCurrentPeriodEnd || fieldUpdates.gothamCurrentPeriodEnd || fieldUpdates.driverCurrentPeriodEnd,
+        currentPeriodEnd: fieldUpdates.currentPeriodEnd || fieldUpdates.homeownerCurrentPeriodEnd || fieldUpdates.exclusiveCurrentPeriodEnd || fieldUpdates.videoProCurrentPeriodEnd || fieldUpdates.appointmentsCurrentPeriodEnd || fieldUpdates.siteVisitCurrentPeriodEnd || fieldUpdates.bookkeepingCurrentPeriodEnd || fieldUpdates.gothamCurrentPeriodEnd || fieldUpdates.driverCurrentPeriodEnd,
         message: "Subscription will cancel at the end of the current billing cycle. You will retain all benefits until your renewal date."
       });
     } catch (error: any) {
@@ -4096,6 +4410,10 @@ async function startServerInternal() {
         fieldUpdates.videoProCancelAtPeriodEnd = false;
       } else if (subscriptionType === "appointments") {
         fieldUpdates.appointmentsCancelAtPeriodEnd = false;
+      } else if (subscriptionType === "site_visit") {
+        fieldUpdates.siteVisitCancelAtPeriodEnd = false;
+      } else if (subscriptionType === "bookkeeping") {
+        fieldUpdates.bookkeepingCancelAtPeriodEnd = false;
       } else if (subscriptionType === "gotham_saas") {
         fieldUpdates.gothamCancelAtPeriodEnd = false;
       } else if (subscriptionType === "driver_gold") {
@@ -4496,6 +4814,831 @@ async function startServerInternal() {
     } catch (err: any) {
       console.error("Update appointment settings error:", err);
       return sendHttpError(res, err, req);
+    }
+  });
+
+  // =========================================================================
+  // Site Visit to Invoice Add-On — Sprint 1 Commercial & Entitlement Routes
+  // Strictly AnyTrader Tradespeople & Trade Businesses ONLY
+  // =========================================================================
+  app.get("/api/site-visit/entitlements", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const authUid = (req as any).user.uid;
+      const result = await getSiteVisitEntitlementsCommand({ db, uid: authUid });
+      return res.json(result);
+    } catch (err: any) {
+      console.error("Site Visit entitlements error:", err);
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.post("/api/site-visit/start-trial", requireAuth, paymentLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const authUid = (req as any).user.uid;
+      const result = await startSiteVisitTrialCommand({ db, uid: authUid });
+      return res.json(result);
+    } catch (err: any) {
+      console.error("Site Visit start trial error:", err);
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.post("/api/site-visit/activate-included-solo", requireAuth, paymentLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const authUid = (req as any).user.uid;
+      const result = await activatePlatinumIncludedSoloCommand({ db, uid: authUid });
+      return res.json(result);
+    } catch (err: any) {
+      console.error("Site Visit Platinum included Solo activation error:", err);
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.patch("/api/site-visit/company-settings", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const authUid = (req as any).user.uid;
+      const result = await updateSiteVisitCompanySettingsCommand({
+        db,
+        uid: authUid,
+        payload: req.body || {},
+      });
+      return res.json(result);
+    } catch (err: any) {
+      console.error("Site Visit company settings update error:", err);
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  // =========================================================================
+  // Site Visit to Invoice Add-On — Sprint 2 Operational Routes
+  // Customers, Price Book, Team Sub-Roles, Field Capture, Approval Queue
+  // =========================================================================
+  const handleSiteVisitError = (res: any, err: any, req: any, label: string) => {
+    console.error(`${label}:`, err);
+    if (err && err.statusCode === 402) {
+      return res.status(402).json({
+        error: err.message || "Site Visit subscription or trial quota limit reached.",
+        code: err.code || "SITE_VISIT_LOCKED",
+      });
+    }
+    return sendHttpError(res, err, req);
+  };
+
+  // Customers Directory
+  app.get("/api/site-visit/customers", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const result = await listSiteVisitCustomersCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit customers list error");
+    }
+  });
+
+  app.post("/api/site-visit/customers", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await createSiteVisitCustomerCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        rawBody: body,
+      });
+      return res.status(201).json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit customer create error");
+    }
+  });
+
+  app.patch("/api/site-visit/customers/:customerId", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await updateSiteVisitCustomerCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        customerId: req.params.customerId,
+        rawBody: body,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit customer update error");
+    }
+  });
+
+  // Reusable Price Book
+  app.get("/api/site-visit/price-book", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const result = await listPriceBookItemsCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
+        includeArchived: req.query.includeArchived === "true",
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit price book list error");
+    }
+  });
+
+  app.post("/api/site-visit/price-book", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await createPriceBookItemCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        rawBody: body,
+      });
+      return res.status(201).json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit price book create error");
+    }
+  });
+
+  app.patch("/api/site-visit/price-book/:itemId", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await updatePriceBookItemCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        itemId: req.params.itemId,
+        rawBody: body,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit price book update error");
+    }
+  });
+
+  app.delete("/api/site-visit/price-book/:itemId", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const result = await archivePriceBookItemCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
+        itemId: req.params.itemId,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit price book archive error");
+    }
+  });
+
+  // Business Team Sub-Role Management
+  app.get("/api/site-visit/team", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const result = await listSiteVisitTeamMembersCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit team list error");
+    }
+  });
+
+  app.post("/api/site-visit/team", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await upsertSiteVisitTeamMemberCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        rawBody: body,
+      });
+      return res.status(201).json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit team upsert error");
+    }
+  });
+
+  app.delete("/api/site-visit/team/:memberUid", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const result = await removeSiteVisitTeamMemberCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
+        memberUid: req.params.memberUid,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit team revoke error");
+    }
+  });
+
+  // Site Visit Capture & Completion (Escrow Service Record vs Private Invoice)
+  app.get("/api/site-visit/visits", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const result = await listSiteVisitsCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit list error");
+    }
+  });
+
+  app.post("/api/site-visit/visits", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await createSiteVisitCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        rawBody: body,
+      });
+      return res.status(201).json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit create error");
+    }
+  });
+
+  app.patch("/api/site-visit/visits/:visitId", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await updateSiteVisitCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        visitId: req.params.visitId,
+        rawBody: body,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit update error");
+    }
+  });
+
+  app.post("/api/site-visit/visits/:visitId/complete", requireAuth, paymentLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await completeSiteVisitCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        visitId: req.params.visitId,
+        rawBody: body,
+      });
+      if (result.invoice?.isOverageInvoice === true && result.invoice?.id) {
+        try {
+          const targetBizId = String(result.invoice.businessId || (req as any).user.uid);
+          const ownerSnap = await db.collection("users").doc(targetBizId).get();
+          const ownerData = ownerSnap.exists ? ownerSnap.data() || {} : {};
+          const activePlan = String(ownerData.siteVisitPlan || "solo").toLowerCase();
+          const spec = (SITE_VISIT_PLAN_SPECS as any)[activePlan];
+          const overageRateGbp = Number(spec?.overagePerInvoiceGbp || 0);
+          if (overageRateGbp > 0) {
+            await recordSiteVisitOverageUsage({
+              db,
+              stripe: stripeClient,
+              businessId: targetBizId,
+              invoiceId: String(result.invoice.id),
+              invoiceNumber: String(result.invoice.invoiceNumber || result.invoice.id),
+              plan: activePlan,
+              overageRateGbp,
+            });
+          }
+        } catch {
+          // Non-fatal overage billing hook; invoice creation stays durable
+        }
+      }
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit complete error");
+    }
+  });
+
+  // Approval Queue, Manual Payments & Voiding
+  app.get("/api/site-visit/invoices", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const result = await listSiteVisitInvoicesCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit invoices list error");
+    }
+  });
+
+  app.post("/api/site-visit/invoices/:invoiceId/approve", requireAuth, paymentLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await approveSiteVisitInvoiceCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        invoiceId: req.params.invoiceId,
+        rawBody: body,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit invoice approve error");
+    }
+  });
+
+  app.post("/api/site-visit/invoices/:invoiceId/reject", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await rejectSiteVisitInvoiceCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        invoiceId: req.params.invoiceId,
+        rawBody: body,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit invoice reject error");
+    }
+  });
+
+  app.post("/api/site-visit/invoices/:invoiceId/void", requireAuth, paymentLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await voidSiteVisitInvoiceCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        invoiceId: req.params.invoiceId,
+        rawBody: body,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit invoice void error");
+    }
+  });
+
+  app.post("/api/site-visit/invoices/:invoiceId/record-payment", requireAuth, paymentLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await recordSiteVisitManualPaymentCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        invoiceId: req.params.invoiceId,
+        rawBody: body,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit invoice manual payment error");
+    }
+  });
+
+  // =========================================================================
+  // Site Visit to Invoice Add-On — Sprint 3 Pay Links, Delivery & Passport Sync
+  // =========================================================================
+  app.post("/api/site-visit/invoices/:invoiceId/pay-link", requireAuth, paymentLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId } = req.body || {};
+      const originUrl = req.headers.origin || `${req.protocol}://${req.get("host")}`;
+      const result = await createSiteVisitPayLinkCommand({
+        db,
+        stripe: stripeClient,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        invoiceId: req.params.invoiceId,
+        originUrl: String(originUrl),
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit pay link error");
+    }
+  });
+
+  app.post("/api/site-visit/invoices/:invoiceId/send", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const originUrl = req.headers.origin || `${req.protocol}://${req.get("host")}`;
+      const result = await sendSiteVisitInvoiceCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        invoiceId: req.params.invoiceId,
+        rawBody: body,
+        originUrl: String(originUrl),
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit invoice send error");
+    }
+  });
+
+  app.post("/api/site-visit/visits/:visitId/sync-passport", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await syncSiteVisitToPropertyPassportCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        visitId: req.params.visitId,
+        rawBody: body,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit passport sync error");
+    }
+  });
+
+  // Public Capability-Token Invoice View & 1-Tap Stripe Connect Checkout (No Login Required)
+  app.get("/api/public/site-visit-invoice/:invoiceId", generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const token = typeof req.query.token === "string" ? req.query.token : "";
+      const result = await getPublicSiteVisitInvoiceCommand({
+        db,
+        invoiceId: req.params.invoiceId,
+        token,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Public Site Visit invoice read error");
+    }
+  });
+
+  app.post("/api/public/site-visit-invoice/:invoiceId/checkout", paymentLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const token = String(req.body?.token || req.query.token || "").trim();
+      const originUrl = req.headers.origin || `${req.protocol}://${req.get("host")}`;
+      const result = await createPublicSiteVisitCheckoutCommand({
+        db,
+        stripe: stripeClient,
+        invoiceId: req.params.invoiceId,
+        token,
+        originUrl: String(originUrl),
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Public Site Visit checkout error");
+    }
+  });
+
+  // Non-production dev confirmation helper when Stripe keys are not configured
+  app.post("/api/public/site-visit-invoice/:invoiceId/mock-confirm", paymentLimiter, async (req, res) => {
+    try {
+      if (process.env.NODE_ENV === "production" || stripeClient) {
+        return res.status(403).json({ error: "Mock confirmation is disabled when Stripe is active." });
+      }
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const token = String(req.body?.token || "").trim();
+      const sessionId = String(req.body?.sessionId || "").trim();
+      const publicInv = await getPublicSiteVisitInvoiceCommand({
+        db,
+        invoiceId: req.params.invoiceId,
+        token,
+      });
+      const result = await fulfillSiteVisitInvoicePaymentCommand({
+        db,
+        invoiceId: req.params.invoiceId,
+        sessionId: sessionId || `mock_${Date.now()}`,
+        amountPaidPence: Math.round(Number(publicInv.remainingAmount || 0) * 100),
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Public Site Visit mock confirm error");
+    }
+  });
+
+  // =========================================================================
+  // Site Visit to Invoice Add-On — Sprint 4 AI Drafting, Xero OAuth, VAT CSV & Admin Analytics
+  // =========================================================================
+  app.post("/api/site-visit/ai/draft-lines", requireAuth, aiLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await draftSiteVisitLinesWithAiCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        rawBody: body,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit AI draft lines error");
+    }
+  });
+
+  app.get("/api/site-visit/accounting/export-csv", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const result = await exportSiteVisitAccountingCsvCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
+        fromDate: typeof req.query.fromDate === "string" ? req.query.fromDate : undefined,
+        toDate: typeof req.query.toDate === "string" ? req.query.toDate : undefined,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Site Visit VAT CSV export error");
+    }
+  });
+
+  // =========================================================================
+  // AnyTrader Multi-Role Bookkeeping Suite (Phase 1: Trades & Field Services)
+  // =========================================================================
+  app.get("/api/bookkeeping/ledger", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const preset = typeof req.query.preset === "string" ? req.query.preset : "tax_year";
+      const result = await getBookkeepingLedgerCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
+        preset: (["monthly", "quarterly", "tax_year", "custom"].includes(preset)
+          ? preset
+          : "tax_year") as any,
+        yearMonth: typeof req.query.yearMonth === "string" ? req.query.yearMonth : undefined,
+        taxYear: typeof req.query.taxYear === "string" ? req.query.taxYear : undefined,
+        quarter: req.query.quarter ? Number(req.query.quarter) : undefined,
+        startDate: typeof req.query.startDate === "string" ? req.query.startDate : undefined,
+        endDate: typeof req.query.endDate === "string" ? req.query.endDate : undefined,
+        includeLegacyProjectExpenses: req.query.includeLegacyProjectExpenses !== "false",
+        propertyId: typeof req.query.propertyId === "string" ? req.query.propertyId : undefined,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.get("/api/bookkeeping/live-tax-summary", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const result = await getLiveTaxYearSummaryCommand({
+        db,
+        uid: (req as any).user.uid,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.post("/api/bookkeeping/start-trial", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const result = await startBookkeepingTrialCommand({
+        db,
+        uid: (req as any).user.uid,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.post("/api/bookkeeping/entries", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await createBookkeepingEntryCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        rawBody: body,
+      });
+      return res.status(201).json(result);
+    } catch (err: any) {
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.patch("/api/bookkeeping/entries/:entryId", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId, ...body } = req.body || {};
+      const result = await updateBookkeepingEntryCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        entryId: req.params.entryId,
+        rawBody: body,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.delete("/api/bookkeeping/entries/:entryId", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const result = await deleteBookkeepingEntryCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
+        entryId: req.params.entryId,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.post(
+    "/api/bookkeeping/ai/scan-receipt",
+    requireAuth,
+    aiLimiter,
+    geminiJsonParser,
+    async (req, res) => {
+      try {
+        if (!db) return res.status(503).json({ error: "Database service unavailable" });
+        const { businessId, ...body } = req.body || {};
+        const result = await scanBookkeepingReceiptWithAiCommand({
+          db,
+          uid: (req as any).user.uid,
+          businessId: typeof businessId === "string" ? businessId : undefined,
+          rawBody: body,
+        });
+        return res.json(result);
+      } catch (err: any) {
+        return sendHttpError(res, err, req);
+      }
+    }
+  );
+
+  app.get("/api/bookkeeping/export/csv", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const preset = typeof req.query.preset === "string" ? req.query.preset : "tax_year";
+      const result = await exportBookkeepingAccountantCsvCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
+        preset: (["monthly", "quarterly", "tax_year", "custom"].includes(preset)
+          ? preset
+          : "tax_year") as any,
+        yearMonth: typeof req.query.yearMonth === "string" ? req.query.yearMonth : undefined,
+        taxYear: typeof req.query.taxYear === "string" ? req.query.taxYear : undefined,
+        quarter: req.query.quarter ? Number(req.query.quarter) : undefined,
+        startDate: typeof req.query.startDate === "string" ? req.query.startDate : undefined,
+        endDate: typeof req.query.endDate === "string" ? req.query.endDate : undefined,
+        includeLegacyProjectExpenses: req.query.includeLegacyProjectExpenses !== "false",
+        propertyId: typeof req.query.propertyId === "string" ? req.query.propertyId : undefined,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.get("/api/site-visit/integrations/xero/status", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const originUrl = process.env.APP_URL || req.headers.origin || `${req.protocol}://${req.get("host")}`;
+      const result = await getXeroIntegrationStatusCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
+        originUrl: String(originUrl),
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Xero integration status error");
+    }
+  });
+
+  app.get("/api/site-visit/integrations/xero/auth-url", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const originUrl = process.env.APP_URL || req.headers.origin || `${req.protocol}://${req.get("host")}`;
+      const result = await createXeroAuthUrlCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
+        originUrl: String(originUrl),
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Xero auth URL error");
+    }
+  });
+
+  app.get(
+    ["/api/site-visit/integrations/xero/callback", "/api/site-visit/integrations/xero/callback/"],
+    generalLimiter,
+    async (req, res) => {
+      try {
+        if (!db) return res.status(503).send("<p>Database unavailable</p>");
+        const code = typeof req.query.code === "string" ? req.query.code : "";
+        const state = typeof req.query.state === "string" ? req.query.state : "";
+        const result = await handleXeroOAuthCallbackCommand({ db, code, state });
+        const safeTenant = String(result.tenantName || "Xero")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+        return res.type("html").send(`<!DOCTYPE html>
+<html>
+  <body style="font-family:system-ui,sans-serif;padding:24px;color:#000;">
+    <h2>Connected to ${safeTenant}</h2>
+    <p>You can close this window now.</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage({ type: 'XERO_OAUTH_SUCCESS', tenantName: ${JSON.stringify(result.tenantName)} }, '*');
+        window.close();
+      } else {
+        window.location.href = '/site-visits';
+      }
+    </script>
+  </body>
+</html>`);
+      } catch (err: any) {
+        const safeMsg = String(err?.message || "Xero connection failed")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;");
+        return res.status(400).type("html").send(`<!DOCTYPE html>
+<html>
+  <body style="font-family:system-ui,sans-serif;padding:24px;color:#000;">
+    <h2>Xero Connection Error</h2>
+    <p>${safeMsg}</p>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage({ type: 'XERO_OAUTH_ERROR', error: ${JSON.stringify(String(err?.message || "Connection failed"))} }, '*');
+      }
+    </script>
+  </body>
+</html>`);
+      }
+    }
+  );
+
+  app.post("/api/site-visit/integrations/xero/disconnect", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId } = req.body || {};
+      const result = await disconnectXeroIntegrationCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Xero disconnect error");
+    }
+  });
+
+  app.post("/api/site-visit/integrations/xero/sync-invoice/:invoiceId", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const { businessId } = req.body || {};
+      const result = await syncSiteVisitInvoiceToXeroCommand({
+        db,
+        uid: (req as any).user.uid,
+        businessId: typeof businessId === "string" ? businessId : undefined,
+        invoiceId: req.params.invoiceId,
+      });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Xero invoice sync error");
+    }
+  });
+
+  app.get("/api/admin/site-visit/analytics", requireAdmin, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const result = await getSiteVisitAdminAnalyticsCommand({ db });
+      return res.json(result);
+    } catch (err: any) {
+      return handleSiteVisitError(res, err, req, "Admin Site Visit analytics error");
     }
   });
 
@@ -10420,6 +11563,15 @@ Limit your response to just the text of the tip. Do not use quotes.`;
           canonicalJob = "cooling_off_reviews";
           outcome = await runWithSchedulerLease("cooling_off_reviews", 120000, async () =>
             publishMatureCoolingOffReviewsCommand(db)
+          );
+          break;
+        case "site-visit-overdue-reminders":
+          canonicalJob = "site_visit_overdue_reminders";
+          outcome = await runWithSchedulerLease("site_visit_overdue_reminders", 120000, async () =>
+            runSiteVisitOverdueRemindersCron({
+              db,
+              originUrl: process.env.APP_URL || process.env.PUBLIC_APP_URL || "https://anytrader.app",
+            })
           );
           break;
         default:

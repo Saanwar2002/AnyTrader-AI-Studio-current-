@@ -249,6 +249,17 @@ service firebase.storage {
       );
     }
 
+    // --- Site Visit to Invoice Business Membership Helper (Bound to Named Production DB) ---
+    function isSiteVisitBusinessMemberInNamedDb(businessId) {
+      return isSignedIn() && businessId != '' && (
+        request.auth.uid == businessId ||
+        (
+          firestore.exists(/databases/ai-studio-anytrader-44dab8b3-bbc9-4352-b725-2cbe7a1dfd2a/documents/site_visit_team_members/$(businessId + '_' + request.auth.uid)) &&
+          firestore.get(/databases/ai-studio-anytrader-44dab8b3-bbc9-4352-b725-2cbe7a1dfd2a/documents/site_visit_team_members/$(businessId + '_' + request.auth.uid)).data.get('status', '') == 'active'
+        )
+      );
+    }
+
     // ==========================================
     // STORAGE PATH MATCHING RULES
     // ==========================================
@@ -346,6 +357,20 @@ service firebase.storage {
     match /intelligence_evidence/{evidenceId}/{allPaths=**} {
       allow read: if isAdmin();
       allow write: if isMutatingAdmin();
+    }
+
+    // 10c. AnyTrader Site Visit to Invoice Evidence (Photos, Customer Signatures & Service Record PDFs)
+    // Strictly confined to the owning business / active business team members and admins.
+    match /site_visits/{businessId}/{visitId}/{allPaths=**} {
+      allow read: if isSiteVisitBusinessMemberInNamedDb(businessId) || isAdmin();
+      allow write: if (isSiteVisitBusinessMemberInNamedDb(businessId) || isMutatingAdmin()) && isValidMedia();
+    }
+
+    // 10d. AnyTrader Bookkeeping Receipts & Remittance Attachments
+    // Strictly confined to the owning account / active business team members and admins.
+    match /bookkeeping/{ownerUid}/{entryId}/{allPaths=**} {
+      allow read: if isSiteVisitBusinessMemberInNamedDb(ownerUid) || isAdmin();
+      allow write: if (isSiteVisitBusinessMemberInNamedDb(ownerUid) || isMutatingAdmin()) && isValidMedia();
     }
 
     // 11. Default Deny on all other paths

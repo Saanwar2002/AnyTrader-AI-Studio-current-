@@ -32,6 +32,8 @@ import { getApiUrl } from "@/src/lib/apiUrl";
 import { useDialogA11y } from "@/src/lib/useDialogA11y";
 import { useEntitlements } from "@/src/lib/useEntitlements";
 import { formatPhantomFeesSaved } from "@/src/lib/profileUtilitiesHelpers";
+import { SiteVisitBillingCard } from "./SiteVisitBillingCard";
+import { evaluateBookkeepingAccess } from "@/src/lib/bookkeepingCore";
 import {
   type SubscriptionPlanCardModel,
   VIDEO_PRO_MATCH_SCORE_POINTS,
@@ -263,6 +265,8 @@ export default function BillingManager() {
     const exclusiveParam = params.get("exclusive");
     const videoProParam = params.get("video_pro");
     const appointmentsParam = params.get("appointments");
+    const siteVisitParam = params.get("site_visit");
+    const bookkeepingParam = params.get("bookkeeping");
     const driverGoldParam = params.get("driver_gold");
     let shouldCleanQuery = false;
 
@@ -284,6 +288,14 @@ export default function BillingManager() {
     }
     if (appointmentsParam === "success") {
       toast.success("Automated Appointments checkout completed.");
+      shouldCleanQuery = true;
+    }
+    if (siteVisitParam === "success") {
+      toast.success("Site Visit to Invoice checkout completed! Your plan benefits are syncing now.");
+      shouldCleanQuery = true;
+    }
+    if (bookkeepingParam === "success") {
+      toast.success("AnyTrader Bookkeeping Add-On checkout completed! Unlimited bookkeeping is now active.");
       shouldCleanQuery = true;
     }
     if (driverGoldParam === "success") {
@@ -1168,6 +1180,70 @@ export default function BillingManager() {
     }
   };
 
+  const bookkeepingAccess = evaluateBookkeepingAccess(profile, platformConfig);
+  const handleToggleBookkeepingAddon = async () => {
+    if (!user || !profile) return;
+    if (bookkeepingAccess.hasPaidAddonSubscription && bookkeepingAccess.addonCancelAtPeriodEnd) {
+      await handleReactivateSubscription("bookkeeping");
+      return;
+    }
+    if (bookkeepingAccess.hasPaidAddonSubscription) {
+      requestCancelSubscription(
+        "bookkeeping",
+        "AnyTrader Bookkeeping Add-On",
+        profile?.bookkeepingCurrentPeriodEnd
+      );
+      return;
+    }
+    if (bookkeepingAccess.isTopTierUnlimited) {
+      toast.info(`Bookkeeping is already included free with your ${bookkeepingAccess.tierLabel} plan!`);
+      return;
+    }
+
+    setIsProcessing(true);
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) {
+        toast.error("Please sign in again to manage add-ons.");
+        return;
+      }
+      const response = await fetch(getApiUrl("/api/create-checkout-session"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+          "Idempotency-Key": crypto.randomUUID(),
+        },
+        body: JSON.stringify({
+          userId: user.uid,
+          priceId: "price_bookkeeping_addon",
+          tierName: "AnyTrader Bookkeeping & Accountant Pack",
+          mode: "subscription",
+          successUrl: `${window.location.origin}/billing?bookkeeping=success`,
+          cancelUrl: `${window.location.origin}/billing`,
+          metadata: {
+            type: "bookkeeping_subscription",
+            subscriptionType: "bookkeeping",
+            userId: user.uid,
+          },
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.url) {
+        redirectSafely(data.url, "Stripe Checkout URL was invalid. Bookkeeping Add-On was not activated.");
+      } else if (response.ok && data.mock) {
+        toast.success(`AnyTrader Bookkeeping Add-On activated (£${bookkeepingAccess.monthlyAddonPriceGbp.toFixed(2)}/mo)!`);
+      } else {
+        toast.error(data.error || "Unable to start Stripe Checkout for Bookkeeping Add-On.");
+      }
+    } catch (e) {
+      console.error(e);
+      toast.error("Failed to start checkout for AnyTrader Bookkeeping Add-On.");
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
   const handleToggleGoldDriver = async () => {
     if (!user || !profile) return;
     if (!isDriverAccount && !isGoldDriverActive) {
@@ -1958,6 +2034,84 @@ export default function BillingManager() {
               </div>
             </div>
           </div>
+
+          {/* Site Visit to Invoice Pro Add-On (Strictly AnyTrader Tradespeople & Businesses Only) */}
+          {!isHomeownerOrPropertyBilling && !isDriverAccount && (
+            <div className="mt-8 space-y-6">
+              <SiteVisitBillingCard
+                user={user}
+                profile={profile}
+                platformConfig={platformConfig}
+                isProcessing={isProcessing}
+                setIsProcessing={setIsProcessing}
+                redirectSafely={redirectSafely}
+                requestCancelSubscription={requestCancelSubscription}
+                handleReactivateSubscription={handleReactivateSubscription}
+                formatPeriodDate={formatPeriodDate}
+              />
+
+              {bookkeepingAccess.eligible && bookkeepingAccess.phaseLive && (
+                <div className="bg-white p-6 rounded-2xl border border-black shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+                  <div className="space-y-2 max-w-2xl">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h4 className="text-lg font-black text-black">
+                        AnyTrader Bookkeeping &amp; Accountant Pack
+                      </h4>
+                      <span className="px-2.5 py-0.5 rounded-md border border-black bg-amber-50 text-black text-[10px] font-black uppercase">
+                        {bookkeepingAccess.isTopTierUnlimited
+                          ? `Included Free (${bookkeepingAccess.includedVia === "site_visit_team" ? "Site Visit Team" : bookkeepingAccess.tierLabel})`
+                          : bookkeepingAccess.hasPaidAddonSubscription
+                          ? bookkeepingAccess.addonCancelAtPeriodEnd
+                            ? "Cancels at Period End"
+                            : `Active (£${bookkeepingAccess.monthlyAddonPriceGbp.toFixed(2)}/mo)`
+                          : bookkeepingAccess.isTrial
+                          ? `1-Month Trial (${bookkeepingAccess.trialDaysRemaining}d left)`
+                          : `£${bookkeepingAccess.monthlyAddonPriceGbp.toFixed(2)}/mo Standalone`}
+                      </span>
+                    </div>
+                    <p className="text-xs font-medium text-black leading-relaxed">
+                      Auto-records paid AnyTrader jobs, Site Visits, commissions, subscriptions &amp; add-ons, tracks off-platform income with notes, AI receipt scanning, HMRC mileage, and Monthly / Quarterly (MTD) / UK Tax Year PDF &amp; CSV Accountant Packs.
+                    </p>
+                    <p className="text-[11px] font-bold text-black">
+                      Free forever on <strong>Platinum Enterprise</strong> and <strong>Site Visit Team (£79/mo)</strong> •{" "}
+                      <strong>£{bookkeepingAccess.monthlyAddonPriceGbp.toFixed(2)}/mo</strong> on Free Explorer, Silver, Gold, Site Visit Solo &amp; Site Visit Pro (1-month free trial on lower paid tiers).
+                    </p>
+                    {bookkeepingAccess.hasPaidAddonSubscription && bookkeepingAccess.addonCurrentPeriodEnd && (
+                      <p className="text-[11px] font-bold text-black">
+                        {bookkeepingAccess.addonCancelAtPeriodEnd
+                          ? `Cancels on ${formatPeriodDate(bookkeepingAccess.addonCurrentPeriodEnd)} (Active until then)`
+                          : `Renews on ${formatPeriodDate(bookkeepingAccess.addonCurrentPeriodEnd)}`}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => navigate("/bookkeeping")}
+                      className="min-h-[44px] px-4 py-2.5 rounded-xl border border-black bg-slate-50 hover:bg-slate-100 text-black font-black text-xs transition cursor-pointer"
+                    >
+                      Open Bookkeeping
+                    </button>
+                    {!bookkeepingAccess.isTopTierUnlimited && (
+                      <button
+                        type="button"
+                        onClick={handleToggleBookkeepingAddon}
+                        disabled={isProcessing}
+                        className="min-h-[44px] px-5 py-2.5 rounded-xl border border-black bg-slate-900 hover:bg-slate-800 text-white font-black text-xs transition cursor-pointer disabled:opacity-50"
+                      >
+                        {bookkeepingAccess.hasPaidAddonSubscription
+                          ? bookkeepingAccess.addonCancelAtPeriodEnd
+                            ? "Resume Auto-Renewal"
+                            : "Cancel Add-On"
+                          : `Subscribe (£${bookkeepingAccess.monthlyAddonPriceGbp.toFixed(2)}/mo)`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Dual-Role Payment Methods: Receiving Payouts (Stripe Connect) + Saved Cards (Spending) */}

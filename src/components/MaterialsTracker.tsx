@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { Link } from "react-router-dom";
 import {
   Plus,
   Trash2,
@@ -7,6 +8,7 @@ import {
   Loader2,
   Store,
   Truck,
+  Receipt,
 } from "lucide-react";
 import { toast } from "sonner";
 import { auth } from "@/src/firebase";
@@ -431,16 +433,32 @@ export function MaterialsTracker({
                 </span>
 
                 {!readOnly ? (
-                  <select
-                    value={item.status}
-                    onChange={(e) => handleStatusChange(item.id, e.target.value as any)}
-                    className="p-1 rounded-lg border border-black text-[10px] font-extrabold text-black bg-slate-50"
-                  >
-                    <option value="needed">Needed</option>
-                    <option value="ordered">Ordered</option>
-                    <option value="purchased">Purchased</option>
-                    <option value="delivered">Delivered</option>
-                  </select>
+                  <>
+                    <select
+                      value={item.status}
+                      onChange={(e) => handleStatusChange(item.id, e.target.value as any)}
+                      className="p-1 rounded-lg border border-black text-[10px] font-extrabold text-black bg-slate-50"
+                    >
+                      <option value="needed">Needed</option>
+                      <option value="ordered">Ordered</option>
+                      <option value="purchased">Purchased</option>
+                      <option value="delivered">Delivered</option>
+                    </select>
+                    <Link
+                      to={`/bookkeeping?tab=add_expense&desc=${encodeURIComponent(
+                        `${item.name} (x${item.quantity})`
+                      )}&amount=${encodeURIComponent(
+                        Number(item.totalCost || item.quantity * item.unitCost).toFixed(2)
+                      )}${item.supplier ? `&supplier=${encodeURIComponent(item.supplier)}` : ""}${
+                        job?.id ? `&jobId=${encodeURIComponent(String(job.id))}` : ""
+                      }`}
+                      className="px-2 py-1 rounded-lg border border-black bg-amber-50 hover:bg-amber-100 text-black font-black text-[10px] inline-flex items-center gap-1 whitespace-nowrap transition"
+                      title="Log this material cost into Bookkeeping"
+                    >
+                      <Receipt className="w-3 h-3" />
+                      Log
+                    </Link>
+                  </>
                 ) : (
                   <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-slate-100 text-black border border-black">
                     {item.status}

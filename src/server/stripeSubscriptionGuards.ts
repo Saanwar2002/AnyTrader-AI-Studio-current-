@@ -6,6 +6,8 @@ export const SUPPORTED_SUBSCRIPTION_PRODUCTS = [
   "exclusive_leads",
   "video_pro",
   "appointments",
+  "site_visit",
+  "bookkeeping",
   "gotham_saas",
   "driver_gold",
 ] as const;
@@ -56,6 +58,16 @@ export function getSubscriptionIdForProduct(userData: Record<string, any>, subsc
   if (subscriptionType === "appointments") {
     return typeof userData.appointmentsSubscriptionId === "string" && userData.appointmentsSubscriptionId.trim()
       ? userData.appointmentsSubscriptionId.trim()
+      : undefined;
+  }
+  if (subscriptionType === "site_visit") {
+    return typeof userData.siteVisitSubscriptionId === "string" && userData.siteVisitSubscriptionId.trim()
+      ? userData.siteVisitSubscriptionId.trim()
+      : undefined;
+  }
+  if (subscriptionType === "bookkeeping") {
+    return typeof userData.bookkeepingStripeSubscriptionId === "string" && userData.bookkeepingStripeSubscriptionId.trim()
+      ? userData.bookkeepingStripeSubscriptionId.trim()
       : undefined;
   }
   if (subscriptionType === "gotham_saas") {
@@ -125,6 +137,12 @@ export function resolveVerifiedSubscriptionTarget(input: {
   } else if (subscriptionType === "appointments") {
     statusRaw = userData.appointmentsSubscriptionStatus ?? (userData.hasAppointmentsAddon || userData.appointmentSettings?.enabled ? "active" : undefined);
     cancelAtPeriodEnd = Boolean(userData.appointmentsCancelAtPeriodEnd);
+  } else if (subscriptionType === "site_visit") {
+    statusRaw = userData.siteVisitStatus ?? (userData.hasSiteVisitAddon ? "active" : undefined);
+    cancelAtPeriodEnd = Boolean(userData.siteVisitCancelAtPeriodEnd);
+  } else if (subscriptionType === "bookkeeping") {
+    statusRaw = userData.bookkeepingSubscriptionStatus ?? (userData.hasBookkeepingAddon ? "active" : undefined);
+    cancelAtPeriodEnd = Boolean(userData.bookkeepingCancelAtPeriodEnd);
   } else if (subscriptionType === "gotham_saas") {
     statusRaw = userData.gothamSubscriptionStatus ?? (userData.isGothamSubscriber ? "active" : undefined);
     cancelAtPeriodEnd = Boolean(userData.gothamCancelAtPeriodEnd);

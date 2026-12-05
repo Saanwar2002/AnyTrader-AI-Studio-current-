@@ -8,6 +8,7 @@ import { BadRequestError, ForbiddenError, NotFoundError } from "./httpErrors.ts"
 import { evaluateVatEligibility } from "../lib/vatValidation.ts";
 import { CanonicalIdentity } from "./identity.ts";
 import { getDynamicFirestoreConfigs, resolveAnyTraderCommission } from "./pricingCatalog.ts";
+import { hasActiveSiteVisitSubscription } from "../lib/siteVisitEntitlements.ts";
 import { sanitizeOfficialBankDetails } from "./slice2MoneyFlowHelpers.ts";
 
 const TRADER_ROLES = new Set([
@@ -448,7 +449,8 @@ function isProInvoiceTrader(traderProfile: Record<string, any>): boolean {
     tierIsPro ||
     traderProfile.hasVerifiedVideoProSubscription ||
     traderProfile.isProInvoiceSubscriber ||
-    traderProfile.isPro
+    traderProfile.isPro ||
+    hasActiveSiteVisitSubscription(traderProfile)
   );
 }
 

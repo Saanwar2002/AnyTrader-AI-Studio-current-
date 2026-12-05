@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { useAuth } from "./AuthProvider";
 import { db, handleFirestoreError, OperationType, collection, query, where, onSnapshot, doc, deleteDoc, updateDoc, serverTimestamp } from "@/src/firebase";
-import { Plus, Building2, Wrench, Home, Briefcase, MapPin, Search, Edit, Trash2, Clock, Camera, ArrowLeft, CheckCircle2, Store, Users, FileText, Zap, ShieldAlert, ShieldCheck, KeyRound, QrCode } from "lucide-react";
+import { Plus, Building2, Wrench, Home, Briefcase, MapPin, Search, Edit, Trash2, Clock, Camera, ArrowLeft, CheckCircle2, Store, Users, FileText, Zap, ShieldAlert, ShieldCheck, KeyRound, QrCode, Calculator } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { cn, generateJobNumber, getOutwardPostcode, formatJobLocation } from "@/src/lib/utils";
 import { lookupPostcode } from "@/src/services/postcodeService";
@@ -13,6 +13,7 @@ import { createJobViaCommand } from "../services/jobCommandService";
 import { toast } from "sonner";
 import { createPropertyViaCommand, deletePropertyViaCommand, syncPublicPropertyPassport } from "../services/propertyCommandService";
 import { compressPropertyImageFile } from "../utils/propertyPhotoUtils";
+import { evaluateBookkeepingAccess } from "@/src/lib/bookkeepingCore";
 
 export default function Portfolio() {
   const { user, profile } = useAuth();
@@ -57,6 +58,7 @@ export default function Portfolio() {
     profile?.homeownerCancelAtPeriodEnd ?? (profile?.subscriptionType === "landlord" && profile?.cancelAtPeriodEnd)
   );
   const landlordCurrentPeriodEnd = profile?.homeownerCurrentPeriodEnd || (profile?.subscriptionType === "landlord" ? profile?.currentPeriodEnd : undefined);
+  const landlordBookkeepingAccess = evaluateBookkeepingAccess(profile);
 
   // Form State
   const [propertyName, setPropertyName] = useState("");
@@ -540,6 +542,19 @@ export default function Portfolio() {
                     <option value="occupied">Occupied</option>
                     <option value="vacant">Vacant</option>
                   </select>
+                  {(landlordBookkeepingAccess.roleGroup === "landlord" ||
+                    landlordBookkeepingAccess.roleGroup === "agency_property") &&
+                    landlordBookkeepingAccess.phaseLive && (
+                      <Link
+                        to={`/bookkeeping?propertyId=${encodeURIComponent(selectedProperty.id)}&propertyLabel=${encodeURIComponent(selectedProperty.name || selectedProperty.address?.line1 || "Property")}`}
+                        className="px-3.5 py-2 bg-white text-black font-black text-sm rounded-xl hover:bg-slate-100 transition flex shadow-sm border border-black items-center gap-1.5 shrink-0 whitespace-nowrap"
+                      >
+                        <Calculator className="w-4 h-4" />{" "}
+                        {landlordBookkeepingAccess.roleGroup === "agency_property"
+                          ? "Agency Ledger"
+                          : "SA105 Ledger"}
+                      </Link>
+                    )}
                   <button 
                     onClick={() => navigate("/post-job", { state: { linkedPropertyId: selectedProperty.id } })}
                     className="px-4 py-2 bg-blue-600 text-white font-bold text-sm rounded-xl hover:bg-blue-700 transition flex shadow-sm border border-black items-center gap-2 shrink-0 whitespace-nowrap"
@@ -629,6 +644,67 @@ export default function Portfolio() {
               )}
             </div>
           </div>
+
+          {/* Landlord / Agency Property Bookkeeping Quick-Launch Card */}
+          {(landlordBookkeepingAccess.roleGroup === "landlord" ||
+            landlordBookkeepingAccess.roleGroup === "agency_property") &&
+            landlordBookkeepingAccess.phaseLive && (
+              <div className="p-4 sm:p-5 bg-white rounded-2xl border border-black flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-slate-900 text-white border border-black flex items-center justify-center shrink-0">
+                    <Calculator className="w-5 h-5" />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="font-black text-sm text-black">
+                        {landlordBookkeepingAccess.roleGroup === "agency_property"
+                          ? "Agency & Property Management Bookkeeping"
+                          : "Landlord Bookkeeping & HMRC SA105 Tax Pack"}
+                      </h3>
+                      <span className="text-[11px] font-black text-black bg-slate-100 border border-black px-2 py-0.5 rounded-lg">
+                        {landlordBookkeepingAccess.isTopTierUnlimited
+                          ? "Included Free Forever"
+                          : landlordBookkeepingAccess.hasPaidAddonSubscription
+                          ? "Add-On Active"
+                          : landlordBookkeepingAccess.isTrial
+                          ? `${landlordBookkeepingAccess.trialDaysRemaining}d Trial Active`
+                          : landlordBookkeepingAccess.canStartTrial
+                          ? "1-Month Free Trial Available"
+                          : `£${landlordBookkeepingAccess.monthlyAddonPriceGbp.toFixed(2)}/mo Add-On`}
+                      </span>
+                    </div>
+                    <p className="text-xs font-medium text-black leading-relaxed">
+                      {landlordBookkeepingAccess.roleGroup === "agency_property"
+                        ? "Log management fees per estate, separate Agency Operating Costs from Recharged Landlord Disbursements (Section C), and export VAT-ready Accountant Packs."
+                        : "Log rental income per property, confirm completed AnyTrader contractor repairs in 1 tap, track Section 24 mortgage interest separately, and export Quarterly MTD or UK Tax Year SA105 packs."}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <Link
+                    to="/bookkeeping?tab=add_income"
+                    className="min-h-[44px] px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-black font-black text-xs border border-black flex items-center gap-1.5 transition"
+                  >
+                    <Plus className="w-4 h-4" />{" "}
+                    {landlordBookkeepingAccess.roleGroup === "agency_property"
+                      ? "Record Fee"
+                      : "Record Rent"}
+                  </Link>
+                  <Link
+                    to="/bookkeeping?tab=add_expense"
+                    className="min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-50 hover:bg-slate-100 text-black font-black text-xs border border-black flex items-center gap-1.5 transition"
+                  >
+                    <Plus className="w-4 h-4" /> Log Expense
+                  </Link>
+                  <Link
+                    to="/bookkeeping"
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-black text-xs border border-black flex items-center gap-1.5 transition"
+                  >
+                    <Calculator className="w-4 h-4" /> Open Bookkeeping
+                  </Link>
+                </div>
+              </div>
+            )}
 
           {/* Landlord Pro Subscription Banner */}
           <div className="p-5 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white rounded-2xl border border-black shadow-lg flex flex-col md:flex-row md:items-center justify-between gap-4">

@@ -27,6 +27,8 @@ import {
   MapPin,
   LayoutDashboard,
   X,
+  Calculator,
+  Receipt,
 } from "lucide-react";
 import {
   format,
@@ -47,6 +49,7 @@ import { ConsultancyProjects } from "./ConsultancyProjects";
 import { ConsultancyCalendar } from "./ConsultancyCalendar";
 import { ConsultancyPortfolio } from "./ConsultancyPortfolio";
 import { ConsultancyBids } from "./ConsultancyBids";
+import { evaluateBookkeepingAccess } from "@/src/lib/bookkeepingCore";
 
 enum OperationType {
   CREATE = "create",
@@ -109,6 +112,21 @@ export function ConsultancyManager() {
   const [clients, setClients] = useState<any[]>([]);
   const [invoices, setInvoices] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+
+  const bookkeepingAccess = evaluateBookkeepingAccess(profile);
+  const bookkeepingBadge = bookkeepingAccess.isTopTierUnlimited
+    ? bookkeepingAccess.includedVia === "site_visit_team"
+      ? "Included Free (Site Visit Team)"
+      : "Included Free (Platinum)"
+    : bookkeepingAccess.hasPaidAddonSubscription
+    ? `Active (£${bookkeepingAccess.monthlyAddonPriceGbp.toFixed(2)}/mo)`
+    : bookkeepingAccess.isTrial
+    ? `Trial (${bookkeepingAccess.trialDaysRemaining}d left)`
+    : bookkeepingAccess.canStartTrial
+    ? "1-Month Free Trial Ready"
+    : bookkeepingAccess.isReadOnlyArchive
+    ? "Read-Only HMRC Archive"
+    : `£${bookkeepingAccess.monthlyAddonPriceGbp.toFixed(2)}/mo or Top Tier`;
 
   // Depth logic
   let consultancyDepth = "MEDIUM";
@@ -444,6 +462,42 @@ export function ConsultancyManager() {
               </div>
             </div>
 
+            {/* Phase 2: Consultancy Bookkeeping & UK Accountant Pack Quick-Launch */}
+            {bookkeepingAccess.eligible && bookkeepingAccess.phaseLive && (
+              <div className="bg-white border border-black rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1.5 max-w-xl">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-black">
+                    <span className="inline-flex items-center gap-1.5 font-black text-sm">
+                      <Calculator className="w-4 h-4 text-black shrink-0" />
+                      Consultancy Bookkeeping &amp; Accountant Pack
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-extrabold text-black">{bookkeepingBadge}</span>
+                  </div>
+                  <p className="text-xs text-black leading-relaxed">
+                    Auto-syncs paid Consultancy &amp; Project invoices, AnyTrader fees/subscriptions, and optional Consultancy Project expenses—plus SA103 categories (SaaS, indemnity, travel, sub-consultants), AI receipt scanning, HMRC mileage, and Monthly / Quarterly (MTD) / Tax-Year PDF &amp; CSV packs.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => navigate("/bookkeeping?tab=add_expense")}
+                    className="min-h-[44px] px-3.5 py-2 rounded-xl border border-black bg-slate-50 hover:bg-slate-100 text-black text-xs font-black inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition"
+                  >
+                    <Receipt className="w-3.5 h-3.5" />
+                    Log Expense
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate("/bookkeeping")}
+                    className="min-h-[44px] px-4 py-2 rounded-xl border border-black bg-slate-900 hover:bg-slate-800 text-white text-xs font-black whitespace-nowrap cursor-pointer transition"
+                  >
+                    Open Bookkeeping
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* C2: Proposal Manager injected into HQ for now */}
             <ConsultancyProposals />
           </div>
@@ -537,16 +591,28 @@ export function ConsultancyManager() {
         )}
         {activeTab === "billing" && (
           <div className="space-y-4 animate-in fade-in slide-in-from-bottom-2">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-bold text-black flex items-center gap-2">
                 <DollarSign className="w-5 h-5 text-amber-500" /> Invoices
               </h3>
-              <button
-                onClick={() => setShowInvoiceModal(true)}
-                className="bg-amber-500 text-white p-2 rounded-xl text-[12px] font-bold flex items-center gap-1 hover:bg-amber-600 transition shadow-sm"
-              >
-                <Plus className="w-4 h-4" /> Create Invoice
-              </button>
+              <div className="flex items-center gap-2">
+                {bookkeepingAccess.eligible && bookkeepingAccess.phaseLive && (
+                  <button
+                    type="button"
+                    onClick={() => navigate("/bookkeeping")}
+                    className="min-h-[40px] px-3 py-2 rounded-xl border border-black bg-white hover:bg-slate-50 text-black text-xs font-black inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition"
+                  >
+                    <Calculator className="w-3.5 h-3.5" />
+                    Bookkeeping &amp; Tax Pack
+                  </button>
+                )}
+                <button
+                  onClick={() => setShowInvoiceModal(true)}
+                  className="min-h-[40px] bg-amber-500 text-white px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1 hover:bg-amber-600 transition shadow-sm whitespace-nowrap cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" /> Create Invoice
+                </button>
+              </div>
             </div>
 
             {invoices.length === 0 ? (

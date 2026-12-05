@@ -4599,6 +4599,66 @@
         "$ref": "#/entities/Job"
       },
       "description": "Server-authoritative TradeOS bill-of-materials merchant orders linked to parent jobs, readable only by assigned tradesperson, homeowner, or admin."
+    },
+    "/site_visit_team_members/{membershipId}": {
+      "schema": {
+        "$ref": "#/entities/User"
+      },
+      "description": "Tenant-scoped Site Visit to Invoice business team memberships keyed by businessId_uid with operational sub-roles (owner, office_admin, approver, engineer, accountant)."
+    },
+    "/site_visit_customers/{customerId}": {
+      "schema": {
+        "$ref": "#/entities/User"
+      },
+      "description": "Private off-platform clients and linked AnyTrader homeowners managed within a businessId tenant for Site Visit to Invoice."
+    },
+    "/price_book_items/{itemId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Reusable labour, parts, and service items with cost price, selling price, VAT rate, and margin scoped by businessId."
+    },
+    "/site_visits/{visitId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Site visit capture records for AnyTrader platform jobs (escrow service record mode) and private off-platform jobs (standalone invoice mode), storing photos, timestamps, and customer signatures."
+    },
+    "/invoice_payments/{paymentId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Immutable idempotent payment ledger records (Stripe Connect, bank transfer, cash, card) keyed per provider payment ID."
+    },
+    "/whatsapp_consents/{consentId}": {
+      "schema": {
+        "$ref": "#/entities/Notification"
+      },
+      "description": "UK GDPR/PECR WhatsApp invoice delivery consent audit trail per businessId, customerId, and phoneE164."
+    },
+    "/integration_connections/{connectionId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Server-only encrypted AES-256-GCM accounting integration OAuth credentials (Xero)."
+    },
+    "/integration_events/{eventId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Server-authoritative accounting sync retry and dead-letter audit events."
+    },
+    "/bookkeeping_entries/{entryId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Tenant-scoped AnyTrader multi-role bookkeeping ledger storing manual off-platform income with notes, manual/AI-scanned expenses, and HMRC cumulative mileage trips. Server-authoritative writes only; isolated from AnyRoller driver_expenses and legacy consultancy expenses."
+    },
+    "/platform_billing_charges/{chargeId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Append-only server-authoritative log of paid AnyTrader subscription renewals and metered overages automatically synced into the owner's bookkeeping expense ledger."
     }
   }
 }

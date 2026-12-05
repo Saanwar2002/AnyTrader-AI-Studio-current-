@@ -5,6 +5,13 @@ import { shareToWhatsApp } from "@/src/utils/shareUtils";
 import { evaluateVatEligibility } from "@/src/lib/vatValidation";
 import { estimateUkSoleTraderTaxReserve } from "@/src/lib/ukTaxEstimator";
 import { downloadInvoicePDF, InvoiceData } from "@/src/services/invoiceService";
+import { Link } from "react-router-dom";
+import {
+  isSiteVisitEligibleAccount,
+  hasActiveSiteVisitSubscription,
+} from "@/src/lib/siteVisitEntitlements";
+import { getApiUrl } from "@/src/lib/apiUrl";
+import { resolveBookkeepingRoleGroup } from "@/src/lib/bookkeepingCore";
 import {
   PoundSterling,
   FileText,
@@ -20,6 +27,8 @@ import {
   Trash2,
   RotateCcw,
   Lock,
+  ClipboardCheck,
+  Receipt,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { toast } from "sonner";
@@ -106,6 +115,22 @@ export function FinancialDashboardWidget() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [expenseRatioPct, setExpenseRatioPct] = useState<number>(25);
   const [showTaxConfig, setShowTaxConfig] = useState<boolean>(false);
+  const [taxExpenseMode, setTaxExpenseMode] = useState<"actual" | "estimated">("estimated");
+  const [liveBookkeepingSummary, setLiveBookkeepingSummary] = useState<{
+    eligible: boolean;
+    hasActualExpenses: boolean;
+    taxYearKey: string;
+    taxYearLabel: string;
+    totalIncomeGbp: number;
+    totalAllowableExpensesGbp: number;
+    autoPlatformExpensesGbp: number;
+    mileageDeductionGbp: number;
+    mileageMiles: number;
+    manualIncomeGbp: number;
+    entryCount: number;
+  } | null>(null);
+
+  const isBookkeepingPhase1Eligible = resolveBookkeepingRoleGroup(profile as any) === "trades";
 
   useEffect(() => {
     if (!user) return;
@@ -124,6 +149,31 @@ export function FinancialDashboardWidget() {
     );
     return unsubscribe;
   }, [user]);
+
+  useEffect(() => {
+    if (!user || !isBookkeepingPhase1Eligible) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const token = await user.getIdToken();
+        const resp = await fetch(getApiUrl("/api/bookkeeping/live-tax-summary"), {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (cancelled) return;
+        setLiveBookkeepingSummary(data);
+        if (data?.hasActualExpenses) {
+          setTaxExpenseMode("actual");
+        }
+      } catch {
+        /* non-fatal bookkeeping summary fetch */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, isBookkeepingPhase1Eligible]);
 
   const handleAddItem = () => {
     setItems([...items, { description: "", amount: 0 }]);
@@ -329,8 +379,10 @@ export function FinancialDashboardWidget() {
         totalAmount: total,
         isBrandedPro: Boolean(inv.isBrandedPro),
         notes: inv.notes || "Thank you for your business.",
-        source: isJobLinked(inv) ? "job" : "manual",
+        source: inv.source === "site_visit" ? "site_visit" : isJobLinked(inv) ? "job" : "manual",
         items: Array.isArray(inv.items) && inv.items.length > 0 ? inv.items : undefined,
+        lines: Array.isArray(inv.lines) && inv.lines.length > 0 ? inv.lines : undefined,
+        serviceRecord: inv.serviceRecord || undefined,
       };
       await downloadInvoicePDF(pdfModel);
       toast.success(`Downloaded ${pdfModel.invoiceNumber}.pdf`);
@@ -396,9 +448,18 @@ export function FinancialDashboardWidget() {
   }, [invoices]);
 
   // Banded UK Self-Assessment Tax & Class 4 NI Estimation on ex-VAT net turnover (AT-CJ-FIN-01)
+  // Automatically syncs actual UK Tax-Year logged expenses + AnyTrader fees + HMRC mileage when active.
+  const usingActualBookkeeping =
+    taxExpenseMode === "actual" && Boolean(liveBookkeepingSummary?.eligible);
+  const effectiveGrossTurnoverForTax = usingActualBookkeeping
+    ? Math.max(totalEarnedExVat, Number(liveBookkeepingSummary?.totalIncomeGbp || 0))
+    : totalEarnedExVat;
   const taxEstimate = estimateUkSoleTraderTaxReserve({
-    grossPaidGbp: totalEarnedExVat,
+    grossPaidGbp: effectiveGrossTurnoverForTax,
     expenseRatioPct,
+    ...(usingActualBookkeeping
+      ? { actualExpensesGbp: Number(liveBookkeepingSummary?.totalAllowableExpensesGbp || 0) }
+      : {}),
   });
 
   const filterCounts = useMemo(() => {
@@ -471,7 +532,11 @@ export function FinancialDashboardWidget() {
               className="inline-flex items-center gap-1 underline font-extrabold text-black cursor-pointer"
             >
               <SlidersHorizontal className="w-3 h-3" />
-              {showTaxConfig ? "Hide" : `${taxEstimate.expenseRatioPct}% exp`}
+              {showTaxConfig
+                ? "Hide"
+                : usingActualBookkeeping
+                ? "Actual logged"
+                : `${taxEstimate.expenseRatioPct}% exp`}
             </button>
           </div>
         </div>
@@ -489,41 +554,100 @@ export function FinancialDashboardWidget() {
                 {taxEstimate.taxBandLabel} • Effective reserve: {taxEstimate.effectiveReserveRatePct}% of net paid
               </p>
             </div>
-            <label className="flex items-center gap-2 text-xs font-extrabold text-black">
-              <span>Est. Trade Expenses (%):</span>
-              <input
-                type="number"
-                min={0}
-                max={85}
-                step={1}
-                value={expenseRatioPct}
-                onChange={(e) => {
-                  const val = Math.max(0, Math.min(85, Number(e.target.value) || 0));
-                  setExpenseRatioPct(val);
-                }}
-                className="w-16 p-1.5 rounded-xl border border-black bg-white text-black text-xs font-black text-right"
-              />
-            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              {liveBookkeepingSummary?.eligible && (
+                <div className="inline-flex rounded-xl border border-black bg-white p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setTaxExpenseMode("actual")}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition cursor-pointer ${
+                      taxExpenseMode === "actual"
+                        ? "bg-slate-900 text-white"
+                        : "text-black hover:bg-slate-100"
+                    }`}
+                  >
+                    Actual ({liveBookkeepingSummary.taxYearKey})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTaxExpenseMode("estimated")}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition cursor-pointer ${
+                      taxExpenseMode === "estimated"
+                        ? "bg-slate-900 text-white"
+                        : "text-black hover:bg-slate-100"
+                    }`}
+                  >
+                    Estimated %
+                  </button>
+                </div>
+              )}
+              {!usingActualBookkeeping && (
+                <label className="flex items-center gap-2 text-xs font-extrabold text-black">
+                  <span>Est. Trade Expenses (%):</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={85}
+                    step={1}
+                    value={expenseRatioPct}
+                    onChange={(e) => {
+                      const val = Math.max(0, Math.min(85, Number(e.target.value) || 0));
+                      setExpenseRatioPct(val);
+                    }}
+                    className="w-16 p-1.5 rounded-xl border border-black bg-white text-black text-xs font-black text-right tabular-nums"
+                  />
+                </label>
+              )}
+            </div>
           </div>
+
+          {usingActualBookkeeping && liveBookkeepingSummary && (
+            <div className="p-2.5 bg-white rounded-2xl border border-black flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-black">
+              <span>
+                Live Bookkeeping Sync ({liveBookkeepingSummary.taxYearKey}): £
+                {formatGbp(liveBookkeepingSummary.totalAllowableExpensesGbp)} allowable expenses
+                {liveBookkeepingSummary.autoPlatformExpensesGbp > 0
+                  ? ` (incl. £${formatGbp(liveBookkeepingSummary.autoPlatformExpensesGbp)} AnyTrader fees/subs)`
+                  : ""}
+                {liveBookkeepingSummary.mileageDeductionGbp > 0
+                  ? ` + £${formatGbp(liveBookkeepingSummary.mileageDeductionGbp)} HMRC mileage (${liveBookkeepingSummary.mileageMiles} mi)`
+                  : ""}
+              </span>
+              <Link
+                to="/bookkeeping"
+                className="underline font-black text-black hover:text-blue-700"
+              >
+                Open Bookkeeping →
+              </Link>
+            </div>
+          )}
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
             <div className="p-2.5 bg-white rounded-2xl border border-black">
-              <p className="text-[10px] font-bold uppercase text-black">Est. Expenses</p>
-              <p className="font-black text-black">£{taxEstimate.estimatedExpensesGbp.toLocaleString("en-GB")}</p>
+              <p className="text-[10px] font-bold uppercase text-black">
+                {usingActualBookkeeping ? "Logged Expenses" : "Est. Expenses"}
+              </p>
+              <p className="font-black text-black tabular-nums">
+                £{taxEstimate.estimatedExpensesGbp.toLocaleString("en-GB")}
+              </p>
             </div>
             <div className="p-2.5 bg-white rounded-2xl border border-black">
               <p className="text-[10px] font-bold uppercase text-black">Est. Taxable Profit</p>
-              <p className="font-black text-black">
+              <p className="font-black text-black tabular-nums">
                 £{taxEstimate.estimatedTaxableProfitGbp.toLocaleString("en-GB")}
               </p>
             </div>
             <div className="p-2.5 bg-white rounded-2xl border border-black">
               <p className="text-[10px] font-bold uppercase text-black">Income Tax (20–45%)</p>
-              <p className="font-black text-black">£{taxEstimate.incomeTaxGbp.toLocaleString("en-GB")}</p>
+              <p className="font-black text-black tabular-nums">
+                £{taxEstimate.incomeTaxGbp.toLocaleString("en-GB")}
+              </p>
             </div>
             <div className="p-2.5 bg-white rounded-2xl border border-black">
               <p className="text-[10px] font-bold uppercase text-black">Class 4 NI (6% / 2%)</p>
-              <p className="font-black text-black">£{taxEstimate.class4NiGbp.toLocaleString("en-GB")}</p>
+              <p className="font-black text-black tabular-nums">
+                £{taxEstimate.class4NiGbp.toLocaleString("en-GB")}
+              </p>
             </div>
           </div>
 
@@ -540,14 +664,42 @@ export function FinancialDashboardWidget() {
               Create instant invoices with PDF export, payment tracking & Strategy 1 WhatsApp links
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowCreateInvoice(true)}
-            className="py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs rounded-xl border border-black shadow-md flex items-center gap-1.5 transition active:scale-95 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            Create Invoice
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {isBookkeepingPhase1Eligible && (
+              <Link
+                to="/bookkeeping"
+                className="py-2.5 px-3.5 bg-emerald-50 hover:bg-emerald-100 text-black font-extrabold text-xs rounded-xl border border-black flex items-center gap-1.5 transition"
+              >
+                <Receipt className="w-4 h-4 text-emerald-700" />
+                Bookkeeping & Expenses
+              </Link>
+            )}
+            {isSiteVisitEligibleAccount(profile) && (
+              <>
+                <Link
+                  to="/site-visits?mode=private&new=1"
+                  className="py-2.5 px-3.5 bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-xs rounded-xl border border-black flex items-center gap-1.5 transition"
+                >
+                  <ClipboardCheck className="w-4 h-4 text-emerald-400" />
+                  New Private Job Visit
+                </Link>
+                <Link
+                  to={hasActiveSiteVisitSubscription(profile) ? "/site-visits" : "/billing#site-visit-pro"}
+                  className="py-2.5 px-3.5 bg-slate-50 hover:bg-slate-100 text-black font-extrabold text-xs rounded-xl border border-black flex items-center gap-1.5 transition"
+                >
+                  {hasActiveSiteVisitSubscription(profile) ? "Site Visit Workspace" : "Site Visit Pro (28d Free)"}
+                </Link>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowCreateInvoice(true)}
+              className="py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs rounded-xl border border-black shadow-md flex items-center gap-1.5 transition active:scale-95 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Create Invoice
+            </button>
+          </div>
         </div>
 
         {/* Status Filter Tabs */}
@@ -607,10 +759,14 @@ export function FinancialDashboardWidget() {
                         )}
                         <span
                           className={`px-1.5 py-0.5 rounded-md border border-black text-[9px] font-black uppercase ${
-                            jobLinked ? "bg-blue-100 text-black" : "bg-white text-black"
+                            jobLinked
+                              ? "bg-blue-100 text-black"
+                              : inv.source === "site_visit"
+                              ? "bg-emerald-100 text-black"
+                              : "bg-white text-black"
                           }`}
                         >
-                          {jobLinked ? "Job Escrow" : "Manual"}
+                          {jobLinked ? "Job Escrow" : inv.source === "site_visit" ? "Site Visit" : "Manual"}
                         </span>
                       </div>
                       <p className="text-[11px] font-medium text-black/80 mt-0.5">

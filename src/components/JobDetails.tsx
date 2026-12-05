@@ -36,6 +36,7 @@ import { SEO } from "./SEO";
 import { isDealApplicableOnDay, formatDealScheduleText } from "@/src/lib/flashDeals";
 import { normalizeQuoteScope, isCompletePackageScope } from "@/src/lib/marketplaceContracts";
 import { isTradeProviderAccount } from "@/src/lib/accountRoles";
+import { isSiteVisitEligibleAccount } from "@/src/lib/siteVisitEntitlements";
 import {
   isTraderInvitedToJob,
   isExclusiveDirectJob,
@@ -6115,13 +6116,25 @@ const libraries: any[] = ['places', 'geometry'];
             )}
 
             {myQuote?.status === "accepted" && (
-              <button 
-                onClick={handleDownloadInvoice}
-                className="w-full bg-white border-2 border-black text-slate-700 p-5 rounded-2xl font-bold hover:border-blue-600 hover:text-blue-600 transition-all flex items-center justify-center gap-2 active:scale-95"
-              >
-                <FileText className="w-5 h-5" />
-                Download Invoice PDF
-              </button>
+              <div className="space-y-2.5">
+                <button 
+                  onClick={handleDownloadInvoice}
+                  className="w-full bg-white border-2 border-black text-slate-700 p-5 rounded-2xl font-bold hover:border-blue-600 hover:text-blue-600 transition-all flex items-center justify-center gap-2 active:scale-95"
+                >
+                  <FileText className="w-5 h-5" />
+                  Download Invoice PDF
+                </button>
+                {isSiteVisitEligibleAccount(profile) && job?.id && (
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/site-visits?jobId=${encodeURIComponent(job.id)}`)}
+                    className="w-full bg-slate-900 text-white border border-black p-4 rounded-2xl font-bold hover:bg-slate-800 transition-all flex items-center justify-center gap-2 active:scale-95 cursor-pointer"
+                  >
+                    <Camera className="w-5 h-5 text-emerald-400" />
+                    Capture Site Visit Service Record
+                  </button>
+                )}
+              </div>
             )}
 
             <div className="bg-indigo-600 rounded-3xl p-6 text-white shadow-lg shadow-indigo-100 space-y-4 relative overflow-hidden">

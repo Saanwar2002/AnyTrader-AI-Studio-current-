@@ -36,6 +36,7 @@ import AdminReviewsModerationTab from "./admin/AdminReviewsModerationTab";
 import AdminGdprRequestsTab from "./admin/AdminGdprRequestsTab";
 import AdminAlertToastContainer from "./AdminAlertToastContainer";
 import AdminAlertThresholdsModal from "./AdminAlertThresholdsModal";
+import { SiteVisitAdminAnalyticsCard } from "./SiteVisitAdminAnalyticsCard";
 import { startAdminThresholdBreachListener, ActiveBreachAlert } from "../services/adminAlertThresholdService";
 import {  
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, 
@@ -717,7 +718,8 @@ export default function AnyTraderAdmin() {
         emergencyBoost: { enabled: true, price: 5.00, durationHours: 4, description: "Top-of-feed emergency red banner & instant SMS alert" },
         instantMatch: { enabled: true, price: 2.99, slaMinutes: 15, description: "Guaranteed priority matchmaking algorithm for local traders" },
         milestoneEscrow: { enabled: true, homeownerMediationStake: 25.00, traderMediationStake: 25.00, description: "Stripe Connect milestone stage payments & dispute mediation staking" },
-        appointments: { enabled: true, price: 9.99, description: "Real-time customer appointment booking & calendar slots" }
+        appointments: { enabled: true, price: 9.99, description: "Real-time customer appointment booking & calendar slots" },
+        siteVisit: { enabled: true, trialDays: 28, trialInvoiceCap: 10, trialSeatLimit: 3, soloPriceGbp: 19.00, proPriceGbp: 39.00, teamPriceGbp: 79.00, soloOverageGbp: 0.75, proOverageGbp: 0.50, teamOverageGbp: 0.40, goldDiscountPct: 25, platinumSoloIncluded: true, platinumDiscountPct: 40 }
       };
 
       if (!idToken) {
@@ -821,7 +823,8 @@ export default function AnyTraderAdmin() {
         emergencyBoost: { enabled: true, price: 5.00, durationHours: 4, description: "Top-of-feed emergency red banner & instant SMS alert" },
         instantMatch: { enabled: true, price: 2.99, slaMinutes: 15, description: "Guaranteed priority matchmaking algorithm for local traders" },
         milestoneEscrow: { enabled: true, homeownerMediationStake: 25.00, traderMediationStake: 25.00, description: "Stripe Connect milestone stage payments & dispute mediation staking" },
-        appointments: { enabled: true, price: 9.99, description: "Real-time customer appointment booking & calendar slots" }
+        appointments: { enabled: true, price: 9.99, description: "Real-time customer appointment booking & calendar slots" },
+        siteVisit: { enabled: true, trialDays: 28, trialInvoiceCap: 10, trialSeatLimit: 3, soloPriceGbp: 19.00, proPriceGbp: 39.00, teamPriceGbp: 79.00, soloOverageGbp: 0.75, proOverageGbp: 0.50, teamOverageGbp: 0.40, goldDiscountPct: 25, platinumSoloIncluded: true, platinumDiscountPct: 40 }
       };
 
       const idToken = await user.getIdToken();
@@ -5385,6 +5388,196 @@ export default function AnyTraderAdmin() {
                      <div className="text-[11px] text-blue-800 bg-blue-50/70 p-2 rounded-xl border border-black">
                        ✓ Synced live to Billing & Stripe Checkout (price_appointments)
                      </div>
+                   </div>
+
+                   {/* 6b. SITE VISIT TO INVOICE PRO ADD-ON (Traders & Businesses Only) */}
+                   <div className="bg-white p-6 rounded-3xl border border-black shadow-sm space-y-4 flex flex-col justify-between">
+                     <div className="space-y-3">
+                       <div className="flex items-center justify-between">
+                         <div className="flex items-center gap-2">
+                           <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center font-bold text-sm border border-black">
+                             📋
+                           </div>
+                           <div>
+                             <h5 className="font-bold text-sm text-black">Site Visit to Invoice Pro</h5>
+                             <p className="text-[10px] text-slate-600 font-medium">Traders & Businesses Only · 28d Trial</p>
+                           </div>
+                         </div>
+                         <label className="relative inline-flex items-center cursor-pointer">
+                           <input
+                             type="checkbox"
+                             className="sr-only peer"
+                             checked={tempConfig.paidAddons?.siteVisit?.enabled ?? true}
+                             onChange={(e) => {
+                               setTempConfig((prev: any) => ({
+                                 ...prev,
+                                 paidAddons: {
+                                   ...prev?.paidAddons,
+                                   siteVisit: {
+                                     ...prev?.paidAddons?.siteVisit,
+                                     enabled: e.target.checked,
+                                   },
+                                 },
+                               }));
+                               setHasUnsavedChanges(true);
+                             }}
+                           />
+                           <div className="w-9 h-5 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-600"></div>
+                         </label>
+                       </div>
+
+                       <div className="grid grid-cols-3 gap-2 pt-1">
+                         <div>
+                           <label className="text-[10px] font-black text-black uppercase tracking-wider">Solo (£)</label>
+                           <input
+                             type="number"
+                             step="0.50"
+                             min="1"
+                             className="w-full px-2.5 py-1.5 rounded-xl border border-black bg-slate-50 text-xs font-bold text-black mt-1 tabular-nums"
+                             value={tempConfig.paidAddons?.siteVisit?.soloPriceGbp ?? 19}
+                             onChange={(e) => {
+                               const val = parseFloat(e.target.value);
+                               setTempConfig((prev: any) => ({
+                                 ...prev,
+                                 paidAddons: {
+                                   ...prev?.paidAddons,
+                                   siteVisit: {
+                                     ...prev?.paidAddons?.siteVisit,
+                                     soloPriceGbp: Number.isFinite(val) && val > 0 ? val : 19,
+                                   },
+                                 },
+                               }));
+                               setHasUnsavedChanges(true);
+                             }}
+                           />
+                         </div>
+                         <div>
+                           <label className="text-[10px] font-black text-black uppercase tracking-wider">Pro (£)</label>
+                           <input
+                             type="number"
+                             step="0.50"
+                             min="1"
+                             className="w-full px-2.5 py-1.5 rounded-xl border border-black bg-slate-50 text-xs font-bold text-black mt-1 tabular-nums"
+                             value={tempConfig.paidAddons?.siteVisit?.proPriceGbp ?? 39}
+                             onChange={(e) => {
+                               const val = parseFloat(e.target.value);
+                               setTempConfig((prev: any) => ({
+                                 ...prev,
+                                 paidAddons: {
+                                   ...prev?.paidAddons,
+                                   siteVisit: {
+                                     ...prev?.paidAddons?.siteVisit,
+                                     proPriceGbp: Number.isFinite(val) && val > 0 ? val : 39,
+                                   },
+                                 },
+                               }));
+                               setHasUnsavedChanges(true);
+                             }}
+                           />
+                         </div>
+                         <div>
+                           <label className="text-[10px] font-black text-black uppercase tracking-wider">Team (£)</label>
+                           <input
+                             type="number"
+                             step="0.50"
+                             min="1"
+                             className="w-full px-2.5 py-1.5 rounded-xl border border-black bg-slate-50 text-xs font-bold text-black mt-1 tabular-nums"
+                             value={tempConfig.paidAddons?.siteVisit?.teamPriceGbp ?? 79}
+                             onChange={(e) => {
+                               const val = parseFloat(e.target.value);
+                               setTempConfig((prev: any) => ({
+                                 ...prev,
+                                 paidAddons: {
+                                   ...prev?.paidAddons,
+                                   siteVisit: {
+                                     ...prev?.paidAddons?.siteVisit,
+                                     teamPriceGbp: Number.isFinite(val) && val > 0 ? val : 79,
+                                   },
+                                 },
+                               }));
+                               setHasUnsavedChanges(true);
+                             }}
+                           />
+                         </div>
+                       </div>
+
+                       <div className="grid grid-cols-2 gap-2">
+                         <div>
+                           <label className="text-[10px] font-black text-black uppercase tracking-wider">Gold Off (%)</label>
+                           <input
+                             type="number"
+                             min="0"
+                             max="90"
+                             className="w-full px-2.5 py-1.5 rounded-xl border border-black bg-slate-50 text-xs font-bold text-black mt-1 tabular-nums"
+                             value={tempConfig.paidAddons?.siteVisit?.goldDiscountPct ?? 25}
+                             onChange={(e) => {
+                               const val = parseInt(e.target.value, 10);
+                               setTempConfig((prev: any) => ({
+                                 ...prev,
+                                 paidAddons: {
+                                   ...prev?.paidAddons,
+                                   siteVisit: {
+                                     ...prev?.paidAddons?.siteVisit,
+                                     goldDiscountPct: Number.isFinite(val) ? Math.max(0, Math.min(90, val)) : 25,
+                                   },
+                                 },
+                               }));
+                               setHasUnsavedChanges(true);
+                             }}
+                           />
+                         </div>
+                         <div>
+                           <label className="text-[10px] font-black text-black uppercase tracking-wider">Platinum Off (%)</label>
+                           <input
+                             type="number"
+                             min="0"
+                             max="90"
+                             className="w-full px-2.5 py-1.5 rounded-xl border border-black bg-slate-50 text-xs font-bold text-black mt-1 tabular-nums"
+                             value={tempConfig.paidAddons?.siteVisit?.platinumDiscountPct ?? 40}
+                             onChange={(e) => {
+                               const val = parseInt(e.target.value, 10);
+                               setTempConfig((prev: any) => ({
+                                 ...prev,
+                                 paidAddons: {
+                                   ...prev?.paidAddons,
+                                   siteVisit: {
+                                     ...prev?.paidAddons?.siteVisit,
+                                     platinumDiscountPct: Number.isFinite(val) ? Math.max(0, Math.min(90, val)) : 40,
+                                   },
+                                 },
+                               }));
+                               setHasUnsavedChanges(true);
+                             }}
+                           />
+                         </div>
+                       </div>
+
+                       <label className="flex items-center gap-2 text-xs font-bold text-black cursor-pointer">
+                         <input
+                           type="checkbox"
+                           checked={tempConfig.paidAddons?.siteVisit?.platinumSoloIncluded ?? true}
+                           onChange={(e) => {
+                             setTempConfig((prev: any) => ({
+                               ...prev,
+                               paidAddons: {
+                                 ...prev?.paidAddons,
+                                 siteVisit: {
+                                   ...prev?.paidAddons?.siteVisit,
+                                   platinumSoloIncluded: e.target.checked,
+                                 },
+                               },
+                             }));
+                             setHasUnsavedChanges(true);
+                           }}
+                           className="w-4 h-4 accent-black"
+                         />
+                         Include Solo (£0/mo) for Platinum Enterprise
+                       </label>
+                     </div>
+                     <div className="text-[11px] text-emerald-900 bg-emerald-50 p-2 rounded-xl border border-black">
+                       ✓ Server-resolved Gold/Platinum discounts · 28-day trial (10-invoice cap)
+                     </div>
+                     <SiteVisitAdminAnalyticsCard />
                    </div>
 
                    {/* 7. COMMISSION & TAX PROTECTION SUMMARY */}

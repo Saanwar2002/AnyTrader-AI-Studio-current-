@@ -1471,6 +1471,16 @@ service cloud.firestore {
       allow update: if isConsultancyResourceOwner() && isConsultancyRequestOwner();
       allow delete: if isConsultancyResourceOwner();
     }
+    function isSiteVisitBusinessMember(businessId) {
+      return isSignedIn() && businessId is string && businessId.size() > 0 && (
+        request.auth.uid == businessId ||
+        (
+          exists(/databases/$(database)/documents/site_visit_team_members/$(businessId + '_' + request.auth.uid)) &&
+          get(/databases/$(database)/documents/site_visit_team_members/$(businessId + '_' + request.auth.uid)).data.get('status', '') == 'active'
+        )
+      );
+    }
+
     match /invoices/{id} {
       allow get, list: if isSignedIn() && (
         isConsultancyResourceOwner() ||
@@ -1479,6 +1489,7 @@ service cloud.firestore {
         resource.data.get('consultantId', '') == request.auth.uid ||
         resource.data.get('userId', '') == request.auth.uid ||
         resource.data.get('businessId', '') == request.auth.uid ||
+        (resource.data.get('businessId', '') != '' && isSiteVisitBusinessMember(resource.data.get('businessId', ''))) ||
         resource.data.get('clientId', '') == request.auth.uid ||
         resource.data.get('homeownerId', '') == request.auth.uid ||
         isAdmin()
@@ -1491,6 +1502,7 @@ service cloud.firestore {
             request.resource.data.get('userId', '') == request.auth.uid ||
             request.resource.data.get('businessId', '') == request.auth.uid
           ) &&
+          request.resource.data.get('source', 'manual') != 'site_visit' &&
           request.resource.data.get('paid', false) == false &&
           request.resource.data.get('isPaid', false) == false &&
           request.resource.data.get('payoutTransferred', false) == false &&
@@ -1516,10 +1528,11 @@ service cloud.firestore {
             resource.data.get('businessId', '') == request.auth.uid
           ) &&
           !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-            'paid', 'isPaid', 'status', 'paidAt', 'voidedAt', 'stripePaymentIntentId', 'stripeSessionId', 'payoutStatus', 'payoutTransferred', 'platformFee', 'amountPaid',
+            'paid', 'isPaid', 'status', 'paidAt', 'voidedAt', 'stripePaymentIntentId', 'stripeSessionId', 'stripeCheckoutSessionId', 'stripePaymentLinkUrl', 'payoutStatus', 'payoutTransferred', 'platformFee', 'amountPaid',
             'vatAmount', 'vatRate', 'tradespersonVatNumber', 'vatRegistered',
             'traderId', 'tradespersonId', 'homeownerId', 'consultantId', 'managerId', 'userId', 'businessId', 'creatorId',
-            'jobId', 'shareToken', 'source', 'invoiceNumber'
+            'jobId', 'shareToken', 'source', 'invoiceNumber',
+            'siteVisitId', 'customerId', 'approvalStatus', 'deliveryStatus', 'approvedByUid', 'approvedAt', 'sentAt', 'serviceRecord', 'lines'
           ])
         )
       );
@@ -1536,7 +1549,8 @@ service cloud.firestore {
           resource.data.get('paid', false) == false &&
           resource.data.get('isPaid', false) == false &&
           resource.data.get('status', 'unpaid') != 'paid' &&
-          resource.data.get('jobId', '') == ''
+          resource.data.get('jobId', '') == '' &&
+          resource.data.get('source', 'manual') != 'site_visit'
         )
       );
     }
@@ -2120,6 +2134,90 @@ service cloud.firestore {
 
     match /trader_phone_fingerprints/{fingerprintHash} {
       allow read, write: if false; // Server Admin SDK GDPR-hashed anti-cycling registry only
+    }
+
+    // =========================================================================
+    // AnyTrader Site Visit to Invoice Add-On (Traders & Businesses Only)
+    // Strict tenant-scoped read for active businessId members; server-authoritative writes only
+    // =========================================================================
+    match /site_visit_team_members/{membershipId} {
+      allow get, list: if isSignedIn() && (
+        resource.data.get('uid', '') == request.auth.uid ||
+        resource.data.get('businessId', '') == request.auth.uid ||
+        isAdmin()
+      );
+      allow create, update, delete: if false; // Server Admin SDK team seat & sub-role management only
+    }
+
+    match /site_visit_customers/{customerId} {
+      allow get, list: if isSignedIn() && (
+        isSiteVisitBusinessMember(resource.data.get('businessId', '')) ||
+        isAdmin()
+      );
+      allow create, update, delete: if false; // Server Admin SDK writes only
+    }
+
+    match /price_book_items/{itemId} {
+      allow get, list: if isSignedIn() && (
+        isSiteVisitBusinessMember(resource.data.get('businessId', '')) ||
+        isAdmin()
+      );
+      allow create, update, delete: if false; // Server Admin SDK writes only
+    }
+
+    match /site_visits/{visitId} {
+      allow get, list: if isSignedIn() && (
+        isSiteVisitBusinessMember(resource.data.get('businessId', '')) ||
+        isAdmin()
+      );
+      allow create, update, delete: if false; // Server Admin SDK writes only (enforces quota, expiry & escrow guards)
+    }
+
+    match /invoice_payments/{paymentId} {
+      allow get, list: if isSignedIn() && (
+        isSiteVisitBusinessMember(resource.data.get('businessId', '')) ||
+        isAdmin()
+      );
+      allow create, update, delete: if false; // Immutable payment ledger; server Admin SDK writes only
+    }
+
+    match /whatsapp_consents/{consentId} {
+      allow get, list: if isSignedIn() && (
+        isSiteVisitBusinessMember(resource.data.get('businessId', '')) ||
+        isAdmin()
+      );
+      allow create, update, delete: if false; // Server Admin SDK UK GDPR/PECR consent ledger only
+    }
+
+    match /integration_connections/{connectionId} {
+      allow read, write: if false; // Encrypted AES-256-GCM accounting OAuth tokens; server Admin SDK ONLY
+    }
+
+    match /integration_events/{eventId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false; // Server Admin SDK accounting sync audit logs only
+    }
+
+    // =========================================================================
+    // AnyTrader Multi-Role Bookkeeping Suite (Strictly Isolated from AnyRoller & Legacy Expenses)
+    // Tenant-scoped read for owner / active business team members; server-authoritative writes only
+    // =========================================================================
+    match /bookkeeping_entries/{entryId} {
+      allow get, list: if isSignedIn() && (
+        resource.data.get('ownerUid', '') == request.auth.uid ||
+        isSiteVisitBusinessMember(resource.data.get('ownerUid', '')) ||
+        isAdmin()
+      );
+      allow create, update, delete: if false; // Server Admin SDK writes only (enforces 30-day trial, top-tier & HMRC math)
+    }
+
+    match /platform_billing_charges/{chargeId} {
+      allow get, list: if isSignedIn() && (
+        resource.data.get('ownerUid', '') == request.auth.uid ||
+        isSiteVisitBusinessMember(resource.data.get('ownerUid', '')) ||
+        isAdmin()
+      );
+      allow create, update, delete: if false; // Server Admin SDK Stripe renewal billing log only
     }
   }
 }

@@ -3,6 +3,7 @@ import { useAuth } from "./AuthProvider";
 import { db, collection, query, where, onSnapshot, orderBy, updateDoc, doc, addDoc, deleteDoc, serverTimestamp } from "@/src/firebase";
 import { FolderKanban, CheckCircle, Clock, Plus, ChevronDown, ChevronUp, Receipt, PoundSterling, Trash2, Edit2, PlayCircle, Archive, Settings, X } from "lucide-react";
 import { format } from "date-fns";
+import { Link } from "react-router-dom";
 import { ProMatchmakerModal } from "./shared/ProMatchmakerModal";
 
 function ProjectRolesList({ projectId }: { projectId: string }) {
@@ -511,7 +512,7 @@ function ProjectResources({ projectId }: { projectId: string }) {
   );
 }
 
-function ProjectFinancials({ projectId, budget = 0 }: { projectId: string; budget?: number }) {
+function ProjectFinancials({ projectId, projectTitle, budget = 0 }: { projectId: string; projectTitle?: string; budget?: number }) {
   const { user } = useAuth();
   const [expenses, setExpenses] = useState<any[]>([]);
   const [invoices, setInvoices] = useState<any[]>([]);
@@ -574,10 +575,19 @@ function ProjectFinancials({ projectId, budget = 0 }: { projectId: string; budge
 
   return (
     <div className="mt-4 pt-4 border-t border-black/10 space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="text-xs font-black uppercase text-black">Project Financials</h4>
-        <div className="text-xs font-mono font-bold text-black border border-black/20 rounded-md px-2 py-0.5 bg-slate-50">
-          NET: <span className={netProfit >= 0 ? "text-emerald-600" : "text-rose-600"}>£{netProfit.toFixed(2)}</span>
+        <div className="flex items-center gap-2">
+          <Link
+            to={`/bookkeeping?tab=add_expense&projectId=${encodeURIComponent(projectId)}&projectLabel=${encodeURIComponent(projectTitle || "Consultancy Project")}`}
+            className="text-[11px] font-black text-black bg-white hover:bg-slate-100 border border-black rounded-lg px-2.5 py-1 inline-flex items-center gap-1 whitespace-nowrap transition"
+          >
+            <Receipt className="w-3 h-3" />
+            Log Receipt in Bookkeeping
+          </Link>
+          <div className="text-xs font-mono font-bold text-black border border-black/20 rounded-md px-2 py-0.5 bg-slate-50 tabular-nums">
+            NET: <span className={netProfit >= 0 ? "text-emerald-600" : "text-rose-600"}>£{netProfit.toFixed(2)}</span>
+          </div>
         </div>
       </div>
 
@@ -890,7 +900,7 @@ export function ConsultancyProjects({ clientId }: { clientId?: string }) {
                         <ProjectTeam projectId={project.id} />
                         <ProjectResources projectId={project.id} />
                         <ProjectEventTimeline projectId={project.id} />
-                        <ProjectFinancials projectId={project.id} budget={project.budget} />
+                        <ProjectFinancials projectId={project.id} projectTitle={project.title} budget={project.budget} />
                       </div>
                     )}
                   </div>

@@ -5,7 +5,7 @@ import { useAuth } from "./AuthProvider";
 import { shareToWhatsApp, copyPrivacyShareLink } from "@/src/utils/shareUtils";
 import { getOutwardPostcode } from "@/src/lib/utils";
 import { lookupPostcode } from "@/src/services/postcodeService";
-import { X, ArrowLeft, Home, ShieldCheck, AlertTriangle, Calendar, FileText, Wrench, CheckCircle2, Share2, Sparkles, Plus, Edit2, TrendingUp, Info, Copy, Check, Users, Zap, ExternalLink, Clock, KeyRound, Printer, QrCode } from "lucide-react";
+import { X, ArrowLeft, Home, ShieldCheck, AlertTriangle, Calendar, FileText, Wrench, CheckCircle2, Share2, Sparkles, Plus, Edit2, TrendingUp, Info, Copy, Check, Users, Zap, ExternalLink, Clock, KeyRound, Printer, QrCode, Calculator } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { toast } from "sonner";
 import { TransferOwnershipModal } from "./property/TransferOwnershipModal";
@@ -14,6 +14,7 @@ import { EstateAgentQRGeneratorModal } from "./property/EstateAgentQRGeneratorMo
 import { createJobViaCommand } from "../services/jobCommandService";
 import { syncPublicPropertyPassport } from "../services/propertyCommandService";
 import { derivePropertyPredictiveInsights } from "../lib/propertyInsights";
+import { resolveBookkeepingRoleGroup } from "@/src/lib/bookkeepingCore";
 
 interface PropertyPassportModalProps {
   property: any;
@@ -423,6 +424,27 @@ export function PropertyPassportModal({ property, initialTab = "passport", onClo
             </div>
 
             <div className="flex items-center gap-2">
+              {(() => {
+                const bkRole = resolveBookkeepingRoleGroup(profile);
+                if (bkRole !== "landlord" && bkRole !== "agency_property") return null;
+                return (
+                  <Link
+                    to={`/bookkeeping?propertyId=${encodeURIComponent(property.id)}&propertyLabel=${encodeURIComponent(property.name || property.address?.line1 || "Property")}`}
+                    onClick={onClose}
+                    className="p-2 bg-white hover:bg-slate-100 text-black text-xs font-black rounded-xl border border-black flex items-center gap-1.5 shadow-sm transition"
+                    title={
+                      bkRole === "agency_property"
+                        ? "Open Agency Bookkeeping & Cost-Centre Ledger for this property"
+                        : "Open SA105 Bookkeeping & P&L for this property"
+                    }
+                  >
+                    <Calculator className="w-4 h-4" />
+                    <span className="hidden sm:inline">
+                      {bkRole === "agency_property" ? "Agency Ledger" : "SA105 Ledger"}
+                    </span>
+                  </Link>
+                );
+              })()}
               <button
                 onClick={() => setShowQRModal(true)}
                 className="p-2 bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-black rounded-xl flex items-center gap-1.5 shadow-sm transition"

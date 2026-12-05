@@ -10,7 +10,7 @@ import {
   Search, BarChart3, Zap, Bot,
   MapPin, ShieldCheck, Building2, LayoutGrid,
   TrendingUp, Users2, FileText, Activity,
-  CreditCard, ArrowUpCircle, Users
+  CreditCard, ArrowUpCircle, Users, Calculator
 } from "lucide-react";
 import { Link, useLocation } from "react-router-dom";
 import { cn } from "@/src/lib/utils";
@@ -20,6 +20,7 @@ import { FieldServicesManager } from "./FieldServicesManager";
 import { ConsultancyManager } from "./ConsultancyManager";
 import { useBusinessTab } from "@/src/store/businessTabStore";
 import { getAllowedBusinessLayers, getDefaultBusinessTab, isTradeProviderAccount } from "@/src/lib/accountRoles";
+import { evaluateBookkeepingAccess } from "@/src/lib/bookkeepingCore";
 
 export default function BusinessDashboard() {
   const { user, profile, setIsTradeBotOpen } = useAuth();
@@ -105,6 +106,11 @@ export default function BusinessDashboard() {
   const isSubscribed = profile?.subscriptionId && profile?.subscriptionStatus === "active";
   const jobLimit = isSubscribed ? (profile?.jobLimit || 50) : 10; // Default limits if not in profile
   const usagePercent = Math.min(100, (stats.total / jobLimit) * 100);
+  const propertyBookkeepingAccess = evaluateBookkeepingAccess(profile);
+  const showPropertyBookkeepingCard =
+    propertyBookkeepingAccess.phaseLive &&
+    (propertyBookkeepingAccess.roleGroup === "agency_property" ||
+      propertyBookkeepingAccess.roleGroup === "landlord");
 
   return (
     <div className="pb-24">
@@ -183,6 +189,47 @@ export default function BusinessDashboard() {
               </div>
             </Link>
           </div>
+
+          {showPropertyBookkeepingCard && (
+            <div className="bg-white rounded-xl border border-black p-3.5 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <div className="w-9 h-9 rounded-lg bg-slate-900 text-white border border-black flex items-center justify-center shrink-0">
+                  <Calculator className="w-4 h-4" />
+                </div>
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h4 className="font-black text-[13px] text-black leading-tight">
+                      {propertyBookkeepingAccess.roleGroup === "agency_property"
+                        ? "Agency & Property Management Bookkeeping"
+                        : "Landlord Bookkeeping & SA105 Tax Pack"}
+                    </h4>
+                    <span className="text-[10px] font-black text-black bg-slate-100 border border-black px-1.5 py-0.5 rounded-md">
+                      {propertyBookkeepingAccess.isTopTierUnlimited
+                        ? "Included Free Forever"
+                        : propertyBookkeepingAccess.hasPaidAddonSubscription
+                        ? "Add-On Active"
+                        : propertyBookkeepingAccess.isTrial
+                        ? `${propertyBookkeepingAccess.trialDaysRemaining}d Trial`
+                        : propertyBookkeepingAccess.canStartTrial
+                        ? "1-Month Free Trial"
+                        : `£${propertyBookkeepingAccess.monthlyAddonPriceGbp.toFixed(2)}/mo`}
+                    </span>
+                  </div>
+                  <p className="text-[11px] font-medium text-black leading-snug">
+                    {propertyBookkeepingAccess.roleGroup === "agency_property"
+                      ? "Separate Agency Operating P&L from Landlord / Client Recharges (Section C), auto-sync Gotham SaaS charges, and export VAT-ready Accountant Packs."
+                      : "Track rental income per property, separate Section 24 mortgage interest, and export HMRC SA105 Accountant Packs."}
+                  </p>
+                </div>
+              </div>
+              <Link
+                to="/bookkeeping"
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-black text-xs border border-black flex items-center justify-center gap-1.5 shrink-0 transition"
+              >
+                <Calculator className="w-4 h-4" /> Open Bookkeeping
+              </Link>
+            </div>
+          )}
 
           {/* Active Portfolio Section (Removed) */}
           <div className="space-y-4">

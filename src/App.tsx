@@ -22,6 +22,7 @@ import {
   isPropertyBusinessAccount,
   isTradeProviderAccount,
 } from "./lib/accountRoles";
+import { resolveBookkeepingRoleGroup } from "./lib/bookkeepingCore";
 import PlatformSwitcher from "./components/shared/PlatformSwitcher";
 import { AppUpdateModal } from "./components/common/AppUpdateModal";
 import { ShareViewModal } from "./components/ShareViewModal";
@@ -112,6 +113,9 @@ const TenantReportPortal = lazyWithRetry(() => import("./components/TenantReport
 const PublicPropertyPassportView = lazyWithRetry(() => import("./components/property/PublicPropertyPassportView"));
 const MoveInLanding = lazyWithRetry(() => import("./components/property/MoveInLanding"));
 const ClaimPassportPage = lazyWithRetry(() => import("./components/property/ClaimPassportPage"));
+const SiteVisitWorkspace = lazyWithRetry(() => import("./components/SiteVisitWorkspace"));
+const PublicSiteVisitInvoicePage = lazyWithRetry(() => import("./components/PublicSiteVisitInvoicePage"));
+const BookkeepingWorkspace = lazyWithRetry(() => import("./components/BookkeepingWorkspace"));
 
 const PageSkeleton = () => (
   <div className="flex h-[50vh] items-center justify-center">
@@ -292,7 +296,7 @@ function WebPushRuntimeBridge() {
   return null;
 }
 
-type RoleGroup = "admin" | "ecosystem" | "trader" | "consultancy" | "business" | "driver" | "corporate";
+type RoleGroup = "admin" | "ecosystem" | "trader" | "consultancy" | "bookkeeping" | "business" | "driver" | "corporate";
 
 function hasRoleAccess(profile: any, allowed: RoleGroup): boolean {
   if (!profile) return false;
@@ -310,6 +314,16 @@ function hasRoleAccess(profile: any, allowed: RoleGroup): boolean {
       return isEcosystemUser || isTradeProviderAccount(profile);
     case "consultancy":
       return isEcosystemUser || isConsultancyAccount(profile);
+    case "bookkeeping": {
+      const bkGroup = resolveBookkeepingRoleGroup(profile);
+      return (
+        isEcosystemUser ||
+        isTradeProviderAccount(profile) ||
+        isConsultancyAccount(profile) ||
+        bkGroup === "landlord" ||
+        bkGroup === "agency_property"
+      );
+    }
     case "business":
       return (
         isEcosystemUser ||
@@ -448,6 +462,7 @@ export default function App() {
             <Route path="/team-invite" element={<InviteAcceptPage kind="business_team" />} />
             <Route path="/payment-success" element={<RidePaymentResult mode="success" />} />
             <Route path="/payment-failed" element={<RidePaymentResult mode="failed" />} />
+            <Route path="/pay/invoice/:invoiceId" element={<PublicSiteVisitInvoicePage />} />
           {!user ? (
             <>
               <Route path="/profile/:id" element={<PublicProfile />} />
@@ -497,6 +512,11 @@ export default function App() {
                 <Route path="availability" element={<RoleRoute allowed="trader"><Availability /></RoleRoute>} />
                 <Route path="analytics" element={<Analytics />} />
                 <Route path="billing" element={(profile?.role === "driver" || profile?.role === "fleet_driver") ? <DriverEarnings /> : <BillingManager />} />
+                <Route path="site-visits" element={<SiteVisitWorkspace />} />
+                <Route path="bookkeeping" element={<RoleRoute allowed="bookkeeping"><BookkeepingWorkspace /></RoleRoute>} />
+                <Route path="consultancy/bookkeeping" element={<RoleRoute allowed="bookkeeping"><BookkeepingWorkspace /></RoleRoute>} />
+                <Route path="portfolio/bookkeeping" element={<RoleRoute allowed="bookkeeping"><BookkeepingWorkspace /></RoleRoute>} />
+                <Route path="gotham-portal/bookkeeping" element={<RoleRoute allowed="bookkeeping"><BookkeepingWorkspace /></RoleRoute>} />
                 <Route path="team" element={<RoleRoute allowed="business"><BusinessTeamManagement /></RoleRoute>} />
                 <Route path="find-trades" element={<FindTrades />} />
                 <Route path="admin" element={<RoleRoute allowed="admin"><MasterAdminLayout /></RoleRoute>} />

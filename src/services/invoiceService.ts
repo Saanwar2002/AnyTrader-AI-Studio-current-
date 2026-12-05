@@ -3,6 +3,7 @@ import { doc, getDoc } from "firebase/firestore";
 import { calculatePayoutBreakdown, normalizeTraderTier } from "./stripeIntegrationService";
 import { exportInvoicesToSheets } from "./googleSheetsService";
 import { evaluateVatEligibility } from "../lib/vatValidation";
+import { hasActiveSiteVisitSubscription } from "../lib/siteVisitEntitlements";
 
 export interface InvoiceData {
   id?: string;
@@ -27,7 +28,7 @@ export interface InvoiceData {
     accountNumber?: string;
   };
   tier: "free" | "pro";
-  status: "paid" | "unpaid" | "pending" | "void";
+  status: "paid" | "unpaid" | "pending" | "void" | "draft" | "part_paid";
   createdAt: any;
   dueDate: string;
   laborAmount: number;
@@ -38,8 +39,32 @@ export interface InvoiceData {
   totalAmount: number;
   isBrandedPro: boolean;
   notes?: string;
-  source?: "manual" | "job";
+  source?: "manual" | "job" | "site_visit";
   items?: Array<{ description: string; amount: number }>;
+  amountPaid?: number;
+  approvalStatus?: "pending_approval" | "approved" | "rejected";
+  voidReason?: string;
+  lines?: Array<{
+    description: string;
+    quantity: number;
+    unit: string;
+    unitPrice: number;
+    vatRate: number;
+    lineSubtotal: number;
+    lineVat: number;
+    lineTotal: number;
+  }>;
+  serviceRecord?: {
+    visitId?: string;
+    engineerName?: string;
+    arrivedAt?: string;
+    departedAt?: string;
+    completedAt?: string;
+    workSummary?: string;
+    photoCount?: number;
+    photos?: Array<{ kind?: string; caption?: string; capturedAt?: string }>;
+    signature?: { signerName?: string; signedAt?: string; downloadUrl?: string } | null;
+  };
 }
 
 /**
@@ -59,7 +84,8 @@ export function isProInvoiceUser(tradespersonProfile: any): boolean {
     tierGrantsInvoicePro ||
     tradespersonProfile.hasVerifiedVideoProSubscription ||
     tradespersonProfile.isProInvoiceSubscriber ||
-    tradespersonProfile.isPro
+    tradespersonProfile.isPro ||
+    hasActiveSiteVisitSubscription(tradespersonProfile)
   );
 }
 
@@ -395,11 +421,24 @@ export async function downloadInvoicePDF(invoice: InvoiceData): Promise<void> {
   // Table Header
   doc.setFillColor(15, 23, 42);
   doc.rect(15, y, 180, 8, "F");
-  doc.setTextColor(255, 255, 255);
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(9);
-  doc.text("ITEM DESCRIPTION", 20, y + 5.5);
-  doc.text("AMOUNT (£)", 185, y + 5.5, { align: "right" });
+  const richLines = Array.isArray(invoice.lines) && invoice.lines.length > 0 ? invoice.lines : null;
+
+  if (richLines) {
+    doc.setTextColor(255, 255, 255);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(8.5);
+    doc.text("ITEM DESCRIPTION", 18, y + 5.5);
+    doc.text("QTY", 118, y + 5.5, { align: "right" });
+    doc.text("UNIT (£)", 142, y + 5.5, { align: "right" });
+    doc.text("VAT", 160, y + 5.5, { align: "right" });
+    doc.text("TOTAL (£)", 190, y + 5.5, { align: "right" });
+  } else {
+    doc.setTextColor(255, 255, 255);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(9);
+    doc.text("ITEM DESCRIPTION", 20, y + 5.5);
+    doc.text("AMOUNT (£)", 185, y + 5.5, { align: "right" });
+  }
 
   y += 8;
 
@@ -408,18 +447,40 @@ export async function downloadInvoicePDF(invoice: InvoiceData): Promise<void> {
   doc.setTextColor(30, 41, 59);
 
   // Recompute display figures consistently so printed lines + summary always sum identically
-  const customItems = Array.isArray(invoice.items) && invoice.items.length > 0 ? invoice.items : null;
+  const customItems = !richLines && Array.isArray(invoice.items) && invoice.items.length > 0 ? invoice.items : null;
   const materialsAmount = Math.round(Number(invoice.materialsAmount || 0) * 100) / 100;
   const rawLaborAmount = Math.round(Number(invoice.laborAmount || 0) * 100) / 100;
   const platformFee = Math.round(Number(invoice.platformFee || 0) * 100) / 100;
-  const expectedSubtotal = customItems
+  const expectedSubtotal = richLines
+    ? Math.round(richLines.reduce((sum, l) => sum + Number(l?.lineSubtotal ?? (l.quantity * l.unitPrice)), 0) * 100) / 100
+    : customItems
     ? Math.round(customItems.reduce((sum, item) => sum + Number(item?.amount || 0), 0) * 100) / 100
     : Math.round((rawLaborAmount + materialsAmount) * 100) / 100;
   const subtotal = Math.round(Number(invoice.subtotal ?? expectedSubtotal) * 100) / 100;
   const vatAmount = Math.round(Number(invoice.vatAmount || 0) * 100) / 100;
   const totalAmount = Math.round((subtotal + vatAmount) * 100) / 100;
 
-  if (customItems) {
+  if (richLines) {
+    doc.setFontSize(8.5);
+    for (const line of richLines) {
+      if (y > 235) {
+        doc.addPage();
+        y = 20;
+      }
+      const lineDesc = String(line.description || "Trade Service").slice(0, 56);
+      const qtyLabel = `${Number(line.quantity || 1)} ${String(line.unit || "ea")}`.slice(0, 12);
+      const unitAmt = Math.round(Number(line.unitPrice || 0) * 100) / 100;
+      const lineVatRate = Number(line.vatRate || 0);
+      const lineNet = Math.round(Number(line.lineSubtotal ?? (Number(line.quantity || 1) * unitAmt)) * 100) / 100;
+      doc.text(lineDesc, 18, y + 6);
+      doc.text(qtyLabel, 118, y + 6, { align: "right" });
+      doc.text(`£${unitAmt.toFixed(2)}`, 142, y + 6, { align: "right" });
+      doc.text(`${lineVatRate}%`, 160, y + 6, { align: "right" });
+      doc.text(`£${lineNet.toFixed(2)}`, 190, y + 6, { align: "right" });
+      doc.line(15, y + 9, 195, y + 9);
+      y += 9;
+    }
+  } else if (customItems) {
     for (const item of customItems) {
       if (y > 235) {
         doc.addPage();
@@ -514,6 +575,60 @@ export async function downloadInvoicePDF(invoice: InvoiceData): Promise<void> {
     doc.text(`Reference: ${invoice.invoiceNumber}`, 20, y + 17);
 
     y += 28;
+  }
+
+  // Verified Site Visit Service Record & Customer Sign-Off (Site Visit Pro / Escrow Service Record)
+  if (invoice.serviceRecord && (invoice.serviceRecord.workSummary || invoice.serviceRecord.signature)) {
+    if (y > 220) {
+      doc.addPage();
+      y = 20;
+    }
+    const sr = invoice.serviceRecord;
+    const summaryText = String(sr.workSummary || "Completed as inspected.").slice(0, 420);
+    const wrappedSummary = doc.splitTextToSize(summaryText, 170);
+    const boxHeight = Math.min(64, 24 + wrappedSummary.length * 4.5 + (sr.signature ? 10 : 0));
+
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(15, 23, 42);
+    doc.roundedRect(15, y, 180, boxHeight, 2, 2, "FD");
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(8.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text("VERIFIED SITE VISIT SERVICE RECORD", 20, y + 6);
+
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8);
+    doc.setTextColor(51, 65, 85);
+    const engLine = [
+      sr.engineerName ? `Engineer: ${sr.engineerName}` : null,
+      sr.completedAt ? `Completed: ${new Date(sr.completedAt).toLocaleString("en-GB")}` : null,
+      typeof sr.photoCount === "number" ? `Evidence Photos: ${sr.photoCount}` : null,
+    ]
+      .filter(Boolean)
+      .join("  •  ");
+    if (engLine) {
+      doc.text(engLine, 20, y + 11);
+    }
+
+    doc.setTextColor(15, 23, 42);
+    doc.text(wrappedSummary, 20, y + 17);
+
+    if (sr.signature?.signerName) {
+      const sigY = y + boxHeight - 6;
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8);
+      const signedStamp = sr.signature.signedAt
+        ? new Date(sr.signature.signedAt).toLocaleString("en-GB")
+        : "";
+      doc.text(
+        `Customer Sign-Off: ${sr.signature.signerName}${signedStamp ? ` (${signedStamp})` : ""}`,
+        20,
+        sigY
+      );
+    }
+
+    y += boxHeight + 8;
   }
 
   // Footer Notes

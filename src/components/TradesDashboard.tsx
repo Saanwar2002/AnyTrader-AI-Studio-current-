@@ -11,9 +11,14 @@ import {
   Briefcase, Clock, MessageSquare, CheckCircle2, 
   ChevronRight, Star, Search, BarChart3, PoundSterling, ShieldCheck, Zap, UserPlus,
   Image as ImageIcon, Video as VideoIcon, Loader2, MapPin, Share2, Calendar, X, Info, Award, ArrowRight,
-  ChevronDown, ChevronUp, Activity, XCircle, AlertCircle, RotateCw, Settings
+  ChevronDown, ChevronUp, Activity, XCircle, AlertCircle, RotateCw, Settings, ClipboardCheck, Receipt, FileSpreadsheet
 } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
+import {
+  hasActiveSiteVisitSubscription,
+  isSiteVisitEligibleAccount,
+} from "@/src/lib/siteVisitEntitlements";
+import { evaluateBookkeepingAccess } from "@/src/lib/bookkeepingCore";
 import { toast } from "sonner";
 import { cn, getOutwardPostcode, formatJobLocation } from "@/src/lib/utils";
 import { TRADE_CATEGORIES } from "@/src/constants";
@@ -1102,6 +1107,102 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
       
       {/* Auto-scrolling Advertisement Banner */}
       <PartnerAdvertisement />
+
+      {/* Dedicated Private Jobs & Site Visit Pro Quick-Launch Card (Traders & Trade Businesses Only) */}
+      {isSiteVisitEligibleAccount(profile) && (
+        <div className="bg-white rounded-2xl border border-black p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 shadow-sm">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-slate-900 text-white border border-black flex items-center justify-center shrink-0">
+              <ClipboardCheck className="w-5 h-5 text-emerald-400" />
+            </div>
+            <div className="space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm sm:text-base font-black text-black">
+                  Private Jobs &amp; Site Visit to Invoice
+                </h3>
+                <span className="px-2 py-0.5 rounded-md border border-black bg-emerald-50 text-black text-[10px] font-black uppercase">
+                  {hasActiveSiteVisitSubscription(profile) ? "Active" : "28-Day Free Trial"}
+                </span>
+              </div>
+              <p className="text-xs font-medium text-black leading-snug">
+                Running an off-platform private job? Capture site photos, customer signature &amp; issue a branded invoice with a 1-tap Stripe Connect pay link (0% platform commission).
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Link
+              to="/site-visits?mode=private&new=1"
+              className="min-h-[44px] px-4 py-2 rounded-xl border border-black bg-slate-900 hover:bg-slate-800 text-white text-xs font-black inline-flex items-center justify-center gap-1.5 transition"
+            >
+              <ClipboardCheck className="w-4 h-4 text-emerald-400" />
+              New Private Job Visit
+            </Link>
+            <Link
+              to="/site-visits"
+              className="min-h-[44px] px-3.5 py-2 rounded-xl border border-black bg-slate-50 hover:bg-slate-100 text-black text-xs font-black inline-flex items-center justify-center transition"
+            >
+              Open Workspace
+            </Link>
+          </div>
+        </div>
+      )}
+
+      {/* Phase 1 Bookkeeping, Expenses & Accountant Pack Quick-Launch Card (Trades & Field Services) */}
+      {(() => {
+        const bkAccess = evaluateBookkeepingAccess(profile);
+        if (!bkAccess.eligible || !bkAccess.phaseLive) return null;
+        const badgeLabel = bkAccess.isTopTierUnlimited
+          ? bkAccess.includedVia === "site_visit_team"
+            ? "Included Free (Site Visit Team)"
+            : "Included Free (Platinum)"
+          : bkAccess.hasPaidAddonSubscription
+          ? `Active (£${bkAccess.monthlyAddonPriceGbp.toFixed(2)}/mo)`
+          : bkAccess.isTrial
+          ? `Trial Active (${bkAccess.trialDaysRemaining}d left)`
+          : bkAccess.canStartTrial
+          ? "1-Month Free Trial"
+          : bkAccess.isReadOnlyArchive
+          ? "Read-Only HMRC Archive"
+          : `£${bkAccess.monthlyAddonPriceGbp.toFixed(2)}/mo or Top Tier`;
+        return (
+          <div className="bg-white rounded-2xl border border-black p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 shadow-sm">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-slate-900 text-white border border-black flex items-center justify-center shrink-0">
+                <Receipt className="w-5 h-5 text-amber-300" />
+              </div>
+              <div className="space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm sm:text-base font-black text-black">
+                    Bookkeeping, Expenses &amp; Accountant Pack
+                  </h3>
+                  <span className="px-2 py-0.5 rounded-md border border-black bg-amber-50 text-black text-[10px] font-black uppercase">
+                    {badgeLabel}
+                  </span>
+                </div>
+                <p className="text-xs font-medium text-black leading-snug">
+                  Auto-records AnyTrader income, commissions &amp; subscriptions, logs job expenses with AI receipt scanning &amp; HMRC mileage, and exports Monthly, Quarterly &amp; Tax Year PDF/CSV packs.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Link
+                to="/bookkeeping?tab=add_expense"
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-black bg-slate-900 hover:bg-slate-800 text-white text-xs font-black inline-flex items-center justify-center gap-1.5 transition"
+              >
+                <Receipt className="w-4 h-4 text-amber-300" />
+                + Record Expense
+              </Link>
+              <Link
+                to="/bookkeeping?tab=accountant_pack"
+                className="min-h-[44px] px-3.5 py-2 rounded-xl border border-black bg-slate-50 hover:bg-slate-100 text-black text-xs font-black inline-flex items-center justify-center gap-1.5 transition"
+              >
+                <FileSpreadsheet className="w-4 h-4 text-black" />
+                Accountant Pack
+              </Link>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* TradeOS Financials & Cash Flow Engine */}
       <FinancialDashboardWidget />

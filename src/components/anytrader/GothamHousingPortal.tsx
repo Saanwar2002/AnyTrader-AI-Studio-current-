@@ -891,6 +891,14 @@ export default function GothamHousingPortal() {
           </div>
 
           <div className="flex flex-wrap items-center gap-3 shrink-0">
+            <Link
+              to="/gotham-portal/bookkeeping"
+              className="px-4 py-3 bg-white hover:bg-slate-100 text-black font-black text-xs rounded-2xl border border-black shadow-lg flex items-center gap-2 transition active:scale-95"
+            >
+              <Receipt className="w-4 h-4 text-black" />
+              <span>Bookkeeping & P&L</span>
+            </Link>
+
             <button
               onClick={() => {
                 setCalculatorDoors(Math.max(10, totalUnits || purchasedDoors || 100));
@@ -1345,7 +1353,7 @@ export default function GothamHousingPortal() {
                           </div>
                         </div>
 
-                        <div className="flex items-center justify-between pt-2 text-xs border-t border-slate-200">
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs border-t border-slate-200">
                           <div className="text-slate-700 font-medium">
                             {estateAwaabAlerts > 0 ? (
                               <span className="text-rose-700 font-black">
@@ -1356,13 +1364,21 @@ export default function GothamHousingPortal() {
                             )}
                           </div>
 
-                          <div className="text-right">
-                            <span className="text-[10px] text-slate-500 block font-bold uppercase">
-                              SaaS License Share
-                            </span>
-                            <span className="font-black text-indigo-700">
-                              £{estateSaasFee.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/mo
-                            </span>
+                          <div className="flex items-center gap-3">
+                            <Link
+                              to={`/bookkeeping?propertyId=${encodeURIComponent(estate.id)}&propertyLabel=${encodeURIComponent(estate.name)}`}
+                              className="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-black font-black text-[11px] border border-black inline-flex items-center gap-1.5 transition"
+                            >
+                              <Receipt className="w-3.5 h-3.5" /> Estate Ledger
+                            </Link>
+                            <div className="text-right">
+                              <span className="text-[10px] text-slate-500 block font-bold uppercase">
+                                SaaS License Share
+                              </span>
+                              <span className="font-black text-indigo-700">
+                                £{estateSaasFee.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/mo
+                              </span>
+                            </div>
                           </div>
                         </div>
                       </div>
@@ -1779,6 +1795,7 @@ export default function GothamHousingPortal() {
                           <th className="px-6 py-4 text-center">Managed Units</th>
                           <th className="px-6 py-4">Licensing Rate</th>
                           <th className="px-6 py-4 text-right">Monthly SaaS Contribution</th>
+                          <th className="px-6 py-4 text-right">Ledger</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200 font-semibold text-black">
@@ -1801,6 +1818,14 @@ export default function GothamHousingPortal() {
                               </td>
                               <td className="px-6 py-4 text-right font-black text-black text-sm">
                                 £{estateSaasFee.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                              <td className="px-6 py-4 text-right">
+                                <Link
+                                  to={`/bookkeeping?propertyId=${encodeURIComponent(est.id)}&propertyLabel=${encodeURIComponent(est.name)}`}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-black font-black text-[11px] border border-black transition"
+                                >
+                                  <Receipt className="w-3 h-3" /> Open
+                                </Link>
                               </td>
                             </tr>
                           );

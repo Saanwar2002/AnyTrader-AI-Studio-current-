@@ -21,6 +21,18 @@ import {
   sanitizeAdWalletTopupGbp,
   sanitizeBannerDurationDays,
 } from "../lib/adPricing.ts";
+import {
+  isSiteVisitEligibleAccount,
+  resolveSiteVisitAdminConfig,
+  resolveSiteVisitPlanKeyFromPriceId,
+  resolveSiteVisitPlanOffer,
+  SITE_VISIT_PLAN_SPECS,
+} from "../lib/siteVisitEntitlements.ts";
+import {
+  BOOKKEEPING_ADDON_PRICE_GBP_DEFAULT,
+  evaluateBookkeepingAccess,
+  resolveBookkeepingAdminConfig,
+} from "../lib/bookkeepingCore.ts";
 
 export { DEFAULT_ANYTRADER_COMMISSIONS, DEFAULT_ANYTRADER_COMMISSION_CAP_GBP };
 
@@ -128,6 +140,42 @@ export const SERVER_PRICING_CATALOG: Record<string, CatalogItem> = {
     mode: "subscription",
     interval: "month",
     description: "Real-time customer appointment booking & availability calendar sync",
+  },
+  price_site_visit_solo: {
+    id: "price_site_visit_solo",
+    name: SITE_VISIT_PLAN_SPECS.solo.name,
+    amountPence: Math.round(SITE_VISIT_PLAN_SPECS.solo.standardMonthlyPriceGbp * 100), // £19.00/mo
+    currency: "gbp",
+    mode: "subscription",
+    interval: "month",
+    description: "Site Visit to Invoice Solo — 1 seat, 20 Site Visit invoices/mo, photos, signatures & Stripe Connect pay links",
+  },
+  price_site_visit_pro: {
+    id: "price_site_visit_pro",
+    name: SITE_VISIT_PLAN_SPECS.pro.name,
+    amountPence: Math.round(SITE_VISIT_PLAN_SPECS.pro.standardMonthlyPriceGbp * 100), // £39.00/mo
+    currency: "gbp",
+    mode: "subscription",
+    interval: "month",
+    description: "Site Visit to Invoice Pro — up to 3 seats, 100 Site Visit invoices/mo, office approval queue & WhatsApp delivery",
+  },
+  price_site_visit_team: {
+    id: "price_site_visit_team",
+    name: SITE_VISIT_PLAN_SPECS.team.name,
+    amountPence: Math.round(SITE_VISIT_PLAN_SPECS.team.standardMonthlyPriceGbp * 100), // £79.00/mo
+    currency: "gbp",
+    mode: "subscription",
+    interval: "month",
+    description: "Site Visit to Invoice Team — up to 10 seats, 300 Site Visit invoices/mo, full sub-roles, accounting exports & Bookkeeping included free",
+  },
+  price_bookkeeping_addon: {
+    id: "price_bookkeeping_addon",
+    name: "AnyTrader Bookkeeping & Accountant Pack",
+    amountPence: Math.round(BOOKKEEPING_ADDON_PRICE_GBP_DEFAULT * 100), // £9.99/mo
+    currency: "gbp",
+    mode: "subscription",
+    interval: "month",
+    description: "Unlimited UK HMRC bookkeeping, AI receipt scanning, mileage tracking & Monthly/Quarterly/Tax-Year PDF + CSV Accountant Packs (free on Platinum Enterprise & Site Visit Team)",
   },
 
   // One-off Platform Fees
@@ -903,6 +951,129 @@ export async function resolveAuthoritativeLineItem(
       metadata: {
         type: "appointments",
         subscriptionType: "appointments",
+        userId: authUid,
+      },
+    };
+  }
+
+  const matchedSiteVisitPlan =
+    resolveSiteVisitPlanKeyFromPriceId(body.priceId) ||
+    (!hasExplicitMembershipPriceId &&
+    (metadata.type === "site_visit_subscription" || metadata.subscriptionType === "site_visit")
+      ? resolveSiteVisitPlanKeyFromPriceId(metadata.siteVisitPlan || body.siteVisitPlan || body.planKey)
+      : null);
+
+  if (matchedSiteVisitPlan) {
+    const adminCfg = resolveSiteVisitAdminConfig(globalConfig);
+    if (!adminCfg.enabled) {
+      throw new ForbiddenError("Site Visit to Invoice subscriptions are currently paused by platform administration.");
+    }
+
+    let callerData: Record<string, any> | null = null;
+    if (firestoreDb && authUid) {
+      const callerSnap = await firestoreDb.collection("users").doc(authUid).get();
+      callerData = callerSnap?.exists
+        ? (typeof callerSnap.data === "function" ? callerSnap.data() : callerSnap.data)
+        : null;
+    }
+
+    if (callerData && !isSiteVisitEligibleAccount(callerData)) {
+      throw new ForbiddenError(
+        "Site Visit to Invoice is exclusively available to AnyTrader Tradespeople and Trade Business accounts."
+      );
+    }
+
+    const offer = resolveSiteVisitPlanOffer(matchedSiteVisitPlan, callerData, globalConfig);
+    if (offer.includedViaPlatinum || offer.effectiveAmountPence <= 0) {
+      throw new BadRequestError(
+        "Site Visit Solo is already included at £0/mo with your active Platinum Enterprise plan. Activate it directly without checkout."
+      );
+    }
+
+    return {
+      mode: "subscription",
+      isClientMoney: false,
+      authoritativeAmountPence: offer.effectiveAmountPence,
+      lineItem: {
+        price_data: {
+          currency: "gbp",
+          unit_amount: offer.effectiveAmountPence,
+          recurring: { interval: "month" },
+          product_data: {
+            name: offer.discountBadge ? `${offer.name} (${offer.discountBadge})` : offer.name,
+            description: `${offer.seatLimit} seat${offer.seatLimit > 1 ? "s" : ""}, ${offer.monthlyInvoiceLimit} Site Visit invoices/month`,
+          },
+        },
+        quantity: 1,
+      },
+      metadata: {
+        type: "site_visit_subscription",
+        subscriptionType: "site_visit",
+        siteVisitPlan: offer.planKey,
+        siteVisitInvoiceLimit: String(offer.monthlyInvoiceLimit),
+        siteVisitSeatLimit: String(offer.seatLimit),
+        appliedDiscountPct: String(offer.discountPct),
+        userId: authUid,
+      },
+    };
+  }
+
+  const isBookkeepingAddonRequest =
+    body.priceId === "price_bookkeeping_addon" ||
+    (!hasExplicitMembershipPriceId &&
+      (metadata.type === "bookkeeping_subscription" ||
+        metadata.subscriptionType === "bookkeeping" ||
+        String(body.tierName || "").toLowerCase().includes("bookkeeping")));
+
+  if (isBookkeepingAddonRequest) {
+    const adminCfg = resolveBookkeepingAdminConfig(globalConfig);
+    if (!adminCfg.enabled) {
+      throw new ForbiddenError("AnyTrader Bookkeeping subscriptions are currently paused by platform administration.");
+    }
+
+    let callerData: Record<string, any> | null = null;
+    if (firestoreDb && authUid) {
+      const callerSnap = await firestoreDb.collection("users").doc(authUid).get();
+      callerData = callerSnap?.exists
+        ? (typeof callerSnap.data === "function" ? callerSnap.data() : callerSnap.data)
+        : null;
+    }
+
+    if (callerData) {
+      const access = evaluateBookkeepingAccess(callerData, globalConfig);
+      if (!access.eligible || !access.phaseLive) {
+        throw new ForbiddenError(
+          access.ineligibleReason ||
+            "AnyTrader Bookkeeping is not currently available for this account type."
+        );
+      }
+      if (access.isTopTierUnlimited) {
+        throw new BadRequestError(
+          `Bookkeeping is already included free with your ${access.tierLabel} subscription — no extra £${adminCfg.monthlyAddonPriceGbp.toFixed(2)}/mo charge required.`
+        );
+      }
+    }
+
+    const authoritativeAmountPence = Math.round(adminCfg.monthlyAddonPriceGbp * 100);
+    return {
+      mode: "subscription",
+      isClientMoney: false,
+      authoritativeAmountPence,
+      lineItem: {
+        price_data: {
+          currency: "gbp",
+          unit_amount: authoritativeAmountPence,
+          recurring: { interval: "month" },
+          product_data: {
+            name: SERVER_PRICING_CATALOG.price_bookkeeping_addon.name,
+            description: SERVER_PRICING_CATALOG.price_bookkeeping_addon.description,
+          },
+        },
+        quantity: 1,
+      },
+      metadata: {
+        type: "bookkeeping_subscription",
+        subscriptionType: "bookkeeping",
         userId: authUid,
       },
     };

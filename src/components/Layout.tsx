@@ -1,5 +1,5 @@
 import { Link, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { Home, Briefcase, MessageSquare, User as UserIcon, PlusCircle, Plus, Bell, LogOut, AlertCircle, PoundSterling, Search, Bot, Shield, Users, AlertTriangle, Calendar, X, BarChart3, LayoutGrid, Zap, ShoppingCart, Loader2, ChevronRight, Wrench, Hammer, HardHat, Droplets, Paintbrush, Truck, Scissors, Wind, Thermometer, PenTool, Box, ChevronDown, CreditCard, Menu, Star, MapPin, Repeat, Car, Heart, ShieldAlert, Phone, Download, Ban, Info, Bookmark, Clock, ClipboardList, RefreshCw, Wifi, WifiOff } from "lucide-react";
+import { Home, Briefcase, MessageSquare, User as UserIcon, PlusCircle, Plus, Bell, LogOut, AlertCircle, PoundSterling, Search, Bot, Shield, Users, AlertTriangle, Calendar, X, BarChart3, LayoutGrid, Zap, ShoppingCart, Loader2, ChevronRight, Wrench, Hammer, HardHat, Droplets, Paintbrush, Truck, Scissors, Wind, Thermometer, PenTool, Box, ChevronDown, CreditCard, Menu, Star, MapPin, Repeat, Car, Heart, ShieldAlert, Phone, Download, Ban, Info, Bookmark, Clock, ClipboardList, Receipt, RefreshCw, Wifi, WifiOff, Calculator } from "lucide-react";
 import { cn } from "@/src/lib/utils";
 import { logout, db, collection, query, where, onSnapshot, handleFirestoreError, OperationType, doc, updateDoc, arrayRemove, orderBy, limit, arrayUnion } from "@/src/firebase";
 import { useAuth } from "./AuthProvider";
@@ -30,6 +30,7 @@ import {
   isEcosystemManagerAccount,
   isTradeProviderAccount,
 } from "@/src/lib/accountRoles";
+import { resolveBookkeepingRoleGroup } from "@/src/lib/bookkeepingCore";
 
 const getIconComponent = (iconName: string) => {
   const icons: any = { Wrench, Hammer, HardHat, Shield, Zap, Droplets, Paintbrush, Truck, Scissors, Wind, Thermometer, Briefcase, PenTool, Box };
@@ -376,11 +377,19 @@ export default function Layout() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location.pathname]);
 
+  const bookkeepingRoleGroup = resolveBookkeepingRoleGroup(profile);
+  const isLandlordBookkeepingAccount = bookkeepingRoleGroup === "landlord";
+  const isPropertyBookkeepingAccount =
+    bookkeepingRoleGroup === "landlord" || bookkeepingRoleGroup === "agency_property";
+
   const homeownerNav = [
     { name: "Home", path: "/", icon: Home, isCta: false },
     { name: "Find Trades", path: "/find-trades", icon: Search, isCta: false },
     { name: "Post Job", path: "/post-job", icon: PlusCircle, isCta: true },
     { name: "Hiring Jobs", path: "/my-jobs", icon: Briefcase, isCta: false },
+    ...(isLandlordBookkeepingAccount
+      ? [{ name: "Bookkeeping", path: "/bookkeeping", icon: Calculator, isCta: false }]
+      : []),
     { name: "Messages", path: "/messages", icon: MessageSquare, isCta: false },
   ];
 
@@ -391,6 +400,8 @@ export default function Layout() {
     { name: "Hire Trades", path: "/find-trades", icon: HardHat, isCta: false },
     { name: "Quotes", path: "/my-quotes", icon: PoundSterling, isCta: false },
     { name: "Trade Jobs", path: "/trade-jobs", icon: Briefcase, isCta: false },
+    { name: "Site Visits", path: "/site-visits", icon: ClipboardList, isCta: false },
+    { name: "Bookkeeping", path: "/bookkeeping", icon: Receipt, isCta: false },
     { name: "Messages", path: "/messages", icon: MessageSquare, isCta: false },
   ];
 
@@ -411,6 +422,9 @@ export default function Layout() {
     { name: "HQ", path: "/", icon: Home, isCta: false },
     { name: "Portfolio", path: "/portfolio", icon: LayoutGrid, isCta: false },
     { name: "Projects", path: "/my-jobs", icon: Briefcase, isCta: false },
+    ...(isPropertyBookkeepingAccount
+      ? [{ name: "Bookkeeping", path: "/bookkeeping", icon: Calculator, isCta: false }]
+      : []),
     { name: "Post Project", path: "/post-job", icon: PlusCircle, isCta: true },
     { name: "Team", path: "/team", icon: Users, isCta: false },
     { name: "Analytics", path: "/analytics", icon: BarChart3, isCta: false },
@@ -421,6 +435,9 @@ export default function Layout() {
     { name: "MHQ", path: "/", icon: Home, isCta: false },
     { name: "Portfolio", path: "/portfolio", icon: LayoutGrid, isCta: false },
     { name: "Projects", path: "/my-jobs", icon: Briefcase, isCta: false },
+    ...(isPropertyBookkeepingAccount
+      ? [{ name: "Bookkeeping", path: "/bookkeeping", icon: Calculator, isCta: false }]
+      : []),
     { name: "Hire Trades", path: "/find-trades", icon: Search, isCta: true, state: { isB2B: true } },
     { name: "Analytics", path: "/analytics", icon: BarChart3, isCta: false },
     { name: "Messages", path: "/messages", icon: MessageSquare, isCta: false },
@@ -447,6 +464,8 @@ export default function Layout() {
     { name: "Calendar", path: "/trader/calendar", icon: Calendar, isCta: false },
     { name: "Quotes", path: "/my-quotes", icon: PoundSterling, isCta: false },
     { name: "Trade Jobs", path: "/trade-jobs", icon: Briefcase, isCta: false },
+    { name: "Site Visits", path: "/site-visits", icon: ClipboardList, isCta: false },
+    { name: "Bookkeeping", path: "/bookkeeping", icon: Receipt, isCta: false },
     { name: "Team", path: "/team", icon: Users, isCta: false },
     { name: "Messages", path: "/messages", icon: MessageSquare, isCta: false },
   ];
@@ -470,6 +489,7 @@ export default function Layout() {
       { name: "HQ", path: "/", icon: Home, isCta: false },
       { name: "Sessions", path: "/consultancy/calendar", icon: Calendar, isCta: false },
       { name: "Clients", path: "/consultancy/clients", icon: Users, isCta: false },
+      { name: "Bookkeeping", path: "/bookkeeping", icon: Calculator, isCta: false },
       { name: "Schedule", path: "/consultancy/new", icon: PlusCircle, isCta: true },
       { name: "Messages", path: "/messages", icon: MessageSquare, isCta: false },
     ];
@@ -478,6 +498,7 @@ export default function Layout() {
       { name: "HQ", path: "/", icon: Home, isCta: false },
       { name: "Clients", path: "/consultancy/clients", icon: Users, isCta: false },
       { name: "Projects", path: "/consultancy/projects", icon: Briefcase, isCta: false },
+      { name: "Bookkeeping", path: "/bookkeeping", icon: Calculator, isCta: false },
       { name: "Schedule", path: "/consultancy/new", icon: PlusCircle, isCta: true },
       { name: "Messages", path: "/messages", icon: MessageSquare, isCta: false },
     ];
@@ -486,6 +507,7 @@ export default function Layout() {
       { name: "HQ", path: "/", icon: Home, isCta: false },
       { name: "Projects", path: "/consultancy/projects", icon: Briefcase, isCta: false },
       { name: "Proposals", path: "/consultancy/proposals", icon: Clock, isCta: false },
+      { name: "Bookkeeping", path: "/bookkeeping", icon: Calculator, isCta: false },
       { name: "Calendar", path: "/consultancy/calendar", icon: Calendar, isCta: false },
       { name: "Schedule", path: "/consultancy/new", icon: PlusCircle, isCta: true },
       { name: "Messages", path: "/messages", icon: MessageSquare, isCta: false },

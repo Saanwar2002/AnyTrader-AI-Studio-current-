@@ -1,4 +1,4 @@
-export type SubscriptionProduct = "membership" | "landlord" | "gold_driver" | "exclusive_leads" | "video_pro" | "gotham_saas" | "appointments";
+export type SubscriptionProduct = "membership" | "landlord" | "gold_driver" | "exclusive_leads" | "video_pro" | "gotham_saas" | "appointments" | "site_visit" | "bookkeeping";
 
 export function buildSubscriptionLifecyclePatch(product: SubscriptionProduct, subscription: Record<string, any>, isDeleted = false): Record<string, any> {
   const status = isDeleted ? "canceled" : String(subscription.status || "unknown");
@@ -58,6 +58,24 @@ export function buildSubscriptionLifecyclePatch(product: SubscriptionProduct, su
     if (entitled) patch.hasAppointmentsAddon = true;
     else if (terminal) patch.hasAppointmentsAddon = false;
     if (periodEndIso) patch.appointmentsCurrentPeriodEnd = periodEndIso;
+  } else if (product === "site_visit") {
+    patch.siteVisitStatus = isDeleted ? "cancelled" : (status === "canceled" ? "cancelled" : status);
+    patch.siteVisitCancelAtPeriodEnd = Boolean(subscription.cancel_at_period_end);
+    if (entitled) {
+      patch.hasSiteVisitAddon = true;
+      patch.siteVisitIncludedViaPlatinum = false;
+    } else if (terminal) {
+      patch.hasSiteVisitAddon = false;
+      patch.siteVisitPlan = "none";
+      patch.siteVisitIncludedViaPlatinum = false;
+    }
+    if (periodEndIso) patch.siteVisitCurrentPeriodEnd = periodEndIso;
+  } else if (product === "bookkeeping") {
+    patch.bookkeepingSubscriptionStatus = status;
+    patch.bookkeepingCancelAtPeriodEnd = Boolean(subscription.cancel_at_period_end);
+    if (entitled) patch.hasBookkeepingAddon = true;
+    else if (terminal) patch.hasBookkeepingAddon = false;
+    if (periodEndIso) patch.bookkeepingCurrentPeriodEnd = periodEndIso;
   } else {
     patch.gothamSubscriptionStatus = status;
     patch.gothamCancelAtPeriodEnd = Boolean(subscription.cancel_at_period_end);
