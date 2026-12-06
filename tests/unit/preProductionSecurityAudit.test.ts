@@ -257,7 +257,9 @@ describe("Pre-Production Security Audit Safeguards", () => {
       const rules = readRepoFile("firestore.rules");
       expect(rules).toContain("'fleet_driver'");
       expect(rules).toContain("resource.data.get('hasExclusiveAddon', false) == true");
-      expect(rules).toContain("request.resource.data.get('verificationStatus', '') == 'pending'");
+      expect(rules).toContain(
+        "!request.resource.data.diff(resource.data).affectedKeys().hasAny(['verificationDocs', 'verificationStatus', 'insuranceExpiry'])"
+      );
       expect(rules).toContain("request.resource.data.get('videoVerificationStatus', '') in ['pending', 'none']");
       expect(rules).toContain("resource.data.get('managerId', '') == request.auth.uid");
       expect(rules).toContain("request.resource.data.get('managerId', '') == request.auth.uid");

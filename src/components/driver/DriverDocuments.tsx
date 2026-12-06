@@ -1,133 +1,158 @@
-import React, { useState, useRef, useEffect } from "react";
-import { ChevronLeft, ShieldCheck, AlertTriangle, XCircle, ArrowRight, Wrench, Shield, Upload, FileSignature } from "lucide-react";
+import React, { useState, useRef } from "react";
+import { ChevronLeft, ShieldCheck, AlertTriangle, XCircle, ArrowRight, Wrench, Shield, Upload, FileSignature, Car } from "lucide-react";
 import { cn } from "@/src/lib/utils";
 import InsuranceMarketplace from "./InsuranceMarketplace";
 import { useAuth } from "../AuthProvider";
-import { db, doc, updateDoc, arrayUnion, getDoc } from "@/src/firebase";
+import { uploadStorageFile } from "@/src/firebase";
+import { toast } from "sonner";
 
 export default function DriverDocuments({ onBack }: { onBack: () => void }) {
-  const { profile } = useAuth();
+  const { user, profile } = useAuth();
   const [showMarketplace, setShowMarketplace] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploadingDocType, setUploadingDocType] = useState<string | null>(null);
+  const [isUploading, setIsUploading] = useState(false);
+  const [localDocsOverride, setLocalDocsOverride] = useState<any[] | null>(null);
 
-  // Derive insurance expiry and status from profile if available, otherwise fallback
-  const insuranceExpiryDate = profile?.insurance?.expiryDate 
-    ? new Date(profile.insurance.expiryDate) 
-    : new Date(Date.now() + 25 * 24 * 60 * 60 * 1000); // Default to 25 days from now for demo
-  
-  const daysUntilExpiry = Math.ceil((insuranceExpiryDate.getTime() - Date.now()) / (1000 * 60 * 60 * 24));
-  let insStatus = "valid";
-  let insColor = "text-[#00D26A]";
-  let insBg = "bg-[#00D26A]/10";
-  let insExpiryText = `Expires ${insuranceExpiryDate.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}`;
-  let insAction: string | undefined = undefined;
+  const rawInsuranceExpiry = profile?.insurance?.expiryDate || profile?.insuranceExpiry || null;
+  const insuranceExpiryDate = rawInsuranceExpiry ? new Date(rawInsuranceExpiry) : null;
 
-  if (daysUntilExpiry <= 0) {
-    insStatus = "missing";
-    insColor = "text-[#FF3B30]";
-    insBg = "bg-[#FF3B30]/10";
-    insExpiryText = "Expired";
-    insAction = "Renew Now";
-  } else if (daysUntilExpiry <= 28) {
-    insStatus = "expiring";
-    insColor = "text-[#FF9500]";
-    insBg = "bg-[#FF9500]/10";
-    insExpiryText = `Expires in ${daysUntilExpiry} Days`;
-    insAction = "Compare Quotes";
+  const daysUntilExpiry =
+    insuranceExpiryDate && !Number.isNaN(insuranceExpiryDate.getTime())
+      ? Math.ceil((insuranceExpiryDate.getTime() - Date.now()) / (1000 * 60 * 60 * 24))
+      : null;
+
+  let insExpiryText = "Upload required";
+  if (insuranceExpiryDate && daysUntilExpiry !== null) {
+    if (daysUntilExpiry <= 0) {
+      insExpiryText = "Expired";
+    } else if (daysUntilExpiry <= 28) {
+      insExpiryText = `Expires in ${daysUntilExpiry} Days`;
+    } else {
+      insExpiryText = `Expires ${insuranceExpiryDate.toLocaleDateString("en-GB", {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+      })}`;
+    }
   }
 
   const baseDocuments = [
-    { id: "dvla_license", name: "DVLA Driving License", fallbackExpiry: "Expires 12 Oct 2028" },
-    { id: "phv_license", name: "Private Hire License", fallbackExpiry: "Expires 05 May 2025" },
-    { id: "insurance", name: "Hire & Reward Insurance", fallbackExpiry: insExpiryText, originalProvider: profile?.insurance?.provider || "Zego" },
-    { id: "mot", name: "MOT Certificate", fallbackExpiry: "Expires in 14 Days" },
-    { id: "logbook", name: "V5C Logbook", fallbackExpiry: "Upload required" }
+    { id: "dvla_license", name: "DVLA Driving License", fallbackExpiry: "Upload required" },
+    { id: "phv_license", name: "Private Hire License", fallbackExpiry: "Upload required" },
+    {
+      id: "insurance",
+      name: "Hire & Reward Insurance",
+      fallbackExpiry: insExpiryText,
+      originalProvider: profile?.insurance?.provider || profile?.insuranceProvider || "Hire & Reward",
+    },
+    { id: "mot", name: "MOT Certificate", fallbackExpiry: "Upload required" },
+    { id: "logbook", name: "V5C Logbook", fallbackExpiry: "Upload required" },
   ];
 
-  const verificationDocs = profile?.verificationDocs || [];
+  const verificationDocs = localDocsOverride ?? profile?.verificationDocs ?? [];
 
-  const documents = baseDocuments.map(baseDoc => {
+  const documents = baseDocuments.map((baseDoc) => {
     const uploadedDoc = verificationDocs.find((d: any) => d.type === baseDoc.id);
 
     if (uploadedDoc) {
-      if (uploadedDoc.status === 'pending') {
+      if (uploadedDoc.pendingRenewal?.status === "pending") {
+        const isCurrentlyExpired =
+          uploadedDoc.status === "expired" ||
+          (uploadedDoc.expiryDate && new Date(uploadedDoc.expiryDate).getTime() < Date.now());
         return {
           ...baseDoc,
-          status: 'pending',
-          expiry: 'Verification in progress',
-          color: 'text-[#FF9500]',
-          bg: 'bg-[#FF9500]/10',
+          status: "pending",
+          expiry: isCurrentlyExpired
+            ? "Expired — renewal under admin review"
+            : "Renewal verification in progress",
+          color: "text-[#FF9500]",
+          bg: "bg-[#FF9500]/10",
           icon: FileSignature,
-          action: 'Pending'
+          action: "Pending",
         };
       }
-      if (uploadedDoc.status === 'rejected') {
+      if (uploadedDoc.status === "pending") {
         return {
           ...baseDoc,
-          status: 'missing',
-          expiry: `Rejected: ${uploadedDoc.rejectionReason}`,
-          color: 'text-[#FF3B30]',
-          bg: 'bg-[#FF3B30]/10',
+          status: "pending",
+          expiry: "Verification in progress",
+          color: "text-[#FF9500]",
+          bg: "bg-[#FF9500]/10",
+          icon: FileSignature,
+          action: "Pending",
+        };
+      }
+      if (uploadedDoc.status === "rejected") {
+        return {
+          ...baseDoc,
+          status: "missing",
+          expiry: `Rejected: ${uploadedDoc.rejectionReason || "Please re-upload a clear copy"}`,
+          color: "text-[#FF3B30]",
+          bg: "bg-[#FF3B30]/10",
           icon: XCircle,
-          action: 'Re-Upload'
+          action: "Re-Upload",
         };
       }
-      if (uploadedDoc.status === 'approved') {
+      if (uploadedDoc.status === "approved") {
+        const docExpiryMs = uploadedDoc.expiryDate ? Date.parse(uploadedDoc.expiryDate) : NaN;
+        const isExpired = Number.isFinite(docExpiryMs) && docExpiryMs < Date.now();
+        if (isExpired) {
+          return {
+            ...baseDoc,
+            status: "missing",
+            expiry: "Expired — renewal required",
+            color: "text-[#FF3B30]",
+            bg: "bg-[#FF3B30]/10",
+            icon: XCircle,
+            action: "Renew/Upload",
+          };
+        }
         return {
           ...baseDoc,
-          status: 'valid',
-          expiry: uploadedDoc.expiryDate ? `Expires ${new Date(uploadedDoc.expiryDate).toLocaleDateString()}` : baseDoc.fallbackExpiry,
-          color: 'text-[#00D26A]',
-          bg: 'bg-[#00D26A]/10',
+          status: "valid",
+          expiry: uploadedDoc.expiryDate
+            ? `Expires ${new Date(uploadedDoc.expiryDate).toLocaleDateString("en-GB")}`
+            : "Verified",
+          color: "text-[#00D26A]",
+          bg: "bg-[#00D26A]/10",
           icon: ShieldCheck,
-          action: baseDoc.id === 'insurance' && daysUntilExpiry <= 28 ? 'Compare Quotes' : undefined
+          action:
+            baseDoc.id === "insurance" && daysUntilExpiry !== null && daysUntilExpiry <= 28
+              ? "Compare Quotes"
+              : undefined,
         };
       }
     }
 
-    // Default missing/expiring logic if no doc
-    if (baseDoc.id === 'mot' || baseDoc.id === 'insurance') {
+    if (baseDoc.id === "insurance" && daysUntilExpiry !== null && daysUntilExpiry <= 28 && daysUntilExpiry > 0) {
       return {
         ...baseDoc,
-        status: 'expiring',
+        status: "expiring",
         expiry: baseDoc.fallbackExpiry,
-        color: 'text-[#FF9500]',
-        bg: 'bg-[#FF9500]/10',
+        color: "text-[#FF9500]",
+        bg: "bg-[#FF9500]/10",
         icon: AlertTriangle,
-        action: 'Renew/Upload'
-      }
+        action: "Renew/Upload",
+      };
     }
 
-    if (baseDoc.id === 'logbook') {
-        return {
-            ...baseDoc,
-            status: 'missing',
-            expiry: 'Upload required',
-            color: 'text-[#FF3B30]',
-            bg: 'bg-[#FF3B30]/10',
-            icon: XCircle,
-            action: 'Upload'
-        }
-    }
-
-    // Default valid
     return {
       ...baseDoc,
-      status: 'valid',
+      status: "missing",
       expiry: baseDoc.fallbackExpiry,
-      color: 'text-[#00D26A]',
-      bg: 'bg-[#00D26A]/10',
-      icon: ShieldCheck,
-      action: undefined
+      color: "text-[#FF3B30]",
+      bg: "bg-[#FF3B30]/10",
+      icon: XCircle,
+      action: "Upload",
     };
   });
 
   const handleActionClick = (docType: string, currentAction?: string) => {
-    if (currentAction === 'Pending') return;
-    if (docType === 'insurance' && currentAction === 'Compare Quotes') {
-       setShowMarketplace(true);
-       return;
+    if (currentAction === "Pending" || isUploading) return;
+    if (docType === "insurance" && currentAction === "Compare Quotes") {
+      setShowMarketplace(true);
+      return;
     }
     setUploadingDocType(docType);
     fileInputRef.current?.click();
@@ -135,48 +160,76 @@ export default function DriverDocuments({ onBack }: { onBack: () => void }) {
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !uploadingDocType || !profile?.uid) return;
+    if (!file || !uploadingDocType || !user?.uid) return;
 
+    if (file.size > 15 * 1024 * 1024) {
+      toast.error("File is too large. Maximum size is 15MB.");
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      setUploadingDocType(null);
+      return;
+    }
+
+    setIsUploading(true);
     try {
-      const userRef = doc(db, 'users', profile.uid);
-      const userSnap = await getDoc(userRef);
-      if (!userSnap.exists()) return;
-
-      const userData = userSnap.data();
-      let currentDocs = userData.verificationDocs || [];
-      
-      // Remove any existing doc of this type
-      currentDocs = currentDocs.filter((d: any) => d.type !== uploadingDocType);
-
-      // Add new pending doc
-      const expiry = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-      const newDoc = {
-        type: uploadingDocType,
-        status: 'pending',
-        fileUrl: `https://fake-url.com/${file.name}`,
-        expiryDate: expiry,
-        rejectionReason: null
-      };
-
-      currentDocs.push(newDoc);
-
-      await updateDoc(userRef, {
-        verificationDocs: currentDocs
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
+      const storagePath = `users/${user.uid}/private/driver_docs/${uploadingDocType}_${Date.now()}_${safeName}`;
+      const uploadedUrl = await uploadStorageFile(file, storagePath, {
+        contentType: file.type || undefined,
       });
 
-      alert(`Uploaded ${file.name} for verification.`);
-    } catch (err) {
+      if (!uploadedUrl.startsWith("https://")) {
+        throw new Error("Secure cloud upload failed. Please check your connection and try again.");
+      }
+
+      const token = await user.getIdToken();
+      const res = await fetch("/api/driver/documents/submit", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          docType: uploadingDocType,
+          fileUrl: uploadedUrl,
+          fileName: safeName,
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || "Failed to submit document for review.");
+      }
+
+      if (Array.isArray(data?.verificationDocs)) {
+        setLocalDocsOverride(data.verificationDocs);
+      }
+      toast.success(`Uploaded ${file.name} for compliance verification.`);
+    } catch (err: any) {
       console.error(err);
-      alert('Upload failed.');
+      toast.error(err?.message || "Document upload failed. Please try again.");
     } finally {
+      setIsUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
       setUploadingDocType(null);
     }
   };
 
   if (showMarketplace) {
-    return <InsuranceMarketplace onBack={() => setShowMarketplace(false)} currentProvider={profile?.insurance?.provider || "Zego"} daysUntilExpiry={daysUntilExpiry} />;
+    return (
+      <InsuranceMarketplace
+        onBack={() => setShowMarketplace(false)}
+        currentProvider={profile?.insurance?.provider || profile?.insuranceProvider || "Zego"}
+        daysUntilExpiry={daysUntilExpiry ?? 25}
+      />
+    );
   }
+
+  const vehicleName =
+    profile?.vehicleInfo ||
+    [profile?.vehicleMake, profile?.vehicleModel].filter(Boolean).join(" ") ||
+    "Vehicle details pending";
+  const vehiclePlate = profile?.vehiclePlate || profile?.licensePlate || "Registration pending";
+  const vehiclePhotoUrl = profile?.vehiclePhotoUrl || null;
 
   return (
       <div className="flex-1 bg-[#0D0D0F] text-white overflow-y-auto font-sans pb-24 absolute inset-0 z-50">
@@ -196,17 +249,23 @@ export default function DriverDocuments({ onBack }: { onBack: () => void }) {
 
         <div className="px-4 py-6">
            {/* Summary Card */}
-           <div className="bg-[#1A1A1E] border border-[#2C2C30] rounded-2xl p-5 mb-6 flex items-center justify-between">
-              <div>
+           <div className="bg-[#1A1A1E] border border-[#2C2C30] rounded-2xl p-5 mb-6 flex items-center justify-between gap-3">
+              <div className="min-w-0">
                  <p className="text-[10px] font-black uppercase text-[#A1A1AA] tracking-widest mb-1">Active Vehicle</p>
-                 <h2 className="text-lg font-black text-white leading-tight">Toyota Prius Hybrid</h2>
-                 <p className="text-sm font-bold text-[#E4E4E7] mt-1 border border-[#333338] bg-[#252529] px-2.5 py-1 rounded-md inline-block uppercase tracking-wider">YT68 XYZ</p>
+                 <h2 className="text-lg font-black text-white leading-tight truncate">{vehicleName}</h2>
+                 <p className="text-sm font-bold text-[#E4E4E7] mt-1 border border-[#333338] bg-[#252529] px-2.5 py-1 rounded-md inline-block uppercase tracking-wider">{vehiclePlate}</p>
               </div>
-              <img src="https://images.unsplash.com/photo-1590362891991-f776e747a588?auto=format&fit=crop&w=150&q=80" alt="Toyota Prius" className="w-16 h-16 object-cover rounded-xl border border-[#2C2C30]" />
+              {vehiclePhotoUrl ? (
+                <img src={vehiclePhotoUrl} alt={vehicleName} className="w-16 h-16 object-cover rounded-xl border border-[#2C2C30] shrink-0" />
+              ) : (
+                <div className="w-16 h-16 rounded-xl border border-[#2C2C30] bg-[#252529] flex items-center justify-center shrink-0 text-[#A1A1AA]">
+                  <Car className="w-8 h-8" />
+                </div>
+              )}
            </div>
 
-           {/* Alerts Section (Optional Layer 2 logic) */}
-           {daysUntilExpiry <= 28 && daysUntilExpiry > 0 && (
+           {/* Alerts Section */}
+           {daysUntilExpiry !== null && daysUntilExpiry <= 28 && daysUntilExpiry > 0 && (
               <div 
                 className="bg-gradient-to-r from-[#FF9500]/20 to-[#FF9500]/5 border border-[#FF9500]/30 rounded-2xl p-4 mb-6 cursor-pointer active:scale-95 transition-transform shadow-[0_0_20px_rgba(255,149,0,0.1)] relative overflow-hidden"
                 onClick={() => setShowMarketplace(true)}

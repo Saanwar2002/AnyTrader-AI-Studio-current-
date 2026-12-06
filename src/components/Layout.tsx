@@ -1298,6 +1298,87 @@ export default function Layout() {
                     </AnimatePresence>
                   </div>
 
+                  {/* Blocked Drivers Section (with 1-tap Unblock) */}
+                  <div className="space-y-2 pt-2">
+                    <button
+                      onClick={() => setOpenSection(openSection === "blocked_drivers" ? null : "blocked_drivers")}
+                      className="w-full flex items-center justify-between px-2 py-2 hover:bg-slate-50 rounded-xl transition-colors group"
+                    >
+                      <div className="flex items-center gap-2 text-slate-400 group-hover:text-slate-600">
+                        <Ban className="w-4 h-4 text-red-500" />
+                        <span className="text-[10px] font-black uppercase tracking-widest text-slate-500">
+                          Blocked Drivers ({blockedDrivers.length})
+                        </span>
+                      </div>
+                      <ChevronDown className={cn("w-4 h-4 text-slate-400 transition-transform duration-200", openSection === "blocked_drivers" && "rotate-180")} />
+                    </button>
+
+                    <AnimatePresence initial={false}>
+                      {openSection === "blocked_drivers" && (
+                        <motion.div
+                          initial={{ height: 0, opacity: 0 }}
+                          animate={{ height: "auto", opacity: 1 }}
+                          exit={{ height: 0, opacity: 0 }}
+                          transition={{ duration: 0.2 }}
+                          className="overflow-hidden"
+                        >
+                          {blockedDrivers.length === 0 ? (
+                            <p className="text-xs text-slate-500 font-medium p-2 italic">No blocked drivers.</p>
+                          ) : (
+                            <div className="space-y-1.5 px-1 pb-1 pt-1">
+                              {blockedDrivers.map((driverUid) => {
+                                const matchedRide = recentRides.find((r) => r.driverId === driverUid);
+                                const label = matchedRide?.driverName || `Driver ${driverUid.slice(0, 6)}`;
+                                return (
+                                  <div
+                                    key={`blocked-driver-${driverUid}`}
+                                    className="flex items-center justify-between gap-2 p-2 bg-slate-50 border border-black rounded-xl"
+                                  >
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-bold text-black truncate">{label}</p>
+                                      <p className="text-[10px] font-mono text-slate-500 truncate">{driverUid.slice(0, 12)}</p>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        if (!user) return;
+                                        try {
+                                          const token = await user.getIdToken();
+                                          const res = await fetch("/api/rides/block-user", {
+                                            method: "POST",
+                                            headers: {
+                                              "Content-Type": "application/json",
+                                              Authorization: `Bearer ${token}`,
+                                            },
+                                            body: JSON.stringify({
+                                              targetUid: driverUid,
+                                              direction: "passenger_blocks_driver",
+                                              action: "unblock",
+                                            }),
+                                          });
+                                          if (!res.ok) {
+                                            const err = await res.json().catch(() => ({}));
+                                            throw new Error(err?.error || "Failed to unblock driver");
+                                          }
+                                          toast.success("Driver unblocked.");
+                                        } catch (err: any) {
+                                          toast.error(err?.message || "Could not unblock driver.");
+                                        }
+                                      }}
+                                      className="px-2.5 py-1 rounded-lg bg-white border border-black text-[10px] font-black text-black hover:bg-slate-100 shrink-0 cursor-pointer"
+                                    >
+                                      Unblock
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </div>
+
                   {/* Recent Trips Section */}
                   <div className="space-y-2 pt-2">
                     <button 
@@ -1584,10 +1665,26 @@ export default function Layout() {
                 onClick={async () => {
                   if (!user || !blockDriverTarget) return;
                   try {
-                    await updateDoc(doc(db, "users", user.uid), { blockedDrivers: arrayUnion(blockDriverTarget.driverId) });
+                    const token = await user.getIdToken();
+                    const res = await fetch("/api/rides/block-user", {
+                      method: "POST",
+                      headers: {
+                        "Content-Type": "application/json",
+                        Authorization: `Bearer ${token}`,
+                      },
+                      body: JSON.stringify({
+                        targetUid: blockDriverTarget.driverId,
+                        direction: "passenger_blocks_driver",
+                        action: "block",
+                      }),
+                    });
+                    if (!res.ok) {
+                      const err = await res.json().catch(() => ({}));
+                      throw new Error(err?.error || "Unable to block driver right now.");
+                    }
                     toast.success("Driver blocked from future rides.");
-                  } catch {
-                    toast.error("Unable to block driver right now.");
+                  } catch (err: any) {
+                    toast.error(err?.message || "Unable to block driver right now.");
                   } finally {
                     setBlockDriverTarget(null);
                   }

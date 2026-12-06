@@ -12,6 +12,10 @@ import {
   invalidateDynamicConfigCache,
 } from "./pricingCatalog.ts";
 import { resolveFlexiPayMode, type FlexiPayMode } from "../lib/marketplaceContracts.ts";
+import {
+  extractTransportTier,
+  resolveLiveDriverPricingConfig,
+} from "../lib/driverPricingAndBookkeeping.ts";
 
 export interface PublishPricingConfigInput {
   db: any;
@@ -104,6 +108,12 @@ export async function publishPlatformPricingConfigAtomic(
           `globalTiersProviderModels.${modelKey}.commissionCapGbp`
         );
       }
+      if (modelCopy.driverBookkeepingAnnualPriceGbp !== undefined) {
+        modelCopy.driverBookkeepingAnnualPriceGbp = assertFiniteNonNegative(
+          modelCopy.driverBookkeepingAnnualPriceGbp,
+          `globalTiersProviderModels.${modelKey}.driverBookkeepingAnnualPriceGbp`
+        );
+      }
       if (modelCopy.tiers && typeof modelCopy.tiers === "object") {
         const validatedTiers: Record<string, any> = {};
         for (const [tierKey, tierCfg] of Object.entries<any>(modelCopy.tiers)) {
@@ -186,10 +196,13 @@ export async function publishPlatformPricingConfigAtomic(
   await db.runTransaction(async (tx: any) => {
     const globalRef = db.collection("platform_config").doc("global");
     const globalTiersRef = db.collection("platform_config").doc("global_tiers");
+    const ridesRef = db.collection("platform_config").doc("rides");
+    const hasTransportPatch = Boolean(sanitizedProviderModelsPatch.on_demand_transport);
 
-    const [globalSnap, globalTiersSnap] = await Promise.all([
+    const [globalSnap, globalTiersSnap, ridesSnap] = await Promise.all([
       tx.get(globalRef),
       tx.get(globalTiersRef),
+      hasTransportPatch ? tx.get(ridesRef) : Promise.resolve(null),
     ]);
 
     const currentGlobal =
@@ -318,6 +331,43 @@ export async function publishPlatformPricingConfigAtomic(
 
     tx.set(globalRef, nextGlobalPayload);
     tx.set(globalTiersRef, nextGlobalTiersPayload, { merge: true });
+
+    // Atomically sync AnyRoller platform_config/rides whenever on_demand_transport is published
+    if (hasTransportPatch) {
+      const currentRides =
+        ridesSnap && (typeof ridesSnap.exists === "function" ? ridesSnap.exists() : Boolean(ridesSnap.exists))
+          ? (typeof ridesSnap.data === "function" ? ridesSnap.data() : ridesSnap.data) || {}
+          : {};
+      const resolvedDriverCfg = resolveLiveDriverPricingConfig(currentRides, nextGlobalTiersPayload);
+      const patchedStd = extractTransportTier(nextGlobalTiersPayload, "standard");
+      const patchedGold = extractTransportTier(nextGlobalTiersPayload, "gold");
+
+      const nextRidesPatch: Record<string, any> = {
+        ...currentRides,
+        commissionRate:
+          patchedStd?.commission !== undefined
+            ? Number(patchedStd.commission)
+            : resolvedDriverCfg.standardCommissionRate,
+        goldCommissionRate:
+          patchedGold?.commission !== undefined
+            ? Number(patchedGold.commission)
+            : resolvedDriverCfg.goldCommissionRate,
+        goldMonthlyPriceGbp:
+          patchedGold?.price !== undefined
+            ? Number(patchedGold.price)
+            : resolvedDriverCfg.goldMonthlyPriceGbp,
+        driverBookkeepingAnnualPriceGbp:
+          sanitizedProviderModelsPatch.on_demand_transport?.driverBookkeepingAnnualPriceGbp !== undefined
+            ? Number(sanitizedProviderModelsPatch.on_demand_transport.driverBookkeepingAnnualPriceGbp)
+            : resolvedDriverCfg.driverBookkeepingAnnualPriceGbp,
+        ...(patchedStd?.fixedTripFee !== undefined ? { fixedTripFee: Number(patchedStd.fixedTripFee) } : {}),
+        ...(patchedGold?.fixedTripFee !== undefined ? { goldFixedTripFee: Number(patchedGold.fixedTripFee) } : {}),
+        configVersion: publishedVersion,
+        updatedAt: nowIso,
+        updatedBy: adminUid,
+      };
+      tx.set(ridesRef, nextRidesPatch, { merge: true });
+    }
     tx.set(versionRef, {
       version: publishedVersion,
       publishedAt: nowIso,

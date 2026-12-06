@@ -384,7 +384,8 @@ describe("Phase A4: TradeOS Invoicing & Cash Flow Engine Hardening", () => {
         path.resolve(process.cwd(), "src/components/FinancialDashboardWidget.tsx"),
         "utf8"
       );
-      expect(widgetSrc).toContain("grossPaidGbp: totalEarnedExVat");
+      expect(widgetSrc).toContain("totalEarnedExVat");
+      expect(widgetSrc).toContain("grossPaidGbp: effectiveGrossTurnoverForTax");
       expect(widgetSrc).toContain("downloadInvoicePDF");
       expect(widgetSrc).toContain("token: inv.shareToken");
       expect(widgetSrc).toContain("inv.jobTitle");

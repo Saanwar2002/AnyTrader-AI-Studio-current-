@@ -117,6 +117,24 @@
         "isDisabled": {
           "type": "boolean"
         },
+        "pendingLockAfterActiveRide": {
+          "type": "boolean",
+          "description": "True when an admin suspends a user during an in_progress ride so full offline lock engages immediately after drop-off."
+        },
+        "blockedDrivers": {
+          "type": "array",
+          "description": "Bounded list (max 200) of driver UIDs blocked by a passenger.",
+          "items": {
+            "type": "string"
+          }
+        },
+        "blockedPassengers": {
+          "type": "array",
+          "description": "Bounded list (max 200) of passenger UIDs blocked by a driver.",
+          "items": {
+            "type": "string"
+          }
+        },
         "isFoundingMember": {
           "type": "boolean",
           "description": "Tag for the first 100 verified traders."
@@ -4021,6 +4039,34 @@
         "actor": { "type": "string" }
       },
       "required": ["historyId", "rightsId", "tenantId", "action", "snapshot", "timestamp", "actor"]
+    },
+    "SosAlert": {
+      "title": "SosAlert",
+      "description": "Server-authoritative emergency SOS incident triggered from AnyRoller Passenger or Driver terminals.",
+      "type": "object",
+      "properties": {
+        "alertId": { "type": "string" },
+        "reporterId": { "type": "string" },
+        "reporterRole": { "type": "string", "enum": ["passenger", "driver"] },
+        "reporterName": { "type": "string" },
+        "reporterPhone": { "type": "string" },
+        "rideId": { "type": "string" },
+        "counterpartyId": { "type": "string" },
+        "counterpartyName": { "type": "string" },
+        "pickupAddress": { "type": "string" },
+        "dropoffAddress": { "type": "string" },
+        "vehicleInfo": { "type": "string" },
+        "vehiclePlate": { "type": "string" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "note": { "type": "string" },
+        "status": { "type": "string", "enum": ["active", "acknowledged", "resolved"] },
+        "adminNotes": { "type": "string" },
+        "handledBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["alertId", "reporterId", "reporterRole", "status", "createdAt"]
     }
   },
   "firestore": {
@@ -4659,6 +4705,54 @@
         "$ref": "#/entities/Job"
       },
       "description": "Append-only server-authoritative log of paid AnyTrader subscription renewals and metered overages automatically synced into the owner's bookkeeping expense ledger."
+    },
+    "/tenant_issues/{issueId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Server-authoritative tenant repair reports created via POST /api/tenant-issues with landlordOwnerId derived from the authoritative property document; readable only by the landlord owner, verified tenant email, or platform admin."
+    },
+    "/passenger_reviews/{rideId}": {
+      "schema": {
+        "$ref": "#/entities/Review"
+      },
+      "description": "Server-authoritative driver-to-passenger ride ratings written exclusively via POST /api/rides/rate-passenger."
+    },
+    "/driver_payout_batches/{batchId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Server-authoritative audit records for automated and admin-triggered AnyRoller driver payout orchestration runs."
+    },
+    "/driver_payout_operations/{operationId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Server-authoritative idempotent lease and transfer receipt records for AnyRoller driver Stripe Connect payouts."
+    },
+    "/driver_fee_settlements/{settlementId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Server-authoritative Stripe Checkout cash-ride platform commission settlement records for AnyRoller drivers."
+    },
+    "/trip_checkout_sessions/{sessionId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Server-authoritative Stripe Checkout session bindings for AnyRoller QR and card trip payments."
+    },
+    "/reported_hazards/{hazardId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Driver-reported live road hazards and traffic alerts shared across the AnyRoller navigation layer."
+    },
+    "/sos_alerts/{alertId}": {
+      "schema": {
+        "$ref": "#/entities/SosAlert"
+      },
+      "description": "Live AnyRoller Passenger and Driver emergency SOS alerts created via POST /api/rides/sos and managed by Dispatch Admins via PATCH /api/admin/sos/:alertId."
     }
   }
 }

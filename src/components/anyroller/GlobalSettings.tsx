@@ -92,6 +92,16 @@ const GlobalSettings: React.FC = () => {
         </div>
       </div>
 
+      {/* Authoritative Production Config Notice */}
+      <div className="mb-6 bg-blue-50 border border-black rounded-xl p-4 text-xs text-black flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div>
+          <span className="font-black uppercase tracking-wider block mb-0.5">Live Production Source of Truth</span>
+          <span>
+            Live Standard &amp; Gold Driver commissions, Gold Driver monthly pricing, Driver Bookkeeping annual pricing, and driver wait limits are controlled in <span className="font-bold">Pricing &amp; Fares</span> and <span className="font-bold">Driver Tiers</span> (Firestore). The controls below are for local browser Remote Config simulation only.
+          </span>
+        </div>
+      </div>
+
       {/* Segment switcher */}
       <div className="flex border-b border-slate-200 mb-6 gap-4">
         <button

@@ -22,6 +22,11 @@
 import Stripe from "stripe";
 import { createHash } from "node:crypto";
 import admin from "firebase-admin";
+import {
+  DEFAULT_RIDES_FARE_CONFIG,
+  loadRidesFareConfig,
+  resolveEffectiveCommissionRate,
+} from "./rideFareCalculator.ts";
 
 export interface PayoutInitiatorContext {
   uid: string;
@@ -170,13 +175,15 @@ export async function executeDriverPayoutOrchestrationCommand(
   const details: PayoutDetail[] = [];
 
   try {
-    // 1. Query rides eligible for automated payout review
-    const ridesSnapshot = await db
+    // 1. Query rides eligible for automated payout review (bounded per batch run)
+    const payoutQuery = db
       .collection("ride_requests")
       .where("status", "==", "completed")
       .where("paymentStatus", "==", "paid")
-      .where("payoutTransferred", "==", false)
-      .get();
+      .where("payoutTransferred", "==", false);
+    const ridesSnapshot = await (
+      typeof payoutQuery.limit === "function" ? payoutQuery.limit(100) : payoutQuery
+    ).get();
 
     if (ridesSnapshot.empty) {
       logger.log("[Payout Orchestrator] No pending completed rides awaiting payout.");
@@ -190,6 +197,8 @@ export async function executeDriverPayoutOrchestrationCommand(
       });
       return { success: true, batchId, processedCount, totalDisbursed, skippedCount, failedCount, details, initiatedBy };
     }
+
+    const liveRidesConfig = await loadRidesFareConfig(db).catch(() => DEFAULT_RIDES_FARE_CONFIG);
 
     for (const rideDoc of ridesSnapshot.docs) {
       const ride = rideDoc.data() || {};
@@ -370,24 +379,26 @@ export async function executeDriverPayoutOrchestrationCommand(
 
       // Gold pricing is activated only by server-written Stripe entitlement fields.
       // Firestore rules prohibit clients from modifying isGoldDriver/subscription IDs/status.
-      const isActiveGoldDriver = driverData?.isGoldDriver === true &&
-        typeof driverData?.driverSubscriptionId === "string" &&
-        driverData.driverSubscriptionId.trim().length > 0 &&
-        driverData.driverSubscriptionStatus === "active";
-      const effectiveCommissionRate = isActiveGoldDriver
-        ? GOLD_DRIVER_COMMISSION_RATE
-        : PLATFORM_COMMISSION_RATE;
-      const effectiveDriverShareRate = 1 - effectiveCommissionRate;
+      // Commission percentages and fixed fees are resolved live from Admin Control Panel config.
+      const resolvedRate = resolveEffectiveCommissionRate(driverData, liveRidesConfig);
+      const isActiveGoldDriver = resolvedRate.tier === "gold";
+      const effectiveCommissionRate = resolvedRate.commissionRate;
+      const effectiveFixedTripFeeGbp = resolvedRate.fixedTripFee;
 
       // Minor units (pence) integer calculations to eliminate rounding drift
       const expectedBaseFarePence = Math.round(rawFinalFare * 100);
       const expectedTipPence = Math.round(rawTip * 100);
       const expectedTotalCollectedPence = expectedBaseFarePence + expectedTipPence;
 
-      // Driver receives tier-specific share of base fare plus 100% of tip.
-      const driverBaseEarningsPence = Math.round(expectedBaseFarePence * effectiveDriverShareRate);
+      // Driver receives tier-specific share of base fare (minus any fixed trip fee) plus 100% of tip.
+      const variableCommissionPence = Math.round(expectedBaseFarePence * effectiveCommissionRate);
+      const fixedTripFeePence = Math.round(Math.max(0, effectiveFixedTripFeeGbp) * 100);
+      const platformCommissionPence = Math.min(
+        expectedBaseFarePence,
+        Math.max(0, variableCommissionPence + fixedTripFeePence)
+      );
+      const driverBaseEarningsPence = expectedBaseFarePence - platformCommissionPence;
       const transferAmountPence = driverBaseEarningsPence + expectedTipPence;
-      const platformCommissionPence = expectedBaseFarePence - driverBaseEarningsPence;
 
       const driverEarningsGbp = transferAmountPence / 100;
       const platformCommissionGbp = platformCommissionPence / 100;

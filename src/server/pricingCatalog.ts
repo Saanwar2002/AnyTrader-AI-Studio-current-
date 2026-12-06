@@ -33,6 +33,12 @@ import {
   evaluateBookkeepingAccess,
   resolveBookkeepingAdminConfig,
 } from "../lib/bookkeepingCore.ts";
+import {
+  DEFAULT_DRIVER_BOOKKEEPING_ANNUAL_PRICE_GBP,
+  DEFAULT_GOLD_DRIVER_MONTHLY_PRICE_GBP,
+  isDriverGoldActive,
+  resolveLiveDriverPricingConfig,
+} from "../lib/driverPricingAndBookkeeping.ts";
 
 export { DEFAULT_ANYTRADER_COMMISSIONS, DEFAULT_ANYTRADER_COMMISSION_CAP_GBP };
 
@@ -93,15 +99,25 @@ export const SERVER_PRICING_CATALOG: Record<string, CatalogItem> = {
     interval: "month",
     description: "Multi-property digital twins, compliance alerts & 1-tap dispatch",
   },
-  // Driver Subscription (AnyRoller — preserved at £49.99/mo, 10% commission)
+  // Driver Subscription (AnyRoller — default £49.00/mo, 10% commission, admin-editable; includes Driver Bookkeeping FREE)
   price_driver_gold: {
     id: "price_driver_gold",
     name: "Gold Driver Subscription",
-    amountPence: 4999, // £49.99
+    amountPence: Math.round(DEFAULT_GOLD_DRIVER_MONTHLY_PRICE_GBP * 100), // £49.00/mo
     currency: "gbp",
     mode: "subscription",
     interval: "month",
-    description: "Reduced 10% commission rate and 4 destination filters",
+    description: "Reduced 10% commission, 4 destination filters & Driver Bookkeeping Pro included FREE",
+  },
+  // AnyRoller Driver Bookkeeping Annual Add-on (£10.00/year default for Standard drivers; FREE for active Gold Drivers)
+  price_driver_bookkeeping: {
+    id: "price_driver_bookkeeping",
+    name: "AnyRoller Driver Bookkeeping Pro",
+    amountPence: Math.round(DEFAULT_DRIVER_BOOKKEEPING_ANNUAL_PRICE_GBP * 100), // £10.00/yr
+    currency: "gbp",
+    mode: "subscription",
+    interval: "year",
+    description: "Annual UK HMRC driver bookkeeping, auto-tracked mileage (45p/25p), expense & income CSV/PDF reports & Google Sheets sync (free for active Gold Drivers)",
   },
 
   // Add-ons (canonical defaults matching Admin Control Panel)
@@ -271,15 +287,17 @@ export interface AuthoritativeLineItemResult {
 const firestoreConfigCache = new WeakMap<object, {
   globalTiers?: any;
   globalConfig?: any;
+  ridesConfig?: any;
   lastFetched?: number;
 }>();
 
 export async function getDynamicFirestoreConfigs(firestoreDb: any): Promise<{
   globalTiers: any;
   globalConfig: any;
+  ridesConfig: any;
 }> {
   if (!firestoreDb || typeof firestoreDb !== "object") {
-    return { globalTiers: null, globalConfig: null };
+    return { globalTiers: null, globalConfig: null, ridesConfig: null };
   }
 
   const now = Date.now();
@@ -288,22 +306,25 @@ export async function getDynamicFirestoreConfigs(firestoreDb: any): Promise<{
     return {
       globalTiers: cached.globalTiers,
       globalConfig: cached.globalConfig,
+      ridesConfig: cached.ridesConfig ?? null,
     };
   }
 
   try {
-    const [tiersDoc, globalDoc] = await Promise.all([
+    const [tiersDoc, globalDoc, ridesDoc] = await Promise.all([
       firestoreDb.collection("platform_config").doc("global_tiers").get().catch(() => null),
       firestoreDb.collection("platform_config").doc("global").get().catch(() => null),
+      firestoreDb.collection("platform_config").doc("rides").get().catch(() => null),
     ]);
 
     const globalTiers = tiersDoc?.exists ? (typeof tiersDoc.data === "function" ? tiersDoc.data() : tiersDoc.data) : null;
     const globalConfig = globalDoc?.exists ? (typeof globalDoc.data === "function" ? globalDoc.data() : globalDoc.data) : null;
+    const ridesConfig = ridesDoc?.exists ? (typeof ridesDoc.data === "function" ? ridesDoc.data() : ridesDoc.data) : null;
 
-    firestoreConfigCache.set(firestoreDb, { globalTiers, globalConfig, lastFetched: now });
-    return { globalTiers, globalConfig };
+    firestoreConfigCache.set(firestoreDb, { globalTiers, globalConfig, ridesConfig, lastFetched: now });
+    return { globalTiers, globalConfig, ridesConfig };
   } catch {
-    return { globalTiers: null, globalConfig: null };
+    return { globalTiers: null, globalConfig: null, ridesConfig: null };
   }
 }
 
@@ -501,10 +522,10 @@ export async function resolveAuthoritativeLineItem(
 ): Promise<AuthoritativeLineItemResult> {
   const metadata = body.metadata || {};
   const hasExplicitMembershipPriceId =
-    ["price_payg", "price_pro", "price_premium", "price_platinum", "price_landlord", "price_driver_gold"].includes(String(body.priceId || ""));
+    ["price_payg", "price_pro", "price_premium", "price_platinum", "price_landlord", "price_driver_gold", "price_driver_bookkeeping"].includes(String(body.priceId || ""));
 
   // Load dynamic admin-managed configs from Firestore (falls back gracefully to SERVER_PRICING_CATALOG if unset)
-  const { globalTiers, globalConfig } = await getDynamicFirestoreConfigs(firestoreDb);
+  const { globalTiers, globalConfig, ridesConfig } = await getDynamicFirestoreConfigs(firestoreDb);
 
   // =========================================================================
   // 1. CLIENT MONEY: Tradesperson Milestone Escrow Funding
@@ -1018,6 +1039,65 @@ export async function resolveAuthoritativeLineItem(
     };
   }
 
+  // =========================================================================
+  // 6b. ANYROLLER DRIVER BOOKKEEPING PRO (£10/yr default; FREE for Gold Drivers)
+  // Checked BEFORE AnyTrader Bookkeeping so there is zero collision with £9.99/mo trader add-on.
+  // =========================================================================
+  const isDriverBookkeepingRequest =
+    body.priceId === "price_driver_bookkeeping" ||
+    metadata.type === "driver_bookkeeping" ||
+    metadata.subscriptionType === "driver_bookkeeping" ||
+    String(body.tierName || "").toLowerCase().includes("driver bookkeeping");
+
+  if (isDriverBookkeepingRequest) {
+    let callerData: Record<string, any> | null = null;
+    if (firestoreDb && authUid) {
+      const callerSnap = await firestoreDb.collection("users").doc(authUid).get();
+      callerData = callerSnap?.exists
+        ? (typeof callerSnap.data === "function" ? callerSnap.data() : callerSnap.data)
+        : null;
+    }
+
+    if (callerData && isDriverGoldActive(callerData)) {
+      throw new BadRequestError(
+        "Driver Bookkeeping Pro is already included free with your active Gold Driver subscription — no extra annual charge required."
+      );
+    }
+
+    const liveDriverPricing = resolveLiveDriverPricingConfig(ridesConfig, globalTiers);
+    const resolvedAnnualGbp =
+      Number.isFinite(liveDriverPricing.driverBookkeepingAnnualPriceGbp) &&
+      liveDriverPricing.driverBookkeepingAnnualPriceGbp > 0
+        ? liveDriverPricing.driverBookkeepingAnnualPriceGbp
+        : DEFAULT_DRIVER_BOOKKEEPING_ANNUAL_PRICE_GBP;
+    const authoritativeAmountPence = Math.round(resolvedAnnualGbp * 100);
+    const catalogItem = SERVER_PRICING_CATALOG.price_driver_bookkeeping;
+
+    return {
+      mode: "subscription",
+      isClientMoney: false,
+      authoritativeAmountPence,
+      lineItem: {
+        price_data: {
+          currency: "gbp",
+          unit_amount: authoritativeAmountPence,
+          recurring: { interval: "year" },
+          product_data: {
+            name: catalogItem.name,
+            description: catalogItem.description,
+          },
+        },
+        quantity: 1,
+      },
+      metadata: {
+        type: "driver_bookkeeping",
+        subscriptionType: "driver_bookkeeping",
+        annualPriceGbp: resolvedAnnualGbp.toFixed(2),
+        userId: authUid,
+      },
+    };
+  }
+
   const isBookkeepingAddonRequest =
     body.priceId === "price_bookkeeping_addon" ||
     (!hasExplicitMembershipPriceId &&
@@ -1126,7 +1206,8 @@ export async function resolveAuthoritativeLineItem(
   if (canonicalTier === "landlord") {
     dynamicTierPrice = Number(globalTiers?.providerModels?.homeowners?.tiers?.landlord?.price);
   } else if (canonicalTier === "driver_gold") {
-    dynamicTierPrice = Number(globalTiers?.providerModels?.on_demand_transport?.tiers?.gold?.price);
+    const liveDriverPricing = resolveLiveDriverPricingConfig(ridesConfig, globalTiers);
+    dynamicTierPrice = liveDriverPricing.goldMonthlyPriceGbp;
   } else if (canonicalTier === "pro" || canonicalTier === "premium" || canonicalTier === "platinum") {
     dynamicTierPrice = Number(
       globalTiers?.providerModels?.one_off_trades?.tiers?.[canonicalTier]?.price ??

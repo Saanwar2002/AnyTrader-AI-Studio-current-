@@ -56,17 +56,51 @@ import DriverExpenses from "./DriverExpenses";
 import DriverFullTripHistory from "./DriverFullTripHistory";
 import { resolveRideFinancialSummary } from "@/src/lib/rideEarningsDisplay";
 import { useDialogA11y } from "@/src/lib/useDialogA11y";
+import {
+  escapeCsvCell,
+  evaluateDriverBookkeepingAccess,
+  getUkTaxYearStartYearForDate,
+  resolveEffectiveDriverRate,
+  resolveLiveDriverPricingConfig,
+} from "@/src/lib/driverPricingAndBookkeeping";
 
 export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
   const { user, profile } = useAuth();
   const [mainTab, setMainTab] = useState<"earnings" | "expenses">("earnings");
-  const [fareConfig, setFareConfig] = useState<{
+  const [ridesConfigDoc, setRidesConfigDoc] = useState<Record<string, any> | null>(null);
+  const [globalTiersDoc, setGlobalTiersDoc] = useState<Record<string, any> | null>(null);
+  const [baseFareRates, setBaseFareRates] = useState<{
     baseFare: number;
     distanceRate: number;
     minFare: number;
-    commissionRate: number;
-    fixedTripFee: number;
-  }>({ baseFare: 3.5, distanceRate: 1.3, minFare: 5.0, commissionRate: 0.12, fixedTripFee: 0 });
+  }>({ baseFare: 3.5, distanceRate: 1.3, minFare: 5.0 });
+  const [historicalTrips, setHistoricalTrips] = useState<any[]>([]);
+  const [checkoutPlanBusy, setCheckoutPlanBusy] = useState<"driver_bookkeeping" | "driver_gold" | null>(null);
+
+  const liveDriverPricingConfig = useMemo(
+    () => resolveLiveDriverPricingConfig(ridesConfigDoc, globalTiersDoc),
+    [ridesConfigDoc, globalTiersDoc]
+  );
+  const effectiveDriverRate = useMemo(
+    () => resolveEffectiveDriverRate(profile, liveDriverPricingConfig),
+    [profile, liveDriverPricingConfig]
+  );
+  const bookkeepingAccess = useMemo(
+    () => evaluateDriverBookkeepingAccess(profile, liveDriverPricingConfig),
+    [profile, liveDriverPricingConfig]
+  );
+  const fareConfig = useMemo(
+    () => ({
+      baseFare: baseFareRates.baseFare,
+      distanceRate: baseFareRates.distanceRate,
+      minFare: baseFareRates.minFare,
+      commissionRate: effectiveDriverRate.commissionRate,
+      fixedTripFee: effectiveDriverRate.fixedTripFeeGbp,
+    }),
+    [baseFareRates, effectiveDriverRate]
+  );
+  const fareConfigRef = useRef(fareConfig);
+  fareConfigRef.current = fareConfig;
   const [period, setPeriod] = useState<"today" | "week" | "month">("today");
   const [metrics, setMetrics] = useState({
     today: { earnings: 0, gross: 0, jobs: 0, goal: 200 },
@@ -142,6 +176,11 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
   };
 
   const handleExportGoogleSheets = async () => {
+    if (!bookkeepingAccess.isEntitled) {
+      setShowReportSubPrompt(true);
+      return;
+    }
+
     const listToExport = customReportJobs.length > 0 ? customReportJobs : recentTrips;
     if (listToExport.length === 0) {
       toast.error("No trip data available to export.");
@@ -209,7 +248,8 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
           collection(db, "ride_requests"),
           where("driverId", "==", user.uid),
           where("status", "==", "completed"),
-          orderBy("completedAt", "desc")
+          orderBy("completedAt", "desc"),
+          limit(250)
        );
        
        const snap = await getDocs(q);
@@ -231,24 +271,21 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
   };
 
   const handleDownloadCSV = () => {
-     const hasExportSub =
-       profile?.subscriptionType === "driver_gold" ||
-       profile?.subscriptions?.earningsReportExport === true;
-     if (!hasExportSub) {
+     if (!bookkeepingAccess.isEntitled) {
         setShowReportSubPrompt(true);
         return;
      }
      
      if (customReportJobs.length === 0) {
-        toast.error("No jobs to export.");
+        toast.error("No jobs to export. Select a date range and tap Generate Report first.");
         return;
      }
 
-     const csvRows: string[] = [];
-     // Header
-     csvRows.push(["Date", "Time", "Customer", "Pickup", "Dropoff", "Distance (mi)", "Earned (£)", "Gross (£)"].join(','));
-     
-     for (const job of customReportJobs) {
+      const csvRows: string[] = [];
+      // Header
+      csvRows.push(["Date", "Time", "Customer", "Pickup", "Dropoff", "Distance (mi)", "Earned (£)", "Gross (£)"].join(','));
+
+      for (const job of customReportJobs) {
         const dt = job.completedAt?.seconds ? new Date(job.completedAt.seconds * 1000) : new Date();
         const dateStr = dt.toLocaleDateString();
         const timeStr = dt.toLocaleTimeString();
@@ -257,23 +294,24 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
         const earnings = summary.driverEarnings.toFixed(2);
         const gross = summary.totalFarePaid.toFixed(2);
         const distance = job.distanceMiles?.toFixed(1) || (job.distanceInfo?.value ? (job.distanceInfo.value / 1609.34).toFixed(1) : "0.0");
-        
+
         const pickupStr = job.pickupAddress || job.pickup || '';
         const dropoffStr = job.dropoffAddress || job.dropoff || '';
-        const pickup = `"${(typeof pickupStr === 'string' ? pickupStr : pickupStr.address || '').replace(/"/g, '""')}"`;
-        const dropoff = `"${(typeof dropoffStr === 'string' ? dropoffStr : dropoffStr.address || '').replace(/"/g, '""')}"`;
-        const customer = `"${(job.riderName || 'Unknown').replace(/"/g, '""')}"`;
-        
+        const pickup = escapeCsvCell(typeof pickupStr === 'string' ? pickupStr : pickupStr.address || '');
+        const dropoff = escapeCsvCell(typeof dropoffStr === 'string' ? dropoffStr : dropoffStr.address || '');
+        const customer = escapeCsvCell(job.riderName || 'Unknown');
+
         csvRows.push([dateStr, timeStr, customer, pickup, dropoff, distance, earnings, gross].join(','));
-     }
-     
-     const csvString = csvRows.join('\n');
-     const blob = new Blob([csvString], { type: 'text/csv' });
-     const url = window.URL.createObjectURL(blob);
-     const a = document.createElement('a');
-     a.setAttribute('href', url);
-     a.setAttribute('download', `Earnings_Report_${reportStartDate.year}${reportStartDate.month}${reportStartDate.day}_to_${reportEndDate.year}${reportEndDate.month}${reportEndDate.day}.csv`);
-     a.click();
+      }
+
+      const csvString = csvRows.join('\n');
+      const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.setAttribute('href', url);
+      a.setAttribute('download', `Earnings_Report_${reportStartDate.year}${reportStartDate.month}${reportStartDate.day}_to_${reportEndDate.year}${reportEndDate.month}${reportEndDate.day}.csv`);
+      a.click();
+      setTimeout(() => window.URL.revokeObjectURL(url), 1000);
   };
 
   const handleOpenFullHistory = async () => {
@@ -340,39 +378,28 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
   useEffect(() => {
     if (!user) return;
 
-    // Listen to Global Tiers for Commission
+    // Listen to Global Tiers for live Standard/Gold pricing & commissions
     const unsubGlobalTiers = onSnapshot(
       doc(db, "platform_config", "global_tiers"),
       (docSnap) => {
         if (docSnap.exists()) {
-          const data = docSnap.data();
-          const taxiTier = data?.providerModels?.on_demand_transport?.tiers?.STANDARD;
-          if (taxiTier?.commission !== undefined) {
-             setFareConfig(prev => ({
-               ...prev,
-               commissionRate: taxiTier.commission,
-               fixedTripFee: taxiTier.fixedTripFee || 0
-             }));
-          }
+          setGlobalTiersDoc(docSnap.data());
         }
       }
     );
 
-    // Listen to Taxi Command Settings for fares
+    // Listen to Taxi Command Settings for live fares, commissions, and limits
     const unsubConfig = onSnapshot(
       doc(db, "platform_config", "rides"),
       (docSnap) => {
         if (docSnap.exists()) {
           const data = docSnap.data();
-          setFareConfig(prev => ({
-            ...prev,
+          setRidesConfigDoc(data);
+          setBaseFareRates({
             baseFare: Number(data.baseFare) || 3.5,
             distanceRate: Number(data.distanceRate) || 1.3,
             minFare: Number(data.minFare) || 5.0,
-            // Keep commission from global_tiers if loaded, or fallback
-            commissionRate: prev.commissionRate || (data.commission ? Number(data.commission) / 100 : 0.12),
-            fixedTripFee: prev.fixedTripFee || (data.fixedTripFee ? Number(data.fixedTripFee) : 0)
-          }));
+          });
         }
       },
     );
@@ -418,14 +445,18 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
         const weekGroups: Record<string, { total: number; jobs: number; rank: number }> = {};
         const dailyGroups: Record<string, { total: number; jobs: number; rank: number }> = {};
 
+        const collectedTrips: any[] = [];
+        const cyFiscalYearId = getUkTaxYearStartYearForDate(new Date());
+
         snapshot.forEach((docSnap) => {
           const data = docSnap.data();
+          collectedTrips.push({ id: docSnap.id, ...data });
           const createdAt =
             data.completedAt?.toDate() || data.createdAt?.toDate();
           if (!createdAt) return;
 
           // Compute canonical Net Earnings & Gross Paid from server summary
-          const summary = resolveRideFinancialSummary(data, fareConfig);
+          const summary = resolveRideFinancialSummary(data, fareConfigRef.current);
           const netFare = summary.driverEarnings;
           const grossFare = summary.totalFarePaid;
 
@@ -474,25 +505,19 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
           monthGroups[mLabel].total += netFare;
           monthGroups[mLabel].jobs++;
 
-          // 3. Yearly Grouping
-          const yYear = createdAt.getFullYear();
-          const yFiscalYearStart = new Date(yYear, 3, 5); // April 5th
-          const yFiscalYearId = createdAt >= yFiscalYearStart ? yYear : yYear - 1;
+          // 3. Yearly Grouping (Official UK HMRC Tax Year: 6 April – 5 April)
+          const yFiscalYearId = getUkTaxYearStartYearForDate(createdAt);
+          const yLabel =
+            yFiscalYearId === cyFiscalYearId
+              ? `6 Apr ${yFiscalYearId} – Present`
+              : `6 Apr ${yFiscalYearId} – 5 Apr ${yFiscalYearId + 1}`;
 
-          const cyStart = new Date(new Date().getFullYear(), 3, 5);
-          const cyFiscalYearId = new Date() >= cyStart ? new Date().getFullYear() : new Date().getFullYear() - 1;
-
-          let yLabel = '';
-          if (yFiscalYearId === cyFiscalYearId) {
-            yLabel = `Apr 5, ${yFiscalYearId} - Present`;
-          } else {
-            yLabel = `Apr 5, ${yFiscalYearId} - Apr 4, ${yFiscalYearId + 1}`;
-          }
-          
           if (!yearGroups[yLabel]) yearGroups[yLabel] = { total: 0, jobs: 0, rank: yFiscalYearId };
           yearGroups[yLabel].total += netFare;
           yearGroups[yLabel].jobs++;
         });
+
+        setHistoricalTrips(collectedTrips);
 
         const dailyStatements = Object.entries(dailyGroups)
            .map(([range, d]) => ({ range, total: d.total, jobs: d.jobs, rank: d.rank }))
@@ -999,8 +1024,7 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
         <div className="bg-[#1A1A1E] border border-[#2C2C30] rounded-3xl p-5">
           <Star className="w-5 h-5 text-[#FF9500] mb-3" />
           <p className="text-2xl font-black text-[#FF9500] -mt-1 leading-none">
-            {/* Hardcoded for now? It was 4.9 */}
-            4.9
+            {Number(profile?.rating || 0) > 0 ? Number(profile.rating).toFixed(1) : "New"}
           </p>
           <p className="text-[10px] font-bold text-[#A1A1AA] uppercase tracking-wider mt-2">
             Driver Rating
@@ -1024,9 +1048,9 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
           <p className="text-[10px] font-bold text-[#FF3B30]/80 uppercase tracking-wider mt-2 relative z-10">
             Fees Owed
           </p>
-          {(profile?.pendingPlatformFees || 0) >= 50 ? (
+          {(profile?.pendingPlatformFees || 0) >= liveDriverPricingConfig.maxPendingPlatformFeesGbp ? (
             <p className="text-[9px] font-black text-[#FF3B30] mt-1 relative z-10">
-              Dispatch paused (£50 cap) — settle to go online
+              Dispatch paused (£{liveDriverPricingConfig.maxPendingPlatformFeesGbp} cap) — settle to go online
             </p>
           ) : (profile?.pendingPlatformFees || 0) > 0 ? (
             <p className="text-[9px] font-semibold text-[#A1A1AA] mt-1 relative z-10">
@@ -1246,12 +1270,22 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
                     </div>
                  )}
                  {showReportSubPrompt && (
-                    <div className="bg-[#FF3B30]/10 border border-[#FF3B30]/20 rounded-xl p-3 flex items-start gap-3 mt-2">
-                       <AlertCircle className="w-5 h-5 text-[#FF3B30] shrink-0 mt-0.5" />
+                    <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3.5 flex items-start gap-3 mt-2">
+                       <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
                        <div className="flex-1">
-                          <p className="text-xs font-bold text-[#FF3B30] mb-1">Gold Driver Subscription</p>
-                          <p className="text-[12px] text-white leading-relaxed mb-3">CSV Earnings Export, 10% reduced platform commission, and Priority Dispatch are unlocked with Gold Driver (£49.99/mo via verified Stripe Checkout).</p>
-                          <button onClick={() => { setShowReportSubPrompt(false); setShowPaymentPortal(true); }} className="w-full bg-[#FF3B30] hover:bg-[#FF453A] active:scale-95 text-white text-[12px] uppercase font-black tracking-widest py-3 rounded-lg transition-transform">Upgrade via Stripe Checkout</button>
+                          <p className="text-xs font-black text-amber-400 mb-1">Unlock Driver Bookkeeping &amp; Exports</p>
+                          <p className="text-[12px] text-white leading-relaxed mb-3">
+                            CSV exports, Google Sheets sync, HMRC tax-year P&amp;L reports, and auto-mileage tracking are{" "}
+                            <span className="font-black text-amber-300">£{bookkeepingAccess.annualPriceGbp.toFixed(2)}/year</span> for Standard Drivers — or{" "}
+                            <span className="font-black text-[#00D26A]">included FREE with Gold Driver</span> (£{bookkeepingAccess.goldMonthlyPriceGbp.toFixed(2)}/mo • {bookkeepingAccess.goldCommissionPct}% commission).
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => { setShowReportSubPrompt(false); setShowPaymentPortal(true); }}
+                            className="w-full bg-amber-500 hover:bg-amber-400 active:scale-95 text-black text-[11px] uppercase font-black tracking-widest py-2.5 rounded-lg transition-transform"
+                          >
+                            View Unlock Options
+                          </button>
                        </div>
                     </div>
                  )}
@@ -1411,74 +1445,138 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
                 aria-modal="true"
                 aria-labelledby="driver-gold-payment-modal-title"
                 tabIndex={-1}
-                className="relative bg-[#1A1A1E] border border-[#2C2C30] rounded-3xl w-full max-w-sm overflow-hidden z-10 p-6 flex flex-col pt-12 text-center animate-in fade-in zoom-in-95 duration-200 outline-none"
+                className="relative bg-[#1A1A1E] border border-white/20 rounded-3xl w-full max-w-sm overflow-hidden z-10 p-6 flex flex-col pt-10 text-center animate-in fade-in zoom-in-95 duration-200 outline-none max-h-[90vh] overflow-y-auto"
               >
-                  <button type="button" aria-label="Close Gold Driver subscription dialog" onClick={() => !isProcessingPayment && setShowPaymentPortal(false)} className="absolute top-4 right-4 text-[#A1A1AA] hover:text-white bg-[#252529] p-2 rounded-full border border-[#2C2C30]"><X className="w-4 h-4"/></button>
-                  <CreditCard className="w-12 h-12 text-[#00D26A] mx-auto mb-4" />
-                  <h3 id="driver-gold-payment-modal-title" className="text-xl font-black text-white mb-2">Gold Driver Pro</h3>
-                  <p className="text-sm font-medium text-[#A1A1AA] mb-4">Upgrade securely through Stripe Checkout to unlock Gold Driver commission rates, CSV exports, and priority tools.</p>
-                  
-                  <div className="bg-[#252529] rounded-2xl p-4 border border-[#2C2C30] mb-6 text-left">
-                     <p className="text-[10px] font-black uppercase text-[#E4E4E7] tracking-widest border-b border-[#333338] pb-2 mb-3">Included Features</p>
-                     <ul className="space-y-2 mb-4">
-                        <li className="flex items-center gap-2 text-xs text-[#A1A1AA]"><Check className="w-3.5 h-3.5 text-[#00D26A]"/> Unlimited CSV Earnings Reports</li>
-                        <li className="flex items-center gap-2 text-xs text-[#A1A1AA]"><Check className="w-3.5 h-3.5 text-[#00D26A]"/> 10% Reduced Platform Commission</li>
-                        <li className="flex items-center gap-2 text-xs text-[#A1A1AA]"><Check className="w-3.5 h-3.5 text-[#00D26A]"/> Advanced Analytics & Priority Dispatch</li>
-                     </ul>
-                     <p className="text-[10px] font-black uppercase text-[#E4E4E7] tracking-widest border-b border-[#333338] pb-2 mb-3">Order Summary</p>
-                     <div className="flex justify-between items-center mb-2">
-                        <span className="text-sm font-medium text-[#A1A1AA]">Monthly Subscription</span>
-                        <span className="text-lg font-black text-white">£49.99/mo</span>
-                     </div>
+                  <button type="button" aria-label="Close subscription dialog" onClick={() => !isProcessingPayment && setShowPaymentPortal(false)} className="absolute top-4 right-4 text-[#A1A1AA] hover:text-white bg-[#252529] p-2 rounded-full border border-white/20"><X className="w-4 h-4"/></button>
+                  <CreditCard className="w-10 h-10 text-[#00D26A] mx-auto mb-3" />
+                  <h3 id="driver-gold-payment-modal-title" className="text-xl font-black text-white mb-1.5">Unlock Driver Bookkeeping</h3>
+                  <p className="text-xs font-medium text-[#A1A1AA] mb-4">Choose the annual Bookkeeping add-on or upgrade to Gold Driver to get Bookkeeping included free.</p>
+
+                  {/* Option 1: Driver Bookkeeping Pro (£10/yr default) */}
+                  <div className="bg-[#252529] rounded-2xl p-4 border border-white/20 mb-3 text-left">
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-xs font-black uppercase tracking-wider text-amber-400">Driver Bookkeeping Pro</span>
+                      <span className="text-base font-black text-white">£{bookkeepingAccess.annualPriceGbp.toFixed(2)}<span className="text-[10px] text-[#A1A1AA]">/yr</span></span>
+                    </div>
+                    <ul className="space-y-1.5 mb-3">
+                      <li className="flex items-center gap-2 text-[11px] text-[#E4E4E7]"><Check className="w-3.5 h-3.5 text-amber-400 shrink-0"/> HMRC Tax-Year CSV, PDF &amp; Google Sheets</li>
+                      <li className="flex items-center gap-2 text-[11px] text-[#E4E4E7]"><Check className="w-3.5 h-3.5 text-amber-400 shrink-0"/> Auto-Tracked Mileage (45p/25p HMRC)</li>
+                      <li className="flex items-center gap-2 text-[11px] text-[#E4E4E7]"><Check className="w-3.5 h-3.5 text-amber-400 shrink-0"/> Cloud Receipt Storage &amp; P&amp;L Summary</li>
+                    </ul>
+                    <button
+                      type="button"
+                      disabled={isProcessingPayment}
+                      onClick={async () => {
+                        if (!user) return;
+                        setIsProcessingPayment(true);
+                        setCheckoutPlanBusy("driver_bookkeeping");
+                        try {
+                          const token = await user.getIdToken();
+                          const response = await fetch("/api/create-checkout-session", {
+                            method: "POST",
+                            headers: {
+                              "Content-Type": "application/json",
+                              Authorization: `Bearer ${token}`,
+                              "Idempotency-Key":
+                                typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+                                  ? crypto.randomUUID()
+                                  : `drv-bk-chk-${user.uid}-${Date.now()}`,
+                            },
+                            body: JSON.stringify({
+                              userId: user.uid,
+                              priceId: "price_driver_bookkeeping",
+                              tierName: "AnyRoller Driver Bookkeeping Pro",
+                              mode: "subscription",
+                              successUrl: `${window.location.origin}/billing?driver_bookkeeping=success`,
+                              cancelUrl: `${window.location.origin}/billing`,
+                              metadata: {
+                                subscriptionType: "driver_bookkeeping",
+                                type: "driver_bookkeeping",
+                                userId: user.uid,
+                              },
+                            }),
+                          });
+                          const data = await response.json().catch(() => ({}));
+                          if (response.ok && data.url) {
+                            window.location.href = data.url;
+                          } else {
+                            toast.error(data.error || "Unable to open Stripe Checkout. Subscription was not activated.");
+                          }
+                        } catch {
+                          toast.error("Failed to start Stripe Checkout. Please try again.");
+                        } finally {
+                          setIsProcessingPayment(false);
+                          setCheckoutPlanBusy(null);
+                        }
+                      }}
+                      className="w-full bg-amber-500 hover:bg-amber-400 active:scale-95 text-black font-black uppercase tracking-widest text-xs py-3 rounded-xl transition-all disabled:opacity-50 flex items-center justify-center gap-2"
+                    >
+                      {checkoutPlanBusy === "driver_bookkeeping" ? <Loader2 className="w-4 h-4 animate-spin" /> : `Subscribe £${bookkeepingAccess.annualPriceGbp.toFixed(2)} / Year`}
+                    </button>
                   </div>
 
-                  <button
-                    onClick={async () => {
-                      if (!user) return;
-                      setIsProcessingPayment(true);
-                      try {
-                        const token = await user.getIdToken();
-                        const response = await fetch("/api/create-checkout-session", {
-                          method: "POST",
-                          headers: {
-                            "Content-Type": "application/json",
-                            Authorization: `Bearer ${token}`,
-                            "Idempotency-Key":
-                              typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-                                ? crypto.randomUUID()
-                                : `gold-chk-${user.uid}-${Date.now()}`,
-                          },
-                          body: JSON.stringify({
-                            userId: user.uid,
-                            priceId: "price_driver_gold",
-                            tierName: "Gold Driver Subscription",
-                            mode: "subscription",
-                            successUrl: `${window.location.origin}/billing?driver_gold=success`,
-                            cancelUrl: `${window.location.origin}/billing`,
-                            metadata: {
-                              subscriptionType: "driver_gold",
-                              type: "driver_gold",
-                              userId: user.uid,
+                  {/* Option 2: Gold Driver (£49/mo default — includes Bookkeeping FREE) */}
+                  <div className="bg-[#252529] rounded-2xl p-4 border border-[#00D26A]/50 text-left">
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-xs font-black uppercase tracking-wider text-[#00D26A]">Gold Driver Tier</span>
+                      <span className="text-base font-black text-white">£{bookkeepingAccess.goldMonthlyPriceGbp.toFixed(2)}<span className="text-[10px] text-[#A1A1AA]">/mo</span></span>
+                    </div>
+                    <ul className="space-y-1.5 mb-3">
+                      <li className="flex items-center gap-2 text-[11px] text-[#E4E4E7]"><Check className="w-3.5 h-3.5 text-[#00D26A] shrink-0"/> Driver Bookkeeping Included FREE</li>
+                      <li className="flex items-center gap-2 text-[11px] text-[#E4E4E7]"><Check className="w-3.5 h-3.5 text-[#00D26A] shrink-0"/> Reduced {bookkeepingAccess.goldCommissionPct}% Commission (vs {bookkeepingAccess.standardCommissionPct}%)</li>
+                      <li className="flex items-center gap-2 text-[11px] text-[#E4E4E7]"><Check className="w-3.5 h-3.5 text-[#00D26A] shrink-0"/> Priority Dispatch &amp; 4 Daily Destination Filters</li>
+                    </ul>
+                    <button
+                      type="button"
+                      disabled={isProcessingPayment}
+                      onClick={async () => {
+                        if (!user) return;
+                        setIsProcessingPayment(true);
+                        setCheckoutPlanBusy("driver_gold");
+                        try {
+                          const token = await user.getIdToken();
+                          const response = await fetch("/api/create-checkout-session", {
+                            method: "POST",
+                            headers: {
+                              "Content-Type": "application/json",
+                              Authorization: `Bearer ${token}`,
+                              "Idempotency-Key":
+                                typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+                                  ? crypto.randomUUID()
+                                  : `gold-chk-${user.uid}-${Date.now()}`,
                             },
-                          }),
-                        });
-                        const data = await response.json().catch(() => ({}));
-                        if (response.ok && data.url) {
-                          window.location.href = data.url;
-                        } else {
-                          toast.error(data.error || "Unable to open Stripe Checkout. Subscription was not activated.");
+                            body: JSON.stringify({
+                              userId: user.uid,
+                              priceId: "price_driver_gold",
+                              tierName: "Gold Driver Subscription",
+                              mode: "subscription",
+                              successUrl: `${window.location.origin}/billing?driver_gold=success`,
+                              cancelUrl: `${window.location.origin}/billing`,
+                              metadata: {
+                                subscriptionType: "driver_gold",
+                                type: "driver_gold",
+                                userId: user.uid,
+                              },
+                            }),
+                          });
+                          const data = await response.json().catch(() => ({}));
+                          if (response.ok && data.url) {
+                            window.location.href = data.url;
+                          } else {
+                            toast.error(data.error || "Unable to open Stripe Checkout. Subscription was not activated.");
+                          }
+                        } catch {
+                          toast.error("Failed to start Stripe Checkout. Please try again.");
+                        } finally {
+                          setIsProcessingPayment(false);
+                          setCheckoutPlanBusy(null);
                         }
-                      } catch {
-                        toast.error("Failed to start Stripe Checkout. Please try again.");
-                      } finally {
-                        setIsProcessingPayment(false);
-                      }
-                    }}
-                    disabled={isProcessingPayment}
-                    className="w-full bg-[#00D26A] hover:bg-[#00E575] active:scale-95 text-black font-black uppercase tracking-widest text-sm py-4 rounded-2xl transition-all disabled:opacity-50 disabled:scale-100 flex items-center justify-center gap-2"
-                  >
-                    {isProcessingPayment ? <Loader2 className="w-5 h-5 animate-spin" /> : "Continue to Stripe Checkout"}
-                  </button>
+                      }}
+                      className="w-full bg-[#00D26A] hover:bg-[#00E575] active:scale-95 text-black font-black uppercase tracking-widest text-xs py-3 rounded-xl transition-all disabled:opacity-50 flex items-center justify-center gap-2"
+                    >
+                      {checkoutPlanBusy === "driver_gold" ? <Loader2 className="w-4 h-4 animate-spin" /> : `Upgrade to Gold (£${bookkeepingAccess.goldMonthlyPriceGbp.toFixed(2)}/mo)`}
+                    </button>
+                  </div>
               </div>
           </div>
         )}
@@ -1486,7 +1584,13 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
       </AnimatePresence>
         </>
       ) : (
-        <DriverExpenses onClose={onClose} />
+        <DriverExpenses
+          onClose={onClose}
+          livePricingConfig={liveDriverPricingConfig}
+          bookkeepingAccess={bookkeepingAccess}
+          completedRides={historicalTrips}
+          fareConfig={fareConfig}
+        />
       )}
     </div>
   );

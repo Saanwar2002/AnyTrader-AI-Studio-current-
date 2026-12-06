@@ -151,7 +151,7 @@ export default function ZonesGeofences() {
   // 1. Fetch online tracking drivers
   useEffect(() => {
     const unsub = onSnapshot(
-      query(collection(db, "live_tracking"), where("isOnline", "==", true)),
+      query(collection(db, "live_tracking"), where("isOnline", "==", true), limit(100)),
       (snapshot) => {
         const live: OnlineDriver[] = [];
         snapshot.forEach(doc => {
@@ -203,7 +203,7 @@ export default function ZonesGeofences() {
   // 2b. Fetch ride requests for dynamic supply/demand checking
   useEffect(() => {
     const unsub = onSnapshot(
-      query(collection(db, "ride_requests"), where("status", "in", ["pending", "searching", "offered", "draft"])),
+      query(collection(db, "ride_requests"), where("status", "in", ["pending", "searching", "offered", "draft"]), limit(100)),
       (snapshot) => {
         const rides: any[] = [];
         snapshot.forEach(doc => {

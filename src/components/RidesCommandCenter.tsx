@@ -19,6 +19,7 @@ export default function RidesCommandCenter() {
   const [activeTab, setActiveTab] = useState<"monitor" | "drivers" | "dials" | "simulator">("monitor");
   const [rideRequests, setRideRequests] = useState<any[]>([]);
   const [drivers, setDrivers] = useState<any[]>([]);
+  const [pendingCancelRide, setPendingCancelRide] = useState<{ rideId: string; driverId?: string } | null>(null);
   const [config, setConfig] = useState<any>({
     baseFare: 2.5,
     distanceRate: 1.2,
@@ -115,8 +116,8 @@ export default function RidesCommandCenter() {
       }
     });
 
-    // 3. Listen for drivers
-    const unsubDrivers = onSnapshot(collection(db, "driver_status"), (snapshot) => {
+    // 3. Listen for drivers (bounded)
+    const unsubDrivers = onSnapshot(query(collection(db, "driver_status"), limit(100)), (snapshot) => {
       setDrivers(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
     });
 
@@ -287,24 +288,27 @@ export default function RidesCommandCenter() {
 
   const handleComplete = async (rideId: string, driverId: string) => {
     try {
-      // Phase 11.2: Simulating QR Handshake
-      toast.info("Verifying QR Handshake...");
-      setTimeout(async () => {
-        await completeRideWithHandshake(rideId, driverId);
-        toast.success("Ride completed & verified via QR");
-      }, 1500);
-    } catch (error) {
-      toast.error("Verification failed");
+      toast.info("Completing ride via server verification...");
+      await completeRideWithHandshake(rideId, driverId);
+      toast.success("Ride completed & verified");
+    } catch (error: any) {
+      toast.error(error?.message || "Verification failed");
     }
   };
 
-  const handleCancelClick = async (rideId: string, driverId?: string) => {
-    if (!confirm("Are you sure you want to cancel this ride?")) return;
+  const handleCancelClick = (rideId: string, driverId?: string) => {
+    setPendingCancelRide({ rideId, driverId });
+  };
+
+  const confirmCancelRide = async () => {
+    if (!pendingCancelRide) return;
+    const { rideId, driverId } = pendingCancelRide;
+    setPendingCancelRide(null);
     try {
       await cancelRide(rideId, driverId);
       toast.success("Ride cancelled");
-    } catch (error) {
-      toast.error("Failed to cancel ride");
+    } catch (error: any) {
+      toast.error(error?.message || "Failed to cancel ride");
     }
   };
 
@@ -1362,6 +1366,30 @@ export default function RidesCommandCenter() {
           )}
         </AnimatePresence>
       </AnimatePresence>
+      {pendingCancelRide && (
+        <div className="fixed inset-0 bg-slate-900/60 flex items-center justify-center z-50 p-4">
+          <div className="bg-white border border-black rounded-xl p-5 max-w-sm w-full space-y-4 shadow-xl">
+            <h3 className="text-sm font-black text-black uppercase tracking-wider">Cancel Ride</h3>
+            <p className="text-xs text-black leading-relaxed">
+              Are you sure you want to cancel this ride? The passenger and assigned driver will be notified immediately.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setPendingCancelRide(null)}
+                className="px-3 py-1.5 border border-black rounded-lg text-xs font-bold text-black hover:bg-slate-100"
+              >
+                Keep Ride
+              </button>
+              <button
+                onClick={confirmCancelRide}
+                className="px-3 py-1.5 bg-red-600 text-white rounded-lg text-xs font-bold hover:bg-red-700"
+              >
+                Confirm Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

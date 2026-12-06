@@ -218,7 +218,9 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
 
       // Preserve AnyRoller ride_fees sync only when on_demand_transport is explicitly managed
       if (providerModelsPatch?.on_demand_transport) {
-        const taxiCommission = providerModelsPatch.on_demand_transport?.tiers?.standard?.commission;
+        const taxiCommission =
+          providerModelsPatch.on_demand_transport?.tiers?.standard?.commission ??
+          providerModelsPatch.on_demand_transport?.tiers?.STANDARD?.commission;
         if (typeof taxiCommission === 'number') {
           await setDoc(doc(db, "platform_config", "ride_fees"), {
             fees: { platformCommission: formatCommissionPercent(taxiCommission) }
@@ -227,7 +229,15 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
       }
 
       setHasUnsavedChanges(false);
-      toast.success(`Tiers & commission cap (£${safeCapGbp === 0 ? "Uncapped" : safeCapGbp}) atomically published (v${resData.configVersion}).`);
+      const isTransportOnly =
+        modelsToShow &&
+        modelsToShow.length === 1 &&
+        modelsToShow[0] === "on_demand_transport";
+      toast.success(
+        isTransportOnly
+          ? `AnyRoller Driver Tiers & Bookkeeping pricing synced live (v${resData.configVersion}).`
+          : `Tiers & commission cap (£${safeCapGbp === 0 ? "Uncapped" : safeCapGbp}) atomically published (v${resData.configVersion}).`
+      );
     } catch (error: any) {
       console.error("Error saving tiers:", error);
       toast.error(error?.message || "Failed to save tiers. Please try again.");
@@ -297,9 +307,10 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
                   }
                 },
                 on_demand_transport: {
+                  driverBookkeepingAnnualPriceGbp: 10,
                   tiers: {
-                    standard: { price: 0, commission: 0.12, description: "Standard Driver", destinationFilters: 2, advanceBookingDays: 7, priorityDispatch: 0, features: ["Unlimited trips", "Standard Dispatch", "12% Platform Commission"], color: "bg-green-50 border-black" },
-                    gold: { price: 49.99, commission: 0.10, description: "Priority Driver", destinationFilters: 4, advanceBookingDays: 14, priorityDispatch: 50, features: ["Priority Airport Queue", "Higher Earning Potential", "10% Platform Commission"], color: "bg-amber-50 border-black" },
+                    standard: { price: 0, commission: 0.12, description: "Standard Driver", destinationFilters: 2, advanceBookingDays: 7, priorityDispatch: 0, features: ["Unlimited trips", "Standard Dispatch", "12% Platform Commission", "Bookkeeping Pro (£10/yr add-on)"], color: "bg-green-50 border-black" },
+                    gold: { price: 49, commission: 0.10, description: "Priority Gold Driver", destinationFilters: 4, advanceBookingDays: 14, priorityDispatch: 50, features: ["Priority Airport Queue", "10% Platform Commission", "Driver Bookkeeping & Tax Reports FREE"], color: "bg-amber-50 border-black" },
                   }
                 },
                 homeowners: {
@@ -355,6 +366,36 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
                         one_off_trades: {
                           ...(prev?.providerModels?.one_off_trades || {}),
                           commissionCapGbp: nextCap,
+                        },
+                      },
+                    }));
+                    setHasUnsavedChanges(true);
+                  }}
+                  className="w-24 px-2.5 py-1.5 rounded-lg border border-black bg-slate-50 text-sm font-bold text-black text-right"
+                />
+              </div>
+            )}
+            {model === "on_demand_transport" && (
+              <div className="flex items-center gap-3 bg-white px-4 py-2 rounded-xl border border-black">
+                <div>
+                  <p className="text-[10px] font-black uppercase tracking-wider text-black">Driver Bookkeeping (£/Year)</p>
+                  <p className="text-[10px] text-black/70">Standard drivers (£10/yr) — FREE for Gold Drivers</p>
+                </div>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={modelData?.driverBookkeepingAnnualPriceGbp ?? 10}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    const nextAnnual = Number.isFinite(val) && val >= 0 ? val : 0;
+                    setConfig((prev: any) => ({
+                      ...prev,
+                      providerModels: {
+                        ...(prev?.providerModels || {}),
+                        on_demand_transport: {
+                          ...(prev?.providerModels?.on_demand_transport || {}),
+                          driverBookkeepingAnnualPriceGbp: nextAnnual,
                         },
                       },
                     }));

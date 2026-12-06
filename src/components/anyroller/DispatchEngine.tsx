@@ -6,7 +6,7 @@ import {
   Navigation, Check, RotateCcw, RefreshCw, Star, Info,
   Search, Play, ShieldAlert, SlidersHorizontal, Eye, ShieldCheck, ChevronRight
 } from "lucide-react";
-import { auth, db, collection, doc, onSnapshot, getDoc, setDoc, updateDoc, serverTimestamp, query, where, deleteField } from "@/src/firebase";
+import { auth, db, collection, doc, onSnapshot, getDoc, setDoc, updateDoc, serverTimestamp, query, where, limit, deleteField } from "@/src/firebase";
 import { GoogleMap, useJsApiLoader, MarkerF, InfoWindowF, PolylineF } from "@react-google-maps/api";
 import { getGoogleMapsApiKey } from "@/src/lib/capacitor";
 import { toast } from "sonner";
@@ -108,10 +108,14 @@ export default function DispatchEngine() {
   const [mapRef, setMapRef] = useState<any>(null);
   const [selectedPin, setSelectedPin] = useState<any>(null);
 
-  // 1. Fetch real-time live ride requests and available drivers from Firestore
+  // 1. Fetch real-time live ride requests and available drivers from Firestore (bounded)
   useEffect(() => {
     const unsubRides = onSnapshot(
-      query(collection(db, "ride_requests"), where("status", "in", ["pending", "searching", "offered", "draft"])),
+      query(
+        collection(db, "ride_requests"),
+        where("status", "in", ["pending", "searching", "offered", "draft", "accepted", "arrived", "driver_arrived", "in_progress", "awaiting_payment"]),
+        limit(100)
+      ),
       (snapshot) => {
         const list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
         setDbRides(list);
@@ -119,7 +123,7 @@ export default function DispatchEngine() {
     );
 
     const unsubDrivers = onSnapshot(
-      query(collection(db, "live_tracking"), where("isOnline", "==", true)),
+      query(collection(db, "live_tracking"), where("isOnline", "==", true), limit(100)),
       (snapshot) => {
         const list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
         setDbDrivers(list);
@@ -154,23 +158,25 @@ export default function DispatchEngine() {
     };
   }, []);
 
-  // Compute merged rosters prioritizing real live items, but elegantly backfilling mock data when quiet
+  // Production dispatch rosters reflect live Firestore records only (never fake simulated bookings)
   const activePendingBookings = useMemo(() => {
-    const realPending = dbRides.filter(r => r.status === "pending" || r.status === "searching" || r.status === "draft");
-    if (realPending.length > 0) return realPending;
-    return defaultSimulatedBookings;
+    return dbRides.filter(r => r.status === "pending" || r.status === "searching" || r.status === "draft");
   }, [dbRides]);
 
   const activeLiveRides = useMemo(() => {
-    const realLive = dbRides.filter(r => r.status === "accepted" || r.status === "driver_arrived" || r.status === "in_progress" || r.status === "offered");
-    if (realLive.length > 0) return realLive;
-    return defaultSimulatedRides;
+    return dbRides.filter(
+      (r) =>
+        r.status === "accepted" ||
+        r.status === "arrived" ||
+        r.status === "driver_arrived" ||
+        r.status === "in_progress" ||
+        r.status === "awaiting_payment" ||
+        r.status === "offered"
+    );
   }, [dbRides]);
 
   const activeDriversOnline = useMemo(() => {
-    const realOnlineAndBusy = dbDrivers.filter(d => d.isOnline);
-    if (realOnlineAndBusy.length > 0) return realOnlineAndBusy;
-    return defaultSimulatedDrivers;
+    return dbDrivers.filter(d => d.isOnline);
   }, [dbDrivers]);
 
   // Retrieve current active ride object for pathing & center highlighting
@@ -254,82 +260,43 @@ export default function DispatchEngine() {
     }
   };
 
-  // Confirm manual assignment triggering
+  // Confirm manual assignment triggering via authoritative server endpoint
   const executeManualDispatchAllocation = async (driver: any) => {
-    if (!currentFocusedRide) return;
-    
-    const isMock = currentFocusedRide.id.includes("sim") || driver.id.includes("sim");
-    
-    if (isMock) {
-      // Simulate action locally when previewing placeholder data
-      toast.success("Manual Assignment Simulated", {
-        description: `Offered trip request to ${driver.name} with standard 60s accept timer.`
-      });
-      // Move candidate locally to simulation accepted state
-      const rideIndex = defaultSimulatedBookings.findIndex(b => b.id === currentFocusedRide.id);
-      if (rideIndex !== -1) {
-        const target = defaultSimulatedBookings[rideIndex];
-        defaultSimulatedBookings.splice(rideIndex, 1);
-        defaultSimulatedRides.unshift({
-          ...target,
-          status: "accepted",
-          driverName: driver.name,
-        });
-      }
-      setIsManualAssignDrawerOpen(false);
-      setSelectedRideId(null);
-      return;
-    }
+    if (!currentFocusedRide || !driver?.id) return;
 
     try {
-      // Form the real Firestore offered payload so terminal and driver-sides sync instantly
-      const offerExpiresAt = new Date(Date.now() + (config.offerTimeoutSeconds * 1000)).toISOString();
-      const ref = doc(db, "ride_requests", currentFocusedRide.id);
-      
-      await updateDoc(ref, {
-        status: "offered",
-        assignedDriverId: driver.id,
-        assignedDriverName: driver.name || "AnyTrader Driver",
-        assignedDriverPhone: driver.phone || driver.phoneNumber || "",
-        offerExpiresAt: offerExpiresAt,
-        manualAllocationDispatchedAt: serverTimestamp(),
-        automatedMatchingSkipped: true
-      });
+      const dispatchToken = await auth.currentUser?.getIdToken();
+      if (!dispatchToken) {
+        toast.error("Admin session required to dispatch rides.");
+        return;
+      }
 
-      // Trigger remote FCM push notification to driver for new ride offer from admin
-      const dispatchToken = await auth.currentUser?.getIdToken().catch(() => null);
-      if (dispatchToken) {
-        fetch("/api/chat-push", {
+      const res = await fetch(
+        `/api/admin/rides/${encodeURIComponent(currentFocusedRide.id)}/manual-dispatch`,
+        {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${dispatchToken}`,
           },
-          body: JSON.stringify({
-            recipientId: driver.id,
-            title: "New Ride Offer",
-            body: "You have a new incoming ride request from Dispatch",
-            rideId: currentFocusedRide.id,
-            type: "ride_offer",
-            channelId: "ride_offers_urgent"
-          })
-        }).catch(err => console.error("FCM API error:", err));
+          body: JSON.stringify({ driverId: driver.id }),
+        }
+      );
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to manually dispatch ride.");
       }
 
-      // Update driver status busy indicator to prevent overlapping automatic offers
-      await updateDoc(doc(db, "live_tracking", driver.id), {
-        isBusy: true,
-        allocatedRideId: currentFocusedRide.id
-      }).catch(err => console.log("live_tracking busier update skipped:", err));
-
+      const timeoutSecs = data.timeoutSeconds ?? config.dispatchTimeoutSeconds ?? 15;
       toast.success("Direct Allocation Route Dispatched!", {
-        description: `Assigned ride invitation sent directly to ${driver.name}. Remaining offer bounds: ${config.offerTimeoutSeconds}s.`
+        description: `Offer sent to ${data.driverName || driver.name || "Driver"} (${timeoutSecs}s accept window).`,
       });
-      
+
       setIsManualAssignDrawerOpen(false);
       setSelectedRideId(null);
-    } catch (e) {
-      toast.error("Critical failure assigning candidate drivers manual request blocks.");
+    } catch (e: any) {
+      toast.error(e?.message || "Failed to manually dispatch ride to driver.");
     }
   };
 

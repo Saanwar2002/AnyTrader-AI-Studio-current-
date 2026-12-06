@@ -114,8 +114,9 @@ export function analyzeOfferIntelligence(params: {
   hasRealDriverFix?: boolean;
   homeLat?: number | null;
   homeLng?: number | null;
+  netEarningsGbp?: number | null;
 }): OfferIntelligence {
-  const { offer, driverLat, driverLng, hasRealDriverFix = true, homeLat, homeLng } = params;
+  const { offer, driverLat, driverLng, hasRealDriverFix = true, homeLat, homeLng, netEarningsGbp } = params;
 
   const pLat = Number(offer.pickupLat || 0);
   const pLng = Number(offer.pickupLng || 0);
@@ -150,9 +151,13 @@ export function analyzeOfferIntelligence(params: {
   const rideMins = rawRideMins > 0 ? rawRideMins : Math.max(5, Math.floor(tripMiles * 3.2));
   const totalMins = Math.max(5, pickupMins + rideMins);
 
-  const fare = Number(offer.fareEstimate || 0);
-  const gbpPerHour = fare > 0 ? Math.min(250, Math.max(0, fare / (totalMins / 60))) : 0;
-  const gbpPerMile = fare > 0 ? Math.min(50, Math.max(0, fare / totalMiles)) : 0;
+  const rawNet = Number(netEarningsGbp);
+  const effectiveEarnings =
+    netEarningsGbp !== undefined && netEarningsGbp !== null && Number.isFinite(rawNet) && rawNet >= 0
+      ? rawNet
+      : Number(offer.fareEstimate || 0);
+  const gbpPerHour = effectiveEarnings > 0 ? Math.min(250, Math.max(0, effectiveEarnings / (totalMins / 60))) : 0;
+  const gbpPerMile = effectiveEarnings > 0 ? Math.min(50, Math.max(0, effectiveEarnings / totalMiles)) : 0;
 
   const bearingDeg = hasPickup && hasDropoff ? computeBearingDegrees(pLat, pLng, dLat, dLng) : null;
   const [compassShort, compassLabel] = bearingDeg !== null ? bearingToCompass(bearingDeg) : ["", ""];

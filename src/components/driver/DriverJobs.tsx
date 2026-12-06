@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { collection, query, where, orderBy, onSnapshot, doc } from "firebase/firestore";
+import { collection, query, where, orderBy, onSnapshot, doc, limit } from "firebase/firestore";
 import { db } from "@/src/firebase";
 import { useAuth } from "../AuthProvider";
 import { resolveRideFinancialSummary } from "@/src/lib/rideEarningsDisplay";
@@ -38,7 +38,8 @@ export default function DriverJobs({ onClose }: { onClose?: () => void }) {
     const q = query(
       collection(db, "ride_requests"),
       where("driverId", "==", user.uid),
-      orderBy("createdAt", "desc")
+      orderBy("createdAt", "desc"),
+      limit(100)
     );
 
     const unsub = onSnapshot(q, (snapshot) => {

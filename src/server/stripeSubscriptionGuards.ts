@@ -10,6 +10,7 @@ export const SUPPORTED_SUBSCRIPTION_PRODUCTS = [
   "bookkeeping",
   "gotham_saas",
   "driver_gold",
+  "driver_bookkeeping",
 ] as const;
 
 export type SupportedSubscriptionProduct = (typeof SUPPORTED_SUBSCRIPTION_PRODUCTS)[number];
@@ -86,6 +87,11 @@ export function getSubscriptionIdForProduct(userData: Record<string, any>, subsc
       ? userData.subscriptionId.trim()
       : undefined;
   }
+  if (subscriptionType === "driver_bookkeeping") {
+    return typeof userData.driverBookkeepingSubscriptionId === "string" && userData.driverBookkeepingSubscriptionId.trim()
+      ? userData.driverBookkeepingSubscriptionId.trim()
+      : undefined;
+  }
   return undefined;
 }
 
@@ -149,6 +155,9 @@ export function resolveVerifiedSubscriptionTarget(input: {
   } else if (subscriptionType === "driver_gold") {
     statusRaw = userData.driverSubscriptionStatus ?? (userData.isGoldDriver ? "active" : undefined);
     cancelAtPeriodEnd = Boolean(userData.driverCancelAtPeriodEnd);
+  } else if (subscriptionType === "driver_bookkeeping") {
+    statusRaw = userData.driverBookkeepingSubscriptionStatus ?? (userData.hasDriverBookkeepingAddon ? "active" : undefined);
+    cancelAtPeriodEnd = Boolean(userData.driverBookkeepingCancelAtPeriodEnd);
   } else {
     statusRaw = userData.subscriptionStatus;
     cancelAtPeriodEnd = Boolean(userData.cancelAtPeriodEnd);

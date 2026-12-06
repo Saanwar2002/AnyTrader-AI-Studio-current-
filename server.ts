@@ -43,14 +43,17 @@ import {
   fulfillPassengerPendingChargesWebhook,
   refundTaxiRidePaymentCommand,
   recordDriverOnlineHeartbeat,
+  submitDriverComplianceDocumentCommand,
+  reviewDriverComplianceDocumentCommand,
 } from "./src/server/rideLifecycleCommands.ts";
-import { loadRidesFareConfig } from "./src/server/rideFareCalculator.ts";
+import { DEFAULT_RIDES_FARE_CONFIG, loadRidesFareConfig } from "./src/server/rideFareCalculator.ts";
 import {
   dispatchRideOffersCommand,
   executeAddRideTipCommand,
   executeCreateRideBookingCommand,
   executeDeclineRideOfferCommand,
   executePassengerUpdateRideCommand,
+  executeRateDriverCommand,
   executeRatePassengerCommand,
   executeReassignDelayedRideCommand,
   getSanitizedNearbyDrivers,
@@ -153,6 +156,16 @@ import {
   scanBookkeepingReceiptWithAiCommand,
   recordPlatformBillingChargeForBookkeeping,
 } from "./src/server/bookkeepingService.ts";
+
+import {
+  executeAdminSetUserSuspensionCommand,
+  executeUpdateRideBlocklistCommand,
+  executeAdminManualDispatchCommand,
+  computeLiveDemandZonesAndSurge,
+  executeCreateSosAlertCommand,
+  executeUpdateSosAlertCommand,
+  executeListAnyRollerUsersCommand,
+} from "./src/server/anyrollerTerminalSync.ts";
 
 const requireAppCheck = createAppCheckMiddleware();
 import { buildClaimPropertyTransferUpdate } from "./src/server/propertyTransferCommand.ts";
@@ -1831,6 +1844,15 @@ async function startServerInternal() {
     message: { error: "Too many review submissions, please try again shortly" },
   });
 
+  const tenantIssueLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 8,
+    keyGenerator: limitKeyGenerator,
+    store: new FirestoreRateLimitStore({ prefix: "tenant_issue", windowMs: 15 * 60_000, getDb: () => db }),
+    validate: false,
+    message: { error: "Too many repair reports submitted from this connection. Please wait 15 minutes." },
+  });
+
   const generalLimiter = rateLimit({
     windowMs: 1 * 60 * 1000,
     max: 1000, // Bounded capacity for rapid navigation, polling, and iframe reloading
@@ -2334,11 +2356,60 @@ async function startServerInternal() {
               });
             });
           }
+          else if (meta?.type === "driver_bookkeeping" || meta?.subscriptionType === "driver_bookkeeping") {
+            if (session.mode !== "subscription" || typeof session.subscription !== "string" || !session.subscription) {
+              throw new Error("Driver Bookkeeping fulfilment requires a valid Stripe Subscription ID.");
+            }
+            const subscriptionId = session.subscription;
+            const periodEndIso = await resolveSubscriptionPeriodEndIso(stripeClient, subscriptionId);
+            const userRef = db.collection("users").doc(userId);
+            const markerRef = db.collection("stripe_fulfillments").doc(`driver_bookkeeping_${session.id}`);
+            await db.runTransaction(async (tx: any) => {
+              const claimSnap = await tx.get(eventRef);
+              const claimData = claimSnap.data() || {};
+              if (!ownsStripeWebhookClaim(claimData, claimToken)) {
+                throw new Error('Webhook claim lost before checkout fulfillment mutation.');
+              }
+              const [userSnap, markerSnap] = await Promise.all([tx.get(userRef), tx.get(markerRef)]);
+              if (!userSnap.exists) throw new Error("Driver Bookkeeping subscription user does not exist.");
+              if (markerSnap.exists) return;
+              const current = userSnap.data() || {};
+              if (!canReplaceLinkedSubscription({
+                existingSubscriptionId: current.driverBookkeepingSubscriptionId,
+                incomingSubscriptionId: subscriptionId,
+                existingStatus: current.driverBookkeepingSubscriptionStatus,
+                isCurrentlyActive: current.hasDriverBookkeepingAddon,
+              })) {
+                throw new Error("A different active Driver Bookkeeping subscription is already linked; manual reconciliation required.");
+              }
+              tx.update(userRef, {
+                hasDriverBookkeepingAddon: true,
+                driverBookkeepingSubscriptionId: subscriptionId,
+                driverBookkeepingSubscriptionStatus: "active",
+                driverBookkeepingCancelAtPeriodEnd: false,
+                driverBookkeepingSubscribedAt: current.driverBookkeepingSubscribedAt || new Date().toISOString(),
+                ...(periodEndIso ? { driverBookkeepingCurrentPeriodEnd: periodEndIso } : {}),
+                updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              });
+              tx.create(markerRef, {
+                eventId: event.id,
+                sessionId: session.id,
+                subscriptionId,
+                userId,
+                type: "driver_bookkeeping",
+                createdAt: admin.firestore.FieldValue.serverTimestamp(),
+              });
+            });
+          }
           else if (meta?.type === "driver_gold" || meta?.subscriptionType === "driver_gold") {
             if (session.mode !== "subscription" || typeof session.subscription !== "string" || !session.subscription) {
               throw new Error("Gold Driver fulfilment requires a valid Stripe Subscription ID.");
             }
             const subscriptionId = session.subscription;
+            const [periodEndIso, liveRidesCfg] = await Promise.all([
+              resolveSubscriptionPeriodEndIso(stripeClient, subscriptionId),
+              loadRidesFareConfig(db).catch(() => DEFAULT_RIDES_FARE_CONFIG),
+            ]);
             const userRef = db.collection("users").doc(userId);
             const markerRef = db.collection("stripe_fulfillments").doc(`driver_gold_${session.id}`);
             await db.runTransaction(async (tx: any) => {
@@ -2351,20 +2422,26 @@ async function startServerInternal() {
               if (!userSnap.exists) throw new Error("Gold Driver subscription user does not exist.");
               if (markerSnap.exists) return;
               const current = userSnap.data() || {};
-              if (current.driverSubscriptionId && current.driverSubscriptionId !== subscriptionId) {
-                throw new Error("A different Gold Driver subscription is already linked; manual reconciliation required.");
+              if (!canReplaceLinkedSubscription({
+                existingSubscriptionId: current.driverSubscriptionId,
+                incomingSubscriptionId: subscriptionId,
+                existingStatus: current.driverSubscriptionStatus,
+                isCurrentlyActive: current.isGoldDriver,
+              })) {
+                throw new Error("A different active Gold Driver subscription is already linked; manual reconciliation required.");
               }
               tx.update(userRef, {
                 isGoldDriver: true,
                 driverTier: "gold",
                 driverSubscriptionId: subscriptionId,
                 driverSubscriptionStatus: "active",
-                commissionRate: 0.10,
+                commissionRate: liveRidesCfg.goldCommissionRate,
                 destinationFilters: 4,
                 advanceBookingDays: 14,
                 priorityDispatch: 50,
                 driverCancelAtPeriodEnd: false,
                 driverSubscribedAt: current.driverSubscribedAt || new Date().toISOString(),
+                ...(periodEndIso ? { driverCurrentPeriodEnd: periodEndIso } : {}),
                 updatedAt: admin.firestore.FieldValue.serverTimestamp()
               });
               tx.create(markerRef, { eventId: event.id, sessionId: session.id, subscriptionId, userId, type: "driver_gold", createdAt: admin.firestore.FieldValue.serverTimestamp() });
@@ -3055,6 +3132,7 @@ async function startServerInternal() {
             { key: "membership", idField: "subscriptionId", lastCreated: "subscriptionLastEventCreated", lastId: "subscriptionLastEventId" },
             { key: "landlord", idField: "landlordSubscriptionId", lastCreated: "homeownerSubscriptionLastEventCreated", lastId: "homeownerSubscriptionLastEventId" },
             { key: "gold_driver", idField: "driverSubscriptionId", lastCreated: "driverSubscriptionLastEventCreated", lastId: "driverSubscriptionLastEventId" },
+            { key: "driver_bookkeeping", idField: "driverBookkeepingSubscriptionId", lastCreated: "driverBookkeepingSubscriptionLastEventCreated", lastId: "driverBookkeepingSubscriptionLastEventId" },
             { key: "exclusive_leads", idField: "exclusiveSubscriptionId", lastCreated: "exclusiveSubscriptionLastEventCreated", lastId: "exclusiveSubscriptionLastEventId" },
             { key: "video_pro", idField: "videoProSubscriptionId", lastCreated: "videoProSubscriptionLastEventCreated", lastId: "videoProSubscriptionLastEventId" },
             { key: "appointments", idField: "appointmentsSubscriptionId", lastCreated: "appointmentsSubscriptionLastEventCreated", lastId: "appointmentsSubscriptionLastEventId" },
@@ -3589,9 +3667,22 @@ async function startServerInternal() {
               gothamCurrentPeriodEnd: mockGothamPeriodEnd,
               updatedAt: admin.firestore.FieldValue.serverTimestamp()
             }, { merge: true });
+          } else if (meta.subscriptionType === 'driver_bookkeeping' || meta.type === 'driver_bookkeeping') {
+            const mockBkSubId = "mock_sub_driver_bk_" + Math.random().toString(36).substring(7);
+            const mockBkPeriodEnd = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
+            await db.collection("users").doc(userId).set({
+              hasDriverBookkeepingAddon: true,
+              driverBookkeepingSubscriptionId: mockBkSubId,
+              driverBookkeepingSubscriptionStatus: "active",
+              driverBookkeepingCancelAtPeriodEnd: false,
+              driverBookkeepingSubscribedAt: new Date().toISOString(),
+              driverBookkeepingCurrentPeriodEnd: mockBkPeriodEnd,
+              updatedAt: admin.firestore.FieldValue.serverTimestamp()
+            }, { merge: true });
           } else if (meta.subscriptionType === 'driver_gold' || meta.type === 'driver_gold') {
             const mockDriverSubscriptionId = "mock_sub_gold_driver_" + Math.random().toString(36).substring(7);
             const mockDriverPeriodEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+            const liveRidesCfg = await loadRidesFareConfig(db).catch(() => DEFAULT_RIDES_FARE_CONFIG);
             await db.collection("users").doc(userId).set({
               tierId: "Gold Driver",
               tier: "gold",
@@ -3600,7 +3691,7 @@ async function startServerInternal() {
               isGoldDriver: true,
               driverSubscriptionId: mockDriverSubscriptionId,
               driverSubscriptionStatus: "active",
-              commissionRate: 0.10,
+              commissionRate: liveRidesCfg.goldCommissionRate,
               destinationFilters: 4,
               advanceBookingDays: 14,
               priorityDispatch: 50,
@@ -4281,6 +4372,12 @@ async function startServerInternal() {
         if (currentEnd) {
           fieldUpdates.driverCurrentPeriodEnd = currentEnd;
         }
+      } else if (subscriptionType === "driver_bookkeeping") {
+        const currentEnd = userData.driverBookkeepingCurrentPeriodEnd;
+        fieldUpdates.driverBookkeepingCancelAtPeriodEnd = true;
+        if (currentEnd) {
+          fieldUpdates.driverBookkeepingCurrentPeriodEnd = currentEnd;
+        }
       } else {
         const currentEnd = userData.currentPeriodEnd;
         fieldUpdates.cancelAtPeriodEnd = true;
@@ -4309,7 +4406,7 @@ async function startServerInternal() {
           success: true,
           mock: true,
           cancelAtPeriodEnd: true,
-          currentPeriodEnd: fieldUpdates.currentPeriodEnd || fieldUpdates.homeownerCurrentPeriodEnd || fieldUpdates.exclusiveCurrentPeriodEnd || fieldUpdates.videoProCurrentPeriodEnd || fieldUpdates.appointmentsCurrentPeriodEnd || fieldUpdates.siteVisitCurrentPeriodEnd || fieldUpdates.bookkeepingCurrentPeriodEnd || fieldUpdates.gothamCurrentPeriodEnd || fieldUpdates.driverCurrentPeriodEnd,
+          currentPeriodEnd: fieldUpdates.currentPeriodEnd || fieldUpdates.homeownerCurrentPeriodEnd || fieldUpdates.exclusiveCurrentPeriodEnd || fieldUpdates.videoProCurrentPeriodEnd || fieldUpdates.appointmentsCurrentPeriodEnd || fieldUpdates.siteVisitCurrentPeriodEnd || fieldUpdates.bookkeepingCurrentPeriodEnd || fieldUpdates.gothamCurrentPeriodEnd || fieldUpdates.driverCurrentPeriodEnd || fieldUpdates.driverBookkeepingCurrentPeriodEnd,
           message: "Subscription set to cancel at the end of the current billing cycle without renewing."
         });
       }
@@ -4353,6 +4450,9 @@ async function startServerInternal() {
         } else if (subscriptionType === "driver_gold") {
           fieldUpdates.driverCancelAtPeriodEnd = true;
           fieldUpdates.driverCurrentPeriodEnd = periodEndIso;
+        } else if (subscriptionType === "driver_bookkeeping") {
+          fieldUpdates.driverBookkeepingCancelAtPeriodEnd = true;
+          fieldUpdates.driverBookkeepingCurrentPeriodEnd = periodEndIso;
         } else {
           fieldUpdates.cancelAtPeriodEnd = true;
           fieldUpdates.currentPeriodEnd = periodEndIso;
@@ -4364,7 +4464,7 @@ async function startServerInternal() {
       res.json({
         success: true,
         cancelAtPeriodEnd: true,
-        currentPeriodEnd: fieldUpdates.currentPeriodEnd || fieldUpdates.homeownerCurrentPeriodEnd || fieldUpdates.exclusiveCurrentPeriodEnd || fieldUpdates.videoProCurrentPeriodEnd || fieldUpdates.appointmentsCurrentPeriodEnd || fieldUpdates.siteVisitCurrentPeriodEnd || fieldUpdates.bookkeepingCurrentPeriodEnd || fieldUpdates.gothamCurrentPeriodEnd || fieldUpdates.driverCurrentPeriodEnd,
+        currentPeriodEnd: fieldUpdates.currentPeriodEnd || fieldUpdates.homeownerCurrentPeriodEnd || fieldUpdates.exclusiveCurrentPeriodEnd || fieldUpdates.videoProCurrentPeriodEnd || fieldUpdates.appointmentsCurrentPeriodEnd || fieldUpdates.siteVisitCurrentPeriodEnd || fieldUpdates.bookkeepingCurrentPeriodEnd || fieldUpdates.gothamCurrentPeriodEnd || fieldUpdates.driverCurrentPeriodEnd || fieldUpdates.driverBookkeepingCurrentPeriodEnd,
         message: "Subscription will cancel at the end of the current billing cycle. You will retain all benefits until your renewal date."
       });
     } catch (error: any) {
@@ -4418,6 +4518,8 @@ async function startServerInternal() {
         fieldUpdates.gothamCancelAtPeriodEnd = false;
       } else if (subscriptionType === "driver_gold") {
         fieldUpdates.driverCancelAtPeriodEnd = false;
+      } else if (subscriptionType === "driver_bookkeeping") {
+        fieldUpdates.driverBookkeepingCancelAtPeriodEnd = false;
       } else {
         fieldUpdates.cancelAtPeriodEnd = false;
       }
@@ -5312,8 +5414,12 @@ async function startServerInternal() {
   // Non-production dev confirmation helper when Stripe keys are not configured
   app.post("/api/public/site-visit-invoice/:invoiceId/mock-confirm", paymentLimiter, async (req, res) => {
     try {
-      if (process.env.NODE_ENV === "production" || stripeClient) {
-        return res.status(403).json({ error: "Mock confirmation is disabled when Stripe is active." });
+      if (
+        process.env.NODE_ENV === "production" ||
+        process.env.ALLOW_MOCK_PAYMENTS !== "true" ||
+        stripeClient
+      ) {
+        return res.status(403).json({ error: "Mock confirmation is disabled." });
       }
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const token = String(req.body?.token || "").trim();
@@ -5716,158 +5822,9 @@ async function startServerInternal() {
         return res.json({ success: true, zones: demandZonesCache.zones });
       }
 
-      let rules: any = {
-        lowWaitMins: 5, mediumWaitMins: 10, highWaitMins: 20,
-        lowFee: 1.0, mediumFee: 2.0, highFee: 3.5,
-        lowMultiplier: 1.1, mediumMultiplier: 1.3, highMultiplier: 1.6,
-        lowColor: "green", mediumColor: "amber", highColor: "red",
-        surgeOpacity: 40
-      };
-      let isFixedModel = true;
-      let autoSurgeEnabled = true;
-
-      try {
-        const configSnap = await db.collection("platform_config").doc("rides").get();
-        if (configSnap.exists) {
-          const cd = configSnap.data() || {};
-          if (cd.surgeRules) rules = { ...rules, ...cd.surgeRules };
-          if (cd.surgeModel !== undefined) isFixedModel = cd.surgeModel === "fixed";
-          if (cd.surgeEnabled !== undefined) autoSurgeEnabled = cd.surgeEnabled;
-        }
-      } catch (err: any) {
-        if (err?.code === 7 || err?.message?.includes("PERMISSION_DENIED")) {
-          // Cross-project container environment: server Firestore credentials restricted
-        } else {
-          console.warn("Could not read platform_config/rides:", err);
-        }
-      }
-
-      if (!autoSurgeEnabled) {
-        demandZonesCache = { timestamp: now, zones: [] };
-        return res.json({ success: true, zones: [] });
-      }
-
-      let ridesSnap: any;
-      let driversSnap: any;
-      try {
-        ridesSnap = await db.collection("ride_requests")
-          .where("status", "in", ["pending", "searching", "offered"])
-          .limit(200)
-          .get();
-        driversSnap = await db.collection("live_tracking")
-          .where("isOnline", "==", true)
-          .limit(200)
-          .get();
-      } catch (queryErr: any) {
-        if (queryErr?.code === 7 || queryErr?.message?.includes("PERMISSION_DENIED")) {
-          demandZonesCache = { timestamp: now, zones: [] };
-          return res.json({ success: true, zones: [] });
-        }
-        throw queryErr;
-      }
-      const pendingRides = ridesSnap.docs.map((d: any) => d.data());
-      const onlineDrivers = driversSnap.docs.map((d: any) => d.data());
-
-      const hotSpots = new Map<string, { rideCount: number; lat: number; lng: number; rides: any[] }>();
-      pendingRides.forEach(ride => {
-        const lat = ride.pickupLat;
-        const lng = ride.pickupLng;
-        if (lat && lng && typeof lat === "number" && typeof lng === "number") {
-          const gridLat = Math.round(lat * 50) / 50;
-          const gridLng = Math.round(lng * 50) / 50;
-          const key = `${gridLat},${gridLng}`;
-          if (!hotSpots.has(key)) {
-            hotSpots.set(key, { rideCount: 0, lat, lng, rides: [] });
-          }
-          const spot = hotSpots.get(key)!;
-          spot.rideCount += 1;
-          spot.rides.push(ride);
-        }
-      });
-
-      const getDistanceMiles = (lat1: number, lon1: number, lat2: number, lon2: number) => {
-        const R = 3958.8;
-        const dLat = (lat2 - lat1) * (Math.PI / 180);
-        const dLon = (lon2 - lon1) * (Math.PI / 180);
-        const a =
-          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-          Math.cos(lat1 * (Math.PI / 180)) * Math.cos(lat2 * (Math.PI / 180)) *
-          Math.sin(dLon / 2) * Math.sin(dLon / 2);
-        const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-        return R * c;
-      };
-
-      const zones: any[] = [];
-      hotSpots.forEach(spot => {
-        let nearbyDrivers = 0;
-        onlineDrivers.forEach(driver => {
-          if (driver.lat && driver.lng && typeof driver.lat === "number" && typeof driver.lng === "number") {
-            const dist = getDistanceMiles(spot.lat, spot.lng, driver.lat, driver.lng);
-            if (dist <= 3) nearbyDrivers++;
-          }
-        });
-
-        let maxWaitTimeMins = 0;
-        spot.rides.forEach(r => {
-          let createdAtMs = 0;
-          if (r.createdAt?.toMillis) {
-            createdAtMs = r.createdAt.toMillis();
-          } else if (r.createdAt instanceof Date) {
-            createdAtMs = r.createdAt.getTime();
-          } else if (typeof r.createdAt === "string") {
-            createdAtMs = new Date(r.createdAt).getTime();
-          } else if (typeof r.createdAt === "number") {
-            createdAtMs = r.createdAt;
-          }
-          if (createdAtMs > 0) {
-            const waitMins = (now - createdAtMs) / 60000;
-            if (waitMins > maxWaitTimeMins) maxWaitTimeMins = waitMins;
-          }
-        });
-
-        const ratio = nearbyDrivers > 0 ? (spot.rideCount / nearbyDrivers) : spot.rideCount;
-
-        let intensity: "high" | "medium" | "low" | null = null;
-        let multiplier = 1.0;
-        let extraFee = 0.0;
-
-        if (spot.rideCount > 1 || maxWaitTimeMins >= rules.lowWaitMins) {
-          if (maxWaitTimeMins >= rules.highWaitMins || ratio > 3) {
-            intensity = "high";
-            multiplier = rules.highMultiplier;
-            extraFee = rules.highFee;
-          } else if (maxWaitTimeMins >= rules.mediumWaitMins || ratio > 2) {
-            intensity = "medium";
-            multiplier = rules.mediumMultiplier;
-            extraFee = rules.mediumFee;
-          } else if (maxWaitTimeMins >= rules.lowWaitMins || ratio >= 1) {
-            intensity = "low";
-            multiplier = rules.lowMultiplier;
-            extraFee = rules.lowFee;
-          }
-        }
-
-        if (intensity) {
-          zones.push({
-            lat: spot.lat,
-            lng: spot.lng,
-            radius: intensity === "high" ? 800 : intensity === "medium" ? 600 : 400,
-            intensity,
-            label: isFixedModel ? `£${Number(extraFee).toFixed(2)} Surge` : `${multiplier}x Surge`,
-            surgeMultiplier: multiplier,
-            maxWaitTimeMins,
-            waitWarning: maxWaitTimeMins >= rules.highWaitMins,
-            extraFee,
-            isFixedModel,
-            uiColor: intensity === "high" ? (rules.highColor || "red") : intensity === "medium" ? (rules.mediumColor || "amber") : (rules.lowColor || "green"),
-            uiOpacity: rules.surgeOpacity
-          });
-        }
-      });
-
-      zones.sort((a, b) => b.surgeMultiplier - a.surgeMultiplier);
-      demandZonesCache = { timestamp: now, zones };
-      res.json({ success: true, zones });
+      const computed = await computeLiveDemandZonesAndSurge({ db, nowMs: now });
+      demandZonesCache = { timestamp: now, zones: computed.zones };
+      res.json({ success: true, zones: computed.zones });
     } catch (error: any) {
       if (error?.code === 7 || error?.message?.includes("PERMISSION_DENIED")) {
         demandZonesCache = { timestamp: Date.now(), zones: [] };
@@ -6157,6 +6114,123 @@ async function startServerInternal() {
       res.json(result);
     } catch (error: any) {
       console.error("Accept Ride Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Server-Authoritative Bidirectional Ride Block / Unblock (Passenger <-> Driver + Admin override)
+  app.post("/api/rides/block-user", requireAppCheck, requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database backend unavailable" });
+      const caller = (req as any).user;
+      const result = await executeUpdateRideBlocklistCommand({
+        db,
+        caller,
+        targetUid: req.body?.targetUid,
+        direction: req.body?.direction,
+        action: req.body?.action,
+        ownerUid: req.body?.ownerUid,
+      });
+      res.json(result);
+    } catch (error: any) {
+      console.error("Update Ride Blocklist Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Server-Authoritative Live SOS Alert Submission (Passenger & Driver)
+  app.post("/api/rides/sos", requireAppCheck, requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database backend unavailable" });
+      const caller = (req as any).user;
+      const result = await executeCreateSosAlertCommand({
+        db,
+        caller,
+        body: req.body || {},
+      });
+      res.json(result);
+    } catch (error: any) {
+      console.error("Create SOS Alert Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Server-Authoritative Admin SOS Status Management
+  app.patch("/api/admin/sos/:alertId", requireAppCheck, requireAuth, requireAdmin, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database backend unavailable" });
+      const caller = (req as any).user;
+      const result = await executeUpdateSosAlertCommand({
+        db,
+        caller,
+        alertId: req.params.alertId,
+        status: req.body?.status,
+        adminNotes: req.body?.adminNotes,
+      });
+      res.json(result);
+    } catch (error: any) {
+      console.error("Update SOS Alert Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Server-Authoritative Admin Account Suspension / Reactivation (Immediate lock + pre-pickup cleanup + safe in-progress grace)
+  app.post("/api/admin/users/:uid/suspension", requireAppCheck, requireAuth, requireAdmin, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database backend unavailable" });
+      const caller = (req as any).user;
+      const result = await executeAdminSetUserSuspensionCommand({
+        db,
+        caller,
+        targetUid: req.params.uid,
+        suspend: req.body?.suspend === true,
+        reason: req.body?.reason,
+        messagingClient: getFirebaseMessagingClient(),
+      });
+      res.json(result);
+    } catch (error: any) {
+      console.error("Admin User Suspension Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Server-Authoritative Admin Manual Ride Dispatch
+  app.post("/api/admin/rides/:rideId/manual-dispatch", requireAppCheck, requireAuth, requireAdmin, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database backend unavailable" });
+      const caller = (req as any).user;
+      const result = await executeAdminManualDispatchCommand({
+        db,
+        caller,
+        rideId: req.params.rideId,
+        driverId: req.body?.driverId,
+        messagingClient: getFirebaseMessagingClient(),
+      });
+      res.json(result);
+    } catch (error: any) {
+      console.error("Admin Manual Dispatch Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Server-Authoritative Role-Filtered Admin AnyRoller Roster API (eliminates 100-user mixed truncation)
+  app.get("/api/admin/anyroller/users", requireAuth, requireAdmin, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database backend unavailable" });
+      const caller = (req as any).user;
+      const role = req.query.role === "driver" ? "driver" : "rider";
+      const search = typeof req.query.search === "string" ? req.query.search : undefined;
+      const limit = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
+      const result = await executeListAnyRollerUsersCommand({
+        db,
+        caller,
+        role,
+        search,
+        limit,
+      });
+      res.json(result);
+    } catch (error: any) {
+      console.error("List AnyRoller Users Error:", error);
       sendHttpError(res, error, req);
     }
   });
@@ -6476,7 +6550,12 @@ async function startServerInternal() {
   });
 
   // Admin-Authoritative Ride Refund (Destination Charge reverse_transfer: true protection)
-  app.post("/api/admin/rides/:rideId/refund", requireAuth, paymentLimiter, async (req, res) => {
+  app.post(
+    "/api/admin/rides/:rideId/refund",
+    requireAdmin,
+    requireAdminTier("financial_operator", "issuing taxi ride refunds"),
+    paymentLimiter,
+    async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -6549,6 +6628,73 @@ async function startServerInternal() {
       sendHttpError(res, error, req);
     }
   });
+
+  // Server-authoritative passenger-to-driver rating after ride completion
+  app.post("/api/rides/rate-driver", requireAppCheck, requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database backend unavailable" });
+      const caller = (req as any).user;
+      const result = await executeRateDriverCommand({
+        db,
+        caller,
+        rideId: req.body?.rideId,
+        rating: req.body?.rating,
+        tags: req.body?.tags,
+        comment: req.body?.comment,
+      });
+      res.json(result);
+    } catch (error: any) {
+      console.error("Rate Driver Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Server-authoritative driver compliance document upload submission
+  app.post("/api/driver/documents/submit", requireAppCheck, requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database backend unavailable" });
+      const caller = (req as any).user;
+      const result = await submitDriverComplianceDocumentCommand({
+        db,
+        caller,
+        docType: req.body?.docType,
+        fileUrl: req.body?.fileUrl,
+        fileName: req.body?.fileName,
+        expiryDate: req.body?.expiryDate,
+      });
+      res.json(result);
+    } catch (error: any) {
+      console.error("Driver Document Submit Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Admin-authoritative driver compliance document approval / rejection
+  app.post(
+    "/api/admin/driver-documents/review",
+    requireAdmin,
+    requireAdminTier("financial_operator", "reviewing driver compliance documents"),
+    generalLimiter,
+    async (req, res) => {
+      try {
+        if (!db) return res.status(503).json({ error: "Database backend unavailable" });
+        const caller = (req as any).user;
+        const result = await reviewDriverComplianceDocumentCommand({
+          db,
+          caller,
+          driverId: req.body?.driverId,
+          docType: req.body?.docType,
+          decision: req.body?.decision,
+          rejectionReason: req.body?.rejectionReason,
+          expiryDate: req.body?.expiryDate,
+        });
+        res.json(result);
+      } catch (error: any) {
+        console.error("Driver Document Review Error:", error);
+        sendHttpError(res, error, req);
+      }
+    }
+  );
 
   app.post("/api/rides/cancel", requireAppCheck, requireAuth, generalLimiter, async (req, res) => {
     try {
@@ -6773,18 +6919,23 @@ async function startServerInternal() {
     try {
       const { driverId } = req.params;
       const user = (req as any).user;
+      const allowMockPayments = process.env.NODE_ENV !== "production" && process.env.ALLOW_MOCK_PAYMENTS === "true";
 
       assertResourceOwner(user, driverId);
 
-      if (!db) return res.json({ available: 0, pending: 0, currency: 'gbp', mock: true });
+      if (!db) {
+        if (allowMockPayments) return res.json({ available: 0, pending: 0, currency: "gbp", mock: true });
+        return res.status(503).json({ error: "Database backend unavailable" });
+      }
 
       let driverDoc;
       try {
         driverDoc = await db.collection("users").doc(driverId).get();
       } catch (dbErr) {
-         return res.json({ available: 0, pending: 0, currency: 'gbp', mock: true });
+        if (allowMockPayments) return res.json({ available: 0, pending: 0, currency: "gbp", mock: true });
+        return res.status(503).json({ error: "Unable to load driver account details" });
       }
-      
+
       if (!driverDoc.exists) return res.status(404).json({ error: "Driver not found" });
 
       const stripeAccountId = driverDoc.data()?.stripeAccountId;
@@ -6793,8 +6944,9 @@ async function startServerInternal() {
       let stripe;
       try {
         stripe = getStripe();
-      } catch (e) {
-        return res.json({ available: 0, pending: 0, currency: 'gbp', mock: true });
+      } catch {
+        if (allowMockPayments) return res.json({ available: 0, pending: 0, currency: "gbp", mock: true });
+        return res.status(503).json({ error: "Stripe gateway is currently unavailable" });
       }
 
       const balance = await stripe.balance.retrieve({
@@ -7701,7 +7853,17 @@ async function startServerInternal() {
       if (!propDoc.exists) {
         throw new NotFoundError("Property not found.");
       }
-      const context = sanitizePropertyTenantContext(propDoc.id, propDoc.data() || {});
+      const propData = propDoc.data() || {};
+      const expectedToken = typeof propData.tenantReportToken === "string" ? propData.tenantReportToken.trim() : "";
+      if (expectedToken) {
+        const providedToken = typeof req.query.token === "string" ? req.query.token.trim() : "";
+        const expectedBuf = Buffer.from(expectedToken, "utf8");
+        const providedBuf = Buffer.from(providedToken, "utf8");
+        if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+          return res.status(403).json({ error: "Invalid or missing tenant report access token." });
+        }
+      }
+      const context = sanitizePropertyTenantContext(propDoc.id, propData);
       return res.json({ success: true, property: context });
     } catch (error: any) {
       console.error("Get Tenant Property Context Error:", error);
@@ -7710,7 +7872,7 @@ async function startServerInternal() {
   });
 
   // AT-TENANT-02: Server-authoritative tenant issue creation deriving landlordOwnerId from authoritative property doc
-  app.post("/api/tenant-issues", generalLimiter, async (req, res) => {
+  app.post("/api/tenant-issues", tenantIssueLimiter, async (req, res) => {
     try {
       if (!db) {
         return res.status(503).json({ error: "Database service unavailable" });
@@ -7735,7 +7897,17 @@ async function startServerInternal() {
         if (!propDoc.exists) {
           throw new NotFoundError("Referenced property was not found.");
         }
-        linkedPropDoc = { id: propDoc.id, data: propDoc.data() || {} };
+        const propData = propDoc.data() || {};
+        const expectedToken = typeof propData.tenantReportToken === "string" ? propData.tenantReportToken.trim() : "";
+        if (expectedToken && reporterUid !== propData.ownerId) {
+          const providedToken = String(body.token || body.tenantReportToken || req.query.token || "").trim();
+          const expectedBuf = Buffer.from(expectedToken, "utf8");
+          const providedBuf = Buffer.from(providedToken, "utf8");
+          if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+            return res.status(403).json({ error: "Invalid or missing tenant report access token." });
+          }
+        }
+        linkedPropDoc = { id: propDoc.id, data: propData };
       }
 
       let resolved;
@@ -10275,17 +10447,48 @@ Return a JSON object with an 'items' array:
 
   app.post("/api/driver/analytics-pulse", requireAuth, aiLimiter, async (req, res) => {
     try {
-      const { driverStats } = req.body;
-      let apiKey = process.env.GEMINI_API_KEY;
-      
+      const caller = (req as any).user;
+      const isAdmin = caller?.isAdmin === true || caller?.admin === true;
+      if (!isAdmin && db && caller?.uid) {
+        const userSnap = await db.collection("users").doc(caller.uid).get();
+        const userData = userSnap.exists ? userSnap.data() || {} : {};
+        const role = String(userData.role || "").toLowerCase();
+        const isDriver =
+          role === "driver" ||
+          role === "fleet_driver" ||
+          role === "taxi_driver" ||
+          userData.isDriver === true ||
+          userData.accountType === "driver";
+        if (!isDriver) {
+          return res.status(403).json({ error: "Driver account required for analytics pulse." });
+        }
+      }
+
+      const raw = req.body?.driverStats && typeof req.body.driverStats === "object" ? req.body.driverStats : {};
+      const clampNum = (val: any, min: number, max: number) => {
+        const n = Number(val);
+        if (!Number.isFinite(n)) return 0;
+        return Math.min(max, Math.max(min, Math.round(n * 100) / 100));
+      };
+      const sanitizedStats = {
+        todayEarningsGbp: clampNum(raw.todayEarnings ?? raw.todayEarningsGbp, 0, 10000),
+        weeklyEarningsGbp: clampNum(raw.weeklyEarnings ?? raw.weeklyEarningsGbp, 0, 50000),
+        tripsCompleted: clampNum(raw.tripsCompleted ?? raw.ridesCompleted, 0, 5000),
+        rating: clampNum(raw.rating ?? 5, 1, 5),
+        acceptanceRatePct: clampNum(raw.acceptanceRate ?? 100, 0, 100),
+        cancellationRatePct: clampNum(raw.cancellationRate ?? 0, 0, 100),
+        onlineHours: clampNum(raw.onlineHours ?? 0, 0, 168),
+      };
+
+      const apiKey = process.env.GEMINI_API_KEY;
       if (!apiKey || apiKey === "your_gemini_api_key") {
         return res.json({ insight: "Drive near city center between 5 PM and 8 PM for peak fares." });
       }
 
       const client = new GoogleGenAI({ apiKey });
-      const prompt = `You are an AI assistant for a taxi/ride-hailing platform (AnyRoller). 
+      const prompt = `You are an AI assistant for a taxi/ride-hailing platform (AnyRoller).
 The user is a driver looking at their analytics hub.
-Analyze their stats: ${JSON.stringify(driverStats)}
+Analyze only these numeric performance metrics: ${JSON.stringify(sanitizedStats)}
 Give ONE short, highly actionable, encouraging tip (under 15 words) about when or where they should drive next to maximize earnings, or how to improve their rating/acceptance.
 Limit your response to just the text of the tip. Do not use quotes.`;
 
@@ -10294,7 +10497,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         contents: [{ role: "user", parts: [{ text: prompt }] }],
       });
 
-      const insight = result.text ? result.text.trim() : "Drive near city center between 5 PM and 8 PM for peak fares.";
+      const insight = result.text ? result.text.trim().slice(0, 200) : "Drive near city center between 5 PM and 8 PM for peak fares.";
       res.json({ insight });
     } catch (error: any) {
       res.json({ insight: "Drive near city center between 5 PM and 8 PM for peak fares." });
@@ -11896,6 +12099,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       // Immediately clear server-side cached config so live routes see the new pricing/commission without delay
       configCache.delete("global");
       configCache.delete("global_tiers");
+      configCache.delete("rides");
       res.json(result);
     } catch (err: any) {
       sendHttpError(res, err, req);

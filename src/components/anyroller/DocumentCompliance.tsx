@@ -1,8 +1,7 @@
 import React, { useState, useEffect } from "react";
-import { db, collection, query, getDocs, updateDoc, doc } from "@/src/firebase";
-import { ShieldCheck, XCircle, Search, FileText, CheckCircle, Clock } from "lucide-react";
-import { cn } from "@/src/lib/utils";
-import { motion } from "motion/react";
+import { db, auth, collection, query, where, limit, getDocs } from "@/src/firebase";
+import { ShieldCheck, XCircle, FileText, CheckCircle, Clock } from "lucide-react";
+import { toast } from "sonner";
 
 interface PendingDoc {
   userId: string;
@@ -11,6 +10,7 @@ interface PendingDoc {
   type: string;
   fileUrl: string;
   status: string;
+  isRenewal?: boolean;
 }
 
 export default function DocumentCompliance() {
@@ -18,11 +18,16 @@ export default function DocumentCompliance() {
   const [loading, setLoading] = useState(true);
   const [rejectReason, setRejectReason] = useState("");
   const [actionDoc, setActionDoc] = useState<PendingDoc | null>(null);
+  const [submittingKey, setSubmittingKey] = useState<string | null>(null);
 
   const fetchDocs = async () => {
     setLoading(true);
     try {
-      const q = query(collection(db, "users"));
+      const q = query(
+        collection(db, "users"),
+        where("role", "in", ["driver", "fleet_driver", "taxi_driver"]),
+        limit(100)
+      );
       const snap = await getDocs(q);
       const docs: PendingDoc[] = [];
 
@@ -30,14 +35,25 @@ export default function DocumentCompliance() {
         const data = docSnap.data();
         if (data.verificationDocs && Array.isArray(data.verificationDocs)) {
           data.verificationDocs.forEach((d: any) => {
-            if (d.status === "pending") {
+            if (d?.pendingRenewal?.status === "pending") {
               docs.push({
                 userId: docSnap.id,
-                userName: data.name || 'Unknown',
-                userEmail: data.email || 'Unknown',
+                userName: data.name || "Unknown",
+                userEmail: data.email || "Unknown",
+                type: d.type,
+                fileUrl: d.pendingRenewal.fileUrl || d.fileUrl,
+                status: "pending",
+                isRenewal: true,
+              });
+            } else if (d?.status === "pending") {
+              docs.push({
+                userId: docSnap.id,
+                userName: data.name || "Unknown",
+                userEmail: data.email || "Unknown",
                 type: d.type,
                 fileUrl: d.fileUrl,
                 status: d.status,
+                isRenewal: false,
               });
             }
           });
@@ -46,6 +62,7 @@ export default function DocumentCompliance() {
       setPendingDocs(docs);
     } catch (err) {
       console.error(err);
+      toast.error("Failed to load pending compliance documents.");
     } finally {
       setLoading(false);
     }
@@ -56,35 +73,46 @@ export default function DocumentCompliance() {
   }, []);
 
   const handleAction = async (docObj: PendingDoc, newStatus: "approved" | "rejected", reason?: string) => {
+    const key = `${docObj.userId}_${docObj.type}`;
+    setSubmittingKey(key);
     try {
-      const userRef = doc(db, "users", docObj.userId);
-      const userSnap = await getDocs(query(collection(db, "users")));
-      // Need exact user
-      const userDoc = userSnap.docs.find(d => d.id === docObj.userId);
-      if (!userDoc) return;
-      
-      const userData = userDoc.data();
-      const currentDocs = userData.verificationDocs || [];
-      
-      const updatedDocs = currentDocs.map((d: any) => {
-        if (d.type === docObj.type && d.status === "pending") {
-          return {
-            ...d,
-            status: newStatus,
-            rejectionReason: reason || null,
-            expiryDate: newStatus === 'approved' ? new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0] : null
-          };
-        }
-        return d;
-      });
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) {
+        toast.error("Administrator session required.");
+        return;
+      }
 
-      await updateDoc(userRef, { verificationDocs: updatedDocs });
+      const res = await fetch("/api/admin/driver-documents/review", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          driverId: docObj.userId,
+          docType: docObj.type,
+          decision: newStatus,
+          rejectionReason: reason || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || "Failed to update document status.");
+      }
+
+      toast.success(
+        newStatus === "approved"
+          ? `Approved ${getDocName(docObj.type)} for ${docObj.userName}.`
+          : `Rejected ${getDocName(docObj.type)} for ${docObj.userName}.`
+      );
       setActionDoc(null);
       setRejectReason("");
-      fetchDocs();
-    } catch (err) {
+      await fetchDocs();
+    } catch (err: any) {
       console.error(err);
-      alert("Error updating document.");
+      toast.error(err?.message || "Error updating document.");
+    } finally {
+      setSubmittingKey(null);
     }
   };
 

@@ -36,6 +36,7 @@ import {
   Gauge,
   Sparkles,
   AlertTriangle,
+  Ban,
 } from "lucide-react";
 import { cn } from "@/src/lib/utils";
 import { toast } from "sonner";
@@ -97,6 +98,11 @@ export default function DriverMenu({
   const [showSpeedAlertModal, setShowSpeedAlertModal] = useState(false);
   const [showFatigueModal, setShowFatigueModal] = useState(false);
   const [showMapThemeModal, setShowMapThemeModal] = useState(false);
+  const [showBlockedPassengersModal, setShowBlockedPassengersModal] = useState(false);
+  const [unblockingPassengerUid, setUnblockingPassengerUid] = useState<string | null>(null);
+  const blockedPassengers: string[] = Array.isArray((profile as any)?.blockedPassengers)
+    ? (profile as any).blockedPassengers
+    : [];
   const [homeInput, setHomeInput] = useState("");
   const [suggestions, setSuggestions] = useState<any[]>([]);
   const [isGeocoding, setIsGeocoding] = useState(false);
@@ -400,6 +406,18 @@ export default function DriverMenu({
           type: "toggle",
           action: "toggle-mute-heads-up",
           active: profile?.muteHeadsUpVolume === true,
+        },
+        {
+          icon: Ban,
+          label: "Blocked Passengers",
+          desc:
+            blockedPassengers.length > 0
+              ? `${blockedPassengers.length} passenger${blockedPassengers.length === 1 ? "" : "s"} blocked — tap to manage`
+              : "No blocked passengers",
+          color: "text-[#FF453A]",
+          bg: "bg-[#FF453A]/10",
+          type: "action",
+          action: "manage-blocked-passengers",
         },
       ],
     },
@@ -842,6 +860,8 @@ export default function DriverMenu({
                         } else if (item.action === "configure-auto-accept") {
                           setShowAutoAcceptModal(true);
                         }
+                      } else if (item.action === "manage-blocked-passengers") {
+                        setShowBlockedPassengersModal(true);
                       } else if (item.action === "switch-to-anytrader") {
                         switchPortal("anytrader");
                         setTimeout(() => navigate("/", { replace: true }), 50);
@@ -1341,6 +1361,86 @@ export default function DriverMenu({
                 Confirm
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Blocked Passengers Modal */}
+      {showBlockedPassengersModal && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[120] flex items-center justify-center p-4">
+          <div className="bg-[#1A1A1E] border border-white/20 rounded-2xl w-full max-w-sm p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Ban className="w-5 h-5 text-[#FF453A]" />
+                <h3 className="text-base font-black text-white">Blocked Passengers</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowBlockedPassengersModal(false)}
+                className="p-1.5 rounded-lg border border-white/20 text-white hover:bg-white/10"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {blockedPassengers.length === 0 ? (
+              <p className="text-xs text-[#A1A1AA] py-4 text-center">
+                You have not blocked any passengers. You can block a passenger from the post-ride rating screen.
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-64 overflow-y-auto">
+                {blockedPassengers.map((passengerUid) => (
+                  <div
+                    key={passengerUid}
+                    className="flex items-center justify-between gap-2 p-3 rounded-xl bg-[#0D0D0F] border border-white/20"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-white truncate">
+                        Passenger {passengerUid.slice(0, 8)}
+                      </p>
+                      <p className="text-[10px] font-mono text-[#A1A1AA] truncate">
+                        {passengerUid}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={unblockingPassengerUid === passengerUid}
+                      onClick={async () => {
+                        if (!user) return;
+                        setUnblockingPassengerUid(passengerUid);
+                        try {
+                          const token = await user.getIdToken();
+                          const res = await fetch("/api/rides/block-user", {
+                            method: "POST",
+                            headers: {
+                              "Content-Type": "application/json",
+                              Authorization: `Bearer ${token}`,
+                            },
+                            body: JSON.stringify({
+                              targetUid: passengerUid,
+                              direction: "driver_blocks_passenger",
+                              action: "unblock",
+                            }),
+                          });
+                          if (!res.ok) {
+                            const err = await res.json().catch(() => ({}));
+                            throw new Error(err?.error || "Could not unblock passenger");
+                          }
+                          toast.success("Passenger unblocked.");
+                        } catch (err: any) {
+                          toast.error(err?.message || "Failed to unblock passenger.");
+                        } finally {
+                          setUnblockingPassengerUid(null);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-white text-black text-[11px] font-black shrink-0 disabled:opacity-50"
+                    >
+                      {unblockingPassengerUid === passengerUid ? "..." : "Unblock"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

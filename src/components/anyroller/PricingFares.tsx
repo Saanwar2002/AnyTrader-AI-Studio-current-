@@ -2,11 +2,19 @@ import React, { useState, useEffect } from "react";
 import {
   Tag, Save, Activity, Zap, CarFront,
   MapPin, Clock, CreditCard, ShieldCheck,
-  RefreshCcw, HandCoins, Calculator, Dog, Heart, AlertTriangle, Route
+  RefreshCcw, HandCoins, Calculator, Dog, Heart, AlertTriangle, Route, Crown, BookOpen
 } from "lucide-react";
 import { doc, getDoc, setDoc } from "firebase/firestore";
-import { db } from "../../firebase";
+import { auth, db } from "../../firebase";
 import { toast } from "sonner";
+import {
+  DEFAULT_DRIVER_BOOKKEEPING_ANNUAL_PRICE_GBP,
+  DEFAULT_GOLD_DRIVER_COMMISSION,
+  DEFAULT_GOLD_DRIVER_MONTHLY_PRICE_GBP,
+  DEFAULT_STANDARD_DRIVER_COMMISSION,
+  extractTransportTier,
+  resolveLiveDriverPricingConfig,
+} from "../../lib/driverPricingAndBookkeeping";
 
 const PricingFares = () => {
   const [globalConfig, setGlobalConfig] = useState({
@@ -15,7 +23,10 @@ const PricingFares = () => {
     timeRate: 0.15,
     waitRatePerMinute: 0.25,
     minFare: 5.00,
-    commissionRate: 12.0,
+    commissionRate: DEFAULT_STANDARD_DRIVER_COMMISSION * 100,
+    goldCommissionRate: DEFAULT_GOLD_DRIVER_COMMISSION * 100,
+    goldMonthlyPriceGbp: DEFAULT_GOLD_DRIVER_MONTHLY_PRICE_GBP,
+    driverBookkeepingAnnualPriceGbp: DEFAULT_DRIVER_BOOKKEEPING_ANNUAL_PRICE_GBP,
     fixedTripFee: 0.00,
     priorityFee: 3.00,
     petFee: 3.00,
@@ -36,6 +47,7 @@ const PricingFares = () => {
     }
   });
 
+  const [existingTransportModel, setExistingTransportModel] = useState<Record<string, any> | null>(null);
   const [originalConfig, setOriginalConfig] = useState(globalConfig);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
@@ -51,32 +63,43 @@ const PricingFares = () => {
   useEffect(() => {
     const fetchConfig = async () => {
       try {
-        const docSnap = await getDoc(doc(db, "platform_config", "rides"));
-        if (docSnap.exists()) {
-          const data = docSnap.data();
-          setGlobalConfig(prev => {
-            const newConfig = {
-              baseFare: Number(data.baseFare) > 0 ? Number(data.baseFare) : prev.baseFare,
-              distanceRate: Number(data.distanceRate) > 0 ? Number(data.distanceRate) : prev.distanceRate,
-              timeRate: data.timeRate !== undefined ? Number(data.timeRate) : prev.timeRate,
-              waitRatePerMinute: data.waitRatePerMinute !== undefined ? Number(data.waitRatePerMinute) : prev.waitRatePerMinute,
-              minFare: Number(data.minFare) > 0 ? Number(data.minFare) : prev.minFare,
-              commissionRate: (data.commissionRate !== undefined ? Number(data.commissionRate) * 100 : prev.commissionRate),
-              fixedTripFee: data.fixedTripFee !== undefined ? Number(data.fixedTripFee) : prev.fixedTripFee,
-              priorityFee: data.priorityFee !== undefined ? Number(data.priorityFee) : prev.priorityFee,
-              petFee: data.petFee !== undefined ? Number(data.petFee) : prev.petFee,
-              maxTipGbp: data.maxTipGbp !== undefined ? Math.min(50, Math.max(0, Number(data.maxTipGbp))) : prev.maxTipGbp,
-              freeWaitMinutes: data.freeWaitMinutes !== undefined ? Number(data.freeWaitMinutes) : prev.freeWaitMinutes,
-              driverWaitTimeLimitMins: Number(data.driverWaitTimeLimitMins) > 0 ? Number(data.driverWaitTimeLimitMins) : prev.driverWaitTimeLimitMins,
-              abandonmentFee: data.abandonmentFee !== undefined ? Number(data.abandonmentFee) : prev.abandonmentFee,
-              maxPendingPlatformFeesGbp: Number(data.maxPendingPlatformFeesGbp) > 0 ? Number(data.maxPendingPlatformFeesGbp) : prev.maxPendingPlatformFeesGbp,
-              allowMidJourneyEdits: typeof data.allowMidJourneyEdits === "boolean" ? data.allowMidJourneyEdits : prev.allowMidJourneyEdits,
-              vehicleMultipliers: { ...prev.vehicleMultipliers, ...(data.vehicleMultipliers || {}) }
-            };
-            setOriginalConfig(newConfig);
-            return newConfig;
-          });
+        const [ridesSnap, tiersSnap] = await Promise.all([
+          getDoc(doc(db, "platform_config", "rides")),
+          getDoc(doc(db, "platform_config", "global_tiers")).catch(() => null),
+        ]);
+        const ridesData = ridesSnap.exists() ? ridesSnap.data() : null;
+        const tiersData = tiersSnap && tiersSnap.exists() ? tiersSnap.data() : null;
+        if (tiersData?.providerModels?.on_demand_transport) {
+          setExistingTransportModel(tiersData.providerModels.on_demand_transport);
         }
+        const livePricing = resolveLiveDriverPricingConfig(ridesData, tiersData);
+
+        setGlobalConfig(prev => {
+          const data = ridesData || {};
+          const newConfig = {
+            baseFare: Number(data.baseFare) > 0 ? Number(data.baseFare) : prev.baseFare,
+            distanceRate: Number(data.distanceRate) > 0 ? Number(data.distanceRate) : prev.distanceRate,
+            timeRate: data.timeRate !== undefined ? Number(data.timeRate) : prev.timeRate,
+            waitRatePerMinute: data.waitRatePerMinute !== undefined ? Number(data.waitRatePerMinute) : prev.waitRatePerMinute,
+            minFare: Number(data.minFare) > 0 ? Number(data.minFare) : prev.minFare,
+            commissionRate: Number((livePricing.standardCommissionRate * 100).toFixed(2)),
+            goldCommissionRate: Number((livePricing.goldCommissionRate * 100).toFixed(2)),
+            goldMonthlyPriceGbp: livePricing.goldMonthlyPriceGbp,
+            driverBookkeepingAnnualPriceGbp: livePricing.driverBookkeepingAnnualPriceGbp,
+            fixedTripFee: livePricing.standardFixedTripFeeGbp,
+            priorityFee: data.priorityFee !== undefined ? Number(data.priorityFee) : prev.priorityFee,
+            petFee: data.petFee !== undefined ? Number(data.petFee) : prev.petFee,
+            maxTipGbp: data.maxTipGbp !== undefined ? Math.min(50, Math.max(0, Number(data.maxTipGbp))) : prev.maxTipGbp,
+            freeWaitMinutes: data.freeWaitMinutes !== undefined ? Number(data.freeWaitMinutes) : prev.freeWaitMinutes,
+            driverWaitTimeLimitMins: livePricing.driverWaitTimeLimitMins,
+            abandonmentFee: data.abandonmentFee !== undefined ? Number(data.abandonmentFee) : prev.abandonmentFee,
+            maxPendingPlatformFeesGbp: livePricing.maxPendingPlatformFeesGbp,
+            allowMidJourneyEdits: typeof data.allowMidJourneyEdits === "boolean" ? data.allowMidJourneyEdits : prev.allowMidJourneyEdits,
+            vehicleMultipliers: { ...prev.vehicleMultipliers, ...(data.vehicleMultipliers || {}) }
+          };
+          setOriginalConfig(newConfig);
+          return newConfig;
+        });
       } catch (err) {
         console.error("Failed to load fare config", err);
       } finally {
@@ -90,6 +113,16 @@ const PricingFares = () => {
     setIsSaving(true);
     try {
       const clampedMaxTip = Math.min(50, Math.max(0, Number(globalConfig.maxTipGbp) || 0));
+      const clampedStdCommPct = Math.min(50, Math.max(0, Number(globalConfig.commissionRate) || 0));
+      const clampedGoldCommPct = Math.min(50, Math.max(0, Number(globalConfig.goldCommissionRate) || 0));
+      const clampedGoldPrice = Math.max(0, Number(globalConfig.goldMonthlyPriceGbp) || 0);
+      const clampedBookkeepingPrice = Math.max(0, Number(globalConfig.driverBookkeepingAnnualPriceGbp) || 0);
+      const clampedFixedTripFee = Math.max(0, Number(globalConfig.fixedTripFee) || 0);
+
+      const stdDecimal = Math.round((clampedStdCommPct / 100) * 1000000) / 1000000;
+      const goldDecimal = Math.round((clampedGoldCommPct / 100) * 1000000) / 1000000;
+      const nowIso = new Date().toISOString();
+
       const canonicalVehicleTypes = [
         { id: "standard", name: "Standard", multiplier: globalConfig.vehicleMultipliers.standard },
         { id: "electric", name: "Electric (EV)", multiplier: globalConfig.vehicleMultipliers.electric },
@@ -101,16 +134,26 @@ const PricingFares = () => {
       ];
       const nextToSave = {
         ...globalConfig,
+        commissionRate: clampedStdCommPct,
+        goldCommissionRate: clampedGoldCommPct,
+        goldMonthlyPriceGbp: clampedGoldPrice,
+        driverBookkeepingAnnualPriceGbp: clampedBookkeepingPrice,
+        fixedTripFee: clampedFixedTripFee,
         maxTipGbp: clampedMaxTip,
       };
+
       await setDoc(doc(db, "platform_config", "rides"), {
         baseFare: nextToSave.baseFare,
         distanceRate: nextToSave.distanceRate,
         timeRate: nextToSave.timeRate,
         waitRatePerMinute: nextToSave.waitRatePerMinute,
         minFare: nextToSave.minFare,
-        commissionRate: nextToSave.commissionRate / 100,
-        fixedTripFee: nextToSave.fixedTripFee,
+        commissionRate: stdDecimal,
+        goldCommissionRate: goldDecimal,
+        goldMonthlyPriceGbp: clampedGoldPrice,
+        driverBookkeepingAnnualPriceGbp: clampedBookkeepingPrice,
+        fixedTripFee: clampedFixedTripFee,
+        goldFixedTripFee: 0,
         priorityFee: nextToSave.priorityFee,
         petFee: nextToSave.petFee,
         maxTipGbp: clampedMaxTip,
@@ -122,10 +165,74 @@ const PricingFares = () => {
         allowMidJourneyEdits: nextToSave.allowMidJourneyEdits,
         vehicleMultipliers: nextToSave.vehicleMultipliers,
         vehicleTypes: canonicalVehicleTypes,
+        updatedAt: nowIso,
       }, { merge: true });
+
+      // Sync Standard & Gold Driver tiers + Bookkeeping annual price to platform_config/global_tiers & clear server cache
+      const existingStd = extractTransportTier({ providerModels: { on_demand_transport: existingTransportModel } }, "standard");
+      const existingGold = extractTransportTier({ providerModels: { on_demand_transport: existingTransportModel } }, "gold");
+      const nextTransportModel = {
+        ...(existingTransportModel || {}),
+        driverBookkeepingAnnualPriceGbp: clampedBookkeepingPrice,
+        tiers: {
+          ...(existingTransportModel?.tiers || {}),
+          standard: {
+            price: 0,
+            description: "Standard Driver",
+            destinationFilters: 2,
+            advanceBookingDays: 7,
+            priorityDispatch: 0,
+            features: ["Unlimited trips", "Standard Dispatch", `${clampedStdCommPct}% Platform Commission`],
+            color: "bg-green-50 border-black",
+            ...(existingStd || {}),
+            commission: stdDecimal,
+            fixedTripFee: clampedFixedTripFee,
+          },
+          gold: {
+            description: "Gold Priority Driver",
+            destinationFilters: 4,
+            advanceBookingDays: 14,
+            priorityDispatch: 50,
+            features: [
+              "Priority Airport Queue",
+              `${clampedGoldCommPct}% Platform Commission`,
+              "Driver Bookkeeping & Tax Reports FREE",
+            ],
+            color: "bg-amber-50 border-black",
+            ...(existingGold || {}),
+            price: clampedGoldPrice,
+            commission: goldDecimal,
+            fixedTripFee: 0,
+          },
+        },
+      };
+
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : "";
+      if (idToken) {
+        const res = await fetch("/api/admin/pricing-config/publish", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            tempConfig: {},
+            globalTiersProviderModels: {
+              on_demand_transport: nextTransportModel,
+            },
+          }),
+        });
+        if (res.ok) {
+          setExistingTransportModel(nextTransportModel);
+        } else {
+          const errPayload = await res.json().catch(() => ({}));
+          console.warn("Global tiers sync warning:", errPayload?.error || res.status);
+        }
+      }
+
       setGlobalConfig(nextToSave);
       setOriginalConfig(nextToSave);
-      toast.success("Rates & platform controls synced live across Passenger, Driver & Android apps.");
+      toast.success("Rates, Driver Tiers & Bookkeeping pricing synced live across Driver Terminal, Offer Cards & Stripe.");
     } catch (err) {
       console.error("Failed to save fare config", err);
       toast.error("Failed to publish pricing rates. Check admin permissions.");
@@ -343,32 +450,73 @@ const PricingFares = () => {
         {/* Right Column: Platform Commission & Vehicle Tier Multipliers */}
         <div className="space-y-6">
           <div className="bg-slate-900 border border-white/20 rounded-xl p-6 shadow-sm text-white">
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex items-center justify-between mb-3">
               <h2 className="text-lg font-bold flex items-center gap-2">
-                <CreditCard className="text-emerald-400" size={20} /> Platform Commission
+                <CreditCard className="text-emerald-400" size={20} /> Commission, Driver Tiers &amp; Bookkeeping
               </h2>
               <ShieldCheck className="text-emerald-400" size={20} />
             </div>
-            <p className="text-sm text-slate-300 mb-6">Deducted from base fare only (never from tips) prior to Stripe Connect driver payout routing. Gold Drivers stay at 10% / £0 fixed.</p>
+            <p className="text-sm text-slate-300 mb-5">
+              Deducted from base fare only (never from tips) before Stripe Connect driver payout routing. Changes sync immediately to Driver Offer Cards, Payouts, and Stripe Checkout.
+            </p>
 
-            <div className="space-y-4">
-              <div className="bg-slate-950 border border-white/20 rounded-lg p-5 flex justify-between items-center">
+            <div className="space-y-3.5">
+              <div className="bg-slate-950 border border-white/20 rounded-lg p-4 flex justify-between items-center">
                 <div>
-                  <span className="text-sm font-bold text-white block mb-1">Standard Take Rate</span>
-                  <span className="text-xs text-slate-400 font-mono">platform_config.commissionRate</span>
+                  <span className="text-sm font-bold text-white block mb-0.5">Standard Driver Commission</span>
+                  <span className="text-xs text-slate-400">Free tier default take rate (default 12%)</span>
                 </div>
                 <div className="flex items-center text-2xl font-black text-emerald-400">
                   <input type="number" step="0.1" min="0" max="50" value={globalConfig.commissionRate} onChange={(e) => setGlobalConfig({...globalConfig, commissionRate: parseFloat(e.target.value) || 0})} className="w-20 px-2 py-1 bg-transparent border-b-2 border-emerald-400 outline-none text-right mr-1" /> %
                 </div>
               </div>
 
-              <div className="bg-slate-950 border border-white/20 rounded-lg p-5 flex justify-between items-center">
+              <div className="bg-slate-950 border border-white/20 rounded-lg p-4 flex justify-between items-center">
                 <div>
-                  <span className="text-sm font-bold text-white block mb-1">Fixed Trip Fee</span>
-                  <span className="text-xs text-slate-400 font-mono">platform_config.fixedTripFee</span>
+                  <span className="text-sm font-bold text-white block mb-0.5">Standard Fixed Trip Fee</span>
+                  <span className="text-xs text-slate-400">Optional flat fee per Standard trip (Gold stays £0)</span>
                 </div>
                 <div className="flex items-center text-2xl font-black text-emerald-400">
                   £ <input type="number" step="0.05" min="0" max="10" value={globalConfig.fixedTripFee} onChange={(e) => setGlobalConfig({...globalConfig, fixedTripFee: parseFloat(e.target.value) || 0})} className="w-20 px-2 py-1 bg-transparent border-b-2 border-emerald-400 outline-none text-right mr-1" />
+                </div>
+              </div>
+
+              <div className="bg-slate-950 border border-amber-400/40 rounded-lg p-4 space-y-3">
+                <div className="flex items-center gap-2 text-amber-400 text-xs font-black uppercase tracking-wider">
+                  <Crown size={14} /> Gold Driver Subscription (Includes Bookkeeping FREE)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="flex justify-between items-center bg-slate-900 border border-white/15 rounded-lg p-3">
+                    <div>
+                      <span className="text-xs font-bold text-white block">Monthly Price</span>
+                      <span className="text-[11px] text-slate-400">Default £49/mo</span>
+                    </div>
+                    <div className="flex items-center text-xl font-black text-amber-400">
+                      £<input type="number" step="1" min="0" max="500" value={globalConfig.goldMonthlyPriceGbp} onChange={(e) => setGlobalConfig({...globalConfig, goldMonthlyPriceGbp: Math.max(0, parseFloat(e.target.value) || 0)})} className="w-16 px-1.5 py-0.5 bg-transparent border-b-2 border-amber-400 outline-none text-right ml-1" />
+                    </div>
+                  </div>
+                  <div className="flex justify-between items-center bg-slate-900 border border-white/15 rounded-lg p-3">
+                    <div>
+                      <span className="text-xs font-bold text-white block">Gold Commission</span>
+                      <span className="text-[11px] text-slate-400">Default 10%</span>
+                    </div>
+                    <div className="flex items-center text-xl font-black text-amber-400">
+                      <input type="number" step="0.1" min="0" max="50" value={globalConfig.goldCommissionRate} onChange={(e) => setGlobalConfig({...globalConfig, goldCommissionRate: Math.max(0, parseFloat(e.target.value) || 0)})} className="w-16 px-1.5 py-0.5 bg-transparent border-b-2 border-amber-400 outline-none text-right mr-1" />%
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="bg-slate-950 border border-white/20 rounded-lg p-4 flex justify-between items-center">
+                <div>
+                  <span className="text-sm font-bold text-white flex items-center gap-1.5 mb-0.5">
+                    <BookOpen size={15} className="text-sky-400" /> Driver Bookkeeping Pro (Annual)
+                  </span>
+                  <span className="text-xs text-slate-400">Standard drivers only — included FREE with Gold Driver</span>
+                </div>
+                <div className="flex items-center text-2xl font-black text-sky-400">
+                  £ <input type="number" step="1" min="0" max="200" value={globalConfig.driverBookkeepingAnnualPriceGbp} onChange={(e) => setGlobalConfig({...globalConfig, driverBookkeepingAnnualPriceGbp: Math.max(0, parseFloat(e.target.value) || 0)})} className="w-20 px-2 py-1 bg-transparent border-b-2 border-sky-400 outline-none text-right mr-1" />
+                  <span className="text-xs font-bold text-slate-400">/yr</span>
                 </div>
               </div>
             </div>
@@ -539,6 +687,8 @@ const PricingFares = () => {
             const totalCustomerFare = finalFareExclTip + effectiveTip;
             const platformFee = Math.min(finalFareExclTip, finalFareExclTip * (globalConfig.commissionRate / 100) + globalConfig.fixedTripFee);
             const driverPayout = (finalFareExclTip - platformFee) + effectiveTip;
+            const goldPlatformFee = Math.min(finalFareExclTip, finalFareExclTip * (globalConfig.goldCommissionRate / 100));
+            const goldDriverPayout = (finalFareExclTip - goldPlatformFee) + effectiveTip;
             const isMinFareApplied = catMinFare > baseRaw * multiplier;
 
             return (
@@ -600,16 +750,20 @@ const PricingFares = () => {
                     <span className="text-sm font-black uppercase tracking-wider text-black">Total Customer Fare</span>
                     <span className="text-3xl font-black text-black">£{totalCustomerFare.toFixed(2)}</span>
                   </div>
-                  <div className="grid grid-cols-2 gap-3 text-sm">
+                  <div className="grid grid-cols-3 gap-2.5 text-sm">
                     <div className="bg-white border border-black text-center p-3 rounded-xl shadow-sm">
                       <span className="block text-[10px] text-black/70 font-bold uppercase tracking-wider mb-0.5">
-                        Platform Cut ({globalConfig.commissionRate}%{globalConfig.fixedTripFee > 0 ? ` + £${globalConfig.fixedTripFee.toFixed(2)}` : ''})
+                        Std Cut ({globalConfig.commissionRate}%{globalConfig.fixedTripFee > 0 ? `+£${globalConfig.fixedTripFee.toFixed(2)}` : ''})
                       </span>
                       <span className="block font-black text-black text-lg">£{platformFee.toFixed(2)}</span>
                     </div>
                     <div className="bg-emerald-50 border border-black text-center p-3 rounded-xl shadow-sm">
-                      <span className="block text-[10px] text-black font-bold uppercase tracking-wider mb-0.5">Driver Payout (incl. Tip)</span>
+                      <span className="block text-[10px] text-black font-bold uppercase tracking-wider mb-0.5">Standard Payout</span>
                       <span className="block font-black text-black text-lg">£{driverPayout.toFixed(2)}</span>
+                    </div>
+                    <div className="bg-amber-50 border border-black text-center p-3 rounded-xl shadow-sm">
+                      <span className="block text-[10px] text-black font-bold uppercase tracking-wider mb-0.5">Gold Payout ({globalConfig.goldCommissionRate}%)</span>
+                      <span className="block font-black text-black text-lg">£{goldDriverPayout.toFixed(2)}</span>
                     </div>
                   </div>
                 </div>

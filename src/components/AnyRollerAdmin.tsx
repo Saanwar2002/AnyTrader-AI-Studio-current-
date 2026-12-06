@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { collection, onSnapshot, doc, setDoc, query, limit } from "firebase/firestore";
+import { collection, onSnapshot, doc, setDoc, query, where, limit } from "firebase/firestore";
 import { db } from "../firebase";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "motion/react";
@@ -79,10 +79,34 @@ const SIDEBAR_ITEMS = [
   { id: "settings", label: "Settings", icon: Settings, category: "System" }
 ];
 
+const LIVE_ADMIN_MODULE_IDS = new Set([
+  "dashboard",
+  "active_rides",
+  "payments",
+  "priority",
+  "pricing",
+  "tiers",
+  "drivers",
+  "riders",
+  "vehicles",
+  "documents",
+  "zones",
+  "dispatch",
+  "sos",
+  "tickets",
+  "settings",
+]);
+
+const VISIBLE_SIDEBAR_ITEMS = SIDEBAR_ITEMS.filter((item) =>
+  LIVE_ADMIN_MODULE_IDS.has(item.id)
+);
+
 export default function AnyRollerAdmin() {
   const [activeScreen, setActiveScreen] = useState("dashboard");
   const [pendingVehicleCount, setPendingVehicleCount] = useState(0);
   const [pendingDocCount, setPendingDocCount] = useState(0);
+  const [activeSosCount, setActiveSosCount] = useState(0);
+  const [openTicketCount, setOpenTicketCount] = useState(0);
   
   const [globalAutoDispatch, setGlobalAutoDispatch] = useState(true);
   const [globalAutoSurge, setGlobalAutoSurge] = useState(true);
@@ -115,7 +139,7 @@ export default function AnyRollerAdmin() {
 
     const q = searchQuery.toLowerCase();
     
-    return SIDEBAR_ITEMS.filter(item => {
+    return VISIBLE_SIDEBAR_ITEMS.filter(item => {
       // Check title match
       if (item.label.toLowerCase().includes(q)) return true;
       // Check category match
@@ -129,30 +153,48 @@ export default function AnyRollerAdmin() {
   }, [searchQuery]);
 
   useEffect(() => {
-    const unsub = onSnapshot(query(collection(db, "users"), limit(100)), (snapshot) => {
-      const allUsers = snapshot.docs.map(doc => doc.data());
-      const drivers = allUsers.filter((u: any) => 
-        u.role === "driver" || 
-        (u.memberId && u.memberId.startsWith("D-")) || 
-        u.isDriver
-      );
-      const pendingApprovalDrivers = drivers.filter((d: any) => d.requestedVehicleCategories && d.requestedVehicleCategories.length > 0);
-      setPendingVehicleCount(pendingApprovalDrivers.length);
+    const unsubDrivers = onSnapshot(
+      query(collection(db, "users"), where("isDriver", "==", true), limit(250)),
+      (snapshot) => {
+        const drivers = snapshot.docs.map((d) => d.data());
+        const pendingApprovalDrivers = drivers.filter(
+          (d: any) => d.requestedVehicleCategories && d.requestedVehicleCategories.length > 0
+        );
+        setPendingVehicleCount(pendingApprovalDrivers.length);
 
-      // Document compliance count
-      let docCount = 0;
-      allUsers.forEach((u: any) => {
-        if (u.verificationDocs && Array.isArray(u.verificationDocs)) {
-          u.verificationDocs.forEach((d: any) => {
-            if (d.status === "pending") {
-              docCount++;
-            }
-          });
-        }
-      });
-      setPendingDocCount(docCount);
-    });
-    return () => unsub();
+        let docCount = 0;
+        drivers.forEach((u: any) => {
+          if (u.verificationDocs && Array.isArray(u.verificationDocs)) {
+            u.verificationDocs.forEach((d: any) => {
+              if (d?.status === "pending" || d?.pendingRenewal?.status === "pending") {
+                docCount++;
+              }
+            });
+          }
+        });
+        setPendingDocCount(docCount);
+      }
+    );
+
+    const unsubSos = onSnapshot(
+      query(collection(db, "sos_alerts"), where("status", "==", "active"), limit(50)),
+      (snapshot) => {
+        setActiveSosCount(snapshot.size);
+      }
+    );
+
+    const unsubTickets = onSnapshot(
+      query(collection(db, "support_tickets"), where("status", "in", ["open", "investigating"]), limit(50)),
+      (snapshot) => {
+        setOpenTicketCount(snapshot.size);
+      }
+    );
+
+    return () => {
+      unsubDrivers();
+      unsubSos();
+      unsubTickets();
+    };
   }, []);
 
   useEffect(() => {
@@ -181,13 +223,15 @@ export default function AnyRollerAdmin() {
         </div>
 
         <nav className="flex-1 px-4 space-y-6 pb-8">
-          {["Core", "Financials", "Users", "Operations", "Support", "Marketing", "System"].map(category => (
+          {["Core", "Financials", "Users", "Operations", "Support", "Marketing", "System"]
+            .filter(category => VISIBLE_SIDEBAR_ITEMS.some(item => item.category === category))
+            .map(category => (
             <div key={category}>
               <h2 className="text-[10px] font-black uppercase text-slate-500 tracking-widest mb-2 px-3">
                 {category}
               </h2>
               <div className="space-y-0.5">
-                {SIDEBAR_ITEMS.filter(item => item.category === category).map(item => (
+                {VISIBLE_SIDEBAR_ITEMS.filter(item => item.category === category).map(item => (
                   <button
                     key={item.id}
                     onClick={() => setActiveScreen(item.id)}
@@ -207,6 +251,16 @@ export default function AnyRollerAdmin() {
                     {item.id === "documents" && pendingDocCount > 0 && (
                       <span className="bg-amber-500 text-slate-950 font-black text-[10px] px-2 py-0.5 rounded-full flex items-center justify-center min-w-[20px] h-5 animate-pulse">
                         {pendingDocCount}
+                      </span>
+                    )}
+                    {item.id === "sos" && activeSosCount > 0 && (
+                      <span className="bg-red-600 text-white font-black text-[10px] px-2 py-0.5 rounded-full flex items-center justify-center min-w-[20px] h-5 animate-pulse">
+                        {activeSosCount}
+                      </span>
+                    )}
+                    {item.id === "tickets" && openTicketCount > 0 && (
+                      <span className="bg-amber-500 text-slate-950 font-black text-[10px] px-2 py-0.5 rounded-full flex items-center justify-center min-w-[20px] h-5">
+                        {openTicketCount}
                       </span>
                     )}
                   </button>
@@ -284,9 +338,25 @@ export default function AnyRollerAdmin() {
                 )}
               </AnimatePresence>
             </div>
-            <button className="relative p-2 text-slate-400 hover:text-slate-600 transition-colors border border-transparent rounded-full hover:bg-slate-100">
+            <button
+              onClick={() => setActiveScreen(activeSosCount > 0 ? "sos" : "tickets")}
+              title={
+                activeSosCount > 0
+                  ? `${activeSosCount} Active SOS Alert(s)`
+                  : openTicketCount > 0
+                    ? `${openTicketCount} Open Support Ticket(s)`
+                    : "Safety & Support Alerts"
+              }
+              className="relative p-2 text-slate-600 hover:text-black transition-colors border border-transparent rounded-full hover:bg-slate-100"
+            >
               <Bell className="w-5 h-5" />
-              <span className="absolute top-1 right-1 w-2 h-2 bg-red-500 rounded-full border-2 border-white"></span>
+              {(activeSosCount > 0 || openTicketCount > 0) && (
+                <span
+                  className={`absolute top-1 right-1 w-2.5 h-2.5 rounded-full border-2 border-white ${
+                    activeSosCount > 0 ? "bg-red-600 animate-ping" : "bg-amber-500"
+                  }`}
+                />
+              )}
             </button>
           </div>
         </header>
@@ -417,7 +487,7 @@ export default function AnyRollerAdmin() {
         {/* Dynamic Screen Content */}
         <div className="flex-1 overflow-y-auto p-6">
            {activeScreen === "dashboard" ? (
-             <AnyRollerDashboard />
+             <AnyRollerDashboard onNavigateTab={setActiveScreen} />
            ) : activeScreen === "live_map" ? (
              <LiveMap />
            ) : activeScreen === "active_rides" ? (

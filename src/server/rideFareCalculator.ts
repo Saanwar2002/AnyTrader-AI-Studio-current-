@@ -12,6 +12,14 @@
  */
 
 import { capPaidWaitSecondsAuthoritative } from "./driverComplianceGuards.ts";
+import {
+  DEFAULT_DRIVER_BOOKKEEPING_ANNUAL_PRICE_GBP,
+  DEFAULT_GOLD_DRIVER_COMMISSION,
+  DEFAULT_GOLD_DRIVER_MONTHLY_PRICE_GBP,
+  DEFAULT_STANDARD_DRIVER_COMMISSION,
+  isDriverGoldActive,
+  resolveLiveDriverPricingConfig,
+} from "../lib/driverPricingAndBookkeeping.ts";
 
 export const MAX_PASSENGER_TIP_GBP = 50;
 
@@ -35,6 +43,38 @@ export const DEFAULT_VEHICLE_MULTIPLIERS: Record<string, number> = {
   wav: 2.5,
 };
 
+export interface RidesSurgeRules {
+  lowWaitMins: number;
+  mediumWaitMins: number;
+  highWaitMins: number;
+  lowFee: number;
+  mediumFee: number;
+  highFee: number;
+  lowMultiplier: number;
+  mediumMultiplier: number;
+  highMultiplier: number;
+  lowColor: string;
+  mediumColor: string;
+  highColor: string;
+  surgeOpacity: number;
+}
+
+export const DEFAULT_RIDES_SURGE_RULES: RidesSurgeRules = {
+  lowWaitMins: 5,
+  mediumWaitMins: 10,
+  highWaitMins: 20,
+  lowFee: 1.0,
+  mediumFee: 2.0,
+  highFee: 3.5,
+  lowMultiplier: 1.1,
+  mediumMultiplier: 1.3,
+  highMultiplier: 1.6,
+  lowColor: "green",
+  mediumColor: "amber",
+  highColor: "red",
+  surgeOpacity: 40,
+};
+
 export interface RidesFareConfig {
   baseFare: number;
   distanceRate: number;
@@ -44,7 +84,11 @@ export interface RidesFareConfig {
   priorityFee: number;
   petFee: number;
   commissionRate: number;
+  goldCommissionRate: number;
+  goldMonthlyPriceGbp: number;
+  driverBookkeepingAnnualPriceGbp: number;
   fixedTripFee: number;
+  goldFixedTripFee: number;
   freeWaitMinutes: number;
   driverWaitTimeLimitMins: number;
   abandonmentFeeGbp: number;
@@ -52,6 +96,20 @@ export interface RidesFareConfig {
   maxPendingPlatformFeesGbp: number;
   maxTipGbp: number;
   allowMidJourneyEdits: boolean;
+  autoDispatchEnabled: boolean;
+  dispatchTimeoutSeconds: number;
+  dispatchRadiusMiles: number;
+  surgeEnabled: boolean;
+  surgeModel: "fixed" | "multiplier";
+  surgeRules: RidesSurgeRules;
+  driverNewcomerBoost: boolean;
+  driverNewcomerDurationDays: number;
+  passengerSerialCancellerProtection: boolean;
+  passengerCancelThreshold: number;
+  driverFairDistribution: boolean;
+  vipPriorityMatching: boolean;
+  highRatingPriority: boolean;
+  highRatingThreshold: number;
   vehicleMultipliers: Record<string, number>;
 }
 
@@ -63,8 +121,12 @@ export const DEFAULT_RIDES_FARE_CONFIG: RidesFareConfig = {
   minFare: 5.0,
   priorityFee: 3.0,
   petFee: 3.0,
-  commissionRate: 0.12,
+  commissionRate: DEFAULT_STANDARD_DRIVER_COMMISSION,
+  goldCommissionRate: DEFAULT_GOLD_DRIVER_COMMISSION,
+  goldMonthlyPriceGbp: DEFAULT_GOLD_DRIVER_MONTHLY_PRICE_GBP,
+  driverBookkeepingAnnualPriceGbp: DEFAULT_DRIVER_BOOKKEEPING_ANNUAL_PRICE_GBP,
   fixedTripFee: 0,
+  goldFixedTripFee: 0,
   freeWaitMinutes: 3,
   driverWaitTimeLimitMins: 5,
   abandonmentFeeGbp: 5.0,
@@ -72,6 +134,20 @@ export const DEFAULT_RIDES_FARE_CONFIG: RidesFareConfig = {
   maxPendingPlatformFeesGbp: 50.0,
   maxTipGbp: MAX_PASSENGER_TIP_GBP,
   allowMidJourneyEdits: true,
+  autoDispatchEnabled: true,
+  dispatchTimeoutSeconds: 15,
+  dispatchRadiusMiles: 15,
+  surgeEnabled: true,
+  surgeModel: "fixed",
+  surgeRules: { ...DEFAULT_RIDES_SURGE_RULES },
+  driverNewcomerBoost: true,
+  driverNewcomerDurationDays: 14,
+  passengerSerialCancellerProtection: true,
+  passengerCancelThreshold: 3,
+  driverFairDistribution: true,
+  vipPriorityMatching: true,
+  highRatingPriority: true,
+  highRatingThreshold: 4.8,
   vehicleMultipliers: { ...DEFAULT_VEHICLE_MULTIPLIERS },
 };
 
@@ -206,6 +282,9 @@ export async function loadRidesFareConfig(db: any, tx?: any): Promise<RidesFareC
   };
   if (!db || typeof db.collection !== "function") return config;
 
+  let ridesData: Record<string, any> | null = null;
+  let globalTiersData: Record<string, any> | null = null;
+
   try {
     const ridesRef = db.collection("platform_config").doc("rides");
     const ridesSnap = tx && typeof tx.get === "function" ? await tx.get(ridesRef) : await ridesRef.get();
@@ -213,6 +292,7 @@ export async function loadRidesFareConfig(db: any, tx?: any): Promise<RidesFareC
     if (ridesExists) {
       const data = typeof ridesSnap.data === "function" ? ridesSnap.data() : ridesSnap.data;
       if (data) {
+        ridesData = data;
         if (Number(data.baseFare) > 0) config.baseFare = Number(data.baseFare);
         if (Number(data.distanceRate) > 0) config.distanceRate = Number(data.distanceRate);
         if (Number(data.timeRate) >= 0) config.timeRate = Number(data.timeRate);
@@ -225,14 +305,6 @@ export async function loadRidesFareConfig(db: any, tx?: any): Promise<RidesFareC
         }
         if (Number(data.petFee) >= 0 && data.petFee !== undefined) {
           config.petFee = Number(data.petFee);
-        }
-        if (Number(data.commissionRate) >= 0 && data.commissionRate !== undefined) {
-          config.commissionRate = Number(data.commissionRate);
-        } else if (Number(data.commission) > 0) {
-          config.commissionRate = Number(data.commission) / 100;
-        }
-        if (Number(data.fixedTripFee) >= 0 && data.fixedTripFee !== undefined) {
-          config.fixedTripFee = Number(data.fixedTripFee);
         }
         if (Number(data.freeWaitMinutes) >= 0 && data.freeWaitMinutes !== undefined) {
           config.freeWaitMinutes = Number(data.freeWaitMinutes);
@@ -255,6 +327,51 @@ export async function loadRidesFareConfig(db: any, tx?: any): Promise<RidesFareC
         if (typeof data.allowMidJourneyEdits === "boolean") {
           config.allowMidJourneyEdits = data.allowMidJourneyEdits;
         }
+        if (typeof data.autoDispatchEnabled === "boolean") {
+          config.autoDispatchEnabled = data.autoDispatchEnabled;
+        }
+        if (Number(data.dispatchTimeoutSeconds) >= 5) {
+          config.dispatchTimeoutSeconds = Math.min(60, Number(data.dispatchTimeoutSeconds));
+        }
+        if (Number(data.dispatchRadiusMiles) >= 1) {
+          config.dispatchRadiusMiles = Math.min(50, Number(data.dispatchRadiusMiles));
+        }
+        if (typeof data.surgeEnabled === "boolean") {
+          config.surgeEnabled = data.surgeEnabled;
+        }
+        if (data.surgeModel === "fixed" || data.surgeModel === "multiplier") {
+          config.surgeModel = data.surgeModel;
+        }
+        if (data.surgeRules && typeof data.surgeRules === "object") {
+          config.surgeRules = {
+            ...DEFAULT_RIDES_SURGE_RULES,
+            ...data.surgeRules,
+          };
+        }
+        if (typeof data.driverNewcomerBoost === "boolean") {
+          config.driverNewcomerBoost = data.driverNewcomerBoost;
+        }
+        if (Number(data.driverNewcomerDurationDays) > 0) {
+          config.driverNewcomerDurationDays = Math.min(90, Math.round(Number(data.driverNewcomerDurationDays)));
+        }
+        if (typeof data.passengerSerialCancellerProtection === "boolean") {
+          config.passengerSerialCancellerProtection = data.passengerSerialCancellerProtection;
+        }
+        if (Number(data.passengerCancelThreshold) >= 1) {
+          config.passengerCancelThreshold = Math.min(20, Math.round(Number(data.passengerCancelThreshold)));
+        }
+        if (typeof data.driverFairDistribution === "boolean") {
+          config.driverFairDistribution = data.driverFairDistribution;
+        }
+        if (typeof data.vipPriorityMatching === "boolean") {
+          config.vipPriorityMatching = data.vipPriorityMatching;
+        }
+        if (typeof data.highRatingPriority === "boolean") {
+          config.highRatingPriority = data.highRatingPriority;
+        }
+        if (Number(data.highRatingThreshold) >= 3.0 && Number(data.highRatingThreshold) <= 5.0) {
+          config.highRatingThreshold = Number(data.highRatingThreshold);
+        }
         if (data.vehicleMultipliers && typeof data.vehicleMultipliers === "object") {
           config.vehicleMultipliers = {
             ...DEFAULT_VEHICLE_MULTIPLIERS,
@@ -273,28 +390,29 @@ export async function loadRidesFareConfig(db: any, tx?: any): Promise<RidesFareC
     const tiersExists = tiersSnap && (typeof tiersSnap.exists === "function" ? tiersSnap.exists() : tiersSnap.exists);
     if (tiersExists) {
       const tData = typeof tiersSnap.data === "function" ? tiersSnap.data() : tiersSnap.data;
-      const stdTier = tData?.providerModels?.on_demand_transport?.tiers?.STANDARD;
-      if (stdTier?.commission !== undefined && Number(stdTier.commission) >= 0) {
-        config.commissionRate = Number(stdTier.commission);
-      }
-      if (stdTier?.fixedTripFee !== undefined && Number(stdTier.fixedTripFee) >= 0) {
-        config.fixedTripFee = Number(stdTier.fixedTripFee);
+      if (tData && typeof tData === "object") {
+        globalTiersData = tData;
       }
     }
   } catch {
     // Optional in unit mocks
   }
 
+  const livePricing = resolveLiveDriverPricingConfig(ridesData, globalTiersData);
+  config.commissionRate = livePricing.standardCommissionRate;
+  config.goldCommissionRate = livePricing.goldCommissionRate;
+  config.goldMonthlyPriceGbp = livePricing.goldMonthlyPriceGbp;
+  config.driverBookkeepingAnnualPriceGbp = livePricing.driverBookkeepingAnnualPriceGbp;
+  config.fixedTripFee = livePricing.standardFixedTripFeeGbp;
+  config.goldFixedTripFee = livePricing.goldFixedTripFeeGbp;
+  config.driverWaitTimeLimitMins = livePricing.driverWaitTimeLimitMins;
+  config.maxPendingPlatformFeesGbp = livePricing.maxPendingPlatformFeesGbp;
+
   return config;
 }
 
 export function isActiveGoldDriver(driverData: Record<string, any> | null | undefined): boolean {
-  return (
-    driverData?.isGoldDriver === true &&
-    typeof driverData?.driverSubscriptionId === "string" &&
-    driverData.driverSubscriptionId.trim().length > 0 &&
-    driverData.driverSubscriptionStatus === "active"
-  );
+  return isDriverGoldActive(driverData);
 }
 
 export function resolveEffectiveCommissionRate(
@@ -303,13 +421,19 @@ export function resolveEffectiveCommissionRate(
 ): { commissionRate: number; fixedTripFee: number; tier: "gold" | "standard" } {
   if (isActiveGoldDriver(driverData)) {
     return {
-      commissionRate: 0.10,
-      fixedTripFee: 0,
+      commissionRate: Number.isFinite(ridesConfig.goldCommissionRate)
+        ? ridesConfig.goldCommissionRate
+        : DEFAULT_GOLD_DRIVER_COMMISSION,
+      fixedTripFee: Number.isFinite(ridesConfig.goldFixedTripFee)
+        ? ridesConfig.goldFixedTripFee
+        : 0,
       tier: "gold",
     };
   }
   return {
-    commissionRate: Number.isFinite(ridesConfig.commissionRate) ? ridesConfig.commissionRate : 0.12,
+    commissionRate: Number.isFinite(ridesConfig.commissionRate)
+      ? ridesConfig.commissionRate
+      : DEFAULT_STANDARD_DRIVER_COMMISSION,
     fixedTripFee: Number.isFinite(ridesConfig.fixedTripFee) ? ridesConfig.fixedTripFee : 0,
     tier: "standard",
   };

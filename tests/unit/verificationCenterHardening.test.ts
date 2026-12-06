@@ -555,13 +555,10 @@ describe("Phase C12 — Verification Center & Document Compliance Lifecycle", ()
   });
 
   describe("Static Security & Architecture Regression Guards", () => {
-    it("firestore.rules locks verificationDocs & verificationStatus for AnyTrader owners while preserving AnyRoller driver uploads", () => {
+    it("firestore.rules locks verificationDocs, verificationStatus & insuranceExpiry strictly to server APIs for ALL non-admin users", () => {
       const rules = fs.readFileSync(path.resolve(process.cwd(), "firestore.rules"), "utf8");
       expect(rules).toContain(
-        "(!request.resource.data.diff(resource.data).affectedKeys().hasAny(['verificationDocs']) || resource.data.get('role', '') in ['driver', 'fleet_driver'])"
-      );
-      expect(rules).toContain(
-        "(!request.resource.data.diff(resource.data).affectedKeys().hasAny(['verificationStatus']) || (resource.data.get('role', '') in ['driver', 'fleet_driver'] && request.resource.data.get('verificationStatus', '') == 'pending'))"
+        "!request.resource.data.diff(resource.data).affectedKeys().hasAny(['verificationDocs', 'verificationStatus', 'insuranceExpiry'])"
       );
       // Ensure verificationDocs is NOT in users create allowlist
       const usersCreateBlock = rules.match(/match \/users\/\{userId\}[\s\S]*?allow create:[\s\S]*?hasOnly\(\[([\s\S]*?)\]\)/);

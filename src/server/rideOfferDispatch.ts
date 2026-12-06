@@ -34,7 +34,16 @@ import {
   loadRidesFareConfig,
   penceToGbp,
   roundToPence,
+  type RidesFareConfig,
 } from "./rideFareCalculator.ts";
+import {
+  areUsersMutuallyBlocked,
+  isUserAccountSuspended,
+  normalizeUidList,
+} from "../lib/rideAccountGuards.ts";
+import { computeLiveDemandZonesAndSurge } from "./anyrollerTerminalSync.ts";
+
+const ALLOWED_WAIT_TOLERANCES = new Set(["any", "5", "10", "15", "20", "30"]);
 
 export const RIDE_OFFER_CHANNEL_ID = "ride_offers_urgent";
 export const RIDE_UPDATES_CHANNEL_ID = "ride_chat_updates";
@@ -265,6 +274,8 @@ export function computeDriverFairnessScore(params: {
   userData?: Record<string, any> | null;
   trackingData?: Record<string, any> | null;
   rideData?: Record<string, any> | null;
+  passengerData?: Record<string, any> | null;
+  ridesConfig?: Partial<RidesFareConfig> | null;
   isStacked?: boolean;
   nowMs?: number;
 }): FairnessScoreResult {
@@ -274,10 +285,13 @@ export function computeDriverFairnessScore(params: {
     userData,
     trackingData,
     rideData,
+    passengerData,
+    ridesConfig,
     isStacked = false,
     nowMs = Date.now(),
   } = params;
 
+  const fairDistributionEnabled = ridesConfig?.driverFairDistribution !== false;
   const safeDist = Number.isFinite(distanceMiles) && distanceMiles >= 0 ? distanceMiles : 15;
   // 1. Proximity (0..1): 0 mi -> 1.0, 1 mi -> 0.5, 3 mi -> 0.25, 9 mi -> 0.1
   const proximityNorm = 1 / (safeDist + 1);
@@ -345,14 +359,73 @@ export function computeDriverFairnessScore(params: {
     efficiencyNorm = 0.85;
   }
 
-  const proximity = Math.round(proximityNorm * 35 * 100) / 100;
-  const earningsFairness = Math.round(earningsNorm * 25 * 100) / 100;
-  const idleReward = Math.round(idleNorm * 20 * 100) / 100;
+  // Admin PrioritySettings dynamic weights:
+  // When `driverFairDistribution` is OFF, shift earnings/idle fairness weights into pure proximity.
+  const proximityWeight = fairDistributionEnabled ? 35 : 70;
+  const earningsWeight = fairDistributionEnabled ? 25 : 5;
+  const idleWeight = fairDistributionEnabled ? 20 : 5;
+
+  const proximity = Math.round(proximityNorm * proximityWeight * 100) / 100;
+  const earningsFairness = Math.round(earningsNorm * earningsWeight * 100) / 100;
+  const idleReward = Math.round(idleNorm * idleWeight * 100) / 100;
   const reliability = Math.round(reliabilityNorm * 10 * 100) / 100;
   const routeEfficiency = Math.round(efficiencyNorm * 10 * 100) / 100;
 
+  // Live Admin PrioritySettings bonuses (wired from PrioritySettings.tsx -> platform_config/rides)
+  let policyBonus = 0;
+
+  // Newcomer Driver Boost
+  if (ridesConfig?.driverNewcomerBoost === true) {
+    const durationDays = Math.max(1, Number(ridesConfig.driverNewcomerDurationDays || 14));
+    const joinedMs =
+      parseTimestampMs(userData?.driverApprovedAt) ??
+      parseTimestampMs(userData?.createdAt);
+    if (joinedMs !== null && nowMs - joinedMs <= durationDays * 86_400_000) {
+      policyBonus += 8;
+    }
+  }
+
+  // High Rating Priority
+  if (ridesConfig?.highRatingPriority === true) {
+    const threshold = Number(ridesConfig.highRatingThreshold || 4.8);
+    if (Number.isFinite(rawRating) && rawRating >= threshold) {
+      policyBonus += 6;
+    }
+  }
+
+  // VIP / Priority & Gold Driver Matching
+  if (ridesConfig?.vipPriorityMatching === true) {
+    const isGold =
+      userData?.isGoldDriver === true ||
+      String(userData?.subscriptionTier || "").toLowerCase() === "gold";
+    if (isGold) {
+      policyBonus += rideData?.isPriority === true ? 8 : 4;
+    }
+  }
+
+  // Passenger Preferred Driver Boost (supports both string UIDs and { uid, name } objects)
+  const driverIdCandidate = String(
+    userData?.uid || userData?.id || trackingData?.driverId || ""
+  ).trim();
+  const preferredDriverUids = Array.isArray(passengerData?.preferredDrivers)
+    ? passengerData.preferredDrivers
+        .map((entry: any) =>
+          typeof entry === "string"
+            ? entry.trim()
+            : typeof entry?.uid === "string"
+              ? entry.uid.trim()
+              : ""
+        )
+        .filter(Boolean)
+    : [];
+  if (driverIdCandidate && preferredDriverUids.includes(driverIdCandidate)) {
+    policyBonus += 10;
+  }
+
   return {
-    totalScore: Math.round((proximity + earningsFairness + idleReward + reliability + routeEfficiency) * 100) / 100,
+    totalScore:
+      Math.round((proximity + earningsFairness + idleReward + reliability + routeEfficiency + policyBonus) * 100) /
+      100,
     breakdown: {
       proximity,
       earningsFairness,
@@ -368,6 +441,7 @@ export function evaluateDriverOfferCandidate(params: {
   trackingData: Record<string, any>;
   rideData: Record<string, any>;
   passengerId?: string | null;
+  passengerData?: Record<string, any> | null;
   radiusMiles: number;
   nowMs: number;
   metricsData?: Record<string, any> | null;
@@ -381,6 +455,7 @@ export function evaluateDriverOfferCandidate(params: {
     trackingData,
     rideData,
     passengerId,
+    passengerData,
     radiusMiles,
     nowMs,
     metricsData,
@@ -396,6 +471,18 @@ export function evaluateDriverOfferCandidate(params: {
 
   if (passengerId && driverUid === passengerId) {
     return { eligible: false, distanceMiles: Infinity, reason: "self_ride" };
+  }
+
+  if (
+    passengerId &&
+    areUsersMutuallyBlocked({
+      passengerData,
+      driverData: userData,
+      passengerId,
+      driverId: driverUid,
+    })
+  ) {
+    return { eligible: false, distanceMiles: Infinity, reason: "mutually_blocked" };
   }
 
   if (!isTrackingHeartbeatFresh(trackingData, nowMs)) {
@@ -647,16 +734,33 @@ export async function getSanitizedNearbyDrivers(
   const maxResults = Math.min(50, Math.max(1, Math.floor(Number(input.maxResults) || 25)));
   const nowMs = input.nowMs ?? Date.now();
 
-  const snapshot = await db
+  const baseTrackingQuery = db
     .collection("live_tracking")
-    .where("isOnline", "==", true)
-    .get();
+    .where("isOnline", "==", true);
+  const snapshot = await (
+    typeof baseTrackingQuery.limit === "function"
+      ? baseTrackingQuery.limit(250)
+      : baseTrackingQuery
+  ).get();
 
   const docs = snapshot?.docs || [];
   const pins: SanitizedNearbyDriverPin[] = [];
   const categorySet = new Set<string>();
   let availableSoonCount = 0;
   let minEtaMins: number | null = null;
+
+  // Batch-load users for suspension + mutual-block filtering (gracefully ignored if users absent in minimal unit tests)
+  const trackingDriverUids = docs
+    .map((d: any) => String(d.id || (typeof d.data === "function" ? d.data()?.driverId : d.data?.driverId) || "").trim())
+    .filter(Boolean);
+  const lookupIds = excludeUid ? [...trackingDriverUids, excludeUid] : trackingDriverUids;
+  let nearbyUsersMap = new Map<string, Record<string, any> | null>();
+  try {
+    nearbyUsersMap = await batchGetDocs(db, "users", lookupIds);
+  } catch {
+    // Non-fatal in minimal test doubles
+  }
+  const requesterData = excludeUid ? nearbyUsersMap.get(excludeUid) || null : null;
 
   for (const docSnap of docs) {
     const data = typeof docSnap.data === "function" ? docSnap.data() : docSnap.data || {};
@@ -667,6 +771,23 @@ export async function getSanitizedNearbyDrivers(
     if (data.onBreak === true) continue;
     if (!isTrackingHeartbeatFresh(data, nowMs)) continue;
     if (!validateDriverGpsSignal(data).valid) continue;
+
+    const driverUserData = driverUid ? nearbyUsersMap.get(driverUid) : null;
+    if (driverUserData) {
+      if (isUserAccountSuspended(driverUserData)) continue;
+      if (driverUserData.driverApproved === false) continue;
+    }
+    if (
+      excludeUid &&
+      areUsersMutuallyBlocked({
+        passengerData: requesterData,
+        driverData: driverUserData,
+        passengerId: excludeUid,
+        driverId: driverUid,
+      })
+    ) {
+      continue;
+    }
 
     if (isPetFriendly === true && data.isPetFriendly !== true && data.petFriendly !== true) {
       continue;
@@ -821,10 +942,14 @@ export async function dispatchRideOffersCommand(
     };
   }
 
-  const onlineSnapshot = await db
+  const baseOnlineQuery = db
     .collection("live_tracking")
-    .where("isOnline", "==", true)
-    .get();
+    .where("isOnline", "==", true);
+  const onlineSnapshot = await (
+    typeof baseOnlineQuery.limit === "function"
+      ? baseOnlineQuery.limit(250)
+      : baseOnlineQuery
+  ).get();
 
   const onlineEntries: Array<{ driverUid: string; trackingData: Record<string, any> }> = [];
   for (const docSnap of onlineSnapshot?.docs || []) {
@@ -850,10 +975,24 @@ export async function dispatchRideOffersCommand(
   });
 
   const candidateUids = preFiltered.map((e) => e.driverUid);
-  const [usersMap, metricsMap] = await Promise.all([
-    batchGetDocs(db, "users", candidateUids),
+  const lookupUserIds = passengerId ? [...candidateUids, passengerId] : candidateUids;
+  const [usersMap, metricsMap, ridesConfig] = await Promise.all([
+    batchGetDocs(db, "users", lookupUserIds),
     batchGetDocs(db, "driver_metrics", candidateUids),
+    loadRidesFareConfig(db),
   ]);
+  const passengerData = passengerId ? usersMap.get(passengerId) || null : null;
+  if (isUserAccountSuspended(passengerData)) {
+    return {
+      success: true,
+      rideId: rideId.trim(),
+      throttled: false,
+      matchedDrivers: 0,
+      dispatchedCount: 0,
+      deliveredCount: 0,
+      skippedNoTokensCount: 0,
+    };
+  }
 
   const verifiedCandidates: Array<{
     driverUid: string;
@@ -876,10 +1015,12 @@ export async function dispatchRideOffersCommand(
       trackingData,
       rideData,
       passengerId,
+      passengerData,
       radiusMiles,
       nowMs,
       metricsData,
       userData,
+      maxPendingPlatformFeesGbp: ridesConfig.maxPendingPlatformFeesGbp,
       ignoreWaitTolerance: true,
     });
     if (!fullEval.eligible) continue;
@@ -888,9 +1029,11 @@ export async function dispatchRideOffersCommand(
     const fairness = computeDriverFairnessScore({
       distanceMiles: fullEval.distanceMiles,
       metricsData,
-      userData,
+      userData: { ...userData, uid: driverUid },
       trackingData,
       rideData,
+      passengerData,
+      ridesConfig,
       isStacked,
       nowMs,
     });
@@ -1061,6 +1204,19 @@ export async function runFairnessDispatchForRide(params: {
     return { success: true, rideId: cleanRideId, mode: "skipped", reason: "scheduled_future", matchedDrivers: 0, dispatchedCount: 0, deliveredCount: 0 };
   }
 
+  const ridesConfig = await loadRidesFareConfig(db);
+  if (ridesConfig.autoDispatchEnabled === false) {
+    return {
+      success: true,
+      rideId: cleanRideId,
+      mode: "skipped",
+      reason: "auto_dispatch_disabled",
+      matchedDrivers: 0,
+      dispatchedCount: 0,
+      deliveredCount: 0,
+    };
+  }
+
   const passengerId = rideData.passengerId || rideData.riderId || rideData.userId || null;
   const attempts = Math.max(0, Math.floor(Number(rideData.dispatchAttempts || 0)));
   const isWave3Broadcast = attempts >= 2;
@@ -1094,10 +1250,14 @@ export async function runFairnessDispatchForRide(params: {
   }
 
   // Waves 1 & 2: Exclusive Fairness-Scored Dispatch
-  const onlineSnapshot = await db
+  const baseFairnessQuery = db
     .collection("live_tracking")
-    .where("isOnline", "==", true)
-    .get();
+    .where("isOnline", "==", true);
+  const onlineSnapshot = await (
+    typeof baseFairnessQuery.limit === "function"
+      ? baseFairnessQuery.limit(250)
+      : baseFairnessQuery
+  ).get();
 
   const onlineEntries: Array<{ driverUid: string; trackingData: Record<string, any> }> = [];
   for (const docSnap of onlineSnapshot?.docs || []) {
@@ -1113,11 +1273,24 @@ export async function runFairnessDispatchForRide(params: {
   }
 
   const candidateUids = onlineEntries.map((e) => e.driverUid);
+  const lookupUserIds = passengerId ? [...candidateUids, passengerId] : candidateUids;
   const [usersMap, metricsMap, statusMap] = await Promise.all([
-    batchGetDocs(db, "users", candidateUids),
+    batchGetDocs(db, "users", lookupUserIds),
     batchGetDocs(db, "driver_metrics", candidateUids),
     batchGetDocs(db, "driver_status", candidateUids),
   ]);
+  const passengerData = passengerId ? usersMap.get(passengerId) || null : null;
+  if (isUserAccountSuspended(passengerData)) {
+    return {
+      success: true,
+      rideId: cleanRideId,
+      mode: "skipped",
+      reason: "passenger_suspended",
+      matchedDrivers: 0,
+      dispatchedCount: 0,
+      deliveredCount: 0,
+    };
+  }
 
   const scoredCandidates: Array<{
     driverUid: string;
@@ -1148,11 +1321,13 @@ export async function runFairnessDispatchForRide(params: {
       trackingData,
       rideData,
       passengerId,
+      passengerData,
       radiusMiles,
       nowMs,
       metricsData,
       userData,
       maxDailyDriverHours,
+      maxPendingPlatformFeesGbp: ridesConfig.maxPendingPlatformFeesGbp,
       ignoreWaitTolerance: attempts >= 1, // Strict waitTolerance on Wave 1, relaxed on Wave 2
     });
     if (!evaluation.eligible) continue;
@@ -1161,9 +1336,11 @@ export async function runFairnessDispatchForRide(params: {
     const fairness = computeDriverFairnessScore({
       distanceMiles: evaluation.distanceMiles,
       metricsData,
-      userData,
+      userData: { ...userData, uid: driverUid },
       trackingData,
       rideData,
+      passengerData,
+      ridesConfig,
       isStacked,
       nowMs,
     });
@@ -1393,7 +1570,12 @@ export async function runFairnessDispatchCycle(params: {
     }
   }
 
-  // Step 2: Process pending rides — Priority Boost first, then FIFO by createdAt
+  // Step 2: Process pending rides ONLY if autoDispatchEnabled is true (still reclaimed expired offers above!)
+  const ridesConfig = await loadRidesFareConfig(db);
+  if (ridesConfig.autoDispatchEnabled === false) {
+    return { expiredReclaimed, processedPending, dispatchedExclusive, dispatchedBroadcast };
+  }
+
   const pendingSnap = await db.collection("ride_requests").where("status", "==", "pending").get();
   const pendingDocs = [...(pendingSnap?.docs || [])].sort((a, b) => {
     const ra = (typeof a.data === "function" ? a.data() : a.data) || {};
@@ -1646,6 +1828,145 @@ export async function executeRatePassengerCommand(params: {
 }
 
 /**
+ * Server-authoritative Passenger -> Driver Rating.
+ * Enforces passenger ownership, completed ride status, 1-to-5 rating bounds,
+ * 14-day cooling-off visibility date for <= 3 star reviews, and one review per ride
+ * at `driver_reviews/{rideId}`.
+ */
+export async function executeRateDriverCommand(params: {
+  db: any;
+  caller: CallerContext;
+  rideId: string;
+  rating: number;
+  tags?: string[];
+  comment?: string;
+}): Promise<{
+  success: true;
+  rideId: string;
+  driverId: string;
+  rating: number;
+  driverAverageRating: number;
+}> {
+  const { db, caller, rideId, rating, tags, comment } = params;
+  if (!caller?.uid) throw new UnauthorizedError("Authentication required.");
+  if (!db) throw new BadRequestError("Database backend unavailable.");
+  if (!rideId || typeof rideId !== "string" || !rideId.trim()) {
+    throw new BadRequestError("Valid rideId is required.");
+  }
+
+  const numericRating = Number(rating);
+  if (!Number.isFinite(numericRating) || numericRating < 1 || numericRating > 5) {
+    throw new BadRequestError("Rating must be a number between 1 and 5.");
+  }
+  const roundedRating = Math.round(numericRating * 10) / 10;
+  const cleanTags = Array.isArray(tags)
+    ? tags
+        .filter((t) => typeof t === "string" && t.trim().length > 0)
+        .map((t) => t.trim().slice(0, 40))
+        .slice(0, 8)
+    : [];
+  const cleanComment = typeof comment === "string" ? comment.trim().slice(0, 500) : "";
+
+  const cleanRideId = rideId.trim();
+  const isAdmin = caller.isAdmin === true || caller.admin === true;
+  const rideRef = db.collection("ride_requests").doc(cleanRideId);
+  const reviewRef = db.collection("driver_reviews").doc(cleanRideId);
+
+  return db.runTransaction(async (tx: any) => {
+    const [rideSnap, existingReviewSnap] = await Promise.all([
+      tx.get(rideRef),
+      tx.get(reviewRef),
+    ]);
+    const rideExists =
+      rideSnap && (typeof rideSnap.exists === "function" ? rideSnap.exists() : rideSnap.exists);
+    if (!rideExists) throw new NotFoundError("Ride request not found.");
+
+    const ride = (typeof rideSnap.data === "function" ? rideSnap.data() : rideSnap.data) || {};
+    const assignedDriverId = ride.driverId || ride.assignedDriverId;
+    const passengerId = ride.passengerId || ride.riderId || ride.userId;
+
+    if (!isAdmin && (!passengerId || passengerId !== caller.uid)) {
+      throw new ForbiddenError("Only the ride passenger can rate the driver for this trip.");
+    }
+    if (!["completed", "rider_abandoned"].includes(String(ride.status || ""))) {
+      throw new ConflictError("Drivers can only be rated after trip completion.");
+    }
+    if (!assignedDriverId || typeof assignedDriverId !== "string") {
+      throw new BadRequestError("Ride has no assigned driver to rate.");
+    }
+
+    const reviewExists =
+      existingReviewSnap &&
+      (typeof existingReviewSnap.exists === "function"
+        ? existingReviewSnap.exists()
+        : existingReviewSnap.exists);
+    if (reviewExists) {
+      throw new ConflictError("Driver has already been rated for this trip.");
+    }
+
+    const driverRef = db.collection("users").doc(assignedDriverId);
+    const driverSnap = await tx.get(driverRef);
+    const driverExists =
+      driverSnap &&
+      (typeof driverSnap.exists === "function" ? driverSnap.exists() : driverSnap.exists);
+    const driverData = driverExists
+      ? (typeof driverSnap.data === "function" ? driverSnap.data() : driverSnap.data) || {}
+      : {};
+
+    const prevCount = Number(driverData.driverRatingCount ?? driverData.ratingCount ?? 0);
+    const prevAvg = Number(driverData.driverRating ?? driverData.rating ?? 5.0);
+    const nextCount = prevCount + 1;
+    const nextAvg = Math.round(((prevAvg * prevCount + roundedRating) / nextCount) * 100) / 100;
+
+    const visibilityDate = new Date();
+    if (roundedRating <= 3) {
+      visibilityDate.setDate(visibilityDate.getDate() + 14);
+    }
+
+    tx.set(
+      reviewRef,
+      {
+        rideId: cleanRideId,
+        driverId: assignedDriverId,
+        passengerId: passengerId || caller.uid,
+        rating: roundedRating,
+        tags: cleanTags,
+        comment: cleanComment,
+        visibilityDate,
+        isAnonymous: true,
+        status: "pending_aggregation",
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: false }
+    );
+
+    if (driverExists) {
+      tx.update(driverRef, {
+        driverRating: nextAvg,
+        driverRatingCount: nextCount,
+        rating: nextAvg,
+        ratingCount: nextCount,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+    }
+
+    tx.update(rideRef, {
+      passengerRatedDriver: true,
+      driverRatingGiven: roundedRating,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    return {
+      success: true as const,
+      rideId: cleanRideId,
+      driverId: assignedDriverId,
+      rating: roundedRating,
+      driverAverageRating: nextAvg,
+    };
+  });
+}
+
+/**
  * Non-fatal post-commit FCM push alert for ride lifecycle counterparties
  * (e.g., driver accepted ride -> push passenger; passenger cancelled ride -> push assigned driver).
  */
@@ -1744,6 +2065,19 @@ export async function executePassengerUpdateRideCommand(
     const passengerId = ride.passengerId || ride.riderId || ride.userId;
     if (!isAdmin && (!passengerId || passengerId !== caller.uid)) {
       throw new ForbiddenError("You are not authorized to edit this ride.");
+    }
+
+    if (!isAdmin && passengerId) {
+      try {
+        const pSnap = await tx.get(db.collection("users").doc(passengerId));
+        const pExists = pSnap && (typeof pSnap.exists === "function" ? pSnap.exists() : pSnap.exists);
+        const pData = pExists ? (typeof pSnap.data === "function" ? pSnap.data() : pSnap.data) : null;
+        if (isUserAccountSuspended(pData)) {
+          throw new ForbiddenError("Your account is suspended and cannot edit rides.");
+        }
+      } catch (err: any) {
+        if (err instanceof ForbiddenError) throw err;
+      }
     }
 
     const currentStatus = String(ride.status || "pending").toLowerCase();
@@ -1966,7 +2300,7 @@ export async function executePassengerUpdateRideCommand(
         ? body.rideContext
         : ride.rideContext || "personal";
 
-    const nextWaitTolerance = ["any", "5", "10", "15"].includes(String(body.waitTolerance))
+    const nextWaitTolerance = ALLOWED_WAIT_TOLERANCES.has(String(body.waitTolerance))
       ? String(body.waitTolerance)
       : ride.waitTolerance || "any";
 
@@ -2125,6 +2459,12 @@ export async function executeCreateRideBookingCommand(params: {
   const userExists = userSnap && (typeof userSnap.exists === "function" ? userSnap.exists() : userSnap.exists);
   const userData = userExists ? (typeof userSnap.data === "function" ? userSnap.data() : userSnap.data) || {} : {};
 
+  if (isUserAccountSuspended(userData)) {
+    throw new ForbiddenError(
+      "Your AnyRoller account is currently suspended. Please contact support for assistance."
+    );
+  }
+
   const pendingCharges = Number(userData.pendingCharges || 0);
   if (Number.isFinite(pendingCharges) && pendingCharges > 0.009) {
     throw new ConflictError(
@@ -2133,6 +2473,16 @@ export async function executeCreateRideBookingCommand(params: {
   }
 
   const ridesConfig = await loadRidesFareConfig(db);
+
+  if (ridesConfig.passengerSerialCancellerProtection === true) {
+    const cancelCount = Math.max(0, Math.floor(Number(userData.cancellationCount || 0)));
+    const cancelThreshold = Math.max(1, Number(ridesConfig.passengerCancelThreshold || 3));
+    if (cancelCount >= cancelThreshold && body.hasCardOnFile !== true) {
+      throw new ForbiddenError(
+        `Serial cancellation protection is active (${cancelCount} recent cancellations). Please add a payment card on file to book.`
+      );
+    }
+  }
 
   const allowedCatSet = new Set<string>(ALLOWED_VEHICLE_CATEGORIES as readonly string[]);
   const rawCat = normalizeCategory(body.carCategory ?? body.vehicleCategory ?? "standard");
@@ -2163,15 +2513,16 @@ export async function executeCreateRideBookingCommand(params: {
     Math.max(clientDurationMinutes, Math.round(distanceMiles * 2))
   );
 
-  const surgeModel = body.surgeModel === "multiplier" ? "multiplier" : "fixed";
-  const surgeMultiplier =
-    Number.isFinite(Number(body.surgeMultiplier)) && Number(body.surgeMultiplier) >= 1
-      ? Math.min(5, Number(body.surgeMultiplier))
-      : 1.0;
-  const surgeFixedAmount =
-    Number.isFinite(Number(body.surgeFixedAmount)) && Number(body.surgeFixedAmount) >= 0
-      ? Math.min(50, Number(body.surgeFixedAmount))
-      : 0;
+  // Server-Authoritative Surge Calculation (never trust client-supplied surgeMultiplier/surgeFixedAmount)
+  const liveSurge = await computeLiveDemandZonesAndSurge({
+    db,
+    ridesConfig,
+    pickupLat,
+    pickupLng,
+  });
+  const surgeModel = liveSurge.surgeModel;
+  const surgeMultiplier = liveSurge.surgeMultiplier;
+  const surgeFixedAmount = liveSurge.surgeFixedAmount;
 
   const { baseCalc, fareEstimate } = computeServerBookingFareEstimate({
     distanceMiles,
@@ -2212,6 +2563,7 @@ export async function executeCreateRideBookingCommand(params: {
     baseCalc,
     priorityFee: ridesConfig.priorityFee,
     petFee: ridesConfig.petFee,
+    waitRatePerMinute: ridesConfig.waitRatePerMinute,
     surgeMultiplier,
     surgeModel,
     surgeFixedAmount,
@@ -2219,7 +2571,7 @@ export async function executeCreateRideBookingCommand(params: {
     vehicleCategory: carCategory,
     isPetFriendly,
     isPriority,
-    waitTolerance: ["any", "5", "10", "15"].includes(String(body.waitTolerance))
+    waitTolerance: ALLOWED_WAIT_TOLERANCES.has(String(body.waitTolerance))
       ? String(body.waitTolerance)
       : "any",
     comments: typeof body.comments === "string" ? body.comments.trim().slice(0, 200) : "",

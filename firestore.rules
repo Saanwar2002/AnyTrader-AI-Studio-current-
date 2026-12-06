@@ -432,7 +432,7 @@ service cloud.firestore {
             'website', 'portfolio', 'portfolioPhotos', 'socialLinks',
             'professionalBadges', 'searchFeedBadges',
             'hourlyRate', 'dayRate', 'calloutFee', 'callOutFee', 'pricingNotes', 'extraInfo',
-            'qualifications', 'certifications', 'insurancePolicyNumber', 'insuranceExpiry',
+            'qualifications', 'certifications', 'insurancePolicyNumber',
             'insuranceProvider', 'experienceYears', 'yearsInBusiness', 'tradeBodyMemberships',
             'availability', 'acceptingNewWork', 'schedule', 'workingHours', 'workingDays', 'serviceRadius', 'coverageRadiusMiles',
             'emergencyCallout', 'emergencyAvailable', 'isAvailableForEmergency', 'isAvailableForInstantMatch',
@@ -535,12 +535,12 @@ service cloud.firestore {
             'hourlyRate', 'dayRate', 'calloutFee', 'callOutFee', 'pricingNotes', 'extraInfo',
             'miniProfileSettings', 'miniProfilePricing',
             'instantMatchPricing', 'instantMatchSettings', 'emergencyCallOutFee', 'emergencyHourlyRate', 'emergencyTerms',
-            'qualifications', 'certifications', 'insurancePolicyNumber', 'insuranceExpiry',
+            'qualifications', 'certifications', 'insurancePolicyNumber',
             'insuranceProvider', 'experienceYears', 'yearsInBusiness', 'tradeBodyMemberships',
             'availability', 'acceptingNewWork', 'isAcceptingRequests', 'dateOverrides', 'schedule', 'weeklySchedule', 'workingHours', 'workingDays', 'serviceRadius', 'coverageRadiusMiles',
             'emergencyCallout', 'emergencyAvailable', 'isAvailableForEmergency', 'isAvailableForInstantMatch', 'isExclusiveActive',
             'emergencyContact', 'emergencyContactName', 'emergencyContactPhone', 'emergencyContacts',
-            'favoriteAddresses', 'regularJourneys', 'preferredDrivers', 'blockedDrivers',
+            'favoriteAddresses', 'regularJourneys', 'preferredDrivers', 'blockedDrivers', 'blockedPassengers',
             'isLastJob', 'defaultNavApp', 'isStackingEnabled', 'muteHeadsUpVolume', 'destinationModeActive', 'muteRideOfferAlerts',
             'zoneEnabled', 'zoneMaxDistance', 'earningsGoals',
             'verificationDocs', 'verificationStatus', 'videoVerificationUrl', 'videoVerificationTimestamp', 'videoVerificationStatus',
@@ -552,12 +552,18 @@ service cloud.firestore {
             'updatedAt', 'createdAt', 'lastLoginAt', 'lastActiveAt',
             'completedOnboarding', 'onboardingStep'
           ]) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['blockedDrivers']) ||
+            (request.resource.data.blockedDrivers is list && request.resource.data.blockedDrivers.size() <= 200)
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['blockedPassengers']) ||
+            (request.resource.data.blockedPassengers is list && request.resource.data.blockedPassengers.size() <= 200)
+          ) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['isExclusiveActive']) || resource.data.get('hasExclusiveAddon', false) == true) &&
-          // Phase C12: Lock AnyTrader verificationDocs & verificationStatus strictly to server-authoritative API routes
-          // (Preserves AnyRoller driver/fleet_driver compliance uploads untouched per scope boundary)
-          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['verificationDocs']) || resource.data.get('role', '') in ['driver', 'fleet_driver']) &&
-          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['verificationStatus']) || (resource.data.get('role', '') in ['driver', 'fleet_driver'] && request.resource.data.get('verificationStatus', '') == 'pending')) &&
-          // Phase C13: Lock AnyTrader video verification fields strictly to server-authoritative API routes (/api/account/video-verification & /api/account/remove-video-verification)
+          // Lock verificationDocs, verificationStatus, and compliance expiry fields strictly to server-authoritative API routes for ALL roles (AnyTrader & AnyRoller)
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['verificationDocs', 'verificationStatus', 'insuranceExpiry']) &&
+          // Phase C13: Lock video verification fields strictly to server-authoritative API routes (/api/account/video-verification & /api/account/remove-video-verification)
           !request.resource.data.diff(resource.data).affectedKeys().hasAny(['videoVerificationUrl', 'videoVerificationTimestamp']) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['videoVerificationStatus']) || (resource.data.get('role', '') == 'system_only' && request.resource.data.get('videoVerificationStatus', '') in ['pending', 'none']))
         )
@@ -583,7 +589,8 @@ service cloud.firestore {
 
     // --- Rides Portal ---
     match /driver_reviews/{reviewId} {
-      allow create: if isSignedIn() && (request.resource.data.get('passengerId', '') == request.auth.uid || request.resource.data.get('riderId', '') == request.auth.uid);
+      // Server-authoritative only via POST /api/rides/rate-driver (Admin SDK)
+      allow create: if false;
       allow read, list: if isAdmin() || (
         isSignedIn() && 
         (resource == null || (resource.data.driverId == request.auth.uid && resource.data.visibilityDate <= request.time))
@@ -602,25 +609,8 @@ service cloud.firestore {
     }
 
     match /ride_requests/{rideId} {
-      allow create: if isSignedIn() && (
-        isAdmin() || (
-          (request.resource.data.get('passengerId', '') == request.auth.uid || request.resource.data.get('riderId', '') == request.auth.uid) &&
-          request.resource.data.get('status', 'pending') in ['pending', 'searching', 'offered', 'draft'] &&
-          request.resource.data.get('paymentStatus', 'unpaid') in ['unpaid', 'pending'] &&
-          request.resource.data.get('paid', false) == false &&
-          request.resource.data.get('isPaid', false) == false &&
-          request.resource.data.get('payoutTransferred', false) == false &&
-          request.resource.data.get('payoutStatus', 'unpaid') in ['unpaid', 'pending', 'none', 'draft'] &&
-          !request.resource.data.keys().hasAny([
-            'driverId', 'assignedDriverId',
-            'finalFare', 'driverEarnings', 'calculatedDriverEarnings', 'commissionAmount', 'stripeTransferId', 
-            'paymentIntentId', 'stripePaymentIntentId', 'stripeSessionId', 'stripeCheckoutSessionId', 
-            'payoutTransferredAt', 'settlementId', 'settlementStatus', 'platformFee', 'calculatedPlatformFee',
-            'payoutLockedAt', 'payoutFailedAt', 'payoutRetryCount', 'payoutLastError', 'payoutError', 'paidAt',
-            'payoutClaimToken'
-          ])
-        )
-      );
+      // Server-authoritative ride creation only via POST /api/rides/create (Admin SDK)
+      allow create: if isAdmin();
       allow read: if isSignedIn() && (
         resource == null || 
         resource.data.get('passengerId', '') == request.auth.uid || 
@@ -631,24 +621,11 @@ service cloud.firestore {
         (isAnyRollerDriver() && resource.data.status in ["pending", "searching", "offered"])
       );
       allow update: if isAdmin() || (
-        isSignedIn() && (
-          // Passenger pre-accept / non-financial updates (all driver mutations are strictly server-authoritative via /api/rides/*):
-          (
-            (resource.data.get('passengerId', '') == request.auth.uid || resource.data.get('riderId', '') == request.auth.uid) &&
-            !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-              'paymentStatus', 'paid', 'isPaid', 'payoutTransferred', 'payoutTransferredAt', 'stripeTransferId', 
-              'stripePaymentIntentId', 'stripeSessionId', 'stripeCheckoutSessionId', 'finalFare', 
-              'driverEarnings', 'calculatedDriverEarnings', 'commissionAmount', 'assignedDriverId', 'driverId', 'settlementId', 
-              'settlementStatus', 'platformFee', 'calculatedPlatformFee', 'baseFare', 'payoutStatus',
-              'payoutLockedAt', 'payoutFailedAt', 'payoutRetryCount', 'payoutLastError', 'payoutError', 'paidAt',
-              'payoutClaimToken'
-            ]) &&
-            (
-              !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status']) ||
-              (request.resource.data.status in ['cancelled', 'draft'] && resource.data.status in ['pending', 'searching', 'offered', 'draft'])
-            )
-          )
-        )
+        isSignedIn() &&
+        (resource.data.get('passengerId', '') == request.auth.uid || resource.data.get('riderId', '') == request.auth.uid) &&
+        // Passenger direct client updates strictly limited to non-financial UI dismissal/soft-delete flags
+        // (All lifecycle, destination, cancellation, tip, and fare mutations flow through /api/rides/*)
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['passengerDeleted', 'stackedDriverDelay'])
       );
       allow delete: if isAdmin();
 
@@ -679,9 +656,7 @@ service cloud.firestore {
         isAdmin()
       );
       allow create: if isRegistered() && (
-        rideId == request.auth.uid || 
-        request.resource.data.get('driverId', '') == request.auth.uid || 
-        request.resource.data.get('passengerId', '') == request.auth.uid ||
+        rideId == request.auth.uid ||
         isAdmin()
       );
       allow update: if isRegistered() && (
@@ -719,7 +694,7 @@ service cloud.firestore {
     }
 
     match /driver_status/{driverId} {
-      allow read: if isSignedIn();
+      allow read: if isOwner(driverId) || isAdmin();
       allow write: if isOwner(driverId) || isAdmin();
     }
 
@@ -896,9 +871,35 @@ service cloud.firestore {
     }
 
     match /driver_expenses/{expenseId} {
+      function isValidDriverExpensePayload(data) {
+        return data.keys().hasOnly([
+            'driverId', 'amount', 'category', 'date', 'notes',
+            'receiptUrl', 'receiptStoragePath', 'receiptImage',
+            'createdAt', 'updatedAt'
+          ]) &&
+          data.driverId is string &&
+          data.amount is number && data.amount > 0 && data.amount <= 50000 &&
+          data.category is string && data.category in ['Fuel', 'Maintenance', 'Insurance', 'Tolls', 'Other'] &&
+          data.date is string && data.date.size() >= 8 && data.date.size() <= 32 &&
+          (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 500)) &&
+          (!('receiptUrl' in data) || data.receiptUrl == null || (data.receiptUrl is string && data.receiptUrl.size() <= 200000)) &&
+          (!('receiptStoragePath' in data) || data.receiptStoragePath == null || (data.receiptStoragePath is string && data.receiptStoragePath.size() <= 512)) &&
+          (!('receiptImage' in data) || data.receiptImage == null || (data.receiptImage is string && data.receiptImage.size() <= 200000));
+      }
+
       allow read, list: if isSignedIn() && (resource == null || resource.data.driverId == request.auth.uid || isAdmin());
-      allow create: if isSignedIn() && request.resource.data.driverId == request.auth.uid;
-      allow update, delete: if isSignedIn() && (resource == null || resource.data.driverId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() &&
+        request.resource.data.driverId == request.auth.uid &&
+        isValidDriverExpensePayload(request.resource.data);
+      allow update: if isSignedIn() && (
+        isAdmin() || (
+          resource != null &&
+          resource.data.driverId == request.auth.uid &&
+          request.resource.data.driverId == resource.data.driverId &&
+          isValidDriverExpensePayload(request.resource.data)
+        )
+      );
+      allow delete: if isSignedIn() && (resource == null || resource.data.driverId == request.auth.uid || isAdmin());
     }
 
     match /invitations/{invitationId} {
@@ -2218,6 +2219,25 @@ service cloud.firestore {
         isAdmin()
       );
       allow create, update, delete: if false; // Server Admin SDK Stripe renewal billing log only
+    }
+
+    // =========================================================================
+    // AnyRoller Live SOS & Safety Incidents (Server-Authoritative Writes)
+    // Created via POST /api/rides/sos; acknowledged/resolved via PATCH /api/admin/sos/:alertId
+    // =========================================================================
+    match /sos_alerts/{alertId} {
+      allow get: if isSignedIn() &&
+        alertId.matches('^[a-zA-Z0-9_\\-]{1,128}$') &&
+        (
+          resource.data.get('reporterId', '') == request.auth.uid ||
+          resource.data.get('counterpartyId', '') == request.auth.uid ||
+          isAdmin()
+        );
+      allow list: if isSignedIn() && (
+        resource.data.get('reporterId', '') == request.auth.uid ||
+        isAdmin()
+      );
+      allow create, update, delete: if isAdmin();
     }
   }
 }

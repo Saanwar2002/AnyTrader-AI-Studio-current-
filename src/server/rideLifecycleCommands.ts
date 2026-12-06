@@ -27,6 +27,7 @@ import {
   roundToPence,
 } from "./rideFareCalculator.ts";
 import { capPaidWaitSecondsAuthoritative } from "./driverComplianceGuards.ts";
+import { isUserAccountSuspended } from "../lib/rideAccountGuards.ts";
 import { sanitizeRedirectUrl } from "./paymentVerification.ts";
 import { ownsStripeWebhookClaim } from "./stripeWebhookIdempotency.ts";
 import {
@@ -190,8 +191,18 @@ function releaseOrPromoteTrackingInTx(params: {
   passengerId?: string | null;
   driverTrackingData?: Record<string, any> | null;
   driverStatusRef?: any;
+  forceOfflineDriver?: boolean;
 }) {
-  const { tx, db, rideId, assignedDriverId, passengerId, driverTrackingData, driverStatusRef } = params;
+  const {
+    tx,
+    db,
+    rideId,
+    assignedDriverId,
+    passengerId,
+    driverTrackingData,
+    driverStatusRef,
+    forceOfflineDriver = false,
+  } = params;
 
   if (passengerId && typeof passengerId === "string" && passengerId.trim()) {
     tx.set(
@@ -211,6 +222,43 @@ function releaseOrPromoteTrackingInTx(params: {
 
   const driverUid = assignedDriverId.trim();
   const liveTrackingRef = db.collection("live_tracking").doc(driverUid);
+
+  if (forceOfflineDriver) {
+    tx.set(
+      liveTrackingRef,
+      {
+        driverId: driverUid,
+        isOnline: false,
+        status: "offline",
+        activeRideId: admin.firestore.FieldValue.delete(),
+        passengerId: admin.firestore.FieldValue.delete(),
+        riderId: admin.firestore.FieldValue.delete(),
+        queuedRideId: admin.firestore.FieldValue.delete(),
+        queuedPassengerId: admin.firestore.FieldValue.delete(),
+        dropoffLat: null,
+        dropoffLng: null,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    if (driverStatusRef) {
+      tx.set(
+        driverStatusRef,
+        {
+          isOnline: false,
+          isBusy: false,
+          status: "offline",
+          currentRideId: admin.firestore.FieldValue.delete(),
+          pendingRideId: admin.firestore.FieldValue.delete(),
+          queuedRideId: admin.firestore.FieldValue.delete(),
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+    return;
+  }
+
   const tracking = driverTrackingData || {};
   const isCancellingQueuedOnly =
     typeof tracking.queuedRideId === "string" &&
@@ -896,6 +944,10 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
       ? cashDriverEarningsCreditedGbp
       : fareBreakdown.driverEarningsGbp;
 
+    const shouldLockDriverAfterRide = Boolean(
+      driverData && (isUserAccountSuspended(driverData) || driverData.pendingLockAfterActiveRide === true)
+    );
+
     if (shouldCreditMetrics && assignedDriverId) {
       if (driverRef) {
         const driverProfilePatch: Record<string, any> = {
@@ -908,6 +960,9 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
           driverProfilePatch.pendingPlatformFees = admin.firestore.FieldValue.increment(
             cashPlatformFeeOwedGbp
           );
+        }
+        if (driverData?.pendingLockAfterActiveRide === true) {
+          driverProfilePatch.pendingLockAfterActiveRide = false;
         }
         tx.update(driverRef, driverProfilePatch);
       }
@@ -930,6 +985,11 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
           { merge: true }
         );
       }
+    } else if (driverRef && driverData?.pendingLockAfterActiveRide === true) {
+      tx.update(driverRef, {
+        pendingLockAfterActiveRide: false,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
     }
 
     releaseOrPromoteTrackingInTx({
@@ -940,6 +1000,7 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
       passengerId,
       driverTrackingData,
       driverStatusRef,
+      forceOfflineDriver: shouldLockDriverAfterRide,
     });
 
     return {
@@ -1327,6 +1388,10 @@ export async function fulfillTaxiTripCheckout(params: {
       });
     }
 
+    const shouldLockDriverAfterWebhook = Boolean(
+      driverData && (isUserAccountSuspended(driverData) || driverData.pendingLockAfterActiveRide === true)
+    );
+
     if (assignedDriverId && driverRef) {
       const driverPatch: Record<string, any> = {};
       if (shouldCreditMetrics) {
@@ -1338,6 +1403,9 @@ export async function fulfillTaxiTripCheckout(params: {
         driverPatch.pendingPlatformFees = nextPendingPlatformFeesGbp;
         driverPatch.lastAutoFeeRecoveryAmount = cashFeesRecoveredGbp;
         driverPatch.lastAutoFeeRecoveryAt = admin.firestore.FieldValue.serverTimestamp();
+      }
+      if (driverData?.pendingLockAfterActiveRide === true) {
+        driverPatch.pendingLockAfterActiveRide = false;
       }
       if (Object.keys(driverPatch).length > 0) {
         driverPatch.updatedAt = admin.firestore.FieldValue.serverTimestamp();
@@ -1372,6 +1440,7 @@ export async function fulfillTaxiTripCheckout(params: {
       passengerId,
       driverTrackingData,
       driverStatusRef,
+      forceOfflineDriver: shouldLockDriverAfterWebhook,
     });
 
     tx.create(ledgerRef, {
@@ -1462,8 +1531,46 @@ export async function verifyAndSyncTripCheckoutPayment(params: {
     }
   }
 
+  const candidateSessionId = String(
+    params.sessionId || rideData.latestCheckoutSessionId || rideData.stripeSessionId || ""
+  ).trim();
+  const knownSessionIds = [rideData.stripeSessionId, rideData.latestCheckoutSessionId]
+    .filter((id) => typeof id === "string" && id.trim().length > 0)
+    .map((id) => String(id).trim());
+
+  if (allowPublicReceiptLookup) {
+    // Public guest receipt check requires a concrete Stripe session ID bound to this exact ride
+    const providedSessionId = String(params.sessionId || "").trim();
+    if (!providedSessionId || !providedSessionId.startsWith("cs_")) {
+      throw new ForbiddenError("A valid checkout session ID is required to access this receipt.");
+    }
+    if (knownSessionIds.length > 0 && !knownSessionIds.includes(providedSessionId)) {
+      throw new ForbiddenError("Checkout session does not match this ride.");
+    }
+  }
+
   // Already paid in Firestore
   if (rideData.paymentStatus === "paid" || rideData.paid === true || rideData.isPaid === true) {
+    if (allowPublicReceiptLookup && knownSessionIds.length === 0) {
+      // No stored session ID on ride: require direct Stripe verification before returning receipt
+      if (!stripeClient || typeof stripeClient.checkout?.sessions?.retrieve !== "function") {
+        throw new ForbiddenError("Unable to verify checkout session for this receipt.");
+      }
+      let paidSession: any;
+      try {
+        paidSession = await stripeClient.checkout.sessions.retrieve(candidateSessionId);
+      } catch {
+        throw new ForbiddenError("Checkout session could not be verified for this ride.");
+      }
+      const paidSessionRideId = String(paidSession?.metadata?.rideId || "").trim();
+      const paidSessionType = String(paidSession?.metadata?.type || "").trim();
+      if (!paidSessionRideId || paidSessionRideId !== rideId) {
+        throw new ForbiddenError("Checkout session does not match this ride.");
+      }
+      if (paidSessionType && paidSessionType !== "taxi_trip") {
+        throw new ForbiddenError("Checkout session type is not a taxi trip payment.");
+      }
+    }
     return {
       paid: true,
       alreadySettled: true,
@@ -1481,26 +1588,10 @@ export async function verifyAndSyncTripCheckoutPayment(params: {
     };
   }
 
-  const candidateSessionId = String(
-    params.sessionId || rideData.latestCheckoutSessionId || rideData.stripeSessionId || ""
-  ).trim();
-
-  if (allowPublicReceiptLookup) {
-    // Public guest receipt check requires a concrete Stripe session ID bound to this ride
-    if (!candidateSessionId || !candidateSessionId.startsWith("cs_")) {
-      return {
-        paid: false,
-        status: "unpaid",
-        rideId,
-        sessionId: null,
-        finalFare: Number(rideData.finalFare || rideData.fareEstimate || 0),
-        tipAmount: Number(rideData.tipAmount || 0),
-        totalFarePaid: Number(rideData.totalFarePaid || rideData.finalFare || 0),
-      };
-    }
-  }
-
   if (!candidateSessionId || !stripeClient || typeof stripeClient.checkout?.sessions?.retrieve !== "function") {
+    if (allowPublicReceiptLookup) {
+      throw new ForbiddenError("Unable to verify checkout session for this ride.");
+    }
     return {
       paid: false,
       status: "unpaid",
@@ -1517,6 +1608,9 @@ export async function verifyAndSyncTripCheckoutPayment(params: {
     session = await stripeClient.checkout.sessions.retrieve(candidateSessionId);
   } catch (err: any) {
     console.warn(`Stripe session retrieve failed for ride ${rideId}:`, err?.message);
+    if (allowPublicReceiptLookup) {
+      throw new ForbiddenError("Unable to verify checkout session for this ride.");
+    }
     return {
       paid: false,
       status: "unpaid",
@@ -1528,10 +1622,14 @@ export async function verifyAndSyncTripCheckoutPayment(params: {
     };
   }
 
-  // Strictly verify the Checkout Session belongs to this exact rideId!
+  // Strictly verify the Checkout Session is explicitly bound to this exact rideId and is a taxi trip session!
   const sessionRideId = String(session?.metadata?.rideId || "").trim();
-  if (sessionRideId && sessionRideId !== rideId) {
+  if (!sessionRideId || sessionRideId !== rideId) {
     throw new ForbiddenError("Checkout session does not match this ride.");
+  }
+  const sessionType = String(session?.metadata?.type || "").trim();
+  if (sessionType && sessionType !== "taxi_trip") {
+    throw new ForbiddenError("Checkout session type is not a taxi trip payment.");
   }
 
   if (session?.payment_status !== "paid") {
@@ -1558,14 +1656,26 @@ export async function verifyAndSyncTripCheckoutPayment(params: {
     },
   };
   if (intentId) {
+    let loadedIntentData: Record<string, any> | null = null;
     try {
       const intentSnap = await db.collection("payment_intents").doc(intentId).get();
       const exists = intentSnap && (typeof intentSnap.exists === "function" ? intentSnap.exists() : intentSnap.exists);
       if (exists) {
-        intentData = typeof intentSnap.data === "function" ? intentSnap.data() : intentSnap.data;
+        loadedIntentData = typeof intentSnap.data === "function" ? intentSnap.data() : intentSnap.data;
       }
     } catch {
       // Fallback to verified Stripe session metadata
+    }
+    if (loadedIntentData) {
+      const intentRideId = String(loadedIntentData.metadata?.rideId || "").trim();
+      if (intentRideId && intentRideId !== rideId) {
+        throw new ForbiddenError("Payment intent record does not match this ride.");
+      }
+      const intentSessionId = String(loadedIntentData.checkoutSessionId || "").trim();
+      if (intentSessionId && intentSessionId !== candidateSessionId) {
+        throw new ForbiddenError("Payment intent record does not match this checkout session.");
+      }
+      intentData = loadedIntentData;
     }
   }
 
@@ -1884,11 +1994,7 @@ export async function recordDriverOnlineHeartbeat(params: {
     }
 
     const userData = typeof userSnap.data === "function" ? userSnap.data() : userSnap.data;
-    if (
-      userData?.accountStatus === "suspended" ||
-      userData?.isSuspended === true ||
-      userData?.disabled === true
-    ) {
+    if (isUserAccountSuspended(userData)) {
       throw new ForbiddenError("Suspended accounts cannot record driver activity.");
     }
 
@@ -2236,10 +2342,27 @@ export async function refundTaxiRidePaymentCommand(params: {
   }
 
   const totalPaidPence = roundToPence(Number(ride.totalFarePaid || ride.finalFare || 0));
-  const requestedAmountPence =
-    params.amountGbp !== undefined && Number.isFinite(Number(params.amountGbp)) && Number(params.amountGbp) > 0
-      ? Math.min(totalPaidPence, roundToPence(Number(params.amountGbp)))
-      : totalPaidPence;
+  const alreadyRefundedPence = roundToPence(Number(ride.refundedAmountGbp || 0));
+  const remainingRefundablePence = Math.max(0, totalPaidPence - alreadyRefundedPence);
+
+  if (remainingRefundablePence <= 0) {
+    throw new ConflictError("This ride has already been fully refunded.");
+  }
+
+  let requestedAmountPence = remainingRefundablePence;
+  if (params.amountGbp !== undefined) {
+    const parsedAmount = Number(params.amountGbp);
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      throw new BadRequestError("Refund amount must be a valid positive number.");
+    }
+    const desiredPence = roundToPence(parsedAmount);
+    if (desiredPence > remainingRefundablePence) {
+      throw new BadRequestError(
+        `Requested refund (£${penceToGbp(desiredPence).toFixed(2)}) exceeds remaining refundable balance (£${penceToGbp(remainingRefundablePence).toFixed(2)}).`
+      );
+    }
+    requestedAmountPence = desiredPence;
+  }
 
   if (requestedAmountPence <= 0) {
     throw new BadRequestError("Refund amount must be greater than zero.");
@@ -2261,13 +2384,16 @@ export async function refundTaxiRidePaymentCommand(params: {
         operationType: "TAXI_RIDE_REFUND",
       },
     },
-    { idempotencyKey: `taxi_ride_refund_${rideId.trim()}_${requestedAmountPence}` }
+    { idempotencyKey: `taxi_ride_refund_${rideId.trim()}_${alreadyRefundedPence}_${requestedAmountPence}` }
   );
 
-  const isFullRefund = requestedAmountPence >= totalPaidPence;
+  const cumulativeRefundedPence = alreadyRefundedPence + requestedAmountPence;
+  const isFullRefund = cumulativeRefundedPence >= totalPaidPence;
   await rideRef.update({
     paymentStatus: isFullRefund ? "refunded" : "partially_refunded",
-    refundedAmountGbp: penceToGbp(requestedAmountPence),
+    refundedAmountGbp: penceToGbp(cumulativeRefundedPence),
+    lastRefundAmountGbp: penceToGbp(requestedAmountPence),
+    refundCount: Number(ride.refundCount || 0) + 1,
     stripeRefundId: refund.id,
     refundedAt: admin.firestore.FieldValue.serverTimestamp(),
     refundedBy: caller.uid,
@@ -2282,6 +2408,7 @@ export async function refundTaxiRidePaymentCommand(params: {
     driverId: ride.assignedDriverId || ride.driverId || null,
     passengerId: ride.passengerId || ride.riderId || ride.userId || null,
     amount: requestedAmountPence,
+    cumulativeRefundedPence,
     reverseTransfer: isDestinationCharge,
     refundApplicationFee: params.refundApplicationFee === true,
     currency: "gbp",
@@ -2289,13 +2416,370 @@ export async function refundTaxiRidePaymentCommand(params: {
     createdAt: admin.firestore.FieldValue.serverTimestamp(),
   });
 
+  // Immutable admin audit log entry (non-fatal if unavailable in minimal unit mocks)
+  try {
+    const auditCol = db.collection("admin_audit_logs");
+    const auditPayload = {
+      action: "TAXI_RIDE_REFUND",
+      adminUid: caller.uid,
+      adminEmail: caller.email || null,
+      rideId: rideId.trim(),
+      refundId: refund.id,
+      amountPence: requestedAmountPence,
+      cumulativeRefundedPence,
+      reverseTransfer: isDestinationCharge,
+      refundApplicationFee: params.refundApplicationFee === true,
+      reason: params.reason || "requested_by_customer",
+      timestamp: admin.firestore.FieldValue.serverTimestamp(),
+    };
+    if (auditCol && typeof auditCol.doc === "function") {
+      await auditCol.doc(`taxi_refund_${refund.id}`).set(auditPayload);
+    } else if (auditCol && typeof auditCol.add === "function") {
+      await auditCol.add(auditPayload);
+    }
+  } catch {
+    // Non-fatal audit fallback
+  }
+
   return {
     success: true,
     rideId: rideId.trim(),
     refundId: refund.id,
     status: refund.status,
     refundedAmountGbp: penceToGbp(requestedAmountPence),
+    cumulativeRefundedAmountGbp: penceToGbp(cumulativeRefundedPence),
+    remainingRefundableGbp: penceToGbp(Math.max(0, totalPaidPence - cumulativeRefundedPence)),
     reverseTransfer: isDestinationCharge,
   };
 }
+
+const ALLOWED_DRIVER_DOC_TYPES = new Set([
+  "dvla_license",
+  "phv_license",
+  "insurance",
+  "mot",
+  "logbook",
+]);
+
+const DRIVER_DOC_LABELS: Record<string, string> = {
+  dvla_license: "DVLA Driving License",
+  phv_license: "Private Hire License",
+  insurance: "Hire & Reward Insurance",
+  mot: "MOT Certificate",
+  logbook: "V5C Logbook",
+};
+
+function isValidDriverStorageUrl(fileUrl: string, uid: string): boolean {
+  if (!fileUrl || typeof fileUrl !== "string") return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(fileUrl.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  const host = parsed.hostname.toLowerCase();
+  const isFirebaseHost =
+    host === "firebasestorage.googleapis.com" ||
+    host === "storage.googleapis.com" ||
+    host.endsWith(".firebasestorage.app");
+  if (!isFirebaseHost) return false;
+
+  const decodedPath = decodeURIComponent(parsed.pathname || "");
+  return (
+    decodedPath.includes(`/users/${uid}/`) ||
+    decodedPath.includes(`/verifications/${uid}/`) ||
+    decodedPath.includes(`users/${uid}/`) ||
+    decodedPath.includes(`verifications/${uid}/`)
+  );
+}
+
+/**
+ * Server-authoritative Driver Compliance Document Submission.
+ * Locks `verificationDocs` & `verificationStatus` out of client Firestore rules and ensures
+ * uploading a pending renewal NEVER erases or overrides an existing expired compliance date
+ * before an administrator reviews and approves the new document.
+ */
+export async function submitDriverComplianceDocumentCommand(params: {
+  db: any;
+  caller: CallerIdentity;
+  docType: string;
+  fileUrl: string;
+  fileName?: string;
+  expiryDate?: string;
+}) {
+  const { db, caller } = params;
+  if (!caller?.uid) throw new UnauthorizedError("Authentication required.");
+  if (!db) throw new BadRequestError("Database backend unavailable");
+
+  const docType = String(params.docType || "").trim().toLowerCase();
+  if (!ALLOWED_DRIVER_DOC_TYPES.has(docType)) {
+    throw new BadRequestError("Unsupported driver compliance document type.");
+  }
+
+  const fileUrl = String(params.fileUrl || "").trim();
+  if (!isValidDriverStorageUrl(fileUrl, caller.uid)) {
+    throw new BadRequestError(
+      "Document URL must be a verified Firebase Storage upload scoped to your account."
+    );
+  }
+
+  const fileName = String(params.fileName || "")
+    .trim()
+    .slice(0, 160);
+
+  let cleanExpiryDate: string | null = null;
+  if (params.expiryDate !== undefined && params.expiryDate !== null && String(params.expiryDate).trim() !== "") {
+    const rawExpiry = String(params.expiryDate).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(rawExpiry) || Number.isNaN(Date.parse(`${rawExpiry}T00:00:00Z`))) {
+      throw new BadRequestError("expiryDate must be in YYYY-MM-DD format.");
+    }
+    cleanExpiryDate = rawExpiry;
+  }
+
+  const userRef = db.collection("users").doc(caller.uid);
+  const userSnap = await userRef.get();
+  const exists = userSnap && (typeof userSnap.exists === "function" ? userSnap.exists() : userSnap.exists);
+  if (!exists) throw new NotFoundError("Driver profile not found.");
+
+  const userData = (typeof userSnap.data === "function" ? userSnap.data() : userSnap.data) || {};
+  const role = String(userData.role || "").toLowerCase();
+  const isDriverRole =
+    role === "driver" ||
+    role === "fleet_driver" ||
+    role === "taxi_driver" ||
+    userData.isDriver === true ||
+    userData.accountType === "driver" ||
+    caller.isAdmin === true ||
+    caller.admin === true;
+
+  if (!isDriverRole) {
+    throw new ForbiddenError("Only driver accounts can submit driver compliance documents.");
+  }
+
+  const existingDocs: any[] = Array.isArray(userData.verificationDocs)
+    ? [...userData.verificationDocs]
+    : [];
+
+  const nowIso = new Date().toISOString();
+  const existingIdx = existingDocs.findIndex((d: any) => String(d?.type || "").toLowerCase() === docType);
+
+  let nextDocs: any[];
+  if (existingIdx >= 0) {
+    const prev = existingDocs[existingIdx] || {};
+    const prevStatus = String(prev.status || "").toLowerCase();
+    // Anti-bypass: if the existing document is approved or expired, keep its active status & expiryDate
+    // completely intact until admin approval, storing the new upload under `pendingRenewal`.
+    if (prevStatus === "approved" || prevStatus === "expired" || prev.expiryDate) {
+      nextDocs = existingDocs.map((item, idx) =>
+        idx === existingIdx
+          ? {
+              ...item,
+              pendingRenewal: {
+                fileUrl,
+                fileName: fileName || null,
+                proposedExpiryDate: cleanExpiryDate,
+                submittedAt: nowIso,
+                status: "pending",
+              },
+              rejectionReason: null,
+            }
+          : item
+      );
+    } else {
+      nextDocs = existingDocs.map((item, idx) =>
+        idx === existingIdx
+          ? {
+              ...item,
+              type: docType,
+              name: DRIVER_DOC_LABELS[docType] || docType,
+              status: "pending",
+              fileUrl,
+              fileName: fileName || null,
+              proposedExpiryDate: cleanExpiryDate,
+              submittedAt: nowIso,
+              rejectionReason: null,
+            }
+          : item
+      );
+    }
+  } else {
+    nextDocs = [
+      ...existingDocs,
+      {
+        type: docType,
+        name: DRIVER_DOC_LABELS[docType] || docType,
+        status: "pending",
+        fileUrl,
+        fileName: fileName || null,
+        proposedExpiryDate: cleanExpiryDate,
+        submittedAt: nowIso,
+        rejectionReason: null,
+      },
+    ];
+  }
+
+  const nextVerificationStatus =
+    userData.verificationStatus === "approved" ? "approved" : "pending";
+
+  await userRef.update({
+    verificationDocs: nextDocs,
+    verificationStatus: nextVerificationStatus,
+    hasPendingDocumentRenewal: true,
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+
+  return {
+    success: true,
+    docType,
+    status: "pending",
+    verificationDocs: nextDocs,
+  };
+}
+
+/**
+ * Admin-authoritative review of a driver's compliance document or pending renewal.
+ */
+export async function reviewDriverComplianceDocumentCommand(params: {
+  db: any;
+  caller: CallerIdentity;
+  driverId: string;
+  docType: string;
+  decision: "approved" | "rejected";
+  rejectionReason?: string;
+  expiryDate?: string;
+}) {
+  const { db, caller } = params;
+  if (!caller?.uid) throw new UnauthorizedError("Authentication required.");
+  if (caller.isAdmin !== true && caller.admin !== true) {
+    throw new ForbiddenError("Only platform administrators can review driver documents.");
+  }
+  if (!db) throw new BadRequestError("Database backend unavailable");
+
+  const driverId = String(params.driverId || "").trim();
+  const docType = String(params.docType || "").trim().toLowerCase();
+  if (!driverId) throw new BadRequestError("Missing driverId.");
+  if (!ALLOWED_DRIVER_DOC_TYPES.has(docType)) {
+    throw new BadRequestError("Unsupported driver compliance document type.");
+  }
+  if (params.decision !== "approved" && params.decision !== "rejected") {
+    throw new BadRequestError("Decision must be 'approved' or 'rejected'.");
+  }
+
+  const userRef = db.collection("users").doc(driverId);
+  const userSnap = await userRef.get();
+  const exists = userSnap && (typeof userSnap.exists === "function" ? userSnap.exists() : userSnap.exists);
+  if (!exists) throw new NotFoundError("Driver profile not found.");
+
+  const userData = (typeof userSnap.data === "function" ? userSnap.data() : userSnap.data) || {};
+  const existingDocs: any[] = Array.isArray(userData.verificationDocs)
+    ? [...userData.verificationDocs]
+    : [];
+
+  const targetIdx = existingDocs.findIndex((d: any) => String(d?.type || "").toLowerCase() === docType);
+  if (targetIdx < 0) {
+    throw new NotFoundError("Submitted compliance document not found for this driver.");
+  }
+
+  const targetDoc = existingDocs[targetIdx];
+  const pendingRenewal = targetDoc?.pendingRenewal;
+  const approvedExpiry =
+    params.expiryDate && /^\d{4}-\d{2}-\d{2}$/.test(params.expiryDate.trim())
+      ? params.expiryDate.trim()
+      : pendingRenewal?.proposedExpiryDate ||
+        targetDoc?.proposedExpiryDate ||
+        new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split("T")[0];
+
+  const nowIso = new Date().toISOString();
+  const updatedDocs = existingDocs.map((item, idx) => {
+    if (idx !== targetIdx) return item;
+    if (params.decision === "approved") {
+      return {
+        ...item,
+        type: docType,
+        name: DRIVER_DOC_LABELS[docType] || docType,
+        status: "approved",
+        fileUrl: pendingRenewal?.fileUrl || item.fileUrl,
+        fileName: pendingRenewal?.fileName ?? item.fileName ?? null,
+        expiryDate: approvedExpiry,
+        reviewedAt: nowIso,
+        reviewedBy: caller.uid,
+        rejectionReason: null,
+        pendingRenewal: null,
+      };
+    }
+    // Rejected: if it was a pending renewal on an existing record, keep existing status & record rejection
+    if (pendingRenewal) {
+      return {
+        ...item,
+        pendingRenewal: null,
+        rejectionReason: String(params.rejectionReason || "Renewal document rejected").trim().slice(0, 300),
+        reviewedAt: nowIso,
+        reviewedBy: caller.uid,
+      };
+    }
+    return {
+      ...item,
+      status: "rejected",
+      rejectionReason: String(params.rejectionReason || "Document rejected").trim().slice(0, 300),
+      reviewedAt: nowIso,
+      reviewedBy: caller.uid,
+    };
+  });
+
+  const stillHasPending = updatedDocs.some(
+    (d: any) => d?.status === "pending" || d?.pendingRenewal?.status === "pending"
+  );
+
+  const updatePayload: Record<string, any> = {
+    verificationDocs: updatedDocs,
+    hasPendingDocumentRenewal: stillHasPending,
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  };
+
+  if (params.decision === "approved") {
+    if (docType === "insurance") {
+      updatePayload.insuranceExpiry = approvedExpiry;
+      updatePayload["insurance.expiryDate"] = approvedExpiry;
+    } else if (docType === "mot") {
+      updatePayload.motExpiry = approvedExpiry;
+    } else if (docType === "phv_license") {
+      updatePayload.phvLicenseExpiry = approvedExpiry;
+    } else if (docType === "dvla_license") {
+      updatePayload.dvlaLicenseExpiry = approvedExpiry;
+    }
+  }
+
+  await userRef.update(updatePayload);
+
+  try {
+    const auditCol = db.collection("admin_audit_logs");
+    const auditPayload = {
+      action: params.decision === "approved" ? "DRIVER_DOC_APPROVED" : "DRIVER_DOC_REJECTED",
+      adminUid: caller.uid,
+      adminEmail: caller.email || null,
+      driverId,
+      docType,
+      expiryDate: params.decision === "approved" ? approvedExpiry : null,
+      rejectionReason: params.decision === "rejected" ? String(params.rejectionReason || "") : null,
+      timestamp: admin.firestore.FieldValue.serverTimestamp(),
+    };
+    if (auditCol && typeof auditCol.doc === "function") {
+      await auditCol.doc(`driver_doc_${driverId}_${docType}_${Date.now()}`).set(auditPayload);
+    } else if (auditCol && typeof auditCol.add === "function") {
+      await auditCol.add(auditPayload);
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  return {
+    success: true,
+    driverId,
+    docType,
+    decision: params.decision,
+    expiryDate: params.decision === "approved" ? approvedExpiry : null,
+  };
+}
+
 

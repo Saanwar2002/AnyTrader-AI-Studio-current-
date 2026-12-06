@@ -64,7 +64,9 @@ import {
   RefreshCw,
   CheckCircle2,
   QrCode,
+  Ban,
 } from "lucide-react";
+import { isUserAccountSuspended } from "@/src/lib/rideAccountGuards";
 import {
   GoogleMap,
   useJsApiLoader,
@@ -95,6 +97,11 @@ import {
   arrayUnion,
 } from "@/src/firebase";
 import { playSound } from "@/src/lib/sound";
+import {
+  calculateDriverNetPayoutGbp,
+  resolveEffectiveDriverRate,
+  resolveLiveDriverPricingConfig,
+} from "@/src/lib/driverPricingAndBookkeeping";
 import DriverEarnings from "./DriverEarnings";
 import DriverAnalytics from "./DriverAnalytics";
 import DriverInbox from "./DriverInbox";
@@ -416,12 +423,10 @@ const formatNavigateDistance = (meters: number | undefined): string => {
 
 export default function DriverTerminal() {
   const { user, profile } = useAuth();
-  const { values: remoteConfig } = useRemoteConfig();
+  const isDriverAccountSuspended = isUserAccountSuspended(profile);
+  const [blockPassengerAfterRide, setBlockPassengerAfterRide] = useState(false);
+  useRemoteConfig();
   const { switchPortal, setPreventPortalSwitch } = usePortal();
-  
-  const limitMins = remoteConfig?.driverWaitTimeLimitMins ?? 5;
-  const maxWaitSeconds = limitMins * 60;
-  const freeWaitSeconds = Math.max(60, maxWaitSeconds - 120);
   const navigate = useNavigate();
   const [isOnline, setIsOnline] = useState(false);
   const [onlineStartTime, setOnlineStartTime] = useState<Date | null>(null);
@@ -912,11 +917,14 @@ export default function DriverTerminal() {
     petFee: number;
     maxTipGbp: number;
     freeWaitMinutes: number;
+    driverWaitTimeLimitMins: number;
     abandonmentFee: number;
     allowMidJourneyEdits: boolean;
     vehicleMultipliers?: Record<string, number>;
     commissionRate: number;
+    goldCommissionRate: number;
     fixedTripFee?: number;
+    goldFixedTripFee?: number;
     allowRiderAbandonment?: boolean;
     surgeEnabled?: boolean;
     surgeModel?: "fixed" | "multiplier";
@@ -933,11 +941,31 @@ export default function DriverTerminal() {
     petFee: 3.0,
     maxTipGbp: 50,
     freeWaitMinutes: 3,
+    driverWaitTimeLimitMins: 5,
     abandonmentFee: 5.0,
     allowMidJourneyEdits: true,
     commissionRate: 0.12,
+    goldCommissionRate: 0.10,
+    fixedTripFee: 0,
+    goldFixedTripFee: 0,
     maxDailyDriverHours: 24,
   });
+  const [ridesConfigDoc, setRidesConfigDoc] = useState<Record<string, any> | null>(null);
+  const [globalTiersDoc, setGlobalTiersDoc] = useState<Record<string, any> | null>(null);
+
+  const liveDriverPricingConfig = useMemo(
+    () => resolveLiveDriverPricingConfig(ridesConfigDoc, globalTiersDoc),
+    [ridesConfigDoc, globalTiersDoc]
+  );
+
+  const effectiveDriverRate = useMemo(
+    () => resolveEffectiveDriverRate(profile, liveDriverPricingConfig),
+    [profile, liveDriverPricingConfig]
+  );
+
+  const limitMins = fareConfig.driverWaitTimeLimitMins || liveDriverPricingConfig.driverWaitTimeLimitMins || 5;
+  const maxWaitSeconds = limitMins * 60;
+  const freeWaitSeconds = Math.max(60, (fareConfig.freeWaitMinutes ?? 3) * 60);
   const [activeRide, setActiveRide] = useState<any>(null); // Stores live or simulated ride data
   const [liveEtaMins, setLiveEtaMins] = useState<number | null>(null);
   const [liveEtaSeconds, setLiveEtaSeconds] = useState<number | null>(null);
@@ -1720,8 +1748,13 @@ export default function DriverTerminal() {
       url += "&travelmode=driving";
     }
 
-    externalNavWindowRef.current = window.open(url, "_blank");
-    toast.success(`Starting ${navApp}...`);
+    const navWin = window.open(url, "_blank", "noopener,noreferrer");
+    externalNavWindowRef.current = navWin;
+    if (!navWin) {
+      toast.info(`Open ${navApp} to start turn-by-turn navigation.`);
+    } else {
+      toast.success(`Starting ${navApp}...`);
+    }
   };
 
   // Handle center for 'waiting' state to account for drawer height
@@ -2309,6 +2342,7 @@ export default function DriverTerminal() {
       (docSnap) => {
         if (docSnap.exists()) {
           const data = docSnap.data();
+          setRidesConfigDoc(data);
           setFareConfig((prev) => ({
             ...prev,
             baseFare: Number(data.baseFare) || 3.5,
@@ -2324,18 +2358,13 @@ export default function DriverTerminal() {
                 : 50,
             freeWaitMinutes:
               data.freeWaitMinutes !== undefined ? Number(data.freeWaitMinutes) : 3,
+            driverWaitTimeLimitMins:
+              Number(data.driverWaitTimeLimitMins) > 0 ? Number(data.driverWaitTimeLimitMins) : 5,
             abandonmentFee:
               data.abandonmentFee !== undefined ? Number(data.abandonmentFee) : 5.0,
             allowMidJourneyEdits:
               data.allowMidJourneyEdits !== undefined ? Boolean(data.allowMidJourneyEdits) : true,
             vehicleMultipliers: data.vehicleMultipliers || prev.vehicleMultipliers,
-            commissionRate:
-              remoteConfig?.platformCommissionRate !== undefined
-                ? remoteConfig.platformCommissionRate
-                : (data.commissionRate !== undefined
-                  ? Number(data.commissionRate)
-                  : 0.12),
-            fixedTripFee: data.fixedTripFee !== undefined ? Number(data.fixedTripFee) : 0,
             allowRiderAbandonment: data.allowRiderAbandonment || false,
             surgeEnabled:
               data.surgeEnabled !== undefined
@@ -2356,17 +2385,35 @@ export default function DriverTerminal() {
       },
     );
     return () => unsub();
-  }, [remoteConfig?.platformCommissionRate]);
+  }, []);
 
-  // Sync state configuration dynamically on Remote Config update
+  // Listen live to platform_config/global_tiers so Admin Tier Manager changes update Offer Cards immediately
   useEffect(() => {
-    if (remoteConfig) {
-      setFareConfig((prev) => ({
-        ...prev,
-        commissionRate: remoteConfig.platformCommissionRate,
-      }));
-    }
-  }, [remoteConfig]);
+    const unsub = onSnapshot(
+      doc(db, "platform_config", "global_tiers"),
+      (docSnap) => {
+        if (docSnap.exists()) {
+          setGlobalTiersDoc(docSnap.data());
+        }
+      },
+      (error) => {
+        console.error("Firestore Global Tiers Config Error:", error);
+      }
+    );
+    return () => unsub();
+  }, []);
+
+  // Keep fareConfig commission & fixed fee fields synchronized with live resolved Admin config
+  useEffect(() => {
+    setFareConfig((prev) => ({
+      ...prev,
+      commissionRate: liveDriverPricingConfig.standardCommissionRate,
+      goldCommissionRate: liveDriverPricingConfig.goldCommissionRate,
+      fixedTripFee: liveDriverPricingConfig.standardFixedTripFeeGbp,
+      goldFixedTripFee: liveDriverPricingConfig.goldFixedTripFeeGbp,
+      driverWaitTimeLimitMins: liveDriverPricingConfig.driverWaitTimeLimitMins,
+    }));
+  }, [liveDriverPricingConfig]);
 
   // Listen to Driver Metrics for today's earnings
   useEffect(() => {
@@ -2500,13 +2547,42 @@ export default function DriverTerminal() {
       async (snapshot) => {
         if (snapshot.exists()) {
           const data = snapshot.data();
-          if (data.status === "cancelled" && data.cancelledBy === "passenger") {
-            toast.error("Ride Cancelled", {
-              description: "The passenger has cancelled the ride.",
-              duration: 6000,
-            });
+          const isCancelled = data.status === "cancelled";
+          const isReassignedAway =
+            data.status === "pending" ||
+            data.status === "searching" ||
+            (data.driverId && user?.uid && data.driverId !== user.uid) ||
+            (!data.driverId &&
+              (!data.assignedDriverId ||
+                (user?.uid && data.assignedDriverId !== user.uid)));
 
-            if (data.cancellationFee > 0 && user) {
+          if (isCancelled || isReassignedAway) {
+            if (isCancelled) {
+              const cancelTitle =
+                data.cancelledBy === "admin"
+                  ? "Ride Cancelled by Dispatch"
+                  : data.cancelledBy === "driver"
+                    ? "Ride Cancelled"
+                    : "Ride Cancelled by Passenger";
+              const cancelDesc =
+                data.cancellationReason ||
+                (data.cancelledBy === "admin"
+                  ? "AnyRoller Dispatch has cancelled this ride."
+                  : "The passenger has cancelled the ride.");
+              toast.error(cancelTitle, {
+                description: cancelDesc,
+                duration: 6000,
+              });
+            } else {
+              toast.info("Ride Reassigned", {
+                description:
+                  data.reassignedReason ||
+                  "This ride was reassigned to another driver. You are free for new rides.",
+                duration: 6000,
+              });
+            }
+
+            if (isCancelled && data.cancellationFee > 0 && user) {
               toast.success("Cancellation Fee Applied", {
                 description: `You have been credited £${Number(data.cancellationFee).toFixed(2)} for the cancellation.`,
               });
@@ -2775,8 +2851,43 @@ export default function DriverTerminal() {
     profile?.muteRideOfferAlerts,
   ]);
 
+  // Real-time Admin suspension enforcement:
+  // If driver is NOT currently on an in_progress trip, force offline & clear incoming offers immediately.
+  useEffect(() => {
+    if (!isDriverAccountSuspended) return;
+    if (rideState === "in_progress") return;
+    if (rideState === "incoming") {
+      setActiveRide(null);
+      setRideState("idle");
+    }
+    if (isOnline) {
+      setIsOnline(false);
+      if (user) {
+        setDoc(
+          doc(db, "live_tracking", user.uid),
+          { isOnline: false, status: "offline", updatedAt: serverTimestamp() },
+          { merge: true }
+        ).catch(() => {});
+      }
+      toast.error("Account Suspended", {
+        description:
+          (profile as any)?.suspensionReason ||
+          "Your driver account has been suspended by Admin and taken offline.",
+        duration: 8000,
+      });
+    }
+  }, [isDriverAccountSuspended, rideState, isOnline, user, profile]);
+
   const handleToggleOnline = async () => {
     if (rideState !== "idle") return; // Cannot toggle while riding
+    if (!isOnline && isDriverAccountSuspended) {
+      toast.error("Account Suspended", {
+        description:
+          (profile as any)?.suspensionReason ||
+          "Your driver account is currently suspended. Contact AnyRoller Admin to reactivate.",
+      });
+      return;
+    }
 
     if (!isOnline && user) {
       // Check limits before going online
@@ -3071,7 +3182,7 @@ export default function DriverTerminal() {
       (err) => {
         console.warn("GPS tracking error:", err);
         toast.warning("GPS Tracking Offline", {
-          description: "Using system default (Huddersfield) location. To receive test offers, book your passenger ride nearby Huddersfield of the map!",
+          description: "Location permission is off. Enable GPS in your browser or device settings to receive nearby ride offers.",
           id: "gps-tracking-offline",
           duration: 12000
         });
@@ -4596,7 +4707,10 @@ export default function DriverTerminal() {
       title: "Payment Received",
       subtitle: "Deposited to Stripe • Auto-Charged",
       totalFare: Number(activeRide?.totalFarePaid ?? activeRide?.fareEstimate ?? 38.5),
-      driverPayout: Number(activeRide?.driverEarnings ?? (activeRide?.fareEstimate || 38.5) * (1 - fareConfig.commissionRate)),
+      driverPayout: Number(
+        activeRide?.driverEarnings ??
+          calculateDriverNetPayoutGbp(activeRide?.fareEstimate || 38.5, effectiveDriverRate, Number(activeRide?.tipAmount ?? 0))
+      ),
       tipAmount: Number(activeRide?.tipAmount ?? 0),
     });
   };
@@ -4909,7 +5023,7 @@ export default function DriverTerminal() {
           : null,
       );
       toast.warning("Demo: Cash Trip Recorded", {
-        description: `${(fareConfig.commissionRate * 100).toFixed(0)}%${fareConfig.fixedTripFee ? ` + £${fareConfig.fixedTripFee.toFixed(2)}` : ''} platform fee added to pending balance.`,
+        description: `${(effectiveDriverRate.commissionRate * 100).toFixed(0)}%${effectiveDriverRate.fixedTripFeeGbp ? ` + £${effectiveDriverRate.fixedTripFeeGbp.toFixed(2)}` : ''} platform fee added to pending balance.`,
       });
     }
 
@@ -6393,9 +6507,10 @@ export default function DriverTerminal() {
                             </div>
                           </div>
                           {(() => {
-                            const finalPayout =
-                              (activeRide?.fareEstimate || 38.5) *
-                              (1 - fareConfig.commissionRate) - (fareConfig.fixedTripFee || 0);
+                            const finalPayout = calculateDriverNetPayoutGbp(
+                              activeRide?.fareEstimate || 38.5,
+                              effectiveDriverRate
+                            );
                             const intel = activeRide
                               ? analyzeOfferIntelligence({
                                   offer: activeRide,
@@ -6403,13 +6518,19 @@ export default function DriverTerminal() {
                                   driverLng: driverLocation[1],
                                   homeLat: profile?.homeLat,
                                   homeLng: profile?.homeLng,
+                                  netEarningsGbp: finalPayout,
                                 })
                               : null;
                             return (
                               <>
-                                <p className="text-[#00D26A] text-[13px] font-bold mt-0.5">
-                                  You earn: £{Math.max(0, finalPayout).toFixed(2)}
-                                </p>
+                                <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                                  <p className="text-[#00D26A] text-[13px] font-bold">
+                                    You earn: £{Math.max(0, finalPayout).toFixed(2)}
+                                  </p>
+                                  <span className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase tracking-wider border ${effectiveDriverRate.isGold ? "bg-amber-400/20 text-amber-300 border-amber-400/50" : "bg-slate-800 text-slate-300 border-white/15"}`}>
+                                    {effectiveDriverRate.isGold ? "Gold" : "Std"} {(effectiveDriverRate.commissionRate * 100).toFixed(effectiveDriverRate.commissionRate * 100 % 1 === 0 ? 0 : 1)}% Fee
+                                  </span>
+                                </div>
                                 {intel && intel.estimatedGbpPerHour > 0 && (
                                   <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                                     <span className="bg-slate-900 border border-white/20 text-[#00D26A] px-2 py-0.5 rounded-md text-[10px] font-black tracking-wide">
@@ -6764,9 +6885,10 @@ export default function DriverTerminal() {
                             </div>
                           </div>
                           {(() => {
-                            const finalPayout =
-                              (stackedRideOffer?.fareEstimate || 38.5) *
-                              (1 - fareConfig.commissionRate) - (fareConfig.fixedTripFee || 0);
+                            const finalPayout = calculateDriverNetPayoutGbp(
+                              stackedRideOffer?.fareEstimate || 38.5,
+                              effectiveDriverRate
+                            );
                             const intel = stackedRideOffer
                               ? analyzeOfferIntelligence({
                                   offer: stackedRideOffer,
@@ -6774,13 +6896,19 @@ export default function DriverTerminal() {
                                   driverLng: activeRide?.dropoffLng || driverLocation[1],
                                   homeLat: profile?.homeLat,
                                   homeLng: profile?.homeLng,
+                                  netEarningsGbp: finalPayout,
                                 })
                               : null;
                             return (
                               <>
-                                <p className="text-[#00D26A] text-[13px] font-bold mt-0.5">
-                                  You earn: £{Math.max(0, finalPayout).toFixed(2)}
-                                </p>
+                                <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                                  <p className="text-[#00D26A] text-[13px] font-bold">
+                                    You earn: £{Math.max(0, finalPayout).toFixed(2)}
+                                  </p>
+                                  <span className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase tracking-wider border ${effectiveDriverRate.isGold ? "bg-amber-400/20 text-amber-300 border-amber-400/50" : "bg-slate-800 text-slate-300 border-white/15"}`}>
+                                    {effectiveDriverRate.isGold ? "Gold" : "Std"} {(effectiveDriverRate.commissionRate * 100).toFixed(effectiveDriverRate.commissionRate * 100 % 1 === 0 ? 0 : 1)}% Fee
+                                  </span>
+                                </div>
                                 {intel && intel.estimatedGbpPerHour > 0 && (
                                   <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                                     <span className="bg-slate-900 border border-white/20 text-[#00D26A] px-2 py-0.5 rounded-md text-[10px] font-black tracking-wide">
@@ -7872,7 +8000,7 @@ export default function DriverTerminal() {
                         const totalCollected = (activeRide as any)?.totalFarePaid ?? (baseJobFare + tip);
                         const youEarned =
                           (activeRide as any)?.driverEarnings ??
-                          (Math.max(0, baseJobFare * (1 - fareConfig.commissionRate) - (fareConfig.fixedTripFee || 0)) + tip);
+                          calculateDriverNetPayoutGbp(baseJobFare, effectiveDriverRate, tip);
 
                         return (
                           <>
@@ -8019,9 +8147,14 @@ export default function DriverTerminal() {
                           : (activeRide?.fareEstimate || 38.5) +
                             (totalPaidWaitSeconds / 60) *
                               fareConfig.waitRatePerMinute;
+                        const appliedRate =
+                          typeof (activeRide as any)?.appliedCommissionRate === "number"
+                            ? (activeRide as any).appliedCommissionRate
+                            : effectiveDriverRate.commissionRate;
+                        const appliedFixedFee = effectiveDriverRate.fixedTripFeeGbp;
                         const commission =
                           (activeRide as any)?.platformFee ??
-                          (baseJobFare * fareConfig.commissionRate + (fareConfig.fixedTripFee || 0));
+                          Math.min(baseJobFare, Math.round((baseJobFare * appliedRate + appliedFixedFee) * 100) / 100);
                         const normalEarnings = Math.max(0, baseJobFare - commission);
                         const totalEarnings =
                           (activeRide as any)?.driverEarnings ??
@@ -8036,8 +8169,8 @@ export default function DriverTerminal() {
                             <div className="flex justify-between text-xs font-bold text-[#FF3B30] p-1.5 bg-[#FF3B30]/10 rounded border border-[#FF3B30]/20 mb-3">
                               <span>
                                 Commission (
-                                {(fareConfig.commissionRate * 100).toFixed(0)}
-                                %{fareConfig.fixedTripFee ? ` + £${fareConfig.fixedTripFee.toFixed(2)}` : ''}):
+                                {(appliedRate * 100).toFixed(appliedRate * 100 % 1 === 0 ? 0 : 1)}
+                                %{appliedFixedFee ? ` + £${appliedFixedFee.toFixed(2)}` : ''}):
                               </span>
                               <span>-£{commission.toFixed(2)}</span>
                             </div>
@@ -8108,6 +8241,24 @@ export default function DriverTerminal() {
                           </motion.div>
                         )}
                       </AnimatePresence>
+
+                      {(activeRide?.passengerId || (activeRide as any)?.riderId) && (
+                        <button
+                          type="button"
+                          onClick={() => setBlockPassengerAfterRide((prev) => !prev)}
+                          className={cn(
+                            "mt-4 w-full py-2.5 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-2 transition-colors",
+                            blockPassengerAfterRide
+                              ? "bg-red-950/60 border-red-500 text-red-300"
+                              : "bg-[#0D0D0F] border-white/20 text-[#E4E4E7] hover:border-red-400/60"
+                          )}
+                        >
+                          <Ban className="w-4 h-4" />
+                          {blockPassengerAfterRide
+                            ? "Will block this passenger from future rides"
+                            : "Block this passenger from future rides"}
+                        </button>
+                      )}
                     </div>
 
                     <button
@@ -8144,6 +8295,32 @@ export default function DriverTerminal() {
                             console.warn("Non-fatal passenger rating submit error:", ratingErr);
                           }
                         }
+
+                        const targetPassengerUid =
+                          activeRide?.passengerId || (activeRide as any)?.riderId;
+                        if (blockPassengerAfterRide && targetPassengerUid && user) {
+                          try {
+                            const token = await user.getIdToken();
+                            const blockRes = await fetch("/api/rides/block-user", {
+                              method: "POST",
+                              headers: {
+                                "Content-Type": "application/json",
+                                Authorization: `Bearer ${token}`,
+                              },
+                              body: JSON.stringify({
+                                targetUid: targetPassengerUid,
+                                direction: "driver_blocks_passenger",
+                                action: "block",
+                              }),
+                            });
+                            if (blockRes.ok) {
+                              toast.success("Passenger blocked from future rides.");
+                            }
+                          } catch (blockErr) {
+                            console.warn("Non-fatal passenger block error:", blockErr);
+                          }
+                        }
+                        setBlockPassengerAfterRide(false);
 
                         if (acceptedStackedRideOffer) {
                           setActiveRide(acceptedStackedRideOffer);
@@ -8183,43 +8360,8 @@ export default function DriverTerminal() {
                           setIsSyncingMap(false);
                         }, 1500);
 
-                        if (activeRide && !activeRide.isReal && user) {
-                          try {
-                            const ridePayload = {
-                              ...activeRide,
-                              status:
-                                activeRide.status === "rider_abandoned"
-                                  ? "rider_abandoned"
-                                  : "completed",
-                              paymentMethod:
-                                activeRide.paymentMethod || "stripe_auto",
-                              finalFare:
-                                (activeRide as any).fareContractVersion === "v2_excl_tip"
-                                  ? activeRide.finalFare
-                                  : (activeRide.fareEstimate || 38.5),
-                              totalFarePaid:
-                                (activeRide as any).totalFarePaid ||
-                                (activeRide.fareEstimate || 38.5) +
-                                  (activeRide.tipAmount || 0),
-                              fareContractVersion: "v2_excl_tip",
-                              driverId: user.uid,
-                              assignedDriverId: user.uid,
-                              createdAt: serverTimestamp(),
-                              completedAt: serverTimestamp(),
-                            };
-                            const cleanPayload = Object.fromEntries(
-                              Object.entries(ridePayload).filter(
-                                ([_, v]) => v !== undefined,
-                              ),
-                            );
-                            await addDoc(
-                              collection(db, "ride_requests"),
-                              cleanPayload,
-                            );
-                          } catch (e) {
-                            console.error("Failed to save simulated ride", e);
-                          }
-                        }
+                        // Real rides are persisted server-side via /api/rides/complete;
+                        // local preview/simulated rides never write directly to ride_requests.
 
                         if (profile?.isLastJob && user) {
                           toast.success("Shift Ended", {
@@ -8468,7 +8610,7 @@ export default function DriverTerminal() {
       {activeTab === "menu" && (
         <DriverMenu
           onNavigate={(tab) => setActiveTab(tab as any)}
-          commissionRate={fareConfig.commissionRate}
+          commissionRate={effectiveDriverRate.commissionRate}
           isOnline={isOnline}
           isIdle={rideState === "idle"}
           isOnBreak={isOnBreak}
@@ -8820,7 +8962,29 @@ export default function DriverTerminal() {
                 </div>
 
                 <button
-                  onClick={() => {
+                  onClick={async () => {
+                    if (user) {
+                      try {
+                        const token = await user.getIdToken();
+                        await fetch("/api/rides/sos", {
+                          method: "POST",
+                          headers: {
+                            "Content-Type": "application/json",
+                            Authorization: `Bearer ${token}`,
+                          },
+                          body: JSON.stringify({
+                            reporterRole: "driver",
+                            rideId: activeRide?.id || null,
+                            lat: driverLocationRef.current?.[0] ?? null,
+                            lng: driverLocationRef.current?.[1] ?? null,
+                            note: "Driver triggered Emergency SOS (999) from Cockpit",
+                          }),
+                        });
+                        toast.error("SOS Alert dispatched to AnyRoller Safety Command!");
+                      } catch {
+                        // Still dial 999 immediately even if network fails
+                      }
+                    }
                     window.location.href = "tel:999";
                     setShowHazardModal(false);
                   }}
@@ -8836,6 +9000,35 @@ export default function DriverTerminal() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Real-Time Driver Suspension Grace Banner (during active in_progress trip) */}
+      {isDriverAccountSuspended && rideState === "in_progress" && (
+        <div className="fixed top-16 left-3 right-3 z-[210] max-w-md mx-auto pointer-events-auto">
+          <div className="bg-amber-50 border border-black rounded-2xl px-3.5 py-2.5 shadow-xl flex items-center gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+            <p className="text-xs font-bold text-black leading-snug">
+              Account suspension scheduled — finish this active trip safely. You will be taken offline automatically upon drop-off.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Real-Time Driver Suspension Lock Banner (when idle / not on an active in_progress trip) */}
+      {isDriverAccountSuspended && rideState === "idle" && activeTab === "home" && (
+        <div className="fixed top-20 left-3 right-3 z-[210] max-w-md mx-auto pointer-events-auto">
+          <div className="bg-red-50 border border-black rounded-2xl p-4 shadow-2xl flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-red-600 text-white border border-black flex items-center justify-center shrink-0">
+              <Ban className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h4 className="text-sm font-black text-black uppercase tracking-wide">Driver Account Suspended</h4>
+              <p className="text-xs font-medium text-black mt-0.5 leading-relaxed">
+                {(profile as any)?.suspensionReason || "Your AnyRoller driver account is currently suspended. Going online and receiving ride offers are disabled until reactivated by Admin."}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Android v3 Parity: 5-Second High-Contrast White/Bright-Green Top Payment Confirmation Banner */}
       <AnimatePresence>

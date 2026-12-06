@@ -5,12 +5,13 @@ import {
   MessageSquare, ChevronRight, ChevronLeft, ArrowLeft, ArrowRight, Zap, History, Loader2, 
   Mic, MicOff, Star, Users, User, Repeat, Shield, Plus, Heart, Bookmark,
   Home, Briefcase, Dog, Accessibility, MessageCircle, Phone, AlertCircle, Hammer, ArrowDownToLine, Delete, Dumbbell,
-  AlertTriangle, CreditCard, Leaf
+  AlertTriangle, CreditCard, Leaf, Ban
 } from "lucide-react";
 import RideChat from "../driver/RideChat";
 import { cn } from "@/src/lib/utils";
 import { openSafeExternalUrl } from "@/src/lib/safeExternalUrl";
 import { downloadRideReceipt } from "@/src/lib/rideReceiptExport";
+import { isUserAccountSuspended } from "@/src/lib/rideAccountGuards";
 import { db, addDoc, collection, serverTimestamp, doc, updateDoc, arrayUnion, arrayRemove, onSnapshot, setDoc, increment, query, where, getDocs, orderBy, limit, deleteField, getDoc, runTransaction } from "@/src/firebase";
 import { playSound } from "@/src/lib/sound";
 import { useAuth } from "../AuthProvider";
@@ -270,11 +271,16 @@ const getTimestampMs = (val: any): number => {
   return Date.now();
 };
 
-function PassengerTimer({ arrivedAt }: { arrivedAt: any }) {
-  const { values: remoteConfig } = useRemoteConfig();
+function PassengerTimer({
+  arrivedAt,
+  driverWaitTimeLimitMins = 5,
+}: {
+  arrivedAt: any;
+  driverWaitTimeLimitMins?: number;
+}) {
   const [elapsed, setElapsed] = useState(0);
 
-  const limitMins = remoteConfig?.driverWaitTimeLimitMins ?? 5;
+  const limitMins = Number(driverWaitTimeLimitMins) > 0 ? Number(driverWaitTimeLimitMins) : 5;
   const maxWaitSeconds = limitMins * 60;
   const freeWaitSeconds = Math.max(60, maxWaitSeconds - 120);
 
@@ -330,17 +336,18 @@ function CancelRideButton_ConfirmedPhase({
   acceptedAt, 
   arrivedAt, 
   status, 
+  driverWaitTimeLimitMins = 5,
   onCancel 
 }: { 
   acceptedAt: any; 
   arrivedAt?: any; 
   status?: string; 
+  driverWaitTimeLimitMins?: number;
   onCancel: () => void; 
 }) {
-  const { values: remoteConfig } = useRemoteConfig();
   const [elapsed, setElapsed] = useState(0);
 
-  const limitMins = remoteConfig?.driverWaitTimeLimitMins ?? 5;
+  const limitMins = Number(driverWaitTimeLimitMins) > 0 ? Number(driverWaitTimeLimitMins) : 5;
   const maxWaitSeconds = limitMins * 60;
   const freeWaitSeconds = Math.max(60, maxWaitSeconds - 120);
 
@@ -385,12 +392,14 @@ function CancelRideButton_ConfirmedPhase({
 
 export default function PassengerBooking() {
   const { user, profile } = useAuth();
-  const { values: remoteConfig } = useRemoteConfig();
   const { theme, switchPortal } = usePortal();
-
-  const limitMins = remoteConfig?.driverWaitTimeLimitMins ?? 5;
-  const maxWaitSeconds = limitMins * 60;
-  const freeWaitSeconds = Math.max(60, maxWaitSeconds - 120);
+  const isAccountSuspended = isUserAccountSuspended(profile);
+  const [showSosModal, setShowSosModal] = useState(false);
+  const [sosNote, setSosNote] = useState("");
+  const [isSendingSos, setIsSendingSos] = useState(false);
+  const [sosSentAlertId, setSosSentAlertId] = useState<string | null>(null);
+  const [isBlockingDriver, setIsBlockingDriver] = useState(false);
+  const [hasBlockedCompletedDriver, setHasBlockedCompletedDriver] = useState(false);
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const [currentRideId, setCurrentRideId] = useState<string | null>(null);
@@ -604,6 +613,7 @@ export default function PassengerBooking() {
     priorityFee: 3.0,
     petFee: 3.0,
     maxTipGbp: 50.0,
+    driverWaitTimeLimitMins: 5,
     allowMidJourneyEdits: true,
     commissionRate: 0.12,
     autoDispatchEnabled: true,
@@ -619,6 +629,9 @@ export default function PassengerBooking() {
       wav: 2.5
     } as Record<string, number>
   });
+  const limitMins = Number(fareConfig.driverWaitTimeLimitMins) > 0 ? Number(fareConfig.driverWaitTimeLimitMins) : 5;
+  const maxWaitSeconds = limitMins * 60;
+  const freeWaitSeconds = Math.max(60, maxWaitSeconds - 120);
   const [isRecalculatingRoute, setIsRecalculatingRoute] = useState(false);
   const [alreadyDrivenMiles, setAlreadyDrivenMiles] = useState<number>(0);
 
@@ -649,6 +662,7 @@ export default function PassengerBooking() {
           priorityFee: Number(data.priorityFee) >= 0 && data.priorityFee !== undefined ? Number(data.priorityFee) : prev.priorityFee,
           petFee: Number(data.petFee) >= 0 && data.petFee !== undefined ? Number(data.petFee) : prev.petFee,
           maxTipGbp: data.maxTipGbp !== undefined ? Math.min(50, Math.max(0, Number(data.maxTipGbp))) : prev.maxTipGbp,
+          driverWaitTimeLimitMins: Number(data.driverWaitTimeLimitMins) > 0 ? Number(data.driverWaitTimeLimitMins) : prev.driverWaitTimeLimitMins,
           allowMidJourneyEdits: typeof data.allowMidJourneyEdits === "boolean" ? data.allowMidJourneyEdits : prev.allowMidJourneyEdits,
           commissionRate: Number(data.commissionRate) >= 0 && data.commissionRate !== undefined ? Number(data.commissionRate) : prev.commissionRate,
           vehicleMultipliers: {
@@ -1162,11 +1176,11 @@ export default function PassengerBooking() {
     const checkZone = async () => {
       if (currentRideId && !isEditingJourney) return;
       const zones = await fetchLiveDemandZones();
-      let isBusy = remoteConfig?.emergencySurgePricingEnabled ? true : false;
+      let isBusy = false;
       let maxWait = 0;
-      let highestMult = remoteConfig?.emergencySurgePricingEnabled ? 1.5 : 1.0;
+      let highestMult = 1.0;
       let highestFee = 0.0;
-      let isFixedMode = remoteConfig?.emergencySurgePricingEnabled ? false : true;
+      let isFixedMode = true;
       zones.forEach(z => {
          const dist = window.google?.maps?.geometry?.spherical?.computeDistanceBetween(
             new window.google.maps.LatLng(pickupCoords.lat, pickupCoords.lng),
@@ -2231,7 +2245,7 @@ export default function PassengerBooking() {
     if (!currentRideId) return;
 
     let fee = 0;
-    const limitMins = remoteConfig?.driverWaitTimeLimitMins ?? 5;
+    const limitMins = Number(fareConfig.driverWaitTimeLimitMins) > 0 ? Number(fareConfig.driverWaitTimeLimitMins) : 5;
     const maxWaitSeconds = limitMins * 60;
     const freeWaitSeconds = Math.max(60, maxWaitSeconds - 120);
 
@@ -3036,32 +3050,32 @@ export default function PassengerBooking() {
   const handleSubmitReview = async () => {
     if (!rideRating || !completedRideData || !user) return;
     setIsSubmittingReview(true);
-    
+
     try {
-      const visibilityDate = new Date();
-      if (rideRating <= 3) {
-        // 14 days cooling off
-        visibilityDate.setDate(visibilityDate.getDate() + 14);
-      }
-      
-      await addDoc(collection(db, "driver_reviews"), {
-        rideId: completedRideData.id,
-        driverId: completedRideData.driverId,
-        passengerId: user.uid,
-        rating: rideRating,
-        tags: selectedReviewTags,
-        comment: reviewComment,
-        createdAt: serverTimestamp(),
-        visibilityDate: visibilityDate,
-        isAnonymous: true,
-        status: "pending_aggregation" 
+      const token = await user.getIdToken();
+      const res = await fetch("/api/rides/rate-driver", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          rideId: completedRideData.id,
+          rating: rideRating,
+          tags: selectedReviewTags,
+          comment: reviewComment,
+        }),
       });
-      
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || "Failed to submit review");
+      }
+
       setHasSubmittedReview(true);
       toast.success("Review submitted anonymously. Thank you!");
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
-      toast.error("Failed to submit review");
+      toast.error(e?.message || "Failed to submit review");
     } finally {
       setIsSubmittingReview(false);
     }
@@ -3474,6 +3488,23 @@ export default function PassengerBooking() {
                 )}
                 
                 <div ref={bottomSheetRef} className={cn("overflow-x-hidden overflow-y-auto no-scrollbar flex-1 min-h-0", detailsView === "address" ? "p-4 pt-2 space-y-4 relative" : "p-3 pt-3 flex flex-col gap-2 relative")}>
+                  {/* Real-Time Account Suspension Lock Banner */}
+                  {isAccountSuspended && (
+                    <div className="mx-2 mb-3 mt-1 p-4 bg-red-50 border border-black rounded-2xl shadow-sm flex flex-col gap-2 shrink-0 pointer-events-auto">
+                      <div className="flex items-start gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-red-600 text-white border border-black flex items-center justify-center shrink-0">
+                          <Ban className="w-5 h-5" />
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <h3 className="text-sm font-black text-black uppercase tracking-wide">Account Suspended</h3>
+                          <p className="text-xs font-medium text-black mt-0.5 leading-relaxed">
+                            {(profile as any)?.suspensionReason || "Your AnyRoller passenger account is currently suspended. New ride bookings are disabled until reactivated by Admin."}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Outstanding Balance Reminder Banner */}
                   {profile && (profile.pendingCharges || 0) > 0 && (
                     <div className="mx-2 mb-3 mt-1 p-3.5 bg-red-50 border border-black rounded-[16px] shadow-sm flex flex-col gap-3 relative overflow-hidden shrink-0 pointer-events-auto">
@@ -4481,7 +4512,10 @@ export default function PassengerBooking() {
                      </div>
                      {assignedDriverInfo?.arrivedAt && (
                        <div className="bg-white border border-purple-200 px-2.5 py-1.5 rounded-lg text-purple-900 font-bold text-xs shadow-sm relative z-10 flex flex-col items-center justify-center min-w-[68px]">
-                         <PassengerTimer arrivedAt={assignedDriverInfo.arrivedAt} />
+                         <PassengerTimer
+                           arrivedAt={assignedDriverInfo.arrivedAt}
+                           driverWaitTimeLimitMins={fareConfig.driverWaitTimeLimitMins}
+                         />
                        </div>
                      )}
                   </div>
@@ -4647,7 +4681,14 @@ export default function PassengerBooking() {
                    </div>
                 )}
                 
-                <div className="flex gap-3 mt-4">
+                {isAccountSuspended && assignedDriverInfo?.status === "in_progress" && (
+                  <div className="mt-3 p-3 bg-amber-50 border border-black rounded-xl text-xs font-bold text-black flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>Your account suspension takes effect once this active trip safely finishes.</span>
+                  </div>
+                )}
+
+                <div className="flex gap-2.5 mt-4">
                   <button onClick={() => setIsChatOpen(true)} className="relative flex-1 py-3 bg-[#0a1930] border border-white/20 rounded-[16px] flex items-center justify-center shadow-lg active:scale-95 transition-transform">
                     <MessageSquare className="w-[22px] h-[22px] text-white" />
                     {unreadChatCount > 0 && (
@@ -4660,7 +4701,19 @@ export default function PassengerBooking() {
                     )}
                   </button>
                   <a href={`tel:${assignedDriverInfo?.phone || ""}`} className="flex-1 py-3 bg-white border border-black rounded-[16px] flex items-center justify-center shadow-[0_2px_8px_-2px_rgba(0,0,0,0.05)] active:scale-95 transition-transform"><Phone className="w-[22px] h-[22px] text-[#0a1930]" /></a>
-                  <button onClick={() => { userHasPannedMapRef.current = false; setIsMapFullScreen(true); }} className="flex-[2] py-3 bg-[#0a1930] border border-white/20 text-white rounded-[16px] font-bold text-[15px] shadow-lg shadow-blue-900/20 active:scale-[0.98] transition-transform">Track Live Driver</button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSosNote("");
+                      setSosSentAlertId(null);
+                      setShowSosModal(true);
+                    }}
+                    className="px-3.5 py-3 bg-red-600 text-white border border-black rounded-[16px] font-black text-xs flex items-center justify-center gap-1 shadow-sm active:scale-95 transition-transform shrink-0"
+                    title="Emergency SOS Safety"
+                  >
+                    <Shield className="w-4 h-4" /> SOS
+                  </button>
+                  <button onClick={() => { userHasPannedMapRef.current = false; setIsMapFullScreen(true); }} className="flex-[1.8] py-3 bg-[#0a1930] border border-white/20 text-white rounded-[16px] font-bold text-[14px] shadow-lg shadow-blue-900/20 active:scale-[0.98] transition-transform">Track Driver</button>
                 </div>
                 
                 {assignedDriverInfo?.status !== "in_progress" && assignedDriverInfo?.status !== "awaiting_payment" && assignedDriverInfo?.status !== "awaiting_cash_confirm" && (
@@ -4671,6 +4724,7 @@ export default function PassengerBooking() {
                         acceptedAt={assignedDriverInfo?.acceptedAt || Date.now()} 
                         arrivedAt={assignedDriverInfo?.arrivedAt}
                         status={assignedDriverInfo?.status}
+                        driverWaitTimeLimitMins={fareConfig.driverWaitTimeLimitMins}
                         onCancel={handleCancelConfirmed} 
                       />
                     </div>
@@ -4680,6 +4734,109 @@ export default function PassengerBooking() {
                 {assignedDriverInfo?.status === "in_progress" && fareConfig.allowMidJourneyEdits !== false && (
                   <div className="mt-3">
                     <button onClick={() => { setIsEditingJourney(true); }} className="w-full py-2.5 border border-black bg-[#4fa764] text-white rounded-[16px] font-bold text-[14px] shadow-sm active:scale-[0.98] transition-transform">Edit Journey Options</button>
+                  </div>
+                )}
+
+                {/* Active Ride Passenger SOS Modal */}
+                {showSosModal && (
+                  <div className="fixed inset-0 z-[220] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 pointer-events-auto">
+                    <div className="bg-white border border-black rounded-2xl p-5 w-full max-w-sm shadow-2xl space-y-4">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <div className="w-9 h-9 rounded-xl bg-red-600 text-white border border-black flex items-center justify-center">
+                            <Shield className="w-5 h-5" />
+                          </div>
+                          <div>
+                            <h3 className="text-base font-black text-black leading-tight">Emergency SOS</h3>
+                            <p className="text-[11px] font-semibold text-black/70">Alerts AnyRoller Safety Dispatch immediately</p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowSosModal(false)}
+                          className="p-1.5 rounded-lg border border-black text-black hover:bg-slate-100"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      {sosSentAlertId ? (
+                        <div className="p-3 bg-emerald-50 border border-black rounded-xl text-xs font-bold text-black space-y-1">
+                          <p className="font-black text-emerald-800 uppercase">SOS Alert Dispatched</p>
+                          <p>Safety Dispatch has received your live ride location and driver details (Ref: {sosSentAlertId.slice(0, 8)}).</p>
+                        </div>
+                      ) : (
+                        <>
+                          <textarea
+                            rows={2}
+                            value={sosNote}
+                            onChange={(e) => setSosNote(e.target.value)}
+                            placeholder="Optional quick note for Safety Dispatch..."
+                            className="w-full rounded-xl border border-black p-2.5 text-xs font-medium text-black bg-slate-50 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={isSendingSos}
+                            onClick={async () => {
+                              if (!user) return;
+                              setIsSendingSos(true);
+                              try {
+                                const token = await user.getIdToken();
+                                const res = await fetch("/api/rides/sos", {
+                                  method: "POST",
+                                  headers: {
+                                    "Content-Type": "application/json",
+                                    Authorization: `Bearer ${token}`,
+                                  },
+                                  body: JSON.stringify({
+                                    reporterRole: "passenger",
+                                    rideId: currentRideId,
+                                    lat: passengerPos?.lat ?? pickupCoords?.lat ?? null,
+                                    lng: passengerPos?.lng ?? pickupCoords?.lng ?? null,
+                                    note: sosNote,
+                                  }),
+                                });
+                                const data = await res.json();
+                                if (!res.ok) throw new Error(data?.error || "Could not send SOS alert");
+                                setSosSentAlertId(data.alertId || "SENT");
+                                toast.error("SOS Alert sent to AnyRoller Safety Dispatch!");
+                              } catch (err: any) {
+                                toast.error(err?.message || "Failed to send SOS alert.");
+                              } finally {
+                                setIsSendingSos(false);
+                              }
+                            }}
+                            className="w-full py-3 rounded-xl bg-red-600 text-white font-black text-sm border border-black hover:bg-red-700 disabled:opacity-60 flex items-center justify-center gap-2"
+                          >
+                            {isSendingSos ? <Loader2 className="w-4 h-4 animate-spin" /> : <AlertTriangle className="w-4 h-4" />}
+                            Send Live SOS Alert to Dispatch
+                          </button>
+                        </>
+                      )}
+
+                      <a
+                        href="tel:999"
+                        className="w-full py-2.5 rounded-xl bg-black text-white font-black text-xs border border-black flex items-center justify-center gap-2"
+                      >
+                        <Phone className="w-4 h-4" /> Call Emergency Services (999)
+                      </a>
+
+                      {Array.isArray((profile as any)?.emergencyContacts) && (profile as any).emergencyContacts.length > 0 && (
+                        <div className="pt-2 border-t border-black/15 space-y-1.5">
+                          <p className="text-[10px] font-black uppercase text-black/60 tracking-wider">Emergency Contacts</p>
+                          {(profile as any).emergencyContacts.slice(0, 3).map((contact: any, idx: number) => (
+                            <a
+                              key={idx}
+                              href={`tel:${contact.phone || ""}`}
+                              className="flex items-center justify-between p-2 rounded-xl bg-slate-50 border border-black text-xs font-bold text-black hover:bg-slate-100"
+                            >
+                              <span>{contact.name || "Contact"}</span>
+                              <span className="font-mono">{contact.phone}</span>
+                            </a>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
                 
@@ -5111,11 +5268,63 @@ export default function PassengerBooking() {
                    </div>
                 )}
 
+                {completedRideData?.driverId && (
+                  <div className="mb-3 flex justify-center">
+                    <button
+                      type="button"
+                      disabled={isBlockingDriver || hasBlockedCompletedDriver}
+                      onClick={async () => {
+                        if (!user || !completedRideData?.driverId) return;
+                        setIsBlockingDriver(true);
+                        try {
+                          const token = await user.getIdToken();
+                          const res = await fetch("/api/rides/block-user", {
+                            method: "POST",
+                            headers: {
+                              "Content-Type": "application/json",
+                              Authorization: `Bearer ${token}`,
+                            },
+                            body: JSON.stringify({
+                              targetUid: completedRideData.driverId,
+                              direction: "passenger_blocks_driver",
+                              action: "block",
+                            }),
+                          });
+                          if (!res.ok) {
+                            const err = await res.json().catch(() => ({}));
+                            throw new Error(err?.error || "Could not block driver");
+                          }
+                          setHasBlockedCompletedDriver(true);
+                          toast.success("Driver blocked from matching your future rides.");
+                        } catch (err: any) {
+                          toast.error(err?.message || "Could not block driver.");
+                        } finally {
+                          setIsBlockingDriver(false);
+                        }
+                      }}
+                      className={cn(
+                        "px-4 py-2 rounded-xl border border-black text-xs font-bold flex items-center gap-1.5 transition-colors",
+                        hasBlockedCompletedDriver
+                          ? "bg-red-50 text-red-700"
+                          : "bg-white text-black hover:bg-red-50 hover:text-red-700"
+                      )}
+                    >
+                      <Ban className="w-3.5 h-3.5" />
+                      {hasBlockedCompletedDriver
+                        ? "Driver Blocked for Future Rides"
+                        : isBlockingDriver
+                          ? "Blocking..."
+                          : "Block This Driver From Future Rides"}
+                    </button>
+                  </div>
+                )}
+
                   <button 
                     onClick={async () => {
                       if (!hasSubmittedReview) {
                         await handleSubmitReview();
                       }
+                      setHasBlockedCompletedDriver(false);
                       setStep("details"); 
                       setCompletedRideData(null); 
                       setRideRating(5);

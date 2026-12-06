@@ -1,4 +1,4 @@
-export type SubscriptionProduct = "membership" | "landlord" | "gold_driver" | "exclusive_leads" | "video_pro" | "gotham_saas" | "appointments" | "site_visit" | "bookkeeping";
+export type SubscriptionProduct = "membership" | "landlord" | "gold_driver" | "driver_bookkeeping" | "exclusive_leads" | "video_pro" | "gotham_saas" | "appointments" | "site_visit" | "bookkeeping";
 
 export function buildSubscriptionLifecyclePatch(product: SubscriptionProduct, subscription: Record<string, any>, isDeleted = false): Record<string, any> {
   const status = isDeleted ? "canceled" : String(subscription.status || "unknown");
@@ -36,9 +36,20 @@ export function buildSubscriptionLifecyclePatch(product: SubscriptionProduct, su
   } else if (product === "gold_driver") {
     patch.driverSubscriptionStatus = status;
     patch.driverCancelAtPeriodEnd = Boolean(subscription.cancel_at_period_end);
-    if (entitled) patch.isGoldDriver = true;
-    else if (terminal) patch.isGoldDriver = false;
+    if (entitled) {
+      patch.isGoldDriver = true;
+      patch.driverTier = "gold";
+    } else if (terminal) {
+      patch.isGoldDriver = false;
+      patch.driverTier = "standard";
+    }
     if (periodEndIso) patch.driverCurrentPeriodEnd = periodEndIso;
+  } else if (product === "driver_bookkeeping") {
+    patch.driverBookkeepingSubscriptionStatus = status;
+    patch.driverBookkeepingCancelAtPeriodEnd = Boolean(subscription.cancel_at_period_end);
+    if (entitled) patch.hasDriverBookkeepingAddon = true;
+    else if (terminal) patch.hasDriverBookkeepingAddon = false;
+    if (periodEndIso) patch.driverBookkeepingCurrentPeriodEnd = periodEndIso;
   } else if (product === "exclusive_leads") {
     patch.exclusiveSubscriptionStatus = status;
     patch.exclusiveCancelAtPeriodEnd = Boolean(subscription.cancel_at_period_end);

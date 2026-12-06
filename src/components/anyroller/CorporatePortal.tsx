@@ -64,6 +64,25 @@ const initialActiveRides = [
 ];
 
 export default function CorporatePortal() {
+  return (
+    <div className="max-w-3xl mx-auto p-6 sm:p-10">
+      <div className="bg-white border border-black rounded-2xl p-8 space-y-4">
+        <div className="w-12 h-12 rounded-xl bg-slate-100 border border-black flex items-center justify-center">
+          <Building2 className="w-6 h-6 text-black" />
+        </div>
+        <h1 className="text-2xl font-black text-black tracking-tight">
+          AnyRoller Corporate Fleet Accounts
+        </h1>
+        <p className="text-sm text-black leading-relaxed">
+          Corporate department billing, cost-center vouchers, and managed B2B dispatch are not yet enabled for self-service booking on this environment. Please book rides directly from the standard passenger booking flow or contact support for fleet onboarding.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+// Legacy preview component retained below for future backend wiring (unused in production)
+function _CorporatePortalPreviewDisabled() {
   const [activeTab, setActiveTab] = useState<"rides" | "departments" | "billing" | "vouchers">("rides");
   const [departments, setDepartments] = useState(initialDepartments);
   const [activeRides, setActiveRides] = useState(initialActiveRides);

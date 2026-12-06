@@ -35,6 +35,10 @@ import { formatPhantomFeesSaved } from "@/src/lib/profileUtilitiesHelpers";
 import { SiteVisitBillingCard } from "./SiteVisitBillingCard";
 import { evaluateBookkeepingAccess } from "@/src/lib/bookkeepingCore";
 import {
+  evaluateDriverBookkeepingAccess,
+  resolveLiveDriverPricingConfig,
+} from "@/src/lib/driverPricingAndBookkeeping";
+import {
   type SubscriptionPlanCardModel,
   VIDEO_PRO_MATCH_SCORE_POINTS,
   countPeriodQuotesSafely,
@@ -65,6 +69,7 @@ export default function BillingManager() {
   const [loading, setLoading] = useState(true);
   const [platformConfig, setPlatformConfig] = useState<any>(null);
   const [globalTiers, setGlobalTiers] = useState<any>(null);
+  const [ridesConfig, setRidesConfig] = useState<any>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [pendingCancelModal, setPendingCancelModal] = useState<PendingCancelRequest | null>(null);
   const [isAddingCard, setIsAddingCard] = useState(false);
@@ -212,11 +217,33 @@ export default function BillingManager() {
       }
     );
 
+    const unsubRides = onSnapshot(
+      doc(db, "platform_config", "rides"),
+      (snap) => {
+        if (snap.exists()) {
+          setRidesConfig(snap.data());
+        }
+      },
+      (err) => {
+        console.error("Failed to sync platform_config/rides:", err);
+      }
+    );
+
     return () => {
       unsubGlobal();
       unsubTiers();
+      unsubRides();
     };
   }, []);
+
+  const liveDriverPricingConfig = useMemo(
+    () => resolveLiveDriverPricingConfig(ridesConfig, globalTiers),
+    [ridesConfig, globalTiers]
+  );
+  const driverBookkeepingAccess = useMemo(
+    () => evaluateDriverBookkeepingAccess(profile, liveDriverPricingConfig),
+    [profile, liveDriverPricingConfig]
+  );
 
   const quotaConfig = useMemo(
     () => resolveTierQuotaConfig(profile, globalTiers, platformConfig),
@@ -268,6 +295,7 @@ export default function BillingManager() {
     const siteVisitParam = params.get("site_visit");
     const bookkeepingParam = params.get("bookkeeping");
     const driverGoldParam = params.get("driver_gold");
+    const driverBookkeepingParam = params.get("driver_bookkeeping");
     let shouldCleanQuery = false;
 
     if (setupParam === "success") {
@@ -299,7 +327,11 @@ export default function BillingManager() {
       shouldCleanQuery = true;
     }
     if (driverGoldParam === "success") {
-      toast.success("Gold Driver subscription checkout completed.");
+      toast.success("Gold Driver subscription checkout completed — Driver Bookkeeping is now included FREE!");
+      shouldCleanQuery = true;
+    }
+    if (driverBookkeepingParam === "success") {
+      toast.success("AnyRoller Driver Bookkeeping Pro checkout completed!");
       shouldCleanQuery = true;
     }
 
@@ -1278,15 +1310,6 @@ export default function BillingManager() {
           priceId: "price_driver_gold",
           tierName: "Gold Driver Subscription",
           mode: "subscription",
-          price_data: {
-            currency: 'gbp',
-            unit_amount: 4999,
-            recurring: { interval: 'month' },
-            product_data: {
-              name: "Gold Driver Subscription",
-              description: "10% commission rate, 4 destination filters, 14-day advance booking, and priority dispatch."
-            }
-          },
           successUrl: `${window.location.origin}/billing?driver_gold=success`,
           cancelUrl: `${window.location.origin}/billing`,
           metadata: {
@@ -1301,13 +1324,76 @@ export default function BillingManager() {
       if (response.ok && data.url) {
         redirectSafely(data.url, "Stripe Checkout URL was invalid. Gold Driver has not been activated.");
       } else if (response.ok && data.mock) {
-        toast.success("Gold Driver subscription activated!");
+        toast.success(`Gold Driver subscription activated (£${liveDriverPricingConfig.goldMonthlyPriceGbp.toFixed(2)}/mo)!`);
       } else {
         toast.error(data.error || "Checkout did not return a payment URL. Gold Driver has not been activated.");
       }
     } catch (e) {
       console.error(e);
       toast.error("Failed to start checkout for Gold Driver subscription");
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleToggleDriverBookkeeping = async () => {
+    if (!user || !profile) return;
+    if (driverBookkeepingAccess.isGoldIncluded) {
+      toast.info("Driver Bookkeeping & HMRC reports are already included FREE with your active Gold Driver tier!");
+      return;
+    }
+    if (driverBookkeepingAccess.hasPaidBookkeepingAddon && driverBookkeepingAccess.addonCancelAtPeriodEnd) {
+      await handleReactivateSubscription("driver_bookkeeping");
+      return;
+    }
+    if (driverBookkeepingAccess.hasPaidBookkeepingAddon) {
+      requestCancelSubscription(
+        "driver_bookkeeping",
+        "AnyRoller Driver Bookkeeping Pro",
+        profile?.driverBookkeepingCurrentPeriodEnd
+      );
+      return;
+    }
+
+    setIsProcessing(true);
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) {
+        toast.error("Please sign in again to manage subscriptions.");
+        return;
+      }
+      const response = await fetch(getApiUrl("/api/create-checkout-session"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`,
+          "Idempotency-Key": crypto.randomUUID(),
+        },
+        body: JSON.stringify({
+          userId: user.uid,
+          priceId: "price_driver_bookkeeping",
+          tierName: "AnyRoller Driver Bookkeeping Pro",
+          mode: "subscription",
+          successUrl: `${window.location.origin}/billing?driver_bookkeeping=success`,
+          cancelUrl: `${window.location.origin}/billing`,
+          metadata: {
+            subscriptionType: "driver_bookkeeping",
+            type: "driver_bookkeeping",
+            userId: user.uid,
+          },
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.url) {
+        redirectSafely(data.url, "Stripe Checkout URL was invalid. Driver Bookkeeping was not activated.");
+      } else if (response.ok && data.mock) {
+        toast.success(`Driver Bookkeeping Pro activated (£${liveDriverPricingConfig.driverBookkeepingAnnualPriceGbp.toFixed(2)}/yr)!`);
+      } else {
+        toast.error(data.error || "Unable to start checkout for Driver Bookkeeping Pro.");
+      }
+    } catch (e) {
+      console.error(e);
+      toast.error("Failed to start checkout for Driver Bookkeeping Pro.");
     } finally {
       setIsProcessing(false);
     }
@@ -1846,10 +1932,12 @@ export default function BillingManager() {
                   </span>
                 </div>
                 <div>
-                  <h4 className="text-base font-black text-slate-900">Gold Driver Tier</h4>
+                  <h4 className="text-base font-black text-black">Gold Driver Tier</h4>
                   <div className="flex items-baseline gap-1 mt-1">
-                    <span className="text-2xl font-black text-slate-900">£49.99</span>
-                    <span className="text-xs text-slate-400 font-bold">/mo</span>
+                    <span className="text-2xl font-black text-black">
+                      £{liveDriverPricingConfig.goldMonthlyPriceGbp.toFixed(2)}
+                    </span>
+                    <span className="text-xs text-slate-600 font-bold">/mo</span>
                   </div>
                   {isGoldDriverActive && (
                     <div className="mt-1">
@@ -1859,23 +1947,26 @@ export default function BillingManager() {
                           Cancels on {formatPeriodDate(profile?.driverCurrentPeriodEnd)} (Gold benefits active until then)
                         </p>
                       ) : (profile?.driverCurrentPeriodEnd) ? (
-                        <p className="text-[11px] text-slate-500 font-medium flex items-center gap-1">
-                          <Calendar className="w-3 h-3 text-slate-400 shrink-0" />
+                        <p className="text-[11px] text-slate-600 font-medium flex items-center gap-1">
+                          <Calendar className="w-3 h-3 text-slate-500 shrink-0" />
                           Renews on {formatPeriodDate(profile?.driverCurrentPeriodEnd)}
                         </p>
                       ) : null}
                     </div>
                   )}
                 </div>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Top tier driver subscription with reduced 10% commission rate, 4 daily destination filters, 14-day advance booking window, and priority ride dispatch (+50 score).
+                <p className="text-xs text-black leading-relaxed">
+                  Top tier driver subscription with reduced {driverBookkeepingAccess.goldCommissionPct}% commission rate (vs {driverBookkeepingAccess.standardCommissionPct}% Standard), FREE Driver Bookkeeping &amp; HMRC reports, 4 daily destination filters, and priority ride dispatch (+50 score).
                 </p>
-                <div className="text-[11px] font-bold text-slate-700 space-y-1 pt-2">
-                  <div className="flex items-center gap-1.5 text-amber-700">
-                    <Check className="w-3.5 h-3.5" /> Low 10% Platform Commission
+                <div className="text-[11px] font-bold text-black space-y-1 pt-2">
+                  <div className="flex items-center gap-1.5 text-amber-800">
+                    <Check className="w-3.5 h-3.5" /> Low {driverBookkeepingAccess.goldCommissionPct}% Platform Commission
                   </div>
-                  <div className="flex items-center gap-1.5 text-amber-700">
-                    <Check className="w-3.5 h-3.5" /> 4 Daily Destination Filters
+                  <div className="flex items-center gap-1.5 text-emerald-700">
+                    <Check className="w-3.5 h-3.5" /> Driver Bookkeeping &amp; HMRC Reports FREE (worth £{liveDriverPricingConfig.driverBookkeepingAnnualPriceGbp.toFixed(2)}/yr)
+                  </div>
+                  <div className="flex items-center gap-1.5 text-amber-800">
+                    <Check className="w-3.5 h-3.5" /> 4 Daily Destination Filters &amp; Priority Dispatch
                   </div>
                 </div>
               </div>
@@ -1884,12 +1975,12 @@ export default function BillingManager() {
                 onClick={handleToggleGoldDriver}
                 disabled={isProcessing}
                 className={cn(
-                  "w-full mt-6 py-3 rounded-xl font-black text-xs uppercase tracking-wider transition-all duration-200 flex items-center justify-center gap-2",
+                  "w-full mt-6 py-3 rounded-xl font-black text-xs uppercase tracking-wider transition-all duration-200 flex items-center justify-center gap-2 border border-black",
                   profile?.driverCancelAtPeriodEnd
                     ? "bg-emerald-600 text-white hover:bg-emerald-700"
                     : isGoldDriverActive 
-                    ? "bg-amber-50 text-amber-900 border border-amber-300 hover:bg-rose-50 hover:text-rose-900 hover:border-rose-300" 
-                    : "bg-amber-500 text-slate-950 hover:bg-amber-400"
+                    ? "bg-amber-50 text-black hover:bg-rose-50 hover:text-rose-900" 
+                    : "bg-amber-400 text-black hover:bg-amber-300"
                 )}
               >
                 {isProcessing ? (
@@ -1901,11 +1992,125 @@ export default function BillingManager() {
                   </>
                 ) : isGoldDriverActive ? (
                   <>
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-700" />
+                    Cancel at Renewal
+                  </>
+                ) : (
+                  `Subscribe (£${liveDriverPricingConfig.goldMonthlyPriceGbp.toFixed(2)}/mo)`
+                )}
+              </button>
+            </div>
+            )}
+
+            {/* AnyRoller Driver Bookkeeping Pro Add-On (Driver Accounts Only) */}
+            {showGoldDriverCard && (
+            <div className="bg-white p-6 rounded-2xl border border-black shadow-sm flex flex-col justify-between">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-black flex items-center justify-center">
+                    <BarChart3 className="w-5 h-5 text-emerald-700" />
+                  </div>
+                  <span className={cn(
+                    "text-[10px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full",
+                    driverBookkeepingAccess.isGoldIncluded
+                      ? "bg-emerald-100 text-emerald-800"
+                      : driverBookkeepingAccess.addonCancelAtPeriodEnd
+                      ? "bg-amber-100 text-amber-900 border border-amber-300"
+                      : driverBookkeepingAccess.hasPaidBookkeepingAddon
+                      ? "bg-emerald-100 text-emerald-800"
+                      : "bg-slate-100 text-black"
+                  )}>
+                    {driverBookkeepingAccess.isGoldIncluded
+                      ? "Included Free"
+                      : driverBookkeepingAccess.addonCancelAtPeriodEnd
+                      ? "Canceling"
+                      : driverBookkeepingAccess.hasPaidBookkeepingAddon
+                      ? "Active Annual"
+                      : "Driver Add-On"}
+                  </span>
+                </div>
+                <div>
+                  <h4 className="text-base font-black text-black">Driver Bookkeeping Pro</h4>
+                  <div className="flex items-baseline gap-1 mt-1">
+                    {driverBookkeepingAccess.isGoldIncluded ? (
+                      <>
+                        <span className="text-2xl font-black text-emerald-700">£0.00</span>
+                        <span className="text-xs text-black font-bold">Included with Gold</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="text-2xl font-black text-black">
+                          £{liveDriverPricingConfig.driverBookkeepingAnnualPriceGbp.toFixed(2)}
+                        </span>
+                        <span className="text-xs text-slate-600 font-bold">/year</span>
+                      </>
+                    )}
+                  </div>
+                  {driverBookkeepingAccess.hasPaidBookkeepingAddon && !driverBookkeepingAccess.isGoldIncluded && (
+                    <div className="mt-1">
+                      {driverBookkeepingAccess.addonCancelAtPeriodEnd ? (
+                        <p className="text-[11px] text-amber-700 font-bold flex items-center gap-1">
+                          <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                          Cancels on {formatPeriodDate(profile?.driverBookkeepingCurrentPeriodEnd)}
+                        </p>
+                      ) : profile?.driverBookkeepingCurrentPeriodEnd ? (
+                        <p className="text-[11px] text-slate-600 font-medium flex items-center gap-1">
+                          <Calendar className="w-3 h-3 text-slate-500 shrink-0" />
+                          Renews on {formatPeriodDate(profile?.driverBookkeepingCurrentPeriodEnd)}
+                        </p>
+                      ) : null}
+                    </div>
+                  )}
+                </div>
+                <p className="text-xs text-black leading-relaxed">
+                  UK HMRC Tax Year (6 Apr – 5 Apr) P&amp;L CSV &amp; PDF downloads, 45p/25p auto-tracked mileage, cloud receipt storage, and Google Sheets export.
+                </p>
+                <div className="text-[11px] font-bold text-black space-y-1 pt-2">
+                  <div className="flex items-center gap-1.5 text-emerald-700">
+                    <Check className="w-3.5 h-3.5" /> HMRC Tax-Year P&amp;L CSV &amp; Printable PDF
+                  </div>
+                  <div className="flex items-center gap-1.5 text-emerald-700">
+                    <Check className="w-3.5 h-3.5" /> Auto-Tracked Mileage (45p / 25p HMRC)
+                  </div>
+                  <div className="flex items-center gap-1.5 text-emerald-700">
+                    <Check className="w-3.5 h-3.5" /> Free while subscribed to Gold Driver
+                  </div>
+                </div>
+              </div>
+
+              <button
+                onClick={handleToggleDriverBookkeeping}
+                disabled={isProcessing || driverBookkeepingAccess.isGoldIncluded}
+                className={cn(
+                  "w-full mt-6 py-3 rounded-xl font-black text-xs uppercase tracking-wider transition-all duration-200 flex items-center justify-center gap-2 border border-black",
+                  driverBookkeepingAccess.isGoldIncluded
+                    ? "bg-emerald-50 text-emerald-800 cursor-default"
+                    : driverBookkeepingAccess.addonCancelAtPeriodEnd
+                    ? "bg-emerald-600 text-white hover:bg-emerald-700"
+                    : driverBookkeepingAccess.hasPaidBookkeepingAddon
+                    ? "bg-slate-50 text-black hover:bg-rose-50 hover:text-rose-900"
+                    : "bg-black text-white hover:bg-slate-800"
+                )}
+              >
+                {isProcessing ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : driverBookkeepingAccess.isGoldIncluded ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" />
+                    Included FREE with Gold
+                  </>
+                ) : driverBookkeepingAccess.addonCancelAtPeriodEnd ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Resume Auto-Renewal
+                  </>
+                ) : driverBookkeepingAccess.hasPaidBookkeepingAddon ? (
+                  <>
                     <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
                     Cancel at Renewal
                   </>
                 ) : (
-                  "Subscribe (£49.99/mo)"
+                  `Subscribe (£${liveDriverPricingConfig.driverBookkeepingAnnualPriceGbp.toFixed(2)}/year)`
                 )}
               </button>
             </div>

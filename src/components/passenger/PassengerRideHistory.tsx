@@ -39,6 +39,24 @@ export default function PassengerRideHistory() {
   const [reportingIssueRide, setReportingIssueRide] = useState<any | null>(null);
   const [issueReason, setIssueReason] = useState("");
   const [submittingIssue, setSubmittingIssue] = useState(false);
+  const [liveRidePricing, setLiveRidePricing] = useState({
+    priorityFee: 3.0,
+    petFee: 3.0,
+    waitRatePerMinute: 0.25,
+  });
+
+  useEffect(() => {
+    const unsub = onSnapshot(doc(db, "platform_config", "rides"), (snap) => {
+      if (!snap.exists()) return;
+      const d = snap.data() || {};
+      setLiveRidePricing({
+        priorityFee: Number(d.priorityFee) >= 0 && d.priorityFee !== undefined ? Number(d.priorityFee) : 3.0,
+        petFee: Number(d.petFee) >= 0 && d.petFee !== undefined ? Number(d.petFee) : 3.0,
+        waitRatePerMinute: Number(d.waitRatePerMinute) >= 0 && d.waitRatePerMinute !== undefined ? Number(d.waitRatePerMinute) : 0.25,
+      });
+    }, () => {});
+    return () => unsub();
+  }, []);
 
   const handleSubmitRideIssue = async () => {
     if (!user || !reportingIssueRide || !issueReason.trim()) return;
@@ -696,35 +714,40 @@ export default function PassengerRideHistory() {
                 </div>
 
                 <p className="text-[10px] font-black uppercase text-slate-400 tracking-widest mb-3 border-b border-black pb-2">Receipt Breakdown</p>
+                {(() => {
+                  const pFee = Number(selectedRideDetails.priorityFee ?? liveRidePricing.priorityFee ?? 3);
+                  const petFeeAmt = Number(selectedRideDetails.petFee ?? liveRidePricing.petFee ?? 3);
+                  const waitRate = Number(selectedRideDetails.waitRatePerMinute ?? liveRidePricing.waitRatePerMinute ?? 0.25);
+                  const waitCharge = ((selectedRideDetails.paidWaitSeconds || 0) / 60) * waitRate;
+                  const isV2 = selectedRideDetails.fareContractVersion === "v2_excl_tip" || selectedRideDetails.totalFarePaid !== undefined;
+                  const base = selectedRideDetails.finalFare !== undefined && selectedRideDetails.finalFare !== null
+                    ? (isV2
+                        ? parseFloat(selectedRideDetails.finalFare) - (selectedRideDetails.unpaidCancellationFeesOwed || selectedRideDetails.cancellationFee || 0) - (selectedRideDetails.isPriority ? pFee : 0) - (selectedRideDetails.isPetFriendly ? petFeeAmt : 0) - waitCharge
+                        : parseFloat(selectedRideDetails.finalFare) - (selectedRideDetails.tipAmount || 0) - (selectedRideDetails.unpaidCancellationFeesOwed || selectedRideDetails.cancellationFee || 0) - (selectedRideDetails.isPriority ? pFee : 0) - (selectedRideDetails.isPetFriendly ? petFeeAmt : 0) - waitCharge)
+                    : (parseFloat(selectedRideDetails.fareEstimate || selectedRideDetails.price || 5) - (selectedRideDetails.isPriority ? pFee : 0) - (selectedRideDetails.isPetFriendly ? petFeeAmt : 0) - waitCharge);
+
+                  return (
                 <div className="space-y-3 mb-6">
                   <div className="flex justify-between text-sm font-bold text-slate-500">
                     <span>Base Fare & Distance</span>
-                    <span className="text-slate-900">£{(() => {
-                      const isV2 = selectedRideDetails.fareContractVersion === "v2_excl_tip" || selectedRideDetails.totalFarePaid !== undefined;
-                      const base = selectedRideDetails.finalFare !== undefined && selectedRideDetails.finalFare !== null
-                        ? (isV2
-                            ? parseFloat(selectedRideDetails.finalFare) - (selectedRideDetails.unpaidCancellationFeesOwed || selectedRideDetails.cancellationFee || 0) - (selectedRideDetails.isPriority ? 3 : 0) - (selectedRideDetails.isPetFriendly ? 3 : 0) - (((selectedRideDetails.paidWaitSeconds || 0) / 60) * 0.25)
-                            : parseFloat(selectedRideDetails.finalFare) - (selectedRideDetails.tipAmount || 0) - (selectedRideDetails.unpaidCancellationFeesOwed || selectedRideDetails.cancellationFee || 0) - (selectedRideDetails.isPriority ? 3 : 0) - (selectedRideDetails.isPetFriendly ? 3 : 0) - (((selectedRideDetails.paidWaitSeconds || 0) / 60) * 0.25))
-                        : (parseFloat(selectedRideDetails.fareEstimate || selectedRideDetails.price || 5) - (selectedRideDetails.isPriority ? 3 : 0) - (selectedRideDetails.isPetFriendly ? 3 : 0) - (((selectedRideDetails.paidWaitSeconds || 0) / 60) * 0.25));
-                      return Math.max(0, base).toFixed(2);
-                    })()}</span>
+                    <span className="text-slate-900">£{Math.max(0, base).toFixed(2)}</span>
                   </div>
                   {selectedRideDetails.isPriority && (
                     <div className="flex justify-between text-sm font-bold text-blue-600">
                       <span>Priority Boost</span>
-                      <span>+£3.00</span>
+                      <span>+£{pFee.toFixed(2)}</span>
                     </div>
                   )}
                   {selectedRideDetails.isPetFriendly && (
                     <div className="flex justify-between text-sm font-bold text-orange-600">
                       <span>Pet Friendly</span>
-                      <span>+£3.00</span>
+                      <span>+£{petFeeAmt.toFixed(2)}</span>
                     </div>
                   )}
                   {((selectedRideDetails.paidWaitSeconds || 0) > 0) && (
                     <div className="flex justify-between text-sm font-bold text-[#FF9500]">
                       <span>Paid Wait ({Math.floor((selectedRideDetails.paidWaitSeconds || 0) / 60)}m)</span>
-                      <span>+£{(((selectedRideDetails.paidWaitSeconds || 0) / 60) * 0.25).toFixed(2)}</span>
+                      <span>+£{waitCharge.toFixed(2)}</span>
                     </div>
                   )}
                   {((selectedRideDetails.unpaidCancellationFeesOwed || selectedRideDetails.cancellationFee || 0) > 0) && (
@@ -740,6 +763,8 @@ export default function PassengerRideHistory() {
                     </div>
                   )}
                 </div>
+                  );
+                })()}
 
                 {/* Support Actions */}
                 <div className="grid grid-cols-2 gap-3 mb-2">

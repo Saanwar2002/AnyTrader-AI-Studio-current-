@@ -952,10 +952,13 @@ export async function exportSiteVisitAccountingCsvCommand(options: {
 // 4. Admin Conversion & Usage Analytics Dashboard Aggregator
 // ---------------------------------------------------------------------------
 
-export async function getSiteVisitAdminAnalyticsCommand(options: {
-  db: any;
-  nowMs?: number;
-}): Promise<{
+const SITE_VISIT_ANALYTICS_CACHE_TTL_MS = 5 * 60 * 1000;
+const siteVisitAnalyticsCache = new WeakMap<
+  object,
+  { expiresAtMs: number; result: SiteVisitAdminAnalyticsResult }
+>();
+
+export interface SiteVisitAdminAnalyticsResult {
   trialsActive: number;
   trialsExpired: number;
   trialsConvertedToPaid: number;
@@ -969,17 +972,57 @@ export async function getSiteVisitAdminAnalyticsCommand(options: {
   xeroConnectedBusinesses: number;
   estimatedMrrGbp: number;
   generatedAt: string;
-}> {
-  const { db, nowMs = Date.now() } = options;
+}
+
+async function countCollectionOrQuery(queryOrCol: any): Promise<number> {
+  if (queryOrCol && typeof queryOrCol.count === "function") {
+    try {
+      const agg = await queryOrCol.count().get();
+      const countVal = Number(agg?.data?.()?.count);
+      if (Number.isFinite(countVal) && countVal >= 0) return countVal;
+    } catch {
+      // Fallback to bounded get() below if count() is unsupported on a test mock
+    }
+  }
+  const snap = await queryOrCol.get();
+  return (snap?.docs || []).length;
+}
+
+export async function getSiteVisitAdminAnalyticsCommand(options: {
+  db: any;
+  nowMs?: number;
+  bypassCache?: boolean;
+}): Promise<SiteVisitAdminAnalyticsResult> {
+  const { db, nowMs = Date.now(), bypassCache = false } = options;
   if (!db) throw new BadRequestError("Database service is not initialized.");
 
-  const [usersSnap, visitsSnap, invoicesSnap, teamSnap, xeroSnap] = await Promise.all([
-    db.collection("users").get(),
-    db.collection("site_visits").get(),
-    db.collection("invoices").where("source", "==", "site_visit").get(),
-    db.collection("site_visit_team_members").get(),
-    db.collection("integration_connections").get(),
-  ]);
+  if (!bypassCache && typeof db === "object") {
+    const cached = siteVisitAnalyticsCache.get(db);
+    if (cached && cached.expiresAtMs > nowMs) {
+      return cached.result;
+    }
+  }
+
+  // Filtered queries + Firestore count() aggregations prevent unbounded full-collection scans on production scale
+  const usersQuery = db
+    .collection("users")
+    .where("siteVisitStatus", "in", ["active", "trialing", "expired", "cancelled"]);
+  const activeTeamQuery = db
+    .collection("site_visit_team_members")
+    .where("status", "==", "active");
+  const connectedXeroQuery = db
+    .collection("integration_connections")
+    .where("provider", "==", "xero")
+    .where("status", "==", "connected");
+
+  const [usersSnap, totalSiteVisits, invoicesSnap, activeTeamSeats, xeroConnectedBusinesses] =
+    await Promise.all([
+      usersQuery.get(),
+      countCollectionOrQuery(db.collection("site_visits")),
+      db.collection("invoices").where("source", "==", "site_visit").get(),
+      countCollectionOrQuery(activeTeamQuery),
+      countCollectionOrQuery(connectedXeroQuery),
+    ]);
 
   let trialsActive = 0;
   let trialsExpired = 0;
@@ -1027,10 +1070,6 @@ export async function getSiteVisitAdminAnalyticsCommand(options: {
     }
   }
 
-  const activeTeamSeats = (teamSnap.docs || []).filter(
-    (d: any) => extractDocData(d).status === "active"
-  ).length;
-
   let paidSiteVisitVolumeGbp = 0;
   for (const d of invoicesSnap.docs || []) {
     const inv = extractDocData(d);
@@ -1043,15 +1082,10 @@ export async function getSiteVisitAdminAnalyticsCommand(options: {
     }
   }
 
-  const xeroConnectedBusinesses = (xeroSnap.docs || []).filter((d: any) => {
-    const c = extractDocData(d);
-    return c.provider === "xero" && c.status === "connected";
-  }).length;
-
   const trialConversionRatePct =
     totalTrialStarters > 0 ? round2((trialsConvertedToPaid / totalTrialStarters) * 100) : 0;
 
-  return {
+  const result: SiteVisitAdminAnalyticsResult = {
     trialsActive,
     trialsExpired,
     trialsConvertedToPaid,
@@ -1059,11 +1093,20 @@ export async function getSiteVisitAdminAnalyticsCommand(options: {
     paidSubscribers,
     platinumIncludedSolo,
     activeTeamSeats,
-    totalSiteVisits: (visitsSnap.docs || []).length,
+    totalSiteVisits,
     totalSiteVisitInvoices: (invoicesSnap.docs || []).length,
     paidSiteVisitVolumeGbp,
     xeroConnectedBusinesses,
     estimatedMrrGbp,
     generatedAt: new Date(nowMs).toISOString(),
   };
+
+  if (typeof db === "object") {
+    siteVisitAnalyticsCache.set(db, {
+      expiresAtMs: nowMs + SITE_VISIT_ANALYTICS_CACHE_TTL_MS,
+      result,
+    });
+  }
+
+  return result;
 }
