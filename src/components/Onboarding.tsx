@@ -23,6 +23,12 @@ import {
 import { CURRENT_TERMS_VERSION } from "@/src/constants/termsAndPrivacy";
 import { TermsModal } from "./TermsModal";
 import { Logo } from "./Logo";
+import {
+  CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
+  CANONICAL_VEHICLE_CATEGORIES,
+  normalizeVehicleCategoriesList,
+  resolveVehicleMultipliers,
+} from "@/src/lib/anyrollerVehicleAndFare";
 
 const PROPERTY_BUSINESS_CATEGORIES = [
   { id: "private_landlord", name: "Private Landlord", icon: "🏠", description: "Manage 1–5 residential rental properties" },
@@ -47,7 +53,31 @@ export default function Onboarding() {
   const [tradeSearch, setTradeSearch] = useState("");
   const [vehicleCategories, setVehicleCategories] = useState<string[]>(['standard']);
   const [isPetFriendly, setIsPetFriendly] = useState<boolean>(false);
+  const [liveVehicleMultipliers, setLiveVehicleMultipliers] = useState<Record<string, number>>({
+    ...CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
+  });
+  const [livePetFeeGbp, setLivePetFeeGbp] = useState<number>(3);
   const [permissions, setPermissions] = useState<string[]>([]);
+
+  useEffect(() => {
+    const unsub = onSnapshot(
+      doc(db, "platform_config", "rides"),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          setLiveVehicleMultipliers(resolveVehicleMultipliers(data));
+          const parsedPetFee = Number(data?.petFee);
+          if (Number.isFinite(parsedPetFee) && parsedPetFee >= 0) {
+            setLivePetFeeGbp(parsedPetFee);
+          }
+        }
+      },
+      (err) => {
+        console.warn("Onboarding rides config listener fallback:", err);
+      }
+    );
+    return () => unsub();
+  }, []);
   const [invitationId, setInvitationId] = useState<string | null>(null);
   const [inviteToken, setInviteToken] = useState<string | null>(null);
   const [name, setName] = useState(user?.displayName || "");
@@ -541,7 +571,7 @@ export default function Onboarding() {
         county,
         trades: profileTrades,
         subcategories: isPropertyOnlyBusiness ? [] : selectedSubcategories,
-        vehicleCategories: finalRole === "fleet_driver" ? vehicleCategories : null,
+        vehicleCategories: finalRole === "fleet_driver" ? normalizeVehicleCategoriesList(vehicleCategories) : null,
         isPetFriendly: finalRole === "fleet_driver" ? isPetFriendly : false,
         referralCode: user.uid.slice(0, 8).toUpperCase(), // Generate a simple referral code
         referredBy: referrerUid,
@@ -580,7 +610,7 @@ export default function Onboarding() {
             subcategories: isPropertyOnlyBusiness ? [] : selectedSubcategories,
             businessLayer: role === "business" ? businessLayer : null,
             businessCategory: role === "business" ? businessCategory : null,
-            vehicleCategories: finalRole === "fleet_driver" ? vehicleCategories : null,
+            vehicleCategories: finalRole === "fleet_driver" ? normalizeVehicleCategoriesList(vehicleCategories) : null,
             isPetFriendly: finalRole === "fleet_driver" ? isPetFriendly : false,
             verificationDocs: effectiveDocs.map((d) => ({
               type: d.type,
@@ -1072,37 +1102,39 @@ export default function Onboarding() {
                   <p className="text-[10px] font-black text-slate-500 uppercase tracking-wider ml-1">Vehicle Setup</p>
                   
                   <div className="space-y-1.5">
-                    <label className="text-xs font-bold text-slate-700">Which categories do you want to drive for?</label>
-                    <p className="text-[11px] text-slate-500 mb-2">You can select multiple categories (e.g. Executive cars also take Standard rides).</p>
+                    <label className="text-xs font-bold text-black">Which categories do you want to drive for?</label>
+                    <p className="text-[11px] text-slate-600 mb-2">You can select multiple categories (e.g. Luxur or Electric vehicles can also accept Standard rides). Fare multipliers update live from Admin.</p>
                     
                     <div className="grid grid-cols-2 gap-2">
-                      {[
-                        { id: 'standard', name: 'Standard Car' },
-                        { id: 'executive', name: 'Executive' },
-                        { id: 'luxury', name: 'Luxury' },
-                        { id: '6seater', name: '6-Seater XL' },
-                        { id: '8seater', name: '8-Seater Max' },
-                        { id: 'wav', name: 'Wheelchair WAV' }
-                      ].map(cat => (
-                        <label key={cat.id} className={cn("p-2.5 rounded-xl border flex items-center gap-2.5 transition-colors cursor-pointer", vehicleCategories.includes(cat.id) ? "border-orange-500 bg-orange-50/50 text-orange-950 font-bold" : "border-black bg-white hover:bg-slate-50 text-slate-700")}>
-                          <input type="checkbox" className="hidden" checked={vehicleCategories.includes(cat.id)} onChange={(e) => {
-                            if (e.target.checked) setVehicleCategories(prev => [...prev, cat.id]);
-                            else setVehicleCategories(prev => prev.filter(c => c !== cat.id));
-                          }} />
-                          <div className={cn("w-4 h-4 rounded border flex items-center justify-center shrink-0", vehicleCategories.includes(cat.id) ? "bg-orange-500 border-orange-500" : "border-slate-400 bg-white")}>
-                            {vehicleCategories.includes(cat.id) && <Check className="w-3 h-3 text-white stroke-[3]" />}
-                          </div>
-                          <span className="text-xs font-bold">{cat.name}</span>
-                        </label>
-                      ))}
+                      {CANONICAL_VEHICLE_CATEGORIES.map((cat) => {
+                        const liveMult = liveVehicleMultipliers[cat.id] ?? cat.defaultMultiplier;
+                        const isSelected = vehicleCategories.includes(cat.id);
+                        return (
+                          <label key={cat.id} className={cn("p-2.5 rounded-xl border flex items-center justify-between gap-2 transition-colors cursor-pointer", isSelected ? "border-orange-500 bg-orange-50/50 text-black font-bold" : "border-black bg-white hover:bg-slate-50 text-black")}>
+                            <div className="flex items-center gap-2 min-w-0">
+                              <input type="checkbox" className="hidden" checked={isSelected} onChange={(e) => {
+                                if (e.target.checked) setVehicleCategories(prev => [...prev, cat.id]);
+                                else setVehicleCategories(prev => prev.filter(c => c !== cat.id));
+                              }} />
+                              <div className={cn("w-4 h-4 rounded border flex items-center justify-center shrink-0", isSelected ? "bg-orange-500 border-orange-500" : "border-slate-400 bg-white")}>
+                                {isSelected && <Check className="w-3 h-3 text-white stroke-[3]" />}
+                              </div>
+                              <span className="text-xs font-bold truncate">{cat.name}</span>
+                            </div>
+                            <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-slate-100 border border-black/15 text-black shrink-0">
+                              {liveMult.toFixed(2).replace(/\.00$/, ".0")}×
+                            </span>
+                          </label>
+                        );
+                      })}
                     </div>
                   </div>
 
                   <div className="pt-1">
                     <label className={cn("p-3 rounded-xl border flex items-center justify-between transition-colors cursor-pointer", isPetFriendly ? "border-orange-500 bg-orange-50/50" : "border-black bg-white hover:bg-slate-50")}>
                       <div>
-                        <p className="text-xs font-black text-slate-900">Pet Friendly Vehicle</p>
-                        <p className="text-[11px] text-slate-500">Allow passengers with pets (+£3 fare bonus)</p>
+                        <p className="text-xs font-black text-black">Pet Friendly Vehicle</p>
+                        <p className="text-[11px] text-slate-600">Allow passengers with pets (+£{livePetFeeGbp.toFixed(2)} fare bonus)</p>
                       </div>
                       <input type="checkbox" className="hidden" checked={isPetFriendly} onChange={(e) => setIsPetFriendly(e.target.checked)} />
                       <div className={`w-9 h-5 outline-none rounded-full transition-colors relative shadow-inner shrink-0 ${isPetFriendly ? 'bg-orange-500' : 'bg-slate-200'}`}>

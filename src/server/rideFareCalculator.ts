@@ -21,32 +21,28 @@ import {
   resolveLiveDriverPricingConfig,
 } from "../lib/driverPricingAndBookkeeping.ts";
 
+import {
+  CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
+  CANONICAL_VEHICLE_CATEGORY_IDS,
+  normalizeVehicleCategoryId,
+  resolveVehicleMultipliers,
+} from "../lib/anyrollerVehicleAndFare.ts";
+
 export const MAX_PASSENGER_TIP_GBP = 50;
 
-export const ALLOWED_VEHICLE_CATEGORIES = [
-  "standard",
-  "electric",
-  "executive",
-  "luxury",
-  "6seater",
-  "8seater",
-  "wav",
-] as const;
+export const ALLOWED_VEHICLE_CATEGORIES = CANONICAL_VEHICLE_CATEGORY_IDS;
 
 export const DEFAULT_VEHICLE_MULTIPLIERS: Record<string, number> = {
-  standard: 1.0,
-  electric: 1.15,
-  executive: 1.5,
-  luxury: 2.2,
-  "6seater": 1.4,
-  "8seater": 2.0,
-  wav: 2.5,
+  ...CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
 };
 
 export interface RidesSurgeRules {
   lowWaitMins: number;
   mediumWaitMins: number;
   highWaitMins: number;
+  lowRatioThreshold: number;
+  mediumRatioThreshold: number;
+  highRatioThreshold: number;
   lowFee: number;
   mediumFee: number;
   highFee: number;
@@ -63,6 +59,9 @@ export const DEFAULT_RIDES_SURGE_RULES: RidesSurgeRules = {
   lowWaitMins: 5,
   mediumWaitMins: 10,
   highWaitMins: 20,
+  lowRatioThreshold: 1.0,
+  mediumRatioThreshold: 2.0,
+  highRatioThreshold: 3.0,
   lowFee: 1.0,
   mediumFee: 2.0,
   highFee: 3.5,
@@ -130,7 +129,7 @@ export const DEFAULT_RIDES_FARE_CONFIG: RidesFareConfig = {
   freeWaitMinutes: 3,
   driverWaitTimeLimitMins: 5,
   abandonmentFeeGbp: 5.0,
-  maxDailyDriverHours: 24,
+  maxDailyDriverHours: 12,
   maxPendingPlatformFeesGbp: 50.0,
   maxTipGbp: MAX_PASSENGER_TIP_GBP,
   allowMidJourneyEdits: true,
@@ -168,13 +167,13 @@ export function computeServerBookingFareEstimate(params: {
   const rawBase = ridesConfig.baseFare + dist * ridesConfig.distanceRate + dur * ridesConfig.timeRate;
   const baseCalc = penceToGbp(roundToPence(Math.max(ridesConfig.minFare, rawBase)));
 
-  const normalizedCat = String(params.carCategory || "standard").trim().toLowerCase();
-  const catMultiplier =
-    Number(ridesConfig.vehicleMultipliers?.[normalizedCat]) > 0
-      ? Number(ridesConfig.vehicleMultipliers[normalizedCat])
-      : DEFAULT_VEHICLE_MULTIPLIERS[normalizedCat] || 1.0;
+  const normalizedCat = normalizeVehicleCategoryId(params.carCategory);
+  const resolvedMults = resolveVehicleMultipliers({
+    vehicleMultipliers: ridesConfig.vehicleMultipliers,
+  });
+  const catMultiplier = resolvedMults[normalizedCat] || 1.0;
 
-  let fare = Math.max(baseCalc * catMultiplier, ridesConfig.minFare * catMultiplier);
+  let fare = Math.max(ridesConfig.minFare, baseCalc * catMultiplier, ridesConfig.minFare * catMultiplier);
 
   const surgeModel = params.surgeModel === "multiplier" ? "multiplier" : "fixed";
   if (surgeModel === "fixed") {
@@ -293,13 +292,21 @@ export async function loadRidesFareConfig(db: any, tx?: any): Promise<RidesFareC
       const data = typeof ridesSnap.data === "function" ? ridesSnap.data() : ridesSnap.data;
       if (data) {
         ridesData = data;
-        if (Number(data.baseFare) > 0) config.baseFare = Number(data.baseFare);
-        if (Number(data.distanceRate) > 0) config.distanceRate = Number(data.distanceRate);
-        if (Number(data.timeRate) >= 0) config.timeRate = Number(data.timeRate);
-        if (Number(data.waitRatePerMinute) >= 0 && data.waitRatePerMinute !== undefined) {
+        if (data.baseFare !== undefined && Number.isFinite(Number(data.baseFare)) && Number(data.baseFare) >= 0) {
+          config.baseFare = Number(data.baseFare);
+        }
+        if (data.distanceRate !== undefined && Number.isFinite(Number(data.distanceRate)) && Number(data.distanceRate) >= 0) {
+          config.distanceRate = Number(data.distanceRate);
+        }
+        if (data.timeRate !== undefined && Number.isFinite(Number(data.timeRate)) && Number(data.timeRate) >= 0) {
+          config.timeRate = Number(data.timeRate);
+        }
+        if (data.waitRatePerMinute !== undefined && Number.isFinite(Number(data.waitRatePerMinute)) && Number(data.waitRatePerMinute) >= 0) {
           config.waitRatePerMinute = Number(data.waitRatePerMinute);
         }
-        if (Number(data.minFare) > 0) config.minFare = Number(data.minFare);
+        if (data.minFare !== undefined && Number.isFinite(Number(data.minFare)) && Number(data.minFare) >= 0) {
+          config.minFare = Number(data.minFare);
+        }
         if (Number(data.priorityFee) >= 0 && data.priorityFee !== undefined) {
           config.priorityFee = Number(data.priorityFee);
         }
@@ -312,8 +319,9 @@ export async function loadRidesFareConfig(db: any, tx?: any): Promise<RidesFareC
         if (Number(data.driverWaitTimeLimitMins) > 0) {
           config.driverWaitTimeLimitMins = Number(data.driverWaitTimeLimitMins);
         }
-        if (Number(data.abandonmentFee) >= 0 && data.abandonmentFee !== undefined) {
-          config.abandonmentFeeGbp = Number(data.abandonmentFee);
+        const rawAbandonmentFee = data.abandonmentFee ?? data.abandonmentFeeGbp;
+        if (rawAbandonmentFee !== undefined && Number(rawAbandonmentFee) >= 0) {
+          config.abandonmentFeeGbp = Number(rawAbandonmentFee);
         }
         if (Number(data.maxDailyDriverHours) > 0) {
           config.maxDailyDriverHours = Number(data.maxDailyDriverHours);
@@ -343,9 +351,22 @@ export async function loadRidesFareConfig(db: any, tx?: any): Promise<RidesFareC
           config.surgeModel = data.surgeModel;
         }
         if (data.surgeRules && typeof data.surgeRules === "object") {
+          const sr = data.surgeRules;
           config.surgeRules = {
             ...DEFAULT_RIDES_SURGE_RULES,
-            ...data.surgeRules,
+            ...sr,
+            lowRatioThreshold:
+              Number.isFinite(Number(sr.lowRatioThreshold)) && Number(sr.lowRatioThreshold) > 0
+                ? Number(sr.lowRatioThreshold)
+                : DEFAULT_RIDES_SURGE_RULES.lowRatioThreshold,
+            mediumRatioThreshold:
+              Number.isFinite(Number(sr.mediumRatioThreshold)) && Number(sr.mediumRatioThreshold) > 0
+                ? Number(sr.mediumRatioThreshold)
+                : DEFAULT_RIDES_SURGE_RULES.mediumRatioThreshold,
+            highRatioThreshold:
+              Number.isFinite(Number(sr.highRatioThreshold)) && Number(sr.highRatioThreshold) > 0
+                ? Number(sr.highRatioThreshold)
+                : DEFAULT_RIDES_SURGE_RULES.highRatioThreshold,
           };
         }
         if (typeof data.driverNewcomerBoost === "boolean") {
@@ -372,12 +393,7 @@ export async function loadRidesFareConfig(db: any, tx?: any): Promise<RidesFareC
         if (Number(data.highRatingThreshold) >= 3.0 && Number(data.highRatingThreshold) <= 5.0) {
           config.highRatingThreshold = Number(data.highRatingThreshold);
         }
-        if (data.vehicleMultipliers && typeof data.vehicleMultipliers === "object") {
-          config.vehicleMultipliers = {
-            ...DEFAULT_VEHICLE_MULTIPLIERS,
-            ...data.vehicleMultipliers,
-          };
-        }
+        config.vehicleMultipliers = resolveVehicleMultipliers(data);
       }
     }
   } catch {

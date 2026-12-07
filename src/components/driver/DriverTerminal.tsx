@@ -68,6 +68,12 @@ import {
 } from "lucide-react";
 import { isUserAccountSuspended } from "@/src/lib/rideAccountGuards";
 import {
+  getVehicleCategoryMeta,
+  normalizeVehicleCategoryId,
+  resolveUnifiedWaitPolicy,
+  resolveVehicleMultipliers,
+} from "@/src/lib/anyrollerVehicleAndFare";
+import {
   GoogleMap,
   useJsApiLoader,
   MarkerF,
@@ -488,6 +494,10 @@ export default function DriverTerminal() {
   const [stackedRideOffer, setStackedRideOffer] = useState<any>(null);
   const [acceptedStackedRideOffer, setAcceptedStackedRideOffer] =
     useState<any>(null);
+  const acceptedStackedRideOfferRef = useRef<any>(null);
+  useEffect(() => {
+    acceptedStackedRideOfferRef.current = acceptedStackedRideOffer;
+  }, [acceptedStackedRideOffer]);
   const [stackedIncomingTimer, setStackedIncomingTimer] = useState(0);
   const [totalStackedOfferSeconds, setTotalStackedOfferSeconds] = useState(15);
 
@@ -963,10 +973,22 @@ export default function DriverTerminal() {
     [profile, liveDriverPricingConfig]
   );
 
-  const limitMins = fareConfig.driverWaitTimeLimitMins || liveDriverPricingConfig.driverWaitTimeLimitMins || 5;
-  const maxWaitSeconds = limitMins * 60;
-  const freeWaitSeconds = Math.max(60, (fareConfig.freeWaitMinutes ?? 3) * 60);
+  const waitPolicy = resolveUnifiedWaitPolicy({
+    freeWaitMinutes: fareConfig.freeWaitMinutes,
+    driverWaitTimeLimitMins: fareConfig.driverWaitTimeLimitMins ?? liveDriverPricingConfig.driverWaitTimeLimitMins,
+  });
+  const limitMins = waitPolicy.driverWaitTimeLimitMins;
+  const maxWaitSeconds = waitPolicy.maxWaitSeconds;
+  const freeWaitSeconds = waitPolicy.freeWaitSeconds;
   const [activeRide, setActiveRide] = useState<any>(null); // Stores live or simulated ride data
+  const [isCancellingNoShow, setIsCancellingNoShow] = useState(false);
+  const profileRef = useRef<any>(profile);
+  useEffect(() => {
+    profileRef.current = profile;
+  }, [profile]);
+  useEffect(() => {
+    activeRideRef.current = activeRide;
+  }, [activeRide]);
   const [liveEtaMins, setLiveEtaMins] = useState<number | null>(null);
   const [liveEtaSeconds, setLiveEtaSeconds] = useState<number | null>(null);
 
@@ -1992,6 +2014,10 @@ export default function DriverTerminal() {
             ? { waypoints: remainingWaypoints, optimizeWaypoints: false }
             : {}),
           travelMode: window.google.maps.TravelMode.DRIVING,
+          drivingOptions: {
+            departureTime: new Date(),
+            trafficModel: window.google.maps.TrafficModel.BEST_GUESS,
+          },
           region: "GB",
           language: "en-GB",
         },
@@ -2000,11 +2026,12 @@ export default function DriverTerminal() {
             setDirections(result);
             offRouteConsecutiveRef.current = 0;
 
-            // Calculate total legs duration in seconds and update states
+            // Calculate total legs duration in seconds (preferring live traffic duration)
             let totalSecs = 0;
             if (result.routes && result.routes[0] && result.routes[0].legs) {
               result.routes[0].legs.forEach((leg: any) => {
-                if (leg.duration?.value) totalSecs += leg.duration.value;
+                const legSecs = leg.duration_in_traffic?.value ?? leg.duration?.value;
+                if (legSecs) totalSecs += legSecs;
               });
             }
             if (totalSecs > 0) {
@@ -2342,29 +2369,32 @@ export default function DriverTerminal() {
       (docSnap) => {
         if (docSnap.exists()) {
           const data = docSnap.data();
+          const parseNonNegative = (raw: unknown, fallback: number): number => {
+            if (raw === undefined || raw === null || raw === "") return fallback;
+            const n = Number(raw);
+            return Number.isFinite(n) && n >= 0 ? n : fallback;
+          };
           setRidesConfigDoc(data);
           setFareConfig((prev) => ({
             ...prev,
-            baseFare: Number(data.baseFare) || 3.5,
-            distanceRate: Number(data.distanceRate) || 1.3,
-            timeRate: Number(data.timeRate) || 0.15,
-            waitRatePerMinute: Number(data.waitRatePerMinute) || 0.25,
-            minFare: Number(data.minFare) || 5.0,
-            priorityFee: data.priorityFee !== undefined ? Number(data.priorityFee) : 3.0,
-            petFee: data.petFee !== undefined ? Number(data.petFee) : 3.0,
+            baseFare: parseNonNegative(data.baseFare, 3.5),
+            distanceRate: parseNonNegative(data.distanceRate, 1.3),
+            timeRate: parseNonNegative(data.timeRate, 0.15),
+            waitRatePerMinute: parseNonNegative(data.waitRatePerMinute, 0.25),
+            minFare: parseNonNegative(data.minFare, 5.0),
+            priorityFee: parseNonNegative(data.priorityFee, 3.0),
+            petFee: parseNonNegative(data.petFee, 3.0),
             maxTipGbp:
               data.maxTipGbp !== undefined
                 ? Math.min(50, Math.max(0, Number(data.maxTipGbp)))
                 : 50,
-            freeWaitMinutes:
-              data.freeWaitMinutes !== undefined ? Number(data.freeWaitMinutes) : 3,
+            freeWaitMinutes: parseNonNegative(data.freeWaitMinutes, 3),
             driverWaitTimeLimitMins:
               Number(data.driverWaitTimeLimitMins) > 0 ? Number(data.driverWaitTimeLimitMins) : 5,
-            abandonmentFee:
-              data.abandonmentFee !== undefined ? Number(data.abandonmentFee) : 5.0,
+            abandonmentFee: parseNonNegative(data.abandonmentFee ?? data.abandonmentFeeGbp, 5.0),
             allowMidJourneyEdits:
               data.allowMidJourneyEdits !== undefined ? Boolean(data.allowMidJourneyEdits) : true,
-            vehicleMultipliers: data.vehicleMultipliers || prev.vehicleMultipliers,
+            vehicleMultipliers: resolveVehicleMultipliers(data),
             allowRiderAbandonment: data.allowRiderAbandonment || false,
             surgeEnabled:
               data.surgeEnabled !== undefined
@@ -2436,62 +2466,105 @@ export default function DriverTerminal() {
     return () => unsub();
   }, [user]);
 
-  // Listen for REAL incoming live ride requests (offered to this driver)
+  // Listen for REAL incoming live ride requests (Wave 1/2 exclusive + Wave 3 broadcast fallback)
   useEffect(() => {
     if (!isOnline || !user || isOnBreak) return;
     if (rideState !== "idle" && rideState !== "incoming" && rideState !== "in_progress") return;
 
-    const q = query(
-      collection(db, "ride_requests"),
-      where("status", "==", "offered"),
-      where("assignedDriverId", "==", user.uid),
-    );
+    const mapOfferDoc = (rideDoc: any) => {
+      const data = rideDoc.data();
+      const resolvedPassengerId = data.riderId || data.passengerId || data.userId;
+      const pLat = Number(data.pickupLat);
+      const pLng = Number(data.pickupLng);
+      const currentActive = activeRideRef.current;
+      const useActiveDropoffOrigin =
+        rideState === "in_progress" &&
+        Number.isFinite(Number(currentActive?.dropoffLat)) &&
+        Number.isFinite(Number(currentActive?.dropoffLng));
+      const originLat = useActiveDropoffOrigin
+        ? Number(currentActive.dropoffLat)
+        : Number(driverLocation?.[0]);
+      const originLng = useActiveDropoffOrigin
+        ? Number(currentActive.dropoffLng)
+        : Number(driverLocation?.[1]);
+      const computedPickupMiles =
+        Number.isFinite(pLat) &&
+        Number.isFinite(pLng) &&
+        Number.isFinite(originLat) &&
+        Number.isFinite(originLng)
+          ? Math.max(
+              0.1,
+              Math.round((getDistanceInMeters(originLat, originLng, pLat, pLng) / 1609.34) * 10) / 10
+            )
+          : Number(data.distanceToPickupMiles || 0);
+      const parsedRating = Number(data.passengerRating);
+      const parsedTrips = Number(data.passengerTripCount ?? data.riderTrips);
+      return {
+        id: rideDoc.id,
+        userId: resolvedPassengerId,
+        riderId: resolvedPassengerId,
+        name: data.passengerName || "Live Passenger",
+        passengerRating: Number.isFinite(parsedRating) && parsedRating > 0 ? parsedRating : 4.9,
+        passengerTripCount: Number.isFinite(parsedTrips) && parsedTrips > 0 ? Math.floor(parsedTrips) : null,
+        isRiderPlus: data.isRiderPlus === true,
+        passengerPhone: data.passengerPhone || undefined,
+        pickupAddress: data.pickup,
+        dropoffAddress: data.dropoff,
+        pickupLat: data.pickupLat,
+        pickupLng: data.pickupLng,
+        dropoffLat: data.dropoffLat,
+        dropoffLng: data.dropoffLng,
+        stops: data.stops || [],
+        fareEstimate: data.totalFare || data.fareEstimate,
+        distanceToPickupMiles: computedPickupMiles,
+        distanceOrigin: useActiveDropoffOrigin ? "dropoff" : "current",
+        distanceMiles: data.distanceMiles || 0,
+        durationMinutes: data.durationMinutes || 0,
+        comments: data.comments || data.instructions || "",
+        isReal: true,
+        offerExpiresAt: data.offerExpiresAt,
+        isPriority: data.isPriority || false,
+        isPetFriendly: data.isPetFriendly || false,
+        priorityFee: data.priorityFee !== undefined ? Number(data.priorityFee) : undefined,
+        petFee: data.petFee !== undefined ? Number(data.petFee) : undefined,
+        carCategory: normalizeVehicleCategoryId(data.carCategory || "standard"),
+        journeyRevision: Number(data.journeyRevision || 0),
+        lastPassengerEditSummary: data.lastPassengerEditSummary || undefined,
+        fareDeltaGbp: data.fareDeltaGbp !== undefined ? Number(data.fareDeltaGbp) : undefined,
+        hasCardOnFile: data.hasCardOnFile || false,
+        tipAmount: Math.min(50, Math.max(0, Number(data.tipAmount || 0))),
+        paymentMethod: data.paymentMethod,
+        isSimulated: false,
+        surgeMultiplier: data.surgeMultiplier || 1.0,
+        surgeModel: data.surgeModel || "multiplier",
+        surgeFixedAmount: data.surgeFixedAmount || 0,
+        surgeFixed: data.surgeFixedAmount || 0,
+      };
+    };
 
-    const unsub = onSnapshot(q, (snapshot) => {
-      if (!snapshot.empty) {
-        const rideDoc = snapshot.docs[0];
-        const data = rideDoc.data();
-        const resolvedPassengerId = data.riderId || data.passengerId || data.userId;
+    let exclusiveDocs: any[] = [];
+    let broadcastDocs: any[] = [];
 
-        const rideData = {
-          id: rideDoc.id,
-          userId: resolvedPassengerId,
-          riderId: resolvedPassengerId,
-          name: data.passengerName || "Live Passenger",
-          passengerPhone: data.passengerPhone || undefined,
-          pickupAddress: data.pickup,
-          dropoffAddress: data.dropoff,
-          pickupLat: data.pickupLat,
-          pickupLng: data.pickupLng,
-          dropoffLat: data.dropoffLat,
-          dropoffLng: data.dropoffLng,
-          stops: data.stops || [],
-          fareEstimate: data.totalFare || data.fareEstimate,
-          distanceMiles: data.distanceMiles || 0,
-          durationMinutes: data.durationMinutes || 0,
-          comments: data.comments || data.instructions || "",
-          isReal: true,
-          offerExpiresAt: data.offerExpiresAt,
-          isPriority: data.isPriority || false,
-          isPetFriendly: data.isPetFriendly || false,
-          priorityFee: data.priorityFee !== undefined ? Number(data.priorityFee) : undefined,
-          petFee: data.petFee !== undefined ? Number(data.petFee) : undefined,
-          carCategory: data.carCategory || "standard",
-          journeyRevision: Number(data.journeyRevision || 0),
-          lastPassengerEditSummary: data.lastPassengerEditSummary || undefined,
-          fareDeltaGbp: data.fareDeltaGbp !== undefined ? Number(data.fareDeltaGbp) : undefined,
-          hasCardOnFile: data.hasCardOnFile || false,
-          tipAmount: Math.min(50, Math.max(0, Number(data.tipAmount || 0))),
-          paymentMethod: data.paymentMethod,
-          isSimulated: false,
-          surgeMultiplier: data.surgeMultiplier || 1.0,
-          surgeModel: data.surgeModel || 'multiplier',
-          surgeFixedAmount: data.surgeFixedAmount || 0,
-          surgeFixed: data.surgeFixedAmount || 0,
-        };
+    const reconcileIncomingOffers = () => {
+      const activeExclusive = exclusiveDocs.find((d) => {
+        const exp = d.data()?.offerExpiresAt ? new Date(d.data().offerExpiresAt).getTime() : 0;
+        return !exp || exp > Date.now() - 2000;
+      });
+      const activeBroadcast = broadcastDocs.find((d) => {
+        const data = d.data();
+        if (Array.isArray(data?.declinedDriverIds) && data.declinedDriverIds.includes(user.uid)) {
+          return false;
+        }
+        const exp = data?.offerExpiresAt ? new Date(data.offerExpiresAt).getTime() : 0;
+        return !exp || exp > Date.now() - 2000;
+      });
 
-        // Calculate remaining time for the offer
-        const expiresAt = new Date(data.offerExpiresAt).getTime();
+      const chosenDoc = activeExclusive || activeBroadcast;
+      if (chosenDoc) {
+        const rideData = mapOfferDoc(chosenDoc);
+        const expiresAt = rideData.offerExpiresAt
+          ? new Date(rideData.offerExpiresAt).getTime()
+          : Date.now() + 15000;
         const remaining = Math.max(
           0,
           Math.floor((expiresAt - Date.now()) / 1000),
@@ -2499,17 +2572,22 @@ export default function DriverTerminal() {
 
         if (rideState === "idle") {
           setActiveRide(rideData);
-          setIncomingTimer(remaining);
+          setIncomingTimer(remaining > 0 ? remaining : 15);
           setTotalOfferSeconds(remaining > 0 ? remaining : 15);
           setRideState("incoming");
+          if (navigator.vibrate) navigator.vibrate([200, 100, 200, 100, 500]);
         } else if (rideState === "in_progress") {
-          if (!stackedRideOffer) {
+          const canShowStackedOffer =
+            profileRef.current?.isStackingEnabled !== false &&
+            profileRef.current?.isLastJob !== true &&
+            !acceptedStackedRideOfferRef.current;
+          if (canShowStackedOffer && !stackedRideOffer) {
             setStackedRideOffer(rideData);
-            setStackedIncomingTimer(remaining);
+            setStackedIncomingTimer(remaining > 0 ? remaining : 15);
             setTotalStackedOfferSeconds(remaining > 0 ? remaining : 15);
+            if (navigator.vibrate) navigator.vibrate([200, 100, 200, 100, 500]);
           }
         }
-        if (navigator.vibrate) navigator.vibrate([200, 100, 200, 100, 500]);
       } else {
         if (rideState === "incoming") {
           if (!isAcceptingRideRef.current) {
@@ -2525,12 +2603,58 @@ export default function DriverTerminal() {
           setStackedRideOffer(null);
         }
       }
-    }, (error) => {
-      console.error("Error in live ride offers listener:", error);
-    });
+    };
 
-    return () => unsub();
-  }, [isOnline, isOnBreak, rideState, user, stackedRideOffer]);
+    const qExclusive = query(
+      collection(db, "ride_requests"),
+      where("status", "==", "offered"),
+      where("assignedDriverId", "==", user.uid),
+    );
+    const qBroadcast = query(
+      collection(db, "ride_requests"),
+      where("status", "==", "pending"),
+      where("offeredDriverIds", "array-contains", user.uid),
+    );
+
+    const unsubExclusive = onSnapshot(
+      qExclusive,
+      (snapshot) => {
+        exclusiveDocs = snapshot.docs;
+        reconcileIncomingOffers();
+      },
+      (error) => {
+        console.error("Error in exclusive ride offers listener:", error);
+      }
+    );
+
+    const unsubBroadcast = onSnapshot(
+      qBroadcast,
+      (snapshot) => {
+        broadcastDocs = snapshot.docs;
+        reconcileIncomingOffers();
+      },
+      (error) => {
+        console.warn("Wave 3 broadcast offers listener fallback:", error);
+      }
+    );
+
+    return () => {
+      unsubExclusive();
+      unsubBroadcast();
+    };
+  }, [isOnline, isOnBreak, rideState, user, stackedRideOffer, profile?.isStackingEnabled, profile?.isLastJob]);
+
+  // Dismiss any open stacked offer immediately if driver disables Ride Stacking, turns on Last Job, or already accepted a stacked job
+  useEffect(() => {
+    if (
+      stackedRideOffer &&
+      (profile?.isStackingEnabled === false ||
+        profile?.isLastJob === true ||
+        Boolean(acceptedStackedRideOffer))
+    ) {
+      setStackedRideOffer(null);
+    }
+  }, [stackedRideOffer, profile?.isStackingEnabled, profile?.isLastJob, acceptedStackedRideOffer]);
 
   // Listen to Active Ride for Cancellations
   useEffect(() => {
@@ -2935,7 +3059,9 @@ export default function DriverTerminal() {
             status: activeRide ? "on_ride" : "available",
             dropoffLat: activeRide?.dropoffLat || null,
             dropoffLng: activeRide?.dropoffLng || null,
-            isStackingEnabled: profile?.isStackingEnabled !== false,
+            isStackingEnabled: acceptedStackedRideOfferRef.current
+              ? false
+              : profile?.isStackingEnabled !== false,
             isLastJob: profile?.isLastJob === true,
             destinationModeActive: profile?.destinationModeActive === true,
             homeLat: profile?.homeLat || null,
@@ -3128,10 +3254,13 @@ export default function DriverTerminal() {
             }
         }
 
-        // Sync to Firestore for dispatcher / passenger (hybrid throttled: 10s + distance, or 60s max)
+        // Sync to Firestore for dispatcher / passenger (hybrid throttled: 15s + distance, or 60s max)
         if (shouldSync) {
           lastLocationSyncRef.current = nowMs;
           lastSyncCoordsRef.current = { lat: latitude, lng: longitude };
+          const latestProfile = profileRef.current;
+          const latestRide = activeRideRef.current;
+          const isActivelyOnRide = Boolean(latestRide && rideStateRef.current !== "idle" && rideStateRef.current !== "incoming");
           try {
             await setDoc(
               doc(db, "live_tracking", user.uid),
@@ -3144,23 +3273,25 @@ export default function DriverTerminal() {
                 onBreak: isOnBreakRef.current,
                 status: isOnBreakRef.current
                   ? "busy"
-                  : activeRide
+                  : isActivelyOnRide
                     ? "on_ride"
                     : "available",
-                dropoffLat: activeRide?.dropoffLat || null,
-                dropoffLng: activeRide?.dropoffLng || null,
-                isStackingEnabled: profile?.isStackingEnabled !== false,
-                isLastJob: profile?.isLastJob === true,
-                destinationModeActive: profile?.destinationModeActive === true,
-                homeLat: profile?.homeLat || null,
-                homeLng: profile?.homeLng || null,
-                zoneEnabled: profile?.zoneEnabled === true,
-                zoneMaxDistance: profile?.zoneMaxDistance || 0,
-                vehicleCategory: profile?.vehicleCategory || "standard",
-                vehicleCategories: profile?.vehicleCategories || [
-                  profile?.vehicleCategory || "standard",
-                ],
-                isPetFriendly: profile?.isPetFriendly === true,
+                dropoffLat: isActivelyOnRide ? (latestRide?.dropoffLat ?? null) : null,
+                dropoffLng: isActivelyOnRide ? (latestRide?.dropoffLng ?? null) : null,
+                isStackingEnabled: acceptedStackedRideOfferRef.current
+                  ? false
+                  : latestProfile?.isStackingEnabled !== false,
+                isLastJob: latestProfile?.isLastJob === true,
+                destinationModeActive: latestProfile?.destinationModeActive === true,
+                homeLat: latestProfile?.homeLat || null,
+                homeLng: latestProfile?.homeLng || null,
+                zoneEnabled: latestProfile?.zoneEnabled === true,
+                zoneMaxDistance: latestProfile?.zoneMaxDistance || 0,
+                vehicleCategory: normalizeVehicleCategoryId(latestProfile?.vehicleCategory || "standard"),
+                vehicleCategories: Array.isArray(latestProfile?.vehicleCategories)
+                  ? latestProfile.vehicleCategories.map((c: string) => normalizeVehicleCategoryId(c))
+                  : [normalizeVehicleCategoryId(latestProfile?.vehicleCategory || "standard")],
+                isPetFriendly: latestProfile?.isPetFriendly === true,
               },
               { merge: true },
             );
@@ -3192,7 +3323,7 @@ export default function DriverTerminal() {
 
     return () => {
       navigator.geolocation.clearWatch(watchId);
-      // When effect cleans up (offline), we should update status
+      // Only mark offline when actually going offline / unmounting (not on ride state changes)
       if (user) {
         updateDoc(doc(db, "driver_status", user.uid), { online: false }).catch(
           console.error,
@@ -3202,7 +3333,30 @@ export default function DriverTerminal() {
         }).catch(console.error);
       }
     };
-  }, [isOnline, user, activeRide]);
+  }, [isOnline, user]);
+
+  // Lightweight ride-state sync to live_tracking without restarting GPS watchPosition
+  useEffect(() => {
+    if (!isOnline || !user) return;
+    const isActivelyOnRide = Boolean(activeRide && rideState !== "idle" && rideState !== "incoming");
+    setDoc(
+      doc(db, "live_tracking", user.uid),
+      {
+        driverId: user.uid,
+        isOnline: true,
+        onBreak: isOnBreakRef.current,
+        status: isOnBreakRef.current
+          ? "busy"
+          : isActivelyOnRide
+            ? "on_ride"
+            : "available",
+        dropoffLat: isActivelyOnRide ? (activeRide?.dropoffLat ?? null) : null,
+        dropoffLng: isActivelyOnRide ? (activeRide?.dropoffLng ?? null) : null,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    ).catch(() => {});
+  }, [isOnline, user, activeRide?.id, activeRide?.dropoffLat, activeRide?.dropoffLng, rideState]);
 
   const simulatePassenger90sWarning = () => {
     if (activeRide?.hasCardOnFile) {
@@ -6819,26 +6973,38 @@ export default function DriverTerminal() {
 
                       <div className="flex items-center gap-2 mb-2 pr-10">
                         <div className="w-8 h-8 bg-slate-200 rounded-full flex items-center justify-center font-bold text-slate-800 text-sm border border-white shrink-0">
-                          {(stackedRideOffer?.name || "S")[0]}
+                          {(stackedRideOffer?.name || "P")[0]}
                         </div>
-                        <div className="flex-1 min-w-0 flex justify-between items-start">
-                          <div>
+                        <div className="flex-1 min-w-0 flex justify-between items-start gap-2">
+                          <div className="min-w-0">
                             <h3 className="text-[13px] font-bold text-white leading-tight truncate">
-                              {stackedRideOffer?.name || "Sarah T."}
+                              {stackedRideOffer?.name || "Passenger"}
                             </h3>
                             <p className="text-[11px] text-[#FF9500] font-bold">
-                              ⭐ 4.7{" "}
-                              <span className="text-[#E4E4E7] font-normal">
-                                (124 trips)
-                              </span>
+                              ⭐ {Number(stackedRideOffer?.passengerRating || 4.9).toFixed(1)}
+                              {stackedRideOffer?.passengerTripCount ? (
+                                <span className="text-[#E4E4E7] font-normal">
+                                  {" "}({stackedRideOffer.passengerTripCount} trips)
+                                </span>
+                              ) : null}
                             </p>
                           </div>
-                          {stackedRideOffer?.isRiderPlus !== false && (
-                            <div className="bg-white text-black px-1.5 py-0.5 rounded text-[8px] font-black uppercase tracking-wider flex items-center gap-1 shadow-[0_0_10px_rgba(255,255,255,0.2)] shrink-0 mt-0.5 border border-white">
-                              <Star className="w-2.5 h-2.5 fill-black text-black" />{" "}
-                              Rider Plus
-                            </div>
-                          )}
+                          <div className="flex items-center gap-1 shrink-0 mt-0.5 flex-wrap justify-end">
+                            <span className="bg-slate-800 text-white px-1.5 py-0.5 rounded text-[8px] font-black uppercase tracking-wider border border-white/20">
+                              {getVehicleCategoryMeta(stackedRideOffer?.carCategory)?.shortName || "Standard"}
+                            </span>
+                            {stackedRideOffer?.isPetFriendly && (
+                              <span className="bg-amber-400 text-black px-1.5 py-0.5 rounded text-[8px] font-black uppercase tracking-wider border border-black">
+                                🐾 Pet
+                              </span>
+                            )}
+                            {stackedRideOffer?.isRiderPlus === true && (
+                              <div className="bg-white text-black px-1.5 py-0.5 rounded text-[8px] font-black uppercase tracking-wider flex items-center gap-1 shadow-[0_0_10px_rgba(255,255,255,0.2)] border border-white">
+                                <Star className="w-2.5 h-2.5 fill-black text-black" />{" "}
+                                Rider Plus
+                              </div>
+                            )}
+                          </div>
                         </div>
                       </div>
 
@@ -6848,20 +7014,17 @@ export default function DriverTerminal() {
                           <div className="flex justify-between items-end mb-1">
                             <h1 className="text-2xl leading-[1] font-black text-white flex items-end gap-2.5 shrink-0">
                               £
-                              {stackedRideOffer?.fareEstimate?.toFixed(2) ||
-                                "38.50"}
+                              {Number(stackedRideOffer?.fareEstimate || 0).toFixed(2)}
                               <div className="flex flex-col items-center justify-end leading-none mb-0.5">
                                 <span className="text-[15px] font-black text-yellow-400">
-                                  {stackedRideOffer?.distanceToPickupMiles ||
-                                    1.2}{" "}
-                                  + {stackedRideOffer?.distanceMiles || 22}
+                                  {Number(stackedRideOffer?.distanceToPickupMiles || 0).toFixed(1)}{" "}
+                                  + {Number(stackedRideOffer?.distanceMiles || 0).toFixed(1)}
                                 </span>
                                 <span className="text-[16px] font-bold text-yellow-400">
                                   (
                                   {(
-                                    (stackedRideOffer?.distanceToPickupMiles ||
-                                      1.2) +
-                                    (stackedRideOffer?.distanceMiles || 22)
+                                    Number(stackedRideOffer?.distanceToPickupMiles || 0) +
+                                    Number(stackedRideOffer?.distanceMiles || 0)
                                   ).toFixed(1)}{" "}
                                   mi)
                                 </span>
@@ -6950,9 +7113,10 @@ export default function DriverTerminal() {
                                   "12 Elm Street, SE15"}
                               </p>
                               <p className="text-[15px] font-bold text-yellow-400 mt-0.5">
-                                {stackedRideOffer?.distanceToPickupMiles ||
-                                  "1.2"}{" "}
-                                mi from you
+                                {Number(stackedRideOffer?.distanceToPickupMiles || 0).toFixed(1)}{" "}
+                                {stackedRideOffer?.distanceOrigin === "dropoff"
+                                  ? "mi from current drop-off"
+                                  : "mi from you"}
                               </p>
                             </div>
 
@@ -7562,6 +7726,64 @@ export default function DriverTerminal() {
                             </div>
                           </div>
 
+                          {elapsedWaitSeconds >= maxWaitSeconds && (
+                            <button
+                              type="button"
+                              disabled={isCancellingNoShow}
+                              onClick={async () => {
+                                if (!activeRide?.id || !user) return;
+                                setIsCancellingNoShow(true);
+                                try {
+                                  if (activeRide.isSimulated) {
+                                    toast.success("Passenger No-Show Cancelled", {
+                                      description: `No-show protection applied (+£${(fareConfig.abandonmentFee ?? 5).toFixed(2)}).`,
+                                    });
+                                    setRideState("idle");
+                                    setActiveRide(null);
+                                    setDirections(null);
+                                    return;
+                                  }
+                                  const token = await user.getIdToken();
+                                  const res = await fetch("/api/rides/cancel", {
+                                    method: "POST",
+                                    headers: {
+                                      "Content-Type": "application/json",
+                                      Authorization: `Bearer ${token}`,
+                                    },
+                                    body: JSON.stringify({
+                                      rideId: activeRide.id,
+                                      cancelledBy: "driver",
+                                      reason: "passenger_no_show",
+                                    }),
+                                  });
+                                  const data = await res.json().catch(() => ({}));
+                                  if (!res.ok) {
+                                    throw new Error(data?.error || "Could not cancel for no-show");
+                                  }
+                                  const fee = Number(data?.cancellationFee || 0);
+                                  toast.success(
+                                    fee > 0
+                                      ? `No-Show Cancelled (+£${fee.toFixed(2)} Fee Credited)`
+                                      : "Ride Cancelled (Passenger No-Show)"
+                                  );
+                                  setRideState("idle");
+                                  setActiveRide(null);
+                                  setPassengerPos(null);
+                                  setDirections(null);
+                                } catch (err: any) {
+                                  toast.error(err?.message || "Failed to cancel ride");
+                                } finally {
+                                  setIsCancellingNoShow(false);
+                                }
+                              }}
+                              className="w-full py-2.5 px-3 rounded-[10px] bg-[#FF3B30]/15 border border-[#FF3B30] text-[#FF3B30] text-[11px] font-black uppercase tracking-wider active:scale-[0.98] transition-all disabled:opacity-50"
+                            >
+                              {isCancellingNoShow
+                                ? "Processing No-Show..."
+                                : `Cancel — Passenger No-Show (+£${(fareConfig.abandonmentFee ?? 5).toFixed(2)} Fee)`}
+                            </button>
+                          )}
+
                           <div className="flex overflow-x-auto no-scrollbar gap-2 mt-auto mb-1 w-full pb-1">
                             {[
                               "I'm waiting outside",
@@ -8041,9 +8263,16 @@ export default function DriverTerminal() {
                         const timeFare = durationMins * fareConfig.timeRate;
                         const baseSubtotal = Math.max(fareConfig.minFare, fareConfig.baseFare + distFare + timeFare);
                         
-                        const defaultMultipliers: Record<string, number> = { standard: 1.0, electric: 1.15, executive: 1.5, luxury: 2.2, '6seater': 1.4, '8seater': 2.0, wav: 2.5 };
-                        const catMultiplier = activeRide?.carCategory ? ((fareConfig as any).vehicleMultipliers?.[activeRide.carCategory] || defaultMultipliers[activeRide.carCategory] || 1.0) : 1.0;
-                        const vehicleSubtotal = Math.max(baseSubtotal * catMultiplier, fareConfig.minFare * catMultiplier);
+                        const resolvedMultipliers = resolveVehicleMultipliers(fareConfig);
+                        const normalizedCategory = activeRide?.carCategory
+                          ? normalizeVehicleCategoryId(activeRide.carCategory)
+                          : "standard";
+                        const catMultiplier = resolvedMultipliers[normalizedCategory] ?? 1.0;
+                        const vehicleSubtotal = Math.max(
+                          fareConfig.minFare,
+                          baseSubtotal * catMultiplier,
+                          fareConfig.minFare * catMultiplier
+                        );
                         const vehicleExtra = vehicleSubtotal - baseSubtotal;
 
                         let surgeAmount = 0;
@@ -8092,10 +8321,12 @@ export default function DriverTerminal() {
                               <span className="text-white">£{timeFare.toFixed(2)}</span>
                             </div>
                             
-                            {vehicleExtra > 0 && (
+                            {Math.abs(vehicleExtra) >= 0.01 && (
                                <div className="flex justify-between text-xs text-[#E4E4E7]">
-                                 <span>Vehicle Upgrade:</span>
-                                 <span className="text-white">+£{vehicleExtra.toFixed(2)}</span>
+                                 <span>Vehicle Tier Adjustment:</span>
+                                 <span className="text-white">
+                                   {vehicleExtra > 0 ? "+" : "-"}£{Math.abs(vehicleExtra).toFixed(2)}
+                                 </span>
                                </div>
                             )}
 

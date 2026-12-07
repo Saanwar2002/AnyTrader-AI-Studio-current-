@@ -1,10 +1,10 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   Tag, Save, Activity, Zap, CarFront,
   MapPin, Clock, CreditCard, ShieldCheck,
   RefreshCcw, HandCoins, Calculator, Dog, Heart, AlertTriangle, Route, Crown, BookOpen
 } from "lucide-react";
-import { doc, getDoc, setDoc } from "firebase/firestore";
+import { doc, onSnapshot, setDoc } from "firebase/firestore";
 import { auth, db } from "../../firebase";
 import { toast } from "sonner";
 import {
@@ -15,6 +15,13 @@ import {
   extractTransportTier,
   resolveLiveDriverPricingConfig,
 } from "../../lib/driverPricingAndBookkeeping";
+import {
+  CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
+  CANONICAL_VEHICLE_CATEGORIES,
+  buildCanonicalVehicleTypesArray,
+  computeUnifiedFarePreview,
+  resolveVehicleMultipliers,
+} from "../../lib/anyrollerVehicleAndFare";
 
 const PricingFares = () => {
   const [globalConfig, setGlobalConfig] = useState({
@@ -34,17 +41,10 @@ const PricingFares = () => {
     freeWaitMinutes: 3,
     driverWaitTimeLimitMins: 5,
     abandonmentFee: 5.00,
+    allowRiderAbandonment: false,
     maxPendingPlatformFeesGbp: 50.00,
     allowMidJourneyEdits: true,
-    vehicleMultipliers: {
-      standard: 1.0,
-      electric: 1.15,
-      '6seater': 1.4,
-      executive: 1.5,
-      '8seater': 2.0,
-      luxury: 2.2,
-      wav: 2.5
-    }
+    vehicleMultipliers: { ...CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS }
   });
 
   const [existingTransportModel, setExistingTransportModel] = useState<Record<string, any> | null>(null);
@@ -60,53 +60,100 @@ const PricingFares = () => {
   const [simPaidWaitMins, setSimPaidWaitMins] = useState<number>(0);
   const [simTip, setSimTip] = useState<number>(0);
 
-  useEffect(() => {
-    const fetchConfig = async () => {
-      try {
-        const [ridesSnap, tiersSnap] = await Promise.all([
-          getDoc(doc(db, "platform_config", "rides")),
-          getDoc(doc(db, "platform_config", "global_tiers")).catch(() => null),
-        ]);
-        const ridesData = ridesSnap.exists() ? ridesSnap.data() : null;
-        const tiersData = tiersSnap && tiersSnap.exists() ? tiersSnap.data() : null;
-        if (tiersData?.providerModels?.on_demand_transport) {
-          setExistingTransportModel(tiersData.providerModels.on_demand_transport);
-        }
-        const livePricing = resolveLiveDriverPricingConfig(ridesData, tiersData);
+  const latestRidesDataRef = useRef<Record<string, any> | null>(null);
+  const latestTiersDataRef = useRef<Record<string, any> | null>(null);
+  const hasUnsavedChangesRef = useRef(false);
+  const hasLoadedOnceRef = useRef(false);
 
-        setGlobalConfig(prev => {
-          const data = ridesData || {};
-          const newConfig = {
-            baseFare: Number(data.baseFare) > 0 ? Number(data.baseFare) : prev.baseFare,
-            distanceRate: Number(data.distanceRate) > 0 ? Number(data.distanceRate) : prev.distanceRate,
-            timeRate: data.timeRate !== undefined ? Number(data.timeRate) : prev.timeRate,
-            waitRatePerMinute: data.waitRatePerMinute !== undefined ? Number(data.waitRatePerMinute) : prev.waitRatePerMinute,
-            minFare: Number(data.minFare) > 0 ? Number(data.minFare) : prev.minFare,
-            commissionRate: Number((livePricing.standardCommissionRate * 100).toFixed(2)),
-            goldCommissionRate: Number((livePricing.goldCommissionRate * 100).toFixed(2)),
-            goldMonthlyPriceGbp: livePricing.goldMonthlyPriceGbp,
-            driverBookkeepingAnnualPriceGbp: livePricing.driverBookkeepingAnnualPriceGbp,
-            fixedTripFee: livePricing.standardFixedTripFeeGbp,
-            priorityFee: data.priorityFee !== undefined ? Number(data.priorityFee) : prev.priorityFee,
-            petFee: data.petFee !== undefined ? Number(data.petFee) : prev.petFee,
-            maxTipGbp: data.maxTipGbp !== undefined ? Math.min(50, Math.max(0, Number(data.maxTipGbp))) : prev.maxTipGbp,
-            freeWaitMinutes: data.freeWaitMinutes !== undefined ? Number(data.freeWaitMinutes) : prev.freeWaitMinutes,
-            driverWaitTimeLimitMins: livePricing.driverWaitTimeLimitMins,
-            abandonmentFee: data.abandonmentFee !== undefined ? Number(data.abandonmentFee) : prev.abandonmentFee,
-            maxPendingPlatformFeesGbp: livePricing.maxPendingPlatformFeesGbp,
-            allowMidJourneyEdits: typeof data.allowMidJourneyEdits === "boolean" ? data.allowMidJourneyEdits : prev.allowMidJourneyEdits,
-            vehicleMultipliers: { ...prev.vehicleMultipliers, ...(data.vehicleMultipliers || {}) }
-          };
-          setOriginalConfig(newConfig);
-          return newConfig;
-        });
-      } catch (err) {
-        console.error("Failed to load fare config", err);
-      } finally {
+  useEffect(() => {
+    hasUnsavedChangesRef.current = JSON.stringify(globalConfig) !== JSON.stringify(originalConfig);
+  }, [globalConfig, originalConfig]);
+
+  useEffect(() => {
+    const parseNonNegative = (raw: unknown, fallback: number): number => {
+      if (raw === undefined || raw === null || raw === "") return fallback;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 ? n : fallback;
+    };
+
+    const applyRemoteSnapshot = () => {
+      const ridesData = latestRidesDataRef.current;
+      const tiersData = latestTiersDataRef.current;
+      if (tiersData?.providerModels?.on_demand_transport) {
+        setExistingTransportModel(tiersData.providerModels.on_demand_transport);
+      }
+      const livePricing = resolveLiveDriverPricingConfig(ridesData, tiersData);
+
+      setGlobalConfig(prev => {
+        const data = ridesData || {};
+        const newConfig = {
+          baseFare: parseNonNegative(data.baseFare, prev.baseFare),
+          distanceRate: parseNonNegative(data.distanceRate, prev.distanceRate),
+          timeRate: parseNonNegative(data.timeRate, prev.timeRate),
+          waitRatePerMinute: parseNonNegative(data.waitRatePerMinute, prev.waitRatePerMinute),
+          minFare: parseNonNegative(data.minFare, prev.minFare),
+          commissionRate: Number((livePricing.standardCommissionRate * 100).toFixed(2)),
+          goldCommissionRate: Number((livePricing.goldCommissionRate * 100).toFixed(2)),
+          goldMonthlyPriceGbp: livePricing.goldMonthlyPriceGbp,
+          driverBookkeepingAnnualPriceGbp: livePricing.driverBookkeepingAnnualPriceGbp,
+          fixedTripFee: livePricing.standardFixedTripFeeGbp,
+          priorityFee: parseNonNegative(data.priorityFee, prev.priorityFee),
+          petFee: parseNonNegative(data.petFee, prev.petFee),
+          maxTipGbp: data.maxTipGbp !== undefined ? Math.min(50, Math.max(0, Number(data.maxTipGbp))) : prev.maxTipGbp,
+          freeWaitMinutes: parseNonNegative(data.freeWaitMinutes, prev.freeWaitMinutes),
+          driverWaitTimeLimitMins: livePricing.driverWaitTimeLimitMins,
+          abandonmentFee: parseNonNegative(data.abandonmentFee ?? data.abandonmentFeeGbp, prev.abandonmentFee),
+          allowRiderAbandonment:
+            typeof data.allowRiderAbandonment === "boolean"
+              ? data.allowRiderAbandonment
+              : prev.allowRiderAbandonment,
+          maxPendingPlatformFeesGbp: livePricing.maxPendingPlatformFeesGbp,
+          allowMidJourneyEdits:
+            typeof data.allowMidJourneyEdits === "boolean"
+              ? data.allowMidJourneyEdits
+              : prev.allowMidJourneyEdits,
+          vehicleMultipliers: resolveVehicleMultipliers(data)
+        };
+        setOriginalConfig(newConfig);
+        // Preserve in-progress local admin edits if they already have unsaved changes after initial load
+        if (hasLoadedOnceRef.current && hasUnsavedChangesRef.current) {
+          return prev;
+        }
+        hasLoadedOnceRef.current = true;
+        return newConfig;
+      });
+      setIsLoading(false);
+    };
+
+    const unsubRides = onSnapshot(
+      doc(db, "platform_config", "rides"),
+      (snap) => {
+        latestRidesDataRef.current = snap.exists() ? snap.data() : null;
+        applyRemoteSnapshot();
+      },
+      (err) => {
+        console.error("Failed to subscribe to platform_config/rides", err);
         setIsLoading(false);
       }
+    );
+
+    const unsubTiers = onSnapshot(
+      doc(db, "platform_config", "global_tiers"),
+      (snap) => {
+        latestTiersDataRef.current = snap.exists() ? snap.data() : null;
+        if (latestRidesDataRef.current !== null || hasLoadedOnceRef.current) {
+          applyRemoteSnapshot();
+        }
+      },
+      (err) => {
+        console.warn("Global tiers live subscription warning:", err);
+      }
+    );
+
+    return () => {
+      unsubRides();
+      unsubTiers();
     };
-    fetchConfig();
   }, []);
 
   const handleSave = async () => {
@@ -123,15 +170,10 @@ const PricingFares = () => {
       const goldDecimal = Math.round((clampedGoldCommPct / 100) * 1000000) / 1000000;
       const nowIso = new Date().toISOString();
 
-      const canonicalVehicleTypes = [
-        { id: "standard", name: "Standard", multiplier: globalConfig.vehicleMultipliers.standard },
-        { id: "electric", name: "Electric (EV)", multiplier: globalConfig.vehicleMultipliers.electric },
-        { id: "executive", name: "Executive", multiplier: globalConfig.vehicleMultipliers.executive },
-        { id: "luxury", name: "Luxury / VIP", multiplier: globalConfig.vehicleMultipliers.luxury },
-        { id: "6seater", name: "6-Seater XL", multiplier: globalConfig.vehicleMultipliers["6seater"] },
-        { id: "8seater", name: "8-Seater Minibus", multiplier: globalConfig.vehicleMultipliers["8seater"] },
-        { id: "wav", name: "Wheelchair Accessible", multiplier: globalConfig.vehicleMultipliers.wav },
-      ];
+      const cleanMultipliers = resolveVehicleMultipliers({
+        vehicleMultipliers: globalConfig.vehicleMultipliers,
+      });
+      const canonicalVehicleTypes = buildCanonicalVehicleTypesArray(cleanMultipliers);
       const nextToSave = {
         ...globalConfig,
         commissionRate: clampedStdCommPct,
@@ -140,27 +182,30 @@ const PricingFares = () => {
         driverBookkeepingAnnualPriceGbp: clampedBookkeepingPrice,
         fixedTripFee: clampedFixedTripFee,
         maxTipGbp: clampedMaxTip,
+        vehicleMultipliers: cleanMultipliers,
       };
 
       await setDoc(doc(db, "platform_config", "rides"), {
-        baseFare: nextToSave.baseFare,
-        distanceRate: nextToSave.distanceRate,
-        timeRate: nextToSave.timeRate,
-        waitRatePerMinute: nextToSave.waitRatePerMinute,
-        minFare: nextToSave.minFare,
+        baseFare: Math.max(0, Number(nextToSave.baseFare) || 0),
+        distanceRate: Math.max(0, Number(nextToSave.distanceRate) || 0),
+        timeRate: Math.max(0, Number(nextToSave.timeRate) || 0),
+        waitRatePerMinute: Math.max(0, Number(nextToSave.waitRatePerMinute) || 0),
+        minFare: Math.max(0, Number(nextToSave.minFare) || 0),
+        commission: clampedStdCommPct,
         commissionRate: stdDecimal,
         goldCommissionRate: goldDecimal,
         goldMonthlyPriceGbp: clampedGoldPrice,
         driverBookkeepingAnnualPriceGbp: clampedBookkeepingPrice,
         fixedTripFee: clampedFixedTripFee,
         goldFixedTripFee: 0,
-        priorityFee: nextToSave.priorityFee,
-        petFee: nextToSave.petFee,
+        priorityFee: Math.max(0, Number(nextToSave.priorityFee) || 0),
+        petFee: Math.max(0, Number(nextToSave.petFee) || 0),
         maxTipGbp: clampedMaxTip,
-        freeWaitMinutes: nextToSave.freeWaitMinutes,
-        freeWaitSeconds: Math.round(nextToSave.freeWaitMinutes * 60),
-        driverWaitTimeLimitMins: nextToSave.driverWaitTimeLimitMins,
-        abandonmentFee: nextToSave.abandonmentFee,
+        freeWaitMinutes: Math.max(0, Number(nextToSave.freeWaitMinutes) || 0),
+        freeWaitSeconds: Math.round(Math.max(0, Number(nextToSave.freeWaitMinutes) || 0) * 60),
+        driverWaitTimeLimitMins: Math.max(1, Number(nextToSave.driverWaitTimeLimitMins) || 5),
+        abandonmentFee: Math.max(0, Number(nextToSave.abandonmentFee) || 0),
+        allowRiderAbandonment: Boolean(nextToSave.allowRiderAbandonment),
         maxPendingPlatformFeesGbp: nextToSave.maxPendingPlatformFeesGbp,
         allowMidJourneyEdits: nextToSave.allowMidJourneyEdits,
         vehicleMultipliers: nextToSave.vehicleMultipliers,
@@ -443,6 +488,17 @@ const PricingFares = () => {
                   onClick={() => setGlobalConfig({...globalConfig, allowMidJourneyEdits: !globalConfig.allowMidJourneyEdits})}
                 />
               </div>
+
+              <div className="flex justify-between items-center bg-white border border-black p-4 rounded-xl">
+                <div className="pr-4">
+                  <h3 className="font-bold text-black flex items-center gap-2"><AlertTriangle size={16} className="text-amber-600" /> Allow Rider Abandonment Option</h3>
+                  <p className="text-xs text-black/70 mt-1">Show the Rider Abandoned / No-Show settlement action inside the Driver Terminal (applies the Abandonment Fee above).</p>
+                </div>
+                <Toggle
+                  enabled={globalConfig.allowRiderAbandonment}
+                  onClick={() => setGlobalConfig({...globalConfig, allowRiderAbandonment: !globalConfig.allowRiderAbandonment})}
+                />
+              </div>
             </div>
           </div>
         </div>
@@ -527,29 +583,24 @@ const PricingFares = () => {
             <p className="text-sm text-black/70 mb-4">Live adjustments to these multipliers instantly shift pricing for each vehicle class across Passenger, Driver Web &amp; Android apps.</p>
 
             <div className="space-y-2">
-              {[
-                { key: 'standard', label: 'Standard Car', step: '0.1' },
-                { key: 'electric', label: 'Electric (EV)', step: '0.05' },
-                { key: 'executive', label: 'Executive', step: '0.1' },
-                { key: 'luxury', label: 'Luxury / VIP', step: '0.1' },
-                { key: '6seater', label: '6 Seater XL', step: '0.1' },
-                { key: '8seater', label: '8 Seater Max', step: '0.1' },
-                { key: 'wav', label: 'Wheelchair (WAV)', step: '0.1' },
-              ].map((tier) => (
-                <div key={tier.key} className="flex justify-between items-center text-sm py-2 border-b border-gray-200 last:border-b-0">
-                  <span className="font-bold text-black">{tier.label}</span>
+              {CANONICAL_VEHICLE_CATEGORIES.map((tier) => (
+                <div key={tier.id} className="flex justify-between items-center text-sm py-2 border-b border-gray-200 last:border-b-0">
+                  <div>
+                    <span className="font-bold text-black">{tier.name}</span>
+                    <span className="block text-[11px] text-black/60">{tier.description}</span>
+                  </div>
                   <div className="flex items-center text-black font-bold">
                     x <input
                       type="number"
-                      step={tier.step}
+                      step={tier.id === 'electric' ? '0.05' : '0.1'}
                       min="0.5"
                       max="10"
-                      value={(globalConfig.vehicleMultipliers as Record<string, number>)[tier.key] ?? 1.0}
+                      value={(globalConfig.vehicleMultipliers as Record<string, number>)[tier.id] ?? tier.defaultMultiplier}
                       onChange={(e) => setGlobalConfig({
                         ...globalConfig,
                         vehicleMultipliers: {
                           ...globalConfig.vehicleMultipliers,
-                          [tier.key]: parseFloat(e.target.value) || 0,
+                          [tier.id]: Math.max(0.5, parseFloat(e.target.value) || tier.defaultMultiplier),
                         },
                       })}
                       className="ml-1 w-16 px-2 py-1 bg-emerald-50 border border-black rounded text-center outline-none"
@@ -641,17 +692,9 @@ const PricingFares = () => {
             </div>
 
             <div>
-              <label className="text-sm font-bold text-black mb-2 block">Vehicle Category</label>
+              <label className="text-sm font-bold text-black mb-2 block">Vehicle Category (6 Active Classes)</label>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                {[
-                  { id: 'standard', name: 'Standard Car' },
-                  { id: 'electric', name: 'Electric' },
-                  { id: 'executive', name: 'Executive' },
-                  { id: 'luxury', name: 'Luxury' },
-                  { id: '6seater', name: '6 Seater XL' },
-                  { id: '8seater', name: '8 Seater Max' },
-                  { id: 'wav', name: 'Wheelchair' },
-                ].map(cat => (
+                {CANONICAL_VEHICLE_CATEGORIES.map(cat => (
                   <button
                     type="button"
                     key={cat.id}
@@ -662,7 +705,7 @@ const PricingFares = () => {
                         : 'bg-white border-black/30 text-black hover:bg-gray-50'
                     }`}
                   >
-                    {cat.name}
+                    {cat.name} ({((globalConfig.vehicleMultipliers as Record<string, number>)[cat.id] ?? cat.defaultMultiplier).toFixed(2).replace(/\.00$/, '.0')}×)
                   </button>
                 ))}
               </div>
@@ -673,23 +716,37 @@ const PricingFares = () => {
           {(() => {
             const subDist = simDistance * globalConfig.distanceRate;
             const subTime = simDuration * globalConfig.timeRate;
-            const baseRaw = globalConfig.baseFare + subDist + subTime;
-            const baseFloored = Math.max(globalConfig.minFare, baseRaw);
-            const multiplier = (globalConfig.vehicleMultipliers as Record<string, number>)[simCategory] || 1.0;
+            const preview = computeUnifiedFarePreview({
+              distanceMiles: simDistance,
+              durationMinutes: simDuration,
+              carCategory: simCategory,
+              baseFare: globalConfig.baseFare,
+              distanceRate: globalConfig.distanceRate,
+              timeRate: globalConfig.timeRate,
+              minFare: globalConfig.minFare,
+              priorityFee: globalConfig.priorityFee,
+              petFee: globalConfig.petFee,
+              vehicleMultipliers: globalConfig.vehicleMultipliers,
+              isPriority: simPriority,
+              isPetFriendly: simPet,
+              surgeModel: "fixed",
+              surgeMultiplier: 1.0,
+              surgeFixedAmount: 0,
+            });
+            const multiplier = preview.catMultiplier;
             const catMinFare = globalConfig.minFare * multiplier;
-            const multipliedFare = baseFloored * multiplier;
-            const vehicleSubtotal = Math.max(multipliedFare, catMinFare);
-            const priorityAdd = simPriority ? globalConfig.priorityFee : 0;
-            const petAdd = simPet ? globalConfig.petFee : 0;
+            const vehicleSubtotal = preview.baseCalc + preview.vehicleDelta;
+            const priorityAdd = preview.priorityAdd;
+            const petAdd = preview.petAdd;
             const waitAdd = simPaidWaitMins * globalConfig.waitRatePerMinute;
-            const finalFareExclTip = vehicleSubtotal + priorityAdd + petAdd + waitAdd;
+            const finalFareExclTip = preview.totalEstimate + waitAdd;
             const effectiveTip = Math.min(simTip, globalConfig.maxTipGbp);
             const totalCustomerFare = finalFareExclTip + effectiveTip;
             const platformFee = Math.min(finalFareExclTip, finalFareExclTip * (globalConfig.commissionRate / 100) + globalConfig.fixedTripFee);
             const driverPayout = (finalFareExclTip - platformFee) + effectiveTip;
             const goldPlatformFee = Math.min(finalFareExclTip, finalFareExclTip * (globalConfig.goldCommissionRate / 100));
             const goldDriverPayout = (finalFareExclTip - goldPlatformFee) + effectiveTip;
-            const isMinFareApplied = catMinFare > baseRaw * multiplier;
+            const isMinFareApplied = catMinFare > (globalConfig.baseFare + subDist + subTime) * multiplier;
 
             return (
               <div className="bg-gray-50 border border-black rounded-xl p-5 flex flex-col justify-between">

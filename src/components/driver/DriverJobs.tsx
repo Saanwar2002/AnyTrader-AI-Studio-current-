@@ -300,19 +300,29 @@ export default function DriverJobs({ onClose }: { onClose?: () => void }) {
                               {job.isPriority && (
                                 <div className="flex justify-between text-xs text-[#00E5FF]">
                                   <span>Priority Booking:</span>
-                                  <span className="font-bold">+£3.00</span>
+                                  <span className="font-bold">+£{Number(job.priorityFee ?? 3).toFixed(2)}</span>
                                 </div>
                               )}
-                              {job.surgeModel && (
-                                <div className="flex justify-between text-xs text-[#FF9500]">
-                                  <span>Surge ({job.surgeModel === 'fixed' ? 'Fixed' : (job.surgeMultiplier || '1.4') + 'x'}):</span>
-                                  <span className="font-bold">+£{job.surgeModel === 'fixed' ? (Number(job.surgeFixed || 2.0)).toFixed(2) : Math.max(0, (Number(job.fareEstimate || 0) - Number(job.baseCalc || 0))).toFixed(2)}</span>
-                                </div>
-                              )}
+                              {(() => {
+                                const fixedSurge = Number(job.surgeFixedAmount ?? job.surgeFixed ?? 0);
+                                const multSurge = Number(job.surgeMultiplier ?? 1);
+                                const hasFixedSurge = job.surgeModel === "fixed" && fixedSurge > 0;
+                                const hasMultSurge = job.surgeModel !== "fixed" && multSurge > 1.0;
+                                if (!hasFixedSurge && !hasMultSurge) return null;
+                                const surgeDisplayAmount = hasFixedSurge
+                                  ? fixedSurge
+                                  : Math.max(0, Number(job.fareEstimate || 0) - Number(job.baseCalc || 0));
+                                return (
+                                  <div className="flex justify-between text-xs text-[#FF9500]">
+                                    <span>Surge ({hasFixedSurge ? "Fixed" : `${multSurge.toFixed(2).replace(/\.00$/, "")}x`}):</span>
+                                    <span className="font-bold">+£{surgeDisplayAmount.toFixed(2)}</span>
+                                  </div>
+                                );
+                              })()}
                               {isAbandoned && (
                                 <div className="flex justify-between text-xs text-[#FF3B30]">
                                   <span>Abandonment Fee:</span>
-                                  <span className="font-bold">+£5.00</span>
+                                  <span className="font-bold">+£{Number(job.abandonmentFee ?? 5).toFixed(2)}</span>
                                 </div>
                               )}
                               

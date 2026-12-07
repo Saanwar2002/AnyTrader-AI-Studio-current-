@@ -5,7 +5,7 @@ import {
   Map as MapIcon, Compass, AlertCircle, Save, Check,
   Target, ShieldCheck, HelpCircle, Edit2, CheckCircle, Search
 } from "lucide-react";
-import { db, collection, doc, onSnapshot, getDoc, setDoc, updateDoc, query, where, limit } from "@/src/firebase";
+import { auth, db, collection, doc, onSnapshot, getDoc, setDoc, updateDoc, query, where, limit } from "@/src/firebase";
 import { GoogleMap, useJsApiLoader, MarkerF, CircleF, InfoWindowF, OverlayViewF, OverlayView } from "@react-google-maps/api";
 import { getGoogleMapsApiKey } from "@/src/lib/capacitor";
 import { toast } from "sonner";
@@ -347,9 +347,23 @@ export default function ZonesGeofences() {
       await setDoc(doc(db, "platform_config", "rides"), {
         surgeRules: surgeConfig.surgeRules,
         surgeEnabled: surgeConfig.surgeEnabled,
-        surgeModel: surgeConfig.surgeModel
+        surgeModel: surgeConfig.surgeModel,
+        updatedAt: new Date().toISOString(),
       }, { merge: true });
-      toast.success("Platform surge thresholds synchronized successfully");
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : "";
+      if (idToken) {
+        await fetch("/api/admin/rides/invalidate-demand-cache", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${idToken}` },
+        }).catch(() => {});
+      }
+      if (surgeConfig.surgeEnabled) {
+        const freshZones = await fetchLiveDemandZones();
+        setDemandZones(freshZones);
+      } else {
+        setDemandZones([]);
+      }
+      toast.success("Platform surge thresholds synchronized live");
     } catch (error) {
       console.error(error);
       toast.error("Failed to update general rules");

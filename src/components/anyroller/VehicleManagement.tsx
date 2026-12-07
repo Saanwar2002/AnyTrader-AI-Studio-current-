@@ -6,15 +6,19 @@ import {
   X, UserCheck, Star, Activity, Info, Dog, Leaf
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
+import {
+  CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
+  normalizeVehicleCategoriesList,
+  resolveVehicleMultipliers,
+} from "../../lib/anyrollerVehicleAndFare";
 
 const CATEGORIES = [
-  { id: 'standard', name: 'Standard', icon: Car, desc: 'Everyday rides (4 seats)' },
+  { id: 'standard', name: 'Standard Car', icon: Car, desc: 'Everyday rides (4 seats)' },
   { id: 'electric', name: 'Electric', icon: Leaf, desc: 'Zero-emission electric vehicles' },
-  { id: 'executive', name: 'Executive', icon: Shield, desc: 'Premium vehicles for business' },
-  { id: 'luxury', name: 'Luxury', icon: Star, desc: 'High-end luxury vehicles' },
-  { id: '6seater', name: '6-Seater', icon: UserCheck, desc: 'Large capacity vehicles' },
-  { id: '8seater', name: '8-Seater', icon: UserCheck, desc: 'Extra large capacity vehicles' },
-  { id: 'wav', name: 'WAV', icon: Activity, desc: 'Fully accessible vehicles' },
+  { id: 'luxury', name: 'Luxur', icon: Star, desc: 'High-end premium luxury vehicles' },
+  { id: '6seater', name: '6-Seater XL', icon: UserCheck, desc: 'Large capacity vehicles (up to 6)' },
+  { id: '8seater', name: '8-Seater Max', icon: UserCheck, desc: 'Extra large capacity minibuses (up to 8)' },
+  { id: 'wav', name: 'Wheelchair WAV', icon: Activity, desc: 'Fully wheelchair accessible vehicles' },
 ];
 
 export default function VehicleManagement() {
@@ -23,16 +27,20 @@ export default function VehicleManagement() {
   const [searchTerm, setSearchTerm] = useState("");
   const [filterMode, setFilterMode] = useState<"all" | "pending">("all");
   const [selectedCatFilter, setSelectedCatFilter] = useState<string>("all");
+  const [liveMultipliers, setLiveMultipliers] = useState<Record<string, number>>({ ...CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS });
+  const [livePetFee, setLivePetFee] = useState<number>(3.0);
   
   const [selectedDriver, setSelectedDriver] = useState<any | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
-    const unsubUsers = onSnapshot(query(collection(db, "users"), limit(100)), (snapshot) => {
-      const allUsers = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() as any }));
-      // Filter for drivers
+    const unsubUsers = onSnapshot(query(collection(db, "users"), limit(150)), (snapshot) => {
+      const allUsers = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() as any }));
+      // Filter for all AnyRoller driver roles (including fleet_driver / taxi_driver)
       const drivers = allUsers.filter(u => 
         u.role === "driver" || 
+        u.role === "fleet_driver" ||
+        u.role === "taxi_driver" ||
         (u.memberId && u.memberId.startsWith("D-")) || 
         u.isDriver
       );
@@ -40,7 +48,20 @@ export default function VehicleManagement() {
       setLoading(false);
     });
 
-    return () => unsubUsers();
+    const unsubConfig = onSnapshot(doc(db, "platform_config", "rides"), (snap) => {
+      if (snap.exists()) {
+        const d = snap.data();
+        setLiveMultipliers(resolveVehicleMultipliers(d));
+        if (d.petFee !== undefined && Number.isFinite(Number(d.petFee))) {
+          setLivePetFee(Math.max(0, Number(d.petFee)));
+        }
+      }
+    });
+
+    return () => {
+      unsubUsers();
+      unsubConfig();
+    };
   }, []);
 
   const changeFilterMode = (mode: "all" | "pending") => {
@@ -52,11 +73,15 @@ export default function VehicleManagement() {
     setIsSaving(true);
     try {
       const driver = users.find(u => u.id === driverId);
-      const originalRequested = driver?.requestedVehicleCategories || [];
-      const newRequested = originalRequested.filter((c: string) => !clearRequested.includes(c));
+      const originalRequested = normalizeVehicleCategoriesList(driver?.requestedVehicleCategories || []);
+      const normalizedClear = normalizeVehicleCategoriesList(clearRequested);
+      const newRequested = originalRequested.filter((c) => !normalizedClear.includes(c));
+      const normalizedUpdated = normalizeVehicleCategoriesList(updatedCategories);
+      const finalCats = normalizedUpdated.length > 0 ? normalizedUpdated : ["standard"];
 
       await updateDoc(doc(db, "users", driverId), {
-        vehicleCategories: updatedCategories,
+        vehicleCategories: finalCats,
+        vehicleCategory: finalCats[0],
         requestedVehicleCategories: newRequested,
         isPetFriendly: isPetFriendly
       });
@@ -68,10 +93,22 @@ export default function VehicleManagement() {
     }
   };
 
+  const getDriverApprovedCats = (driver: any): string[] => {
+    const raw = Array.isArray(driver.vehicleCategories) && driver.vehicleCategories.length > 0
+      ? driver.vehicleCategories
+      : [driver.vehicleCategory || "standard"];
+    const normalized = normalizeVehicleCategoriesList(raw);
+    return normalized.length > 0 ? normalized : ["standard"];
+  };
+
+  const getDriverRequestedCats = (driver: any): string[] => {
+    return normalizeVehicleCategoriesList(driver.requestedVehicleCategories || []);
+  };
+
   const getCategoryCount = (catId: string) => {
     const baseDrivers = users.filter(driver => {
       if (filterMode === "pending") {
-        return driver.requestedVehicleCategories && driver.requestedVehicleCategories.length > 0;
+        return getDriverRequestedCats(driver).length > 0;
       }
       return true;
     });
@@ -80,18 +117,16 @@ export default function VehicleManagement() {
     if (catId === "pet_friendly") return baseDrivers.filter(u => u.isPetFriendly).length;
     return baseDrivers.filter(driver => {
       if (filterMode === "pending") {
-        const requested = driver.requestedVehicleCategories || [];
-        return requested.includes(catId);
+        return getDriverRequestedCats(driver).includes(catId);
       } else {
-        const driverCats = driver.vehicleCategories || [driver.vehicleCategory || "standard"];
-        return driverCats.includes(catId);
+        return getDriverApprovedCats(driver).includes(catId);
       }
     }).length;
   };
 
   const filteredDrivers = users.filter(driver => {
     const searchLower = searchTerm.toLowerCase();
-    const hasPending = driver.requestedVehicleCategories && driver.requestedVehicleCategories.length > 0;
+    const hasPending = getDriverRequestedCats(driver).length > 0;
     
     if (filterMode === "pending" && !hasPending) return false;
 
@@ -100,16 +135,15 @@ export default function VehicleManagement() {
         if (!driver.isPetFriendly) return false;
       } else {
         if (filterMode === "pending") {
-          const requested = driver.requestedVehicleCategories || [];
-          if (!requested.includes(selectedCatFilter)) return false;
+          if (!getDriverRequestedCats(driver).includes(selectedCatFilter)) return false;
         } else {
-          const driverCats = driver.vehicleCategories || [driver.vehicleCategory || "standard"];
-          if (!driverCats.includes(selectedCatFilter)) return false;
+          if (!getDriverApprovedCats(driver).includes(selectedCatFilter)) return false;
         }
       }
     }
 
     return (
+      !searchLower ||
       driver.name?.toLowerCase().includes(searchLower) ||
       driver.email?.toLowerCase().includes(searchLower) ||
       driver.vehicle?.toLowerCase().includes(searchLower) ||
@@ -128,7 +162,7 @@ export default function VehicleManagement() {
             Vehicle Approvals & Classes
           </h1>
           <p className="text-slate-500 text-sm mt-1">
-            Assign transport classes (Executive, Luxury) to driver vehicles.
+            Assign the 6 canonical transport classes (Standard Car, Electric, Luxur, 6-Seater XL, 8-Seater Max, Wheelchair WAV) to driver vehicles.
           </p>
         </div>
         
@@ -232,8 +266,8 @@ export default function VehicleManagement() {
               </thead>
               <tbody className="divide-y divide-black/5">
                 {filteredDrivers.map(driver => {
-                  const hasPending = driver.requestedVehicleCategories && driver.requestedVehicleCategories.length > 0;
-                  const categories = driver.vehicleCategories || [driver.vehicleCategory || "standard"];
+                  const hasPending = getDriverRequestedCats(driver).length > 0;
+                  const categories = getDriverApprovedCats(driver);
 
                   return (
                     <motion.tr 
@@ -334,6 +368,8 @@ export default function VehicleManagement() {
         {selectedDriver && (
           <VehicleClassModal 
             driver={selectedDriver}
+            liveMultipliers={liveMultipliers}
+            livePetFee={livePetFee}
             onClose={() => setSelectedDriver(null)}
             onSave={handleSaveCategories}
             isSaving={isSaving}
@@ -344,11 +380,15 @@ export default function VehicleManagement() {
   );
 }
 
-function VehicleClassModal({ driver, onClose, onSave, isSaving }: { driver: any, onClose: () => void, onSave: (driverId: string, updatedCategories: string[], clearRequested: string[], isPetFriendly: boolean) => void, isSaving: boolean }) {
-  const currentCats = driver.vehicleCategories || [driver.vehicleCategory || "standard"];
-  const pendingCats = driver.requestedVehicleCategories || [];
+function VehicleClassModal({ driver, liveMultipliers, livePetFee, onClose, onSave, isSaving }: { driver: any, liveMultipliers: Record<string, number>, livePetFee: number, onClose: () => void, onSave: (driverId: string, updatedCategories: string[], clearRequested: string[], isPetFriendly: boolean) => void, isSaving: boolean }) {
+  const currentCats = normalizeVehicleCategoriesList(
+    Array.isArray(driver.vehicleCategories) && driver.vehicleCategories.length > 0
+      ? driver.vehicleCategories
+      : [driver.vehicleCategory || "standard"]
+  );
+  const pendingCats = normalizeVehicleCategoriesList(driver.requestedVehicleCategories || []);
   
-  const [localCategories, setLocalCategories] = useState<string[]>(currentCats);
+  const [localCategories, setLocalCategories] = useState<string[]>(currentCats.length > 0 ? currentCats : ["standard"]);
   const [localPetFriendly, setLocalPetFriendly] = useState<boolean>(!!driver.isPetFriendly);
 
   const toggleCategory = (catId: string) => {
@@ -411,7 +451,7 @@ function VehicleClassModal({ driver, onClose, onSave, isSaving }: { driver: any,
               </div>
               <div className="pr-12">
                 <p className={`font-bold ${localPetFriendly ? 'text-emerald-900' : 'text-slate-700'}`}>Allow Pet Friendly Jobs</p>
-                <p className="text-xs text-slate-500 mt-0.5">Allow this vehicle to accept passengers traveling with pets (+£3 fare bonus)</p>
+                <p className="text-xs text-slate-500 mt-0.5">Allow this vehicle to accept passengers traveling with pets (+£{livePetFee.toFixed(2)} fare bonus)</p>
               </div>
               <div className="absolute top-1/2 -translate-y-1/2 right-4">
                 <div className={`w-10 h-6 rounded-full transition-colors relative shadow-inner shrink-0 ${localPetFriendly ? 'bg-emerald-600' : 'bg-slate-200'}`}>
@@ -422,11 +462,12 @@ function VehicleClassModal({ driver, onClose, onSave, isSaving }: { driver: any,
           </div>
 
           <div className="space-y-4">
-            <h4 className="text-[10px] font-black uppercase text-slate-400 tracking-widest px-1">Available Classes</h4>
+            <h4 className="text-[10px] font-black uppercase text-slate-400 tracking-widest px-1">Available Classes (Live Admin Multipliers)</h4>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {CATEGORIES.map(cat => {
                 const isSelected = localCategories.includes(cat.id);
-                const isPending = pendingCats.includes(cat.id);
+                const isPending = (pendingCats as string[]).includes(cat.id);
+                const mult = liveMultipliers[cat.id] ?? 1.0;
                 
                 return (
                   <button
@@ -442,8 +483,9 @@ function VehicleClassModal({ driver, onClose, onSave, isSaving }: { driver: any,
                       <cat.icon className="w-5 h-5" />
                     </div>
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <p className={`font-bold ${isSelected ? 'text-black' : 'text-slate-700'}`}>{cat.name}</p>
+                        <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-black/20">{mult.toFixed(2).replace(/\.00$/, '.0')}×</span>
                         {isPending && !isSelected && (
                           <span className="text-[9px] px-1.5 py-0.5 rounded-sm font-black uppercase bg-amber-100 text-amber-700">Requested</span>
                         )}
@@ -470,8 +512,8 @@ function VehicleClassModal({ driver, onClose, onSave, isSaving }: { driver: any,
           <div className="mt-6 bg-blue-50 border border-blue-100 rounded-xl p-4 flex gap-3 text-blue-800 text-xs font-medium">
             <Info className="w-4 h-4 flex-shrink-0 mt-0.5" />
             <p>
-              Executive and Luxury vehicles require higher standards of maintenance, interior quality, and year of manufacture. 
-              Only approve these requests if the vehicle meets the strict AnyRoller premium guidelines.
+              Luxur and Wheelchair WAV vehicles require higher standards of maintenance, interior quality, and accessibility compliance. 
+              Only approve these requests if the vehicle meets AnyRoller fleet guidelines.
             </p>
           </div>
         </div>

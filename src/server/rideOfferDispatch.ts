@@ -42,6 +42,12 @@ import {
   normalizeUidList,
 } from "../lib/rideAccountGuards.ts";
 import { computeLiveDemandZonesAndSurge } from "./anyrollerTerminalSync.ts";
+import {
+  estimateRealisticDurationFloorMinutes,
+  estimateRoadAdjustedPickupEtaMins,
+  normalizeVehicleCategoryId,
+  resolveUnifiedWaitPolicy,
+} from "../lib/anyrollerVehicleAndFare.ts";
 
 const ALLOWED_WAIT_TOLERANCES = new Set(["any", "5", "10", "15", "20", "30"]);
 
@@ -56,6 +62,7 @@ export const OFFER_EXPIRY_MS = 35_000;
 export const EXCLUSIVE_OFFER_TIMEOUT_MS = 15_000;
 export const DRIVER_HEARTBEAT_STALE_MS = 10 * 60 * 1000;
 export const STACKING_DROPOFF_MAX_MILES = 3.5;
+export const STACKING_MAX_REMAINING_ACTIVE_MILES = 5.0;
 export const SCHEDULED_DISPATCH_WINDOW_MS = 25 * 60 * 1000;
 export const DEFAULT_MAX_DAILY_DRIVER_HOURS = 12;
 export const BROADCAST_FALLBACK_MAX_DRIVERS = 5;
@@ -80,14 +87,23 @@ export interface SanitizedNearbyDriverPin {
   distanceMiles: number;
 }
 
+export interface CategoryAvailabilitySummary {
+  availableCount: number;
+  availableSoonCount: number;
+  estimatedEtaMins: number | null;
+}
+
 export interface GetNearbyDriversInput {
   db: any;
   lat: number;
   lng: number;
+  dropoffLat?: number;
+  dropoffLng?: number;
   radiusMiles?: number;
   vehicleCategory?: string;
   isPetFriendly?: boolean;
   excludeUid?: string;
+  excludeDriverId?: string;
   maxResults?: number;
   nowMs?: number;
 }
@@ -149,9 +165,9 @@ function parseTimestampMs(ts: any): number | null {
 }
 
 function normalizeCategory(value: any): string {
-  return String(value || "standard")
-    .trim()
-    .toLowerCase();
+  const raw = String(value || "").trim().toLowerCase();
+  if (!raw || raw === "any" || raw === "all") return raw || "standard";
+  return normalizeVehicleCategoryId(raw);
 }
 
 function extractDriverCategories(
@@ -270,6 +286,7 @@ export interface FairnessScoreResult {
  */
 export function computeDriverFairnessScore(params: {
   distanceMiles: number;
+  remainingActiveLegMiles?: number;
   metricsData?: Record<string, any> | null;
   userData?: Record<string, any> | null;
   trackingData?: Record<string, any> | null;
@@ -293,8 +310,14 @@ export function computeDriverFairnessScore(params: {
 
   const fairDistributionEnabled = ridesConfig?.driverFairDistribution !== false;
   const safeDist = Number.isFinite(distanceMiles) && distanceMiles >= 0 ? distanceMiles : 15;
-  // 1. Proximity (0..1): 0 mi -> 1.0, 1 mi -> 0.5, 3 mi -> 0.25, 9 mi -> 0.1
-  const proximityNorm = 1 / (safeDist + 1);
+  // 1. Proximity (0..1): factor remaining active leg for stacked drivers so nearby free drivers
+  // are fairly prioritized over busy drivers still miles from finishing their current dropoff.
+  const remainingActiveMiles =
+    isStacked && Number.isFinite(Number(params.remainingActiveLegMiles))
+      ? Math.max(0, Number(params.remainingActiveLegMiles))
+      : 0;
+  const effectiveProximityDist = safeDist + remainingActiveMiles;
+  const proximityNorm = 1 / (effectiveProximityDist + 1);
 
   // 2. Earnings Fairness (0..1): £0 -> 1.0, £100 -> 0.5, £300 -> 0.25
   const dailyEarnings = Math.max(
@@ -355,7 +378,7 @@ export function computeDriverFairnessScore(params: {
         efficiencyNorm = 1.0;
       }
     }
-  } else if (isStacked && safeDist <= 1.5) {
+  } else if (isStacked && safeDist <= 1.5 && remainingActiveMiles <= 2.5) {
     efficiencyNorm = 0.85;
   }
 
@@ -372,7 +395,8 @@ export function computeDriverFairnessScore(params: {
   const routeEfficiency = Math.round(efficiencyNorm * 10 * 100) / 100;
 
   // Live Admin PrioritySettings bonuses (wired from PrioritySettings.tsx -> platform_config/rides)
-  let policyBonus = 0;
+  // Slight preference for immediately available drivers over busy drivers still finishing a dropoff.
+  let policyBonus = isStacked ? -6 : 0;
 
   // Newcomer Driver Boost
   if (ridesConfig?.driverNewcomerBoost === true) {
@@ -448,8 +472,9 @@ export function evaluateDriverOfferCandidate(params: {
   userData?: Record<string, any> | null;
   maxDailyDriverHours?: number;
   maxPendingPlatformFeesGbp?: number;
+  maxRemainingActiveMiles?: number;
   ignoreWaitTolerance?: boolean;
-}): { eligible: boolean; distanceMiles: number; reason?: string } {
+}): { eligible: boolean; distanceMiles: number; remainingActiveLegMiles?: number; reason?: string } {
   const {
     driverUid,
     trackingData,
@@ -576,15 +601,21 @@ export function evaluateDriverOfferCandidate(params: {
   let remainingActiveLegMiles = 0;
 
   if (isBusyOnRide) {
+    // Prevent double-stacking: never offer a second stacked job if the driver already has a queued ride.
+    if (typeof trackingData.queuedRideId === "string" && trackingData.queuedRideId.trim().length > 0) {
+      return { eligible: false, distanceMiles, remainingActiveLegMiles: 0, reason: "already_has_queued_ride" };
+    }
+    const profileExplicitlyDisabled = userData?.isStackingEnabled === false;
     const canStack =
-      trackingData.isStackingEnabled === true || trackingData.allowJobStacking === true;
+      !profileExplicitlyDisabled &&
+      (trackingData.isStackingEnabled === true || trackingData.allowJobStacking === true);
     if (!canStack) {
-      return { eligible: false, distanceMiles, reason: "busy_no_stacking" };
+      return { eligible: false, distanceMiles, remainingActiveLegMiles: 0, reason: "busy_no_stacking" };
     }
     const activeDropoffLat = Number(trackingData.dropoffLat);
     const activeDropoffLng = Number(trackingData.dropoffLng);
     if (!Number.isFinite(activeDropoffLat) || !Number.isFinite(activeDropoffLng)) {
-      return { eligible: false, distanceMiles, reason: "stacking_missing_dropoff" };
+      return { eligible: false, distanceMiles, remainingActiveLegMiles: 0, reason: "stacking_missing_dropoff" };
     }
     remainingActiveLegMiles = calculateHaversineMiles(
       driverLat,
@@ -592,6 +623,18 @@ export function evaluateDriverOfferCandidate(params: {
       activeDropoffLat,
       activeDropoffLng
     );
+    const maxRemainingMiles =
+      Number.isFinite(Number(params.maxRemainingActiveMiles)) && Number(params.maxRemainingActiveMiles) > 0
+        ? Number(params.maxRemainingActiveMiles)
+        : STACKING_MAX_REMAINING_ACTIVE_MILES;
+    if (remainingActiveLegMiles > maxRemainingMiles) {
+      return {
+        eligible: false,
+        distanceMiles,
+        remainingActiveLegMiles,
+        reason: "stacking_active_trip_too_long",
+      };
+    }
     const dropoffToNextPickup = calculateHaversineMiles(
       activeDropoffLat,
       activeDropoffLng,
@@ -599,21 +642,28 @@ export function evaluateDriverOfferCandidate(params: {
       pickupLng
     );
     if (dropoffToNextPickup > STACKING_DROPOFF_MAX_MILES) {
-      return { eligible: false, distanceMiles: dropoffToNextPickup, reason: "stacking_too_far" };
+      return {
+        eligible: false,
+        distanceMiles: dropoffToNextPickup,
+        remainingActiveLegMiles,
+        reason: "stacking_too_far",
+      };
     }
     distanceMiles = dropoffToNextPickup;
   }
 
   if (distanceMiles > radiusMiles) {
-    return { eligible: false, distanceMiles, reason: "out_of_radius" };
+    return { eligible: false, distanceMiles, remainingActiveLegMiles, reason: "out_of_radius" };
   }
 
   // Passenger Wait Tolerance gate (Wave 1/2 only; relaxed in Wave 3 fallback)
   if (!ignoreWaitTolerance && rideData.waitTolerance && rideData.waitTolerance !== "any") {
     const toleranceMins = Number(rideData.waitTolerance);
     if (Number.isFinite(toleranceMins) && toleranceMins > 0) {
-      const estPickupMins =
-        distanceMiles * 3.3 + (isBusyOnRide ? remainingActiveLegMiles * 3.3 + 2 : 0);
+      const estPickupMins = estimateRoadAdjustedPickupEtaMins(
+        distanceMiles + (isBusyOnRide ? remainingActiveLegMiles : 0),
+        isBusyOnRide ? { isFinishingTrip: true, finishingTripBufferMins: 2 } : undefined
+      );
       if (estPickupMins > toleranceMins + 2) {
         return { eligible: false, distanceMiles, reason: "exceeds_wait_tolerance" };
       }
@@ -626,12 +676,13 @@ export function evaluateDriverOfferCandidate(params: {
     return { eligible: false, distanceMiles, reason: "category_mismatch" };
   }
 
+  // Strict Pet-Friendly opt-in parity across nearby-drivers, dispatch, and accept
   const driverPetFriendly =
-    userData?.isPetFriendly ??
-    userData?.petFriendly ??
-    trackingData.isPetFriendly ??
-    trackingData.petFriendly;
-  if (rideData.isPetFriendly === true && driverPetFriendly === false) {
+    userData?.isPetFriendly === true ||
+    userData?.petFriendly === true ||
+    trackingData.isPetFriendly === true ||
+    trackingData.petFriendly === true;
+  if (rideData.isPetFriendly === true && !driverPetFriendly) {
     return { eligible: false, distanceMiles, reason: "not_pet_friendly" };
   }
 
@@ -704,7 +755,7 @@ export function evaluateDriverOfferCandidate(params: {
     }
   }
 
-  return { eligible: true, distanceMiles };
+  return { eligible: true, distanceMiles, remainingActiveLegMiles };
 }
 
 /**
@@ -717,19 +768,35 @@ export async function getSanitizedNearbyDrivers(
   success: true;
   drivers: SanitizedNearbyDriverPin[];
   count: number;
+  freeDriversCount: number;
+  fastestFreeDriverEtaMins: number | null;
   availableSoonCount: number;
   availableCategories: string[];
   estimatedWaitEta: number | null;
+  categoryAvailability: Record<string, CategoryAvailabilitySummary>;
 }> {
-  const { db, lat, lng, vehicleCategory, isPetFriendly, excludeUid } = input;
+  const { db, lat, lng, dropoffLat, dropoffLng, vehicleCategory, isPetFriendly, excludeUid, excludeDriverId } = input;
   if (!db) throw new BadRequestError("Database backend unavailable.");
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
     throw new BadRequestError("Valid latitude and longitude coordinates are required.");
   }
 
+  const hasValidDropoff =
+    Number.isFinite(Number(dropoffLat)) &&
+    Number.isFinite(Number(dropoffLng)) &&
+    Math.abs(Number(dropoffLat)) <= 90 &&
+    Math.abs(Number(dropoffLng)) <= 180;
+  const parsedDropoffLat = hasValidDropoff ? Number(dropoffLat) : null;
+  const parsedDropoffLng = hasValidDropoff ? Number(dropoffLng) : null;
+
+  const ridesConfig = await loadRidesFareConfig(db).catch(() => null);
+  const configuredRadius = ridesConfig?.dispatchRadiusMiles ?? 10;
+  const maxPendingFeesGbp = ridesConfig?.maxPendingPlatformFeesGbp ?? 50;
+  const maxDailyDriverHours = ridesConfig?.maxDailyDriverHours ?? DEFAULT_MAX_DAILY_DRIVER_HOURS;
+
   const radiusMiles = Math.min(
     MAX_OFFER_RADIUS_MILES,
-    Math.max(0.5, Number(input.radiusMiles) || 10)
+    Math.max(0.5, Number(input.radiusMiles) || configuredRadius || 10)
   );
   const maxResults = Math.min(50, Math.max(1, Math.floor(Number(input.maxResults) || 25)));
   const nowMs = input.nowMs ?? Date.now();
@@ -746,17 +813,45 @@ export async function getSanitizedNearbyDrivers(
   const docs = snapshot?.docs || [];
   const pins: SanitizedNearbyDriverPin[] = [];
   const categorySet = new Set<string>();
+  const categoryAvailability: Record<string, CategoryAvailabilitySummary> = {};
   let availableSoonCount = 0;
+  let freeDriversCount = 0;
+  let fastestFreeDriverEtaMins: number | null = null;
   let minEtaMins: number | null = null;
 
-  // Batch-load users for suspension + mutual-block filtering (gracefully ignored if users absent in minimal unit tests)
+  const recordCategoryEta = (
+    catId: string,
+    eta: number,
+    isSoon: boolean
+  ) => {
+    categorySet.add(catId);
+    const existing = categoryAvailability[catId] || {
+      availableCount: 0,
+      availableSoonCount: 0,
+      estimatedEtaMins: null,
+    };
+    if (isSoon) existing.availableSoonCount += 1;
+    else existing.availableCount += 1;
+    if (existing.estimatedEtaMins === null || eta < existing.estimatedEtaMins) {
+      existing.estimatedEtaMins = eta;
+    }
+    categoryAvailability[catId] = existing;
+  };
+
+  // Batch-load users & driver_metrics for full dispatch parity (gracefully ignored in minimal unit tests)
   const trackingDriverUids = docs
     .map((d: any) => String(d.id || (typeof d.data === "function" ? d.data()?.driverId : d.data?.driverId) || "").trim())
     .filter(Boolean);
   const lookupIds = excludeUid ? [...trackingDriverUids, excludeUid] : trackingDriverUids;
   let nearbyUsersMap = new Map<string, Record<string, any> | null>();
+  let nearbyMetricsMap = new Map<string, Record<string, any> | null>();
   try {
     nearbyUsersMap = await batchGetDocs(db, "users", lookupIds);
+  } catch {
+    // Non-fatal in minimal test doubles
+  }
+  try {
+    nearbyMetricsMap = await batchGetDocs(db, "driver_metrics", trackingDriverUids);
   } catch {
     // Non-fatal in minimal test doubles
   }
@@ -766,6 +861,7 @@ export async function getSanitizedNearbyDrivers(
     const data = typeof docSnap.data === "function" ? docSnap.data() : docSnap.data || {};
     const driverUid = docSnap.id || data.driverId;
     if (excludeUid && driverUid === excludeUid) continue;
+    if (excludeDriverId && driverUid === excludeDriverId) continue;
     if (data.isOnline !== true) continue;
     if (data.isLastJob === true || data.lastJobMode === true) continue;
     if (data.onBreak === true) continue;
@@ -776,7 +872,19 @@ export async function getSanitizedNearbyDrivers(
     if (driverUserData) {
       if (isUserAccountSuspended(driverUserData)) continue;
       if (driverUserData.driverApproved === false) continue;
+      if (driverUserData.isLastJob === true) continue;
+      if (driverUserData.chargesEnabled === false) continue;
+      const pendingFees = Number(driverUserData.pendingPlatformFees || 0);
+      if (Number.isFinite(pendingFees) && pendingFees >= maxPendingFeesGbp) continue;
+      if (findExpiredDriverDocuments(driverUserData, nowMs).length > 0) continue;
     }
+
+    const driverMetrics = driverUid ? nearbyMetricsMap.get(driverUid) : null;
+    if (driverMetrics) {
+      const hoursToday = Number(driverMetrics.hoursOnlineToday ?? driverMetrics.dailyHours ?? 0);
+      if (Number.isFinite(hoursToday) && hoursToday >= maxDailyDriverHours) continue;
+    }
+
     if (
       excludeUid &&
       areUsersMutuallyBlocked({
@@ -789,34 +897,95 @@ export async function getSanitizedNearbyDrivers(
       continue;
     }
 
-    if (isPetFriendly === true && data.isPetFriendly !== true && data.petFriendly !== true) {
+    const driverPetFriendly =
+      driverUserData?.isPetFriendly === true ||
+      driverUserData?.petFriendly === true ||
+      data.isPetFriendly === true ||
+      data.petFriendly === true;
+    if (isPetFriendly === true && !driverPetFriendly) {
       continue;
+    }
+
+    // Working zone parity (pickup + dropoff when known)
+    const isZoneEnabled =
+      data.zoneEnabled === true ||
+      data.zoneFilterEnabled === true ||
+      driverUserData?.zoneEnabled === true;
+    if (isZoneEnabled) {
+      const zoneLat = Number(data.zoneCenterLat ?? data.homeLat ?? driverUserData?.homeLat);
+      const zoneLng = Number(data.zoneCenterLng ?? data.homeLng ?? driverUserData?.homeLng);
+      const zoneRadius =
+        Number(data.zoneMaxDistance ?? data.zoneRadiusMiles ?? driverUserData?.zoneMaxDistance) || 5;
+      if (Number.isFinite(zoneLat) && Number.isFinite(zoneLng) && zoneRadius > 0) {
+        if (calculateHaversineMiles(lat, lng, zoneLat, zoneLng) > zoneRadius) continue;
+        if (
+          parsedDropoffLat !== null &&
+          parsedDropoffLng !== null &&
+          calculateHaversineMiles(parsedDropoffLat, parsedDropoffLng, zoneLat, zoneLng) > zoneRadius
+        ) {
+          continue;
+        }
+      }
+    }
+
+    // Destination mode parity (when dropoff is known)
+    const isDestMode =
+      data.destinationModeActive === true ||
+      data.destinationMode === true ||
+      driverUserData?.destinationModeActive === true;
+    if (isDestMode && parsedDropoffLat !== null && parsedDropoffLng !== null) {
+      const destLat = Number(data.homeLat ?? data.destinationLat ?? driverUserData?.homeLat);
+      const destLng = Number(data.homeLng ?? data.destinationLng ?? driverUserData?.homeLng);
+      if (Number.isFinite(destLat) && Number.isFinite(destLng)) {
+        const destRadius = Number(data.destinationRadiusMiles);
+        if (Number.isFinite(destRadius) && destRadius > 0) {
+          if (calculateHaversineMiles(parsedDropoffLat, parsedDropoffLng, destLat, destLng) > destRadius) {
+            continue;
+          }
+        } else {
+          const pickupToHome = calculateHaversineMiles(lat, lng, destLat, destLng);
+          const dropoffToHome = calculateHaversineMiles(parsedDropoffLat, parsedDropoffLng, destLat, destLng);
+          if (dropoffToHome > pickupToHome) continue;
+        }
+      }
     }
 
     const status = String(data.status || "available").toLowerCase();
     if (status === "busy") continue;
 
-    const categories = extractDriverCategories(data);
+    const categories = extractDriverCategories(data, driverUserData);
 
     if (status === "on_ride") {
-      const canStack = data.isStackingEnabled === true || data.allowJobStacking === true;
+      if (data.queuedRideId) continue;
+      const canStack =
+        data.isStackingEnabled === true ||
+        data.allowJobStacking === true ||
+        (data.isStackingEnabled === undefined && driverUserData?.isStackingEnabled === true);
       const dropLat = Number(data.dropoffLat);
       const dropLng = Number(data.dropoffLng);
       if (!canStack || !Number.isFinite(dropLat) || !Number.isFinite(dropLng)) continue;
 
       const dropToPickup = calculateHaversineMiles(lat, lng, dropLat, dropLng);
-      if (dropToPickup > radiusMiles) continue;
-      if (!matchesVehicleCategory(categories, vehicleCategory)) continue;
+      if (dropToPickup > STACKING_DROPOFF_MAX_MILES || dropToPickup > radiusMiles) continue;
 
-      categories.forEach((c) => categorySet.add(c));
-      availableSoonCount += 1;
       const curLat = Number(data.lat);
       const curLng = Number(data.lng);
       const legRemaining =
         Number.isFinite(curLat) && Number.isFinite(curLng)
           ? calculateHaversineMiles(curLat, curLng, dropLat, dropLng)
           : 0;
-      const eta = Math.max(1, Math.round(legRemaining * 4 + 3 + dropToPickup * 4));
+      if (legRemaining > STACKING_MAX_REMAINING_ACTIVE_MILES) continue;
+      const eta = estimateRoadAdjustedPickupEtaMins(dropToPickup + legRemaining, {
+        isFinishingTrip: true,
+        finishingTripBufferMins: 2,
+      });
+
+      // Record per-category availability BEFORE single-category filter so passenger pills show real counts & ETAs
+      categories.forEach((c) => recordCategoryEta(c, eta, true));
+
+      if (!matchesVehicleCategory(categories, vehicleCategory)) continue;
+
+      availableSoonCount += 1;
       if (minEtaMins === null || eta < minEtaMins) minEtaMins = eta;
       continue;
     }
@@ -828,10 +997,15 @@ export async function getSanitizedNearbyDrivers(
     const distanceMiles = calculateHaversineMiles(lat, lng, dLat, dLng);
     if (distanceMiles > radiusMiles) continue;
 
+    const eta = estimateRoadAdjustedPickupEtaMins(distanceMiles);
+    categories.forEach((c) => recordCategoryEta(c, eta, false));
+
     if (!matchesVehicleCategory(categories, vehicleCategory)) continue;
 
-    categories.forEach((c) => categorySet.add(c));
-    const eta = Math.max(1, Math.round(distanceMiles * 4));
+    freeDriversCount += 1;
+    if (fastestFreeDriverEtaMins === null || eta < fastestFreeDriverEtaMins) {
+      fastestFreeDriverEtaMins = eta;
+    }
     if (minEtaMins === null || eta < minEtaMins) minEtaMins = eta;
 
     pins.push({
@@ -853,9 +1027,12 @@ export async function getSanitizedNearbyDrivers(
     success: true,
     drivers: limited,
     count: limited.length,
+    freeDriversCount,
+    fastestFreeDriverEtaMins,
     availableSoonCount,
     availableCategories: Array.from(categorySet),
     estimatedWaitEta: minEtaMins,
+    categoryAvailability,
   };
 }
 
@@ -1028,6 +1205,7 @@ export async function dispatchRideOffersCommand(
     const isStacked = String(trackingData.status || "").toLowerCase() === "on_ride";
     const fairness = computeDriverFairnessScore({
       distanceMiles: fullEval.distanceMiles,
+      remainingActiveLegMiles: fullEval.remainingActiveLegMiles,
       metricsData,
       userData: { ...userData, uid: driverUid },
       trackingData,
@@ -1172,9 +1350,6 @@ export async function runFairnessDispatchForRide(params: {
     db,
     rideId,
     messagingClient,
-    maxDailyDriverHours = DEFAULT_MAX_DAILY_DRIVER_HOURS,
-    exclusiveTimeoutMs = EXCLUSIVE_OFFER_TIMEOUT_MS,
-    radiusMiles = DEFAULT_OFFER_RADIUS_MILES,
     nowMs = Date.now(),
     force = false,
   } = params;
@@ -1216,6 +1391,20 @@ export async function runFairnessDispatchForRide(params: {
       deliveredCount: 0,
     };
   }
+
+  // Honour live Admin dispatch controls unless caller passed explicit overrides
+  const maxDailyDriverHours =
+    params.maxDailyDriverHours !== undefined
+      ? params.maxDailyDriverHours
+      : ridesConfig.maxDailyDriverHours ?? DEFAULT_MAX_DAILY_DRIVER_HOURS;
+  const exclusiveTimeoutMs =
+    params.exclusiveTimeoutMs !== undefined
+      ? params.exclusiveTimeoutMs
+      : Math.max(5_000, Math.min(60_000, Number(ridesConfig.dispatchTimeoutSeconds || 15) * 1000));
+  const radiusMiles =
+    params.radiusMiles !== undefined
+      ? params.radiusMiles
+      : Math.min(MAX_OFFER_RADIUS_MILES, Math.max(1, Number(ridesConfig.dispatchRadiusMiles || DEFAULT_OFFER_RADIUS_MILES)));
 
   const passengerId = rideData.passengerId || rideData.riderId || rideData.userId || null;
   const attempts = Math.max(0, Math.floor(Number(rideData.dispatchAttempts || 0)));
@@ -1335,6 +1524,7 @@ export async function runFairnessDispatchForRide(params: {
     const isStacked = String(trackingData.status || "").toLowerCase() === "on_ride";
     const fairness = computeDriverFairnessScore({
       distanceMiles: evaluation.distanceMiles,
+      remainingActiveLegMiles: evaluation.remainingActiveLegMiles,
       metricsData,
       userData: { ...userData, uid: driverUid },
       trackingData,
@@ -2041,6 +2231,11 @@ export async function executePassengerUpdateRideCommand(
   stops: Array<{ address: string; coords: { lat: number; lng: number } }>;
   isActiveRideEdit: boolean;
   assignedDriverId?: string;
+  stackedUpdate?: {
+    queuedRideId: string;
+    queuedPassengerId: string | null;
+    addedDelayMins: number;
+  };
   shouldRedispatch: boolean;
 }> {
   const { db, caller, rideId, body } = input;
@@ -2054,6 +2249,41 @@ export async function executePassengerUpdateRideCommand(
   const isAdmin = caller.isAdmin === true || caller.admin === true;
   const rideRef = db.collection("ride_requests").doc(cleanRideId);
   const ridesConfig = await loadRidesFareConfig(db);
+
+  // Pre-compute server-authoritative surge outside the Firestore transaction for pre-accept edits
+  let precomputedPreAcceptSurge: {
+    surgeModel: "fixed" | "multiplier";
+    surgeMultiplier: number;
+    surgeFixedAmount: number;
+  } | null = null;
+  try {
+    const preSnap = await rideRef.get();
+    const preExists =
+      preSnap && (typeof preSnap.exists === "function" ? preSnap.exists() : preSnap.exists);
+    if (preExists) {
+      const preRide = (typeof preSnap.data === "function" ? preSnap.data() : preSnap.data) || {};
+      const preStatus = String(preRide.status || "pending").toLowerCase();
+      if (["draft", "pending", "searching", "offered"].includes(preStatus)) {
+        const pLat = Number(body.pickupLat ?? preRide.pickupLat);
+        const pLng = Number(body.pickupLng ?? preRide.pickupLng);
+        if (Number.isFinite(pLat) && Number.isFinite(pLng)) {
+          const liveSurge = await computeLiveDemandZonesAndSurge({
+            db,
+            ridesConfig,
+            pickupLat: pLat,
+            pickupLng: pLng,
+          });
+          precomputedPreAcceptSurge = {
+            surgeModel: liveSurge.surgeModel,
+            surgeMultiplier: liveSurge.surgeMultiplier,
+            surgeFixedAmount: liveSurge.surgeFixedAmount,
+          };
+        }
+      }
+    }
+  } catch {
+    // Non-fatal in minimal unit test doubles; falls back to existing ride surge inside tx
+  }
 
   return db.runTransaction(async (tx: any) => {
     const rideSnap = await tx.get(rideRef);
@@ -2094,7 +2324,9 @@ export async function executePassengerUpdateRideCommand(
 
     const assignedDriverId = isActive ? String(ride.driverId || ride.assignedDriverId || "").trim() : "";
     let driverCurrentCoords: { lat: number; lng: number } | null = null;
-    if (assignedDriverId && currentStatus === "in_progress") {
+    let stackedQueuedRideId: string | null = null;
+    let stackedQueuedPassengerId: string | null = null;
+    if (assignedDriverId && isActive) {
       try {
         const driverTrackingSnap = await tx.get(db.collection("live_tracking").doc(assignedDriverId));
         const trackingExists =
@@ -2109,6 +2341,19 @@ export async function executePassengerUpdateRideCommand(
               : driverTrackingSnap.data;
           if (td && Number.isFinite(Number(td.lat)) && Number.isFinite(Number(td.lng))) {
             driverCurrentCoords = { lat: Number(td.lat), lng: Number(td.lng) };
+          }
+          if (
+            td &&
+            typeof td.queuedRideId === "string" &&
+            td.queuedRideId.trim() &&
+            td.queuedRideId.trim() !== cleanRideId &&
+            (!td.activeRideId || td.activeRideId === cleanRideId)
+          ) {
+            stackedQueuedRideId = td.queuedRideId.trim();
+            stackedQueuedPassengerId =
+              typeof td.queuedPassengerId === "string" && td.queuedPassengerId.trim()
+                ? td.queuedPassengerId.trim()
+                : null;
           }
         }
       } catch {
@@ -2251,12 +2496,25 @@ export async function executePassengerUpdateRideCommand(
     );
     const nextDurationMinutes = Math.min(
       1440,
-      Math.max(clientDurationMinutes, Math.round(nextDistanceMiles * 2))
+      Math.max(clientDurationMinutes, estimateRealisticDurationFloorMinutes(nextDistanceMiles))
     );
 
-    const surgeModel = ride.surgeModel || body.surgeModel || "fixed";
-    const surgeMultiplier = Number(ride.surgeMultiplier ?? body.surgeMultiplier ?? 1.0);
-    const surgeFixedAmount = Number(ride.surgeFixedAmount ?? body.surgeFixedAmount ?? 0);
+    // Pre-accept edits use fresh server-authoritative surge (never client-supplied surge);
+    // Active rides keep their original locked surge from booking time.
+    const surgeModel: "fixed" | "multiplier" =
+      isPreAccept && precomputedPreAcceptSurge
+        ? precomputedPreAcceptSurge.surgeModel
+        : ride.surgeModel === "multiplier"
+          ? "multiplier"
+          : "fixed";
+    const surgeMultiplier =
+      isPreAccept && precomputedPreAcceptSurge
+        ? precomputedPreAcceptSurge.surgeMultiplier
+        : Number(ride.surgeMultiplier ?? 1.0);
+    const surgeFixedAmount =
+      isPreAccept && precomputedPreAcceptSurge
+        ? precomputedPreAcceptSurge.surgeFixedAmount
+        : Number(ride.surgeFixedAmount ?? 0);
 
     const { baseCalc, fareEstimate } = computeServerBookingFareEstimate({
       distanceMiles: nextDistanceMiles,
@@ -2329,6 +2587,9 @@ export async function executePassengerUpdateRideCommand(
       fareDeltaGbp,
       priorityFee: ridesConfig.priorityFee,
       petFee: ridesConfig.petFee,
+      surgeModel,
+      surgeMultiplier,
+      surgeFixedAmount,
       routePricingMode,
       carCategory: effectiveCategory,
       vehicleCategory: effectiveCategory,
@@ -2364,7 +2625,11 @@ export async function executePassengerUpdateRideCommand(
 
     tx.update(rideRef, patch);
 
-    // Keep assigned driver's live_tracking dropoff coords synced if active ride dropoff changed
+    // Keep assigned driver's live_tracking dropoff coords synced if active ride dropoff changed,
+    // and automatically propagate updated dropoff + delay alert to any stacked next ride.
+    let stackedUpdate:
+      | { queuedRideId: string; queuedPassengerId: string | null; addedDelayMins: number }
+      | undefined;
     if (assignedDriverId && Number.isFinite(nextDropoffLat) && Number.isFinite(nextDropoffLng)) {
       const driverTrackingRef = db.collection("live_tracking").doc(assignedDriverId);
       tx.set(
@@ -2376,6 +2641,35 @@ export async function executePassengerUpdateRideCommand(
         },
         { merge: true }
       );
+
+      if (stackedQueuedRideId) {
+        const prevDurationMins = Number(ride.durationMinutes || 0);
+        const durationIncreaseMins = Math.max(0, Math.round(nextDurationMinutes - prevDurationMins));
+        const prevDropLat = Number(ride.dropoffLat);
+        const prevDropLng = Number(ride.dropoffLng);
+        const dropoffShiftMiles =
+          Number.isFinite(prevDropLat) && Number.isFinite(prevDropLng)
+            ? calculateHaversineMiles(prevDropLat, prevDropLng, nextDropoffLat, nextDropoffLng)
+            : 0;
+        const shiftDelayMins =
+          dropoffShiftMiles >= 0.4 ? Math.max(1, Math.round(dropoffShiftMiles * 2.5)) : 0;
+        const addedDelayMins = Math.min(60, Math.max(durationIncreaseMins, shiftDelayMins));
+
+        const queuedPatch: Record<string, any> = {
+          stackedActiveDropoffLat: nextDropoffLat,
+          stackedActiveDropoffLng: nextDropoffLng,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        };
+        if (addedDelayMins >= 2) {
+          queuedPatch.stackedDriverDelay = addedDelayMins;
+        }
+        tx.update(db.collection("ride_requests").doc(stackedQueuedRideId), queuedPatch);
+        stackedUpdate = {
+          queuedRideId: stackedQueuedRideId,
+          queuedPassengerId: stackedQueuedPassengerId,
+          addedDelayMins,
+        };
+      }
     }
 
     return {
@@ -2396,6 +2690,7 @@ export async function executePassengerUpdateRideCommand(
       stops: nextStops,
       isActiveRideEdit: isActive,
       ...(assignedDriverId ? { assignedDriverId } : {}),
+      ...(stackedUpdate ? { stackedUpdate } : {}),
       shouldRedispatch,
     };
   });
@@ -2510,7 +2805,7 @@ export async function executeCreateRideBookingCommand(params: {
       : 0;
   const durationMinutes = Math.min(
     1440,
-    Math.max(clientDurationMinutes, Math.round(distanceMiles * 2))
+    Math.max(clientDurationMinutes, estimateRealisticDurationFloorMinutes(distanceMiles))
   );
 
   // Server-Authoritative Surge Calculation (never trust client-supplied surgeMultiplier/surgeFixedAmount)
@@ -2535,6 +2830,8 @@ export async function executeCreateRideBookingCommand(params: {
     surgeMultiplier,
     surgeFixedAmount,
   });
+
+  const waitPolicy = resolveUnifiedWaitPolicy(ridesConfig);
 
   const phoneDigits = String(userData.phone || userData.phoneNumber || body.passengerPhone || "").replace(/\D/g, "");
   const handshakeCode =
@@ -2564,6 +2861,8 @@ export async function executeCreateRideBookingCommand(params: {
     priorityFee: ridesConfig.priorityFee,
     petFee: ridesConfig.petFee,
     waitRatePerMinute: ridesConfig.waitRatePerMinute,
+    freeWaitMinutes: waitPolicy.freeWaitMinutes,
+    driverWaitTimeLimitMins: waitPolicy.driverWaitTimeLimitMins,
     surgeMultiplier,
     surgeModel,
     surgeFixedAmount,

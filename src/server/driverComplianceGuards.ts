@@ -8,6 +8,8 @@
  * 4. Server-timestamp bounded wait-time capping (`capPaidWaitSecondsAuthoritative`)
  */
 
+import { normalizeVehicleCategoryId } from "../lib/anyrollerVehicleAndFare.ts";
+
 export const MAX_PAID_WAIT_SECONDS = 7200;
 export const DEFAULT_FREE_WAIT_SECONDS = 180;
 export const DEFAULT_WAIT_CLOCK_SKEW_GRACE_SECONDS = 60;
@@ -129,9 +131,9 @@ export function findExpiredDriverDocuments(
 }
 
 function normalizeCategoryToken(value: any): string {
-  return String(value || "")
-    .trim()
-    .toLowerCase();
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  return normalizeVehicleCategoryId(raw);
 }
 
 function extractCategoriesFromRecord(record: Record<string, any> | null | undefined): string[] {

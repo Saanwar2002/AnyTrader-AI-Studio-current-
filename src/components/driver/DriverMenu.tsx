@@ -2,7 +2,7 @@ import React, { useState, useEffect } from "react";
 import { useAuth } from "../AuthProvider";
 import { usePortal } from "@/src/lib/PortalContext";
 import { useNavigate } from "react-router-dom";
-import { logout, db, doc, updateDoc } from "@/src/firebase";
+import { logout, db, doc, updateDoc, setDoc, serverTimestamp, onSnapshot } from "@/src/firebase";
 import { deleteField } from "firebase/firestore";
 import {
   ChevronRight,
@@ -37,6 +37,8 @@ import {
   Sparkles,
   AlertTriangle,
   Ban,
+  Dog,
+  Check,
 } from "lucide-react";
 import { cn } from "@/src/lib/utils";
 import { toast } from "sonner";
@@ -45,6 +47,12 @@ import {
   DriverCockpitPrefs,
   DriverMapTheme,
 } from "@/src/lib/driverCockpitPrefs";
+import {
+  CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
+  CANONICAL_VEHICLE_CATEGORIES,
+  normalizeVehicleCategoriesList,
+  resolveVehicleMultipliers,
+} from "@/src/lib/anyrollerVehicleAndFare";
 
 export interface DriverShiftSummary {
   durationText: string;
@@ -99,13 +107,58 @@ export default function DriverMenu({
   const [showFatigueModal, setShowFatigueModal] = useState(false);
   const [showMapThemeModal, setShowMapThemeModal] = useState(false);
   const [showBlockedPassengersModal, setShowBlockedPassengersModal] = useState(false);
+  const [showVehicleClassesModal, setShowVehicleClassesModal] = useState(false);
+  const [liveVehicleMultipliers, setLiveVehicleMultipliers] = useState<Record<string, number>>({
+    ...CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
+  });
+  const [livePetFeeGbp, setLivePetFeeGbp] = useState<number>(3);
+  const [requestedClassesDraft, setRequestedClassesDraft] = useState<string[]>([]);
+  const [savingRequestedClasses, setSavingRequestedClasses] = useState(false);
   const [unblockingPassengerUid, setUnblockingPassengerUid] = useState<string | null>(null);
   const blockedPassengers: string[] = Array.isArray((profile as any)?.blockedPassengers)
     ? (profile as any).blockedPassengers
     : [];
+  const approvedVehicleClasses = normalizeVehicleCategoriesList(
+    (profile as any)?.vehicleCategories || [(profile as any)?.vehicleCategory || "standard"]
+  );
   const [homeInput, setHomeInput] = useState("");
   const [suggestions, setSuggestions] = useState<any[]>([]);
   const [isGeocoding, setIsGeocoding] = useState(false);
+
+  const syncDriverLiveTracking = async (patch: Record<string, any>) => {
+    if (!user?.uid) return;
+    try {
+      await setDoc(
+        doc(db, "live_tracking", user.uid),
+        {
+          driverId: user.uid,
+          ...patch,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    } catch {
+      // Non-fatal if driver is currently offline or rules reject before first sync
+    }
+  };
+
+  useEffect(() => {
+    const unsub = onSnapshot(
+      doc(db, "platform_config", "rides"),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          setLiveVehicleMultipliers(resolveVehicleMultipliers(data));
+          const parsedPetFee = Number(data?.petFee);
+          if (Number.isFinite(parsedPetFee) && parsedPetFee >= 0) {
+            setLivePetFeeGbp(parsedPetFee);
+          }
+        }
+      },
+      () => {}
+    );
+    return () => unsub();
+  }, []);
 
   useEffect(() => {
     if (!homeInput || homeInput.length < 3) {
@@ -187,6 +240,11 @@ export default function DriverMenu({
           homeLng: lng(),
           destinationModeActive: true,
         });
+        await syncDriverLiveTracking({
+          homeLat: lat(),
+          homeLng: lng(),
+          destinationModeActive: true,
+        });
         toast.success("Home address set & Destination Mode ON");
         setShowHomeModal(false);
       }
@@ -203,10 +261,12 @@ export default function DriverMenu({
     if (!user?.uid) return;
     if (profile?.isLastJob) {
       updateDoc(doc(db, "users", user.uid), { isLastJob: false });
+      syncDriverLiveTracking({ isLastJob: false });
       setConfirmLastJob(false);
     } else {
       if (confirmLastJob) {
         updateDoc(doc(db, "users", user.uid), { isLastJob: true });
+        syncDriverLiveTracking({ isLastJob: true });
         setConfirmLastJob(false);
       } else {
         setConfirmLastJob(true);
@@ -444,6 +504,34 @@ export default function DriverMenu({
             : "bg-[#FF3B30]/10",
           alert: !profile?.documentsComplete,
           id: "documents",
+        },
+        {
+          icon: Car,
+          label: "Vehicle Classes & Tiers",
+          desc: `${approvedVehicleClasses
+            .map((id) => {
+              const meta = CANONICAL_VEHICLE_CATEGORIES.find((c) => c.id === id);
+              const mult = liveVehicleMultipliers[id] ?? meta?.defaultMultiplier ?? 1;
+              return `${meta?.name || id} (${mult.toFixed(2).replace(/\.00$/, ".0")}×)`;
+            })
+            .join(" • ")}`,
+          color: "text-[#38BDF8]",
+          bg: "bg-[#38BDF8]/10",
+          type: "action",
+          action: "manage-vehicle-classes",
+        },
+        {
+          icon: Dog,
+          label: "Pet-Friendly Rides",
+          desc:
+            profile?.isPetFriendly === true
+              ? `ON • Accepting pets (+£${livePetFeeGbp.toFixed(2)} bonus)`
+              : `Off • Enable for +£${livePetFeeGbp.toFixed(2)} pet ride bonus`,
+          color: "text-[#FF9500]",
+          bg: "bg-[#FF9500]/10",
+          type: "toggle",
+          action: "toggle-pet-friendly",
+          active: profile?.isPetFriendly === true,
         },
       ],
     },
@@ -859,9 +947,15 @@ export default function DriverMenu({
                           setShowFatigueModal(true);
                         } else if (item.action === "configure-auto-accept") {
                           setShowAutoAcceptModal(true);
+                        } else if (item.action === "manage-blocked-passengers") {
+                          setShowBlockedPassengersModal(true);
+                        } else if (item.action === "manage-vehicle-classes") {
+                          const existingRequested = Array.isArray((profile as any)?.requestedVehicleCategories)
+                            ? normalizeVehicleCategoriesList((profile as any).requestedVehicleCategories)
+                            : approvedVehicleClasses;
+                          setRequestedClassesDraft(existingRequested);
+                          setShowVehicleClassesModal(true);
                         }
-                      } else if (item.action === "manage-blocked-passengers") {
-                        setShowBlockedPassengersModal(true);
                       } else if (item.action === "switch-to-anytrader") {
                         switchPortal("anytrader");
                         setTimeout(() => navigate("/", { replace: true }), 50);
@@ -921,6 +1015,11 @@ export default function DriverMenu({
                                       homeAddress: deleteField(),
                                       homeLat: deleteField(),
                                       homeLng: deleteField(),
+                                      destinationModeActive: false,
+                                    });
+                                    await syncDriverLiveTracking({
+                                      homeLat: null,
+                                      homeLng: null,
                                       destinationModeActive: false,
                                     });
                                     toast.success("Destination mode cleared");
@@ -1319,6 +1418,13 @@ export default function DriverMenu({
                       await updateDoc(doc(db, "users", user.uid), {
                         isStackingEnabled: newStatus,
                       });
+                      await syncDriverLiveTracking({ isStackingEnabled: newStatus });
+                    }
+                    if (action === "toggle-pet-friendly") {
+                      await updateDoc(doc(db, "users", user.uid), {
+                        isPetFriendly: newStatus,
+                      });
+                      await syncDriverLiveTracking({ isPetFriendly: newStatus });
                     }
                     if (action === "toggle-passcode") {
                       await updateDoc(doc(db, "users", user.uid), {
@@ -1333,9 +1439,15 @@ export default function DriverMenu({
                     if (action === "toggle-destination-mode") {
                       if (!profile?.homeLat && newStatus) {
                         setShowHomeModal(true);
+                        return;
                       } else {
                         await updateDoc(doc(db, "users", user.uid), {
                           destinationModeActive: newStatus,
+                        });
+                        await syncDriverLiveTracking({
+                          destinationModeActive: newStatus,
+                          homeLat: profile?.homeLat ?? null,
+                          homeLng: profile?.homeLng ?? null,
                         });
                       }
                     }
@@ -1441,6 +1553,109 @@ export default function DriverMenu({
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Vehicle Classes & Live Multipliers Modal */}
+      {showVehicleClassesModal && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[200] flex items-center justify-center p-4">
+          <div className="bg-[#1A1A1E] border border-white/20 rounded-2xl w-full max-w-sm p-5 space-y-4 shadow-2xl max-h-[85vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Car className="w-5 h-5 text-[#38BDF8]" />
+                <h3 className="text-base font-black text-white">Vehicle Classes & Tiers</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowVehicleClassesModal(false)}
+                className="p-1.5 rounded-lg border border-white/20 text-white hover:bg-white/10"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-[#A1A1AA]">
+              Multipliers are controlled live by Admin. Select classes below to request approval from Admin Fleet Control.
+            </p>
+            <div className="space-y-2">
+              {CANONICAL_VEHICLE_CATEGORIES.map((cat) => {
+                const isApproved = approvedVehicleClasses.includes(cat.id);
+                const isRequested = requestedClassesDraft.includes(cat.id);
+                const mult = liveVehicleMultipliers[cat.id] ?? cat.defaultMultiplier;
+                return (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => {
+                      setRequestedClassesDraft((prev) =>
+                        prev.includes(cat.id)
+                          ? prev.length > 1
+                            ? prev.filter((id) => id !== cat.id)
+                            : prev
+                          : [...prev, cat.id]
+                      );
+                    }}
+                    className={cn(
+                      "w-full flex items-center justify-between p-3 rounded-xl border transition-colors text-left",
+                      isRequested
+                        ? "bg-[#38BDF8]/15 border-[#38BDF8] text-white"
+                        : "bg-[#0D0D0F] border-white/20 text-white/80 hover:border-white/40"
+                    )}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div
+                        className={cn(
+                          "w-4 h-4 rounded border flex items-center justify-center shrink-0",
+                          isRequested
+                            ? "bg-[#38BDF8] border-[#38BDF8] text-black"
+                            : "border-white/30 bg-transparent"
+                        )}
+                      >
+                        {isRequested && <Check className="w-3 h-3 stroke-[3]" />}
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-black text-white flex items-center gap-1.5">
+                          <span>{cat.name}</span>
+                          {isApproved && (
+                            <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-[#00D26A]/20 text-[#00D26A]">
+                              Approved
+                            </span>
+                          )}
+                        </p>
+                        <p className="text-[10px] text-[#A1A1AA] truncate">{cat.description}</p>
+                      </div>
+                    </div>
+                    <span className="text-xs font-black text-[#38BDF8] shrink-0 ml-2">
+                      {mult.toFixed(2).replace(/\.00$/, ".0")}×
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              disabled={savingRequestedClasses}
+              onClick={async () => {
+                if (!user?.uid) return;
+                setSavingRequestedClasses(true);
+                try {
+                  const normalized = normalizeVehicleCategoriesList(requestedClassesDraft);
+                  await updateDoc(doc(db, "users", user.uid), {
+                    requestedVehicleCategories: normalized,
+                  });
+                  toast.success("Vehicle class request sent to Admin for verification");
+                  setShowVehicleClassesModal(false);
+                } catch (err) {
+                  console.error(err);
+                  toast.error("Failed to save vehicle class request");
+                } finally {
+                  setSavingRequestedClasses(false);
+                }
+              }}
+              className="w-full py-3 rounded-xl bg-[#38BDF8] text-[#0D0D0F] text-xs font-black uppercase tracking-wider disabled:opacity-50"
+            >
+              {savingRequestedClasses ? "Saving..." : "Submit Class Request"}
+            </button>
           </div>
         </div>
       )}

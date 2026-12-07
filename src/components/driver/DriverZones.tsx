@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { db, doc, updateDoc } from "@/src/firebase";
+import { db, doc, updateDoc, setDoc, serverTimestamp } from "@/src/firebase";
 import { ChevronLeft, MapPin, Navigation, Map as MapIcon, Search, Check, Minus, Plus } from "lucide-react";
 import { useAuth } from "../AuthProvider";
 import { toast } from "sonner";
@@ -110,6 +110,18 @@ export default function DriverZones({ onClose }: { onClose: () => void }) {
          return;
       }
       await updateDoc(doc(db, "users", user.uid), updates);
+      await setDoc(
+        doc(db, "live_tracking", user.uid),
+        {
+          driverId: user.uid,
+          zoneEnabled: isEnabled,
+          zoneMaxDistance: selectedDistance,
+          homeLat: homeLocation?.lat ?? null,
+          homeLng: homeLocation?.lng ?? null,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      ).catch(() => {});
       toast.success("Zone preferences saved");
       onClose();
     } catch (err) {

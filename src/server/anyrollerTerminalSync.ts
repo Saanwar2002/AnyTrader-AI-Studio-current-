@@ -38,6 +38,7 @@ import {
   isUserAccountSuspended,
   normalizeUidList,
 } from "../lib/rideAccountGuards.ts";
+import { matchPickupToDemandZone } from "../lib/anyrollerVehicleAndFare.ts";
 
 const RIDE_OFFER_CHANNEL_ID = "ride_offers_urgent";
 const RIDE_UPDATES_CHANNEL_ID = "ride_chat_updates";
@@ -865,8 +866,26 @@ export async function computeLiveDemandZonesAndSurge(params: {
     };
   }
 
+  const SCHEDULED_SURGE_WINDOW_MS = 25 * 60 * 1000;
+  const STALE_RIDE_SURGE_MAX_AGE_MS = 4 * 60 * 60 * 1000;
+  const DRIVER_SUPPLY_HEARTBEAT_MAX_AGE_MS = 10 * 60 * 1000;
+
   const hotSpots = new Map<string, { rideCount: number; lat: number; lng: number; rides: any[] }>();
   for (const ride of pendingRides) {
+    // Exclude future pre-booked scheduled rides (>25m in the future) so they never trigger false red surge
+    const rawSched = ride.scheduledTime ?? ride.scheduledFor ?? ride.scheduledAt;
+    if (rawSched !== null && rawSched !== undefined && rawSched !== "") {
+      const schedMs = parseTimestampMs(rawSched);
+      if (schedMs && schedMs - nowMs > SCHEDULED_SURGE_WINDOW_MS) {
+        continue;
+      }
+    }
+    // Exclude stale abandoned requests (>4 hours old)
+    const createdAtMs = parseTimestampMs(ride.createdAt);
+    if (createdAtMs && createdAtMs > 0 && nowMs - createdAtMs > STALE_RIDE_SURGE_MAX_AGE_MS) {
+      continue;
+    }
+
     const lat = Number(ride.pickupLat);
     const lng = Number(ride.pickupLng);
     if (Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0)) {
@@ -882,15 +901,45 @@ export async function computeLiveDemandZonesAndSurge(params: {
     }
   }
 
+  // Only count FREE, online, non-break, non-last-job, fresh-heartbeat drivers as available supply
+  const freeOnlineDrivers = onlineDrivers.filter((driver) => {
+    if (driver.isOnline !== true) return false;
+    if (driver.onBreak === true) return false;
+    if (driver.isLastJob === true || driver.lastJobMode === true) return false;
+    const status = String(driver.status || "available").toLowerCase();
+    if (status === "on_ride" || status === "busy" || status === "offline") return false;
+    const hbMs =
+      parseTimestampMs(driver.lastHeartbeatAtMs) ??
+      parseTimestampMs(driver.updatedAt) ??
+      parseTimestampMs(driver.lastUpdated);
+    if (hbMs && hbMs > 0 && nowMs - hbMs > DRIVER_SUPPLY_HEARTBEAT_MAX_AGE_MS) {
+      return false;
+    }
+    return true;
+  });
+
+  const highRatioThreshold =
+    Number.isFinite(Number(rules.highRatioThreshold)) && Number(rules.highRatioThreshold) > 0
+      ? Number(rules.highRatioThreshold)
+      : 3.0;
+  const mediumRatioThreshold =
+    Number.isFinite(Number(rules.mediumRatioThreshold)) && Number(rules.mediumRatioThreshold) > 0
+      ? Number(rules.mediumRatioThreshold)
+      : 2.0;
+  const lowRatioThreshold =
+    Number.isFinite(Number(rules.lowRatioThreshold)) && Number(rules.lowRatioThreshold) > 0
+      ? Number(rules.lowRatioThreshold)
+      : 1.0;
+
   const zones: LiveDemandZone[] = [];
   hotSpots.forEach((spot) => {
-    let nearbyDrivers = 0;
-    for (const driver of onlineDrivers) {
+    let nearbyFreeDrivers = 0;
+    for (const driver of freeOnlineDrivers) {
       const dLat = Number(driver.lat);
       const dLng = Number(driver.lng);
       if (Number.isFinite(dLat) && Number.isFinite(dLng)) {
         if (haversineMilesBetween(spot.lat, spot.lng, dLat, dLng) <= 3) {
-          nearbyDrivers += 1;
+          nearbyFreeDrivers += 1;
         }
       }
     }
@@ -904,21 +953,21 @@ export async function computeLiveDemandZonesAndSurge(params: {
       }
     }
 
-    const ratio = nearbyDrivers > 0 ? spot.rideCount / nearbyDrivers : spot.rideCount;
+    const ratio = nearbyFreeDrivers > 0 ? spot.rideCount / nearbyFreeDrivers : spot.rideCount;
     let intensity: "high" | "medium" | "low" | null = null;
     let multiplier = 1.0;
     let extraFee = 0.0;
 
     if (spot.rideCount >= 2) {
-      if (maxWaitTimeMins >= rules.highWaitMins || ratio > 3) {
+      if (maxWaitTimeMins >= rules.highWaitMins || ratio >= highRatioThreshold) {
         intensity = "high";
         multiplier = rules.highMultiplier;
         extraFee = rules.highFee;
-      } else if (maxWaitTimeMins >= rules.mediumWaitMins || ratio > 2) {
+      } else if (maxWaitTimeMins >= rules.mediumWaitMins || ratio >= mediumRatioThreshold) {
         intensity = "medium";
         multiplier = rules.mediumMultiplier;
         extraFee = rules.mediumFee;
-      } else if (maxWaitTimeMins >= rules.lowWaitMins || ratio >= 1) {
+      } else if (maxWaitTimeMins >= rules.lowWaitMins || ratio >= lowRatioThreshold) {
         intensity = "low";
         multiplier = rules.lowMultiplier;
         extraFee = rules.lowFee;
@@ -950,30 +999,14 @@ export async function computeLiveDemandZonesAndSurge(params: {
 
   zones.sort((a, b) => b.surgeMultiplier - a.surgeMultiplier);
 
-  // Match pickup coordinate against active demand zones (within 1.5 miles / ~2.4km of grid hotspot)
-  let matchedZone: LiveDemandZone | null = null;
-  if (
-    typeof pickupLat === "number" &&
-    typeof pickupLng === "number" &&
-    Number.isFinite(pickupLat) &&
-    Number.isFinite(pickupLng)
-  ) {
-    for (const z of zones) {
-      const distMiles = haversineMilesBetween(pickupLat, pickupLng, z.lat, z.lng);
-      const zoneRadiusMiles = Math.max(1.25, z.radius / 1609.34);
-      if (distMiles <= zoneRadiusMiles) {
-        matchedZone = z;
-        break;
-      }
-    }
-  }
+  const matchRes = matchPickupToDemandZone(pickupLat, pickupLng, zones, surgeModel);
 
   return {
     surgeEnabled,
     surgeModel,
-    surgeMultiplier: matchedZone ? Math.max(1.0, Math.min(5.0, matchedZone.surgeMultiplier)) : 1.0,
-    surgeFixedAmount: matchedZone && isFixedModel ? Math.max(0, Math.min(50, matchedZone.extraFee)) : 0,
-    matchedZone,
+    surgeMultiplier: matchRes.surgeMultiplier,
+    surgeFixedAmount: matchRes.surgeFixedAmount,
+    matchedZone: matchRes.matchedZone,
     zones,
   };
 }

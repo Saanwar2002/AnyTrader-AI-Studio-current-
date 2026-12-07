@@ -1,5 +1,7 @@
 # AnyRoller Android Driver App — Matching Terminal Sync & Hardening Spec
 
+> **Sync Update (December 7, 2026):** The vehicle catalog is now **6 canonical categories** (`executive` removed; `luxury` renamed to **`Luxur`**; `8seater` `2.0x`; `wav` `2.5x`) and stacked-ride guardrails/lifecycle (`STACKING_MAX_REMAINING_ACTIVE_MILES = 5.0`, `stacked_ride_offer`, £0 stacked free cancel/switch, `promotedAt`) have been finalized. Follow **`ANDROID_DRIVER_STACKED_AND_CATALOG_SYNC_SPEC.md`** alongside this spec.
+
 **Target Repository:** `https://github.com/Saanwar2002/Drivers-App-Android-.git` (baseline commit `6e706dd`)
 **Main Platform Sync Status:** Backend unified into a single **3-Wave Hybrid Fairness + Broadcast Matching Engine** (`src/server/rideOfferDispatch.ts`, `src/server/driverAuthorization.ts`, `server.ts`, `PricingFares.tsx`) with canonical 7-tier vehicle categories including **Electric (`electric`, 1.15x)**.
 **Firestore Project / Named DB:** `anytradercombined` / `ai-studio-anytrader-44dab8b3-bbc9-4352-b725-2cbe7a1dfd2a`

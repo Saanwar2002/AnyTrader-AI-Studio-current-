@@ -1,5 +1,7 @@
 # Android Driver App — Pricing Parity, £50 Tip Cap & Real-Time Passenger Edit Sync Spec
 
+> **Sync Update (December 7, 2026):** Vehicle categories have been streamlined to **6 canonical categories** (`executive` removed; `luxury` renamed to **`Luxur`**; `8seater` default `2.0x`; `wav` default `2.5x`) and full stacked-ride offer/promotion/free-cancel sync has been added. See **`ANDROID_DRIVER_STACKED_AND_CATALOG_SYNC_SPEC.md`** for the latest vehicle catalog, live surge/wait parity, and stacked-ride contract.
+
 This specification brings the **Android Driver App** (`https://github.com/Saanwar2002/Drivers-App-Android-.git`) into 100% real-time parity with the AnyRoller Passenger Terminal, Web Driver Terminal, Server Pricing Engine, and Admin Controls (`platform_config/rides`).
 
 ---

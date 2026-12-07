@@ -28,6 +28,7 @@ import {
 } from "./rideFareCalculator.ts";
 import { capPaidWaitSecondsAuthoritative } from "./driverComplianceGuards.ts";
 import { isUserAccountSuspended } from "../lib/rideAccountGuards.ts";
+import { resolveUnifiedWaitPolicy } from "../lib/anyrollerVehicleAndFare.ts";
 import { sanitizeRedirectUrl } from "./paymentVerification.ts";
 import { ownsStripeWebhookClaim } from "./stripeWebhookIdempotency.ts";
 import {
@@ -63,7 +64,8 @@ export interface TransitionRideInput {
     | "early_completion_reason"
     | "update_eta"
     | "sync_wait"
-    | "cancel_cash_confirm";
+    | "cancel_cash_confirm"
+    | "dismiss_stacked_delay";
   paidWaitSeconds?: number;
   currentStopIndex?: number;
   earlyCompletionReason?: string;
@@ -81,6 +83,20 @@ export async function executeTransitionRideCommand(input: TransitionRideInput) {
 
   const isAdmin = caller.isAdmin === true || caller.admin === true;
   const rideRef = db.collection("ride_requests").doc(rideId);
+  const ridesConfig = await loadRidesFareConfig(db).catch(() => null);
+
+  const parseTsMs = (ts: any): number => {
+    if (!ts) return 0;
+    if (typeof ts.toMillis === "function") return ts.toMillis();
+    if (typeof ts._seconds === "number") return ts._seconds * 1000;
+    if (typeof ts.seconds === "number") return ts.seconds * 1000;
+    if (typeof ts === "number" && Number.isFinite(ts)) return ts;
+    if (typeof ts === "string") {
+      const p = Date.parse(ts);
+      return Number.isFinite(p) ? p : 0;
+    }
+    return 0;
+  };
 
   const result = await db.runTransaction(async (tx: any) => {
     const rideSnap = await tx.get(rideRef);
@@ -90,11 +106,23 @@ export async function executeTransitionRideCommand(input: TransitionRideInput) {
     const ride = typeof rideSnap.data === "function" ? rideSnap.data() : rideSnap.data;
     const assignedDriverId = ride.assignedDriverId || ride.driverId;
     const passengerId = ride.passengerId || ride.riderId || ride.userId;
-    if (!isAdmin && assignedDriverId !== caller.uid) {
+    const isPassenger = Boolean(passengerId && passengerId === caller.uid);
+    const isAssignedDriver = Boolean(assignedDriverId && assignedDriverId === caller.uid);
+
+    if (action === "dismiss_stacked_delay") {
+      if (!isAdmin && !isPassenger && !isAssignedDriver) {
+        throw new ForbiddenError("Only the ride passenger or assigned driver can dismiss delay notice.");
+      }
+    } else if (!isAdmin && !isAssignedDriver) {
       throw new ForbiddenError("Only the assigned driver can update ride progress.");
     }
 
     const currentStatus = (ride.status || "accepted") as RideStatus;
+    const nowMs = Date.now();
+    const waitPolicy = resolveUnifiedWaitPolicy({
+      freeWaitMinutes: ride.freeWaitMinutes ?? ridesConfig?.freeWaitMinutes,
+      driverWaitTimeLimitMins: ride.driverWaitTimeLimitMins ?? ridesConfig?.driverWaitTimeLimitMins,
+    });
     const patch: Record<string, any> = {
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     };
@@ -103,14 +131,28 @@ export async function executeTransitionRideCommand(input: TransitionRideInput) {
       validateRideTransition(currentStatus, "arrived");
       patch.status = "arrived";
       patch.arrivedAt = ride.arrivedAt || admin.firestore.FieldValue.serverTimestamp();
+      patch.isFinishingTrip = false;
+      patch.stackedDriverDelay = admin.firestore.FieldValue.delete();
     } else if (action === "in_progress") {
       validateRideTransition(currentStatus, "in_progress");
       patch.status = "in_progress";
       patch.startedAt = ride.startedAt || admin.firestore.FieldValue.serverTimestamp();
-      if (input.paidWaitSeconds !== undefined && Number.isFinite(Number(input.paidWaitSeconds))) {
+      const arrivedMs = parseTsMs(ride.arrivedAt);
+      const serverPickupWaitSeconds =
+        arrivedMs > 0
+          ? Math.max(0, Math.floor((nowMs - arrivedMs) / 1000) - waitPolicy.freeWaitSeconds)
+          : 0;
+      const clientRequestedWait =
+        input.paidWaitSeconds !== undefined && Number.isFinite(Number(input.paidWaitSeconds))
+          ? Math.max(0, Math.round(Number(input.paidWaitSeconds)))
+          : Number(ride.paidWaitSeconds || 0);
+      const candidateWait = Math.max(serverPickupWaitSeconds, clientRequestedWait);
+      if (candidateWait > 0 || input.paidWaitSeconds !== undefined) {
         patch.paidWaitSeconds = capPaidWaitSecondsAuthoritative({
-          requestedWaitSeconds: Number(input.paidWaitSeconds),
+          requestedWaitSeconds: candidateWait,
           ride,
+          freeWaitSeconds: waitPolicy.freeWaitSeconds,
+          nowMs,
         });
       }
     } else if (action === "stop_progress") {
@@ -140,6 +182,8 @@ export async function executeTransitionRideCommand(input: TransitionRideInput) {
       if (!hasField) {
         throw new BadRequestError("liveEtaSeconds or stackedDriverDelay is required for update_eta.");
       }
+    } else if (action === "dismiss_stacked_delay") {
+      patch.stackedDriverDelay = admin.firestore.FieldValue.delete();
     } else if (action === "sync_wait") {
       if (!["arrived", "in_progress"].includes(currentStatus)) {
         throw new ConflictError("Wait time can only be synced while arrived or in progress.");
@@ -150,6 +194,8 @@ export async function executeTransitionRideCommand(input: TransitionRideInput) {
       patch.paidWaitSeconds = capPaidWaitSecondsAuthoritative({
         requestedWaitSeconds: Number(input.paidWaitSeconds),
         ride,
+        freeWaitSeconds: waitPolicy.freeWaitSeconds,
+        nowMs,
       });
     } else if (action === "cancel_cash_confirm") {
       if (currentStatus !== "awaiting_cash_confirm") {
@@ -168,6 +214,7 @@ export async function executeTransitionRideCommand(input: TransitionRideInput) {
       rideId,
       action,
       status: patch.status || currentStatus,
+      ...(patch.paidWaitSeconds !== undefined ? { paidWaitSeconds: patch.paidWaitSeconds } : {}),
       ...(passengerId ? { passengerId } : {}),
     };
   });
@@ -190,6 +237,8 @@ function releaseOrPromoteTrackingInTx(params: {
   assignedDriverId?: string | null;
   passengerId?: string | null;
   driverTrackingData?: Record<string, any> | null;
+  driverUserData?: Record<string, any> | null;
+  queuedRideData?: Record<string, any> | null;
   driverStatusRef?: any;
   forceOfflineDriver?: boolean;
 }) {
@@ -200,9 +249,16 @@ function releaseOrPromoteTrackingInTx(params: {
     assignedDriverId,
     passengerId,
     driverTrackingData,
+    driverUserData,
+    queuedRideData,
     driverStatusRef,
     forceOfflineDriver = false,
   } = params;
+
+  const restoredStackingEnabled =
+    driverUserData && driverUserData.isStackingEnabled !== undefined
+      ? driverUserData.isStackingEnabled !== false
+      : true;
 
   if (passengerId && typeof passengerId === "string" && passengerId.trim()) {
     tx.set(
@@ -217,7 +273,7 @@ function releaseOrPromoteTrackingInTx(params: {
   }
 
   if (!assignedDriverId || typeof assignedDriverId !== "string" || !assignedDriverId.trim()) {
-    return;
+    return { promotedRideId: null as string | null, promotedPassengerId: null as string | null };
   }
 
   const driverUid = assignedDriverId.trim();
@@ -256,7 +312,7 @@ function releaseOrPromoteTrackingInTx(params: {
         { merge: true }
       );
     }
-    return;
+    return { promotedRideId: null as string | null, promotedPassengerId: null as string | null };
   }
 
   const tracking = driverTrackingData || {};
@@ -273,6 +329,7 @@ function releaseOrPromoteTrackingInTx(params: {
       {
         queuedRideId: admin.firestore.FieldValue.delete(),
         queuedPassengerId: admin.firestore.FieldValue.delete(),
+        isStackingEnabled: restoredStackingEnabled,
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       },
       { merge: true }
@@ -287,7 +344,7 @@ function releaseOrPromoteTrackingInTx(params: {
         { merge: true }
       );
     }
-    return;
+    return { promotedRideId: null as string | null, promotedPassengerId: null as string | null };
   }
 
   const nextRideId =
@@ -302,6 +359,15 @@ function releaseOrPromoteTrackingInTx(params: {
       : null;
 
   if (nextRideId) {
+    const nextDropoffLat =
+      queuedRideData && Number.isFinite(Number(queuedRideData.dropoffLat))
+        ? Number(queuedRideData.dropoffLat)
+        : null;
+    const nextDropoffLng =
+      queuedRideData && Number.isFinite(Number(queuedRideData.dropoffLng))
+        ? Number(queuedRideData.dropoffLng)
+        : null;
+
     tx.set(
       liveTrackingRef,
       {
@@ -310,12 +376,25 @@ function releaseOrPromoteTrackingInTx(params: {
         activeRideId: nextRideId,
         passengerId: nextPassengerId,
         riderId: nextPassengerId,
+        isStackingEnabled: restoredStackingEnabled,
+        dropoffLat: nextDropoffLat,
+        dropoffLng: nextDropoffLng,
         queuedRideId: admin.firestore.FieldValue.delete(),
         queuedPassengerId: admin.firestore.FieldValue.delete(),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
+    if (queuedRideData) {
+      tx.update(db.collection("ride_requests").doc(nextRideId), {
+        isFinishingTrip: false,
+        promotedAt: admin.firestore.FieldValue.serverTimestamp(),
+        stackedDriverDelay: admin.firestore.FieldValue.delete(),
+        stackedActiveDropoffLat: admin.firestore.FieldValue.delete(),
+        stackedActiveDropoffLng: admin.firestore.FieldValue.delete(),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      });
+    }
     if (nextPassengerId) {
       tx.set(
         db.collection("live_tracking").doc(nextPassengerId),
@@ -342,12 +421,14 @@ function releaseOrPromoteTrackingInTx(params: {
         { merge: true }
       );
     }
+    return { promotedRideId: nextRideId, promotedPassengerId: nextPassengerId };
   } else {
     tx.set(
       liveTrackingRef,
       {
         driverId: driverUid,
         status: "available",
+        isStackingEnabled: restoredStackingEnabled,
         activeRideId: admin.firestore.FieldValue.delete(),
         passengerId: admin.firestore.FieldValue.delete(),
         riderId: admin.firestore.FieldValue.delete(),
@@ -372,6 +453,7 @@ function releaseOrPromoteTrackingInTx(params: {
         { merge: true }
       );
     }
+    return { promotedRideId: null as string | null, promotedPassengerId: null as string | null };
   }
 }
 
@@ -613,6 +695,30 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
       passengerSnap && (typeof passengerSnap.exists === "function" ? passengerSnap.exists() : passengerSnap.exists)
     );
 
+    // Pre-read queued stacked ride BEFORE any writes so promotion restores its dropoffLat/Lng cleanly
+    let queuedRideData: Record<string, any> | null = null;
+    const queuedRideIdForRead =
+      typeof driverTrackingData?.queuedRideId === "string" &&
+      driverTrackingData.queuedRideId.trim() &&
+      driverTrackingData.queuedRideId !== rideId
+        ? driverTrackingData.queuedRideId.trim()
+        : null;
+    if (queuedRideIdForRead) {
+      try {
+        const qSnap = await tx.get(db.collection("ride_requests").doc(queuedRideIdForRead));
+        const qExists = qSnap && (typeof qSnap.exists === "function" ? qSnap.exists() : qSnap.exists);
+        if (qExists) {
+          queuedRideData = (typeof qSnap.data === "function" ? qSnap.data() : qSnap.data) || null;
+        }
+      } catch {
+        // Non-fatal in minimal test mocks
+      }
+    }
+
+    const completeWaitPolicy = resolveUnifiedWaitPolicy({
+      freeWaitMinutes: ride.freeWaitMinutes ?? ridesConfig.freeWaitMinutes,
+      driverWaitTimeLimitMins: ride.driverWaitTimeLimitMins ?? ridesConfig.driverWaitTimeLimitMins,
+    });
     const rawEffectivePaidWaitSeconds =
       input.paidWaitSeconds !== undefined && Number.isFinite(Number(input.paidWaitSeconds))
         ? Math.max(Number(ride.paidWaitSeconds || 0), Math.round(Number(input.paidWaitSeconds)))
@@ -620,7 +726,7 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
     const effectivePaidWaitSeconds = capPaidWaitSecondsAuthoritative({
       requestedWaitSeconds: rawEffectivePaidWaitSeconds,
       ride,
-      freeWaitSeconds: (Number(ridesConfig.freeWaitMinutes) || 3) * 60,
+      freeWaitSeconds: completeWaitPolicy.freeWaitSeconds,
     });
 
     const isAbandonment = action === "abandonment" || ride.status === "rider_abandoned";
@@ -730,13 +836,15 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
         });
       }
 
-      releaseOrPromoteTrackingInTx({
+      const promoted = releaseOrPromoteTrackingInTx({
         tx,
         db,
         rideId,
         assignedDriverId,
         passengerId,
         driverTrackingData,
+        driverUserData: driverData,
+        queuedRideData,
         driverStatusRef,
       });
 
@@ -750,6 +858,8 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
         driverEarnings: fareBreakdown.driverEarningsGbp,
         platformFee: fareBreakdown.platformFeeGbp,
         ...(passengerId ? { passengerId } : {}),
+        ...(promoted.promotedRideId ? { promotedRideId: promoted.promotedRideId } : {}),
+        ...(promoted.promotedPassengerId ? { promotedPassengerId: promoted.promotedPassengerId } : {}),
       };
     }
 
@@ -992,13 +1102,15 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
       });
     }
 
-    releaseOrPromoteTrackingInTx({
+    const promoted = releaseOrPromoteTrackingInTx({
       tx,
       db,
       rideId,
       assignedDriverId,
       passengerId,
       driverTrackingData,
+      driverUserData: driverData,
+      queuedRideData,
       driverStatusRef,
       forceOfflineDriver: shouldLockDriverAfterRide,
     });
@@ -1019,6 +1131,8 @@ export async function executeCompleteRideCommand(input: CompleteRideInput): Prom
       reportedCashDiscrepancy: isCashCompletion ? discrepancy : undefined,
       ...(passengerId ? { passengerId } : {}),
       ...(assignedDriverId ? { assignedDriverId } : {}),
+      ...(promoted.promotedRideId ? { promotedRideId: promoted.promotedRideId } : {}),
+      ...(promoted.promotedPassengerId ? { promotedPassengerId: promoted.promotedPassengerId } : {}),
     };
   });
 }
@@ -1028,6 +1142,7 @@ export interface CancelRideInput {
   caller: CallerIdentity;
   rideId: string;
   cancelledBy?: "passenger" | "driver" | "admin";
+  reason?: string;
 }
 
 export async function executeCancelRideCommand(input: CancelRideInput) {
@@ -1074,14 +1189,17 @@ export async function executeCancelRideCommand(input: CancelRideInput) {
     validateRideTransition((ride.status || "pending") as RideStatus, "cancelled");
 
     const effectiveCancelledBy = input.cancelledBy || (isDriver ? "driver" : isAdmin ? "admin" : "passenger");
+    const cleanReason = typeof input.reason === "string" ? input.reason.trim().slice(0, 120) : "";
 
     const passengerRef = passengerId ? db.collection("users").doc(passengerId) : null;
+    const driverUserRef = assignedDriverId ? db.collection("users").doc(assignedDriverId) : null;
     const driverMetricsRef = assignedDriverId ? db.collection("driver_metrics").doc(assignedDriverId) : null;
     const driverStatusRef = assignedDriverId ? db.collection("driver_status").doc(assignedDriverId) : null;
     const driverTrackingRef = assignedDriverId ? db.collection("live_tracking").doc(assignedDriverId) : null;
 
-    const [passengerSnap, metricsSnap, driverTrackingSnap] = await Promise.all([
+    const [passengerSnap, driverUserSnap, metricsSnap, driverTrackingSnap] = await Promise.all([
       passengerRef ? tx.get(passengerRef) : Promise.resolve(null),
+      driverUserRef ? tx.get(driverUserRef) : Promise.resolve(null),
       driverMetricsRef ? tx.get(driverMetricsRef) : Promise.resolve(null),
       driverTrackingRef ? tx.get(driverTrackingRef) : Promise.resolve(null),
     ]);
@@ -1089,6 +1207,10 @@ export async function executeCancelRideCommand(input: CancelRideInput) {
     const passengerExists = Boolean(
       passengerSnap && (typeof passengerSnap.exists === "function" ? passengerSnap.exists() : passengerSnap.exists)
     );
+    const driverUserData =
+      driverUserSnap && (typeof driverUserSnap.exists === "function" ? driverUserSnap.exists() : driverUserSnap.exists)
+        ? (typeof driverUserSnap.data === "function" ? driverUserSnap.data() : driverUserSnap.data)
+        : null;
     const metricsData =
       metricsSnap && (typeof metricsSnap.exists === "function" ? metricsSnap.exists() : metricsSnap.exists)
         ? (typeof metricsSnap.data === "function" ? metricsSnap.data() : metricsSnap.data)
@@ -1098,8 +1220,28 @@ export async function executeCancelRideCommand(input: CancelRideInput) {
         ? (typeof driverTrackingSnap.data === "function" ? driverTrackingSnap.data() : driverTrackingSnap.data)
         : null;
 
-    // Server-authoritative cancellation fee calculation
+    let queuedRideData: Record<string, any> | null = null;
+    const queuedRideIdForRead =
+      typeof driverTrackingData?.queuedRideId === "string" &&
+      driverTrackingData.queuedRideId.trim() &&
+      driverTrackingData.queuedRideId !== rideId
+        ? driverTrackingData.queuedRideId.trim()
+        : null;
+    if (queuedRideIdForRead) {
+      try {
+        const qSnap = await tx.get(db.collection("ride_requests").doc(queuedRideIdForRead));
+        const qExists = qSnap && (typeof qSnap.exists === "function" ? qSnap.exists() : qSnap.exists);
+        if (qExists) {
+          queuedRideData = (typeof qSnap.data === "function" ? qSnap.data() : qSnap.data) || null;
+        }
+      } catch {
+        // Non-fatal in minimal test mocks
+      }
+    }
+
+    // Server-authoritative cancellation & pickup no-show fee calculation
     let cancellationFee = 0;
+    let isPassengerNoShow = false;
     const nowMs = Date.now();
     const parseTs = (ts: any): number => {
       if (!ts) return 0;
@@ -1107,23 +1249,56 @@ export async function executeCancelRideCommand(input: CancelRideInput) {
       if (typeof ts._seconds === "number") return ts._seconds * 1000;
       if (typeof ts.seconds === "number") return ts.seconds * 1000;
       if (typeof ts === "number") return ts;
+      if (typeof ts === "string") {
+        const p = Date.parse(ts);
+        return Number.isFinite(p) ? p : 0;
+      }
       return 0;
     };
 
-    if (effectiveCancelledBy === "passenger" && assignedDriverId) {
-      const limitMins = ridesConfig.driverWaitTimeLimitMins || 5;
-      const maxWaitSeconds = limitMins * 60;
-      const freeWaitSeconds = Math.max(60, maxWaitSeconds - 120);
-      const arrivedMs = parseTs(ride.arrivedAt);
-      const acceptedMs = parseTs(ride.acceptedAt) || parseTs(ride.assignedAt);
+    const waitPolicy = resolveUnifiedWaitPolicy({
+      freeWaitMinutes: ride.freeWaitMinutes ?? ridesConfig.freeWaitMinutes,
+      driverWaitTimeLimitMins: ride.driverWaitTimeLimitMins ?? ridesConfig.driverWaitTimeLimitMins,
+    });
+    const arrivedMs = parseTs(ride.arrivedAt);
+    const acceptedMs = parseTs(ride.acceptedAt) || parseTs(ride.assignedAt);
+    const promotedMs = parseTs(ride.promotedAt);
+    let cancellationFeeWaivedReason: string | null = null;
 
+    if (effectiveCancelledBy === "passenger" && assignedDriverId) {
       if (ride.status === "arrived" && arrivedMs > 0) {
         const elapsedArrivedSec = Math.floor((nowMs - arrivedMs) / 1000);
-        if (elapsedArrivedSec >= freeWaitSeconds) {
+        if (elapsedArrivedSec >= waitPolicy.freeWaitSeconds) {
           cancellationFee = penceToGbp(roundToPence(ridesConfig.baseFare));
         }
-      } else if (acceptedMs > 0 && nowMs - acceptedMs > 120000) {
-        cancellationFee = penceToGbp(roundToPence(ridesConfig.baseFare));
+      } else if (ride.isFinishingTrip === true || Number(ride.stackedDriverDelay || 0) > 0) {
+        // Never charge a cancellation fee while the driver is still dropping off another passenger
+        // or delayed on their prior stacked trip — even after the standard 2-minute grace period.
+        cancellationFee = 0;
+        cancellationFeeWaivedReason =
+          Number(ride.stackedDriverDelay || 0) > 0
+            ? "stacked_driver_delayed"
+            : "stacked_finishing_trip";
+      } else {
+        // For promoted stacked rides, start the 2-minute free grace period from promotedAt
+        // (when the driver actually started heading directly to this passenger).
+        const graceAnchorMs = promotedMs > 0 ? promotedMs : acceptedMs;
+        if (graceAnchorMs > 0 && nowMs - graceAnchorMs > 120000) {
+          cancellationFee = penceToGbp(roundToPence(ridesConfig.baseFare));
+        }
+      }
+    } else if (
+      effectiveCancelledBy === "driver" &&
+      assignedDriverId &&
+      ride.status === "arrived" &&
+      arrivedMs > 0
+    ) {
+      const elapsedArrivedSec = Math.floor((nowMs - arrivedMs) / 1000);
+      if (elapsedArrivedSec >= waitPolicy.maxWaitSeconds) {
+        isPassengerNoShow = true;
+        const noShowBase =
+          ridesConfig.abandonmentFeeGbp > 0 ? ridesConfig.abandonmentFeeGbp : ridesConfig.baseFare;
+        cancellationFee = penceToGbp(roundToPence(noShowBase));
       }
     }
 
@@ -1131,6 +1306,9 @@ export async function executeCancelRideCommand(input: CancelRideInput) {
       status: "cancelled",
       cancelledBy: effectiveCancelledBy,
       cancellationFee,
+      ...(cancellationFeeWaivedReason ? { cancellationFeeWaivedReason } : {}),
+      ...(cleanReason ? { cancellationReason: cleanReason } : {}),
+      ...(isPassengerNoShow ? { isPassengerNoShow: true, cancellationReason: cleanReason || "passenger_no_show" } : {}),
       cancelledAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
     };
@@ -1143,7 +1321,9 @@ export async function executeCancelRideCommand(input: CancelRideInput) {
     if (cancellationFee > 0 && passengerRef && passengerExists) {
       tx.update(passengerRef, {
         pendingCharges: admin.firestore.FieldValue.increment(cancellationFee),
-        pendingChargesReason: "Late passenger cancellation fee",
+        pendingChargesReason: isPassengerNoShow
+          ? "Passenger pickup no-show fee"
+          : "Late passenger cancellation fee",
         cancellationCount: admin.firestore.FieldValue.increment(1),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
@@ -1168,13 +1348,15 @@ export async function executeCancelRideCommand(input: CancelRideInput) {
       );
     }
 
-    releaseOrPromoteTrackingInTx({
+    const promoted = releaseOrPromoteTrackingInTx({
       tx,
       db,
       rideId,
       assignedDriverId,
       passengerId,
       driverTrackingData,
+      driverUserData,
+      queuedRideData,
       driverStatusRef,
     });
 
@@ -1184,8 +1366,11 @@ export async function executeCancelRideCommand(input: CancelRideInput) {
       status: "cancelled",
       cancelledBy: effectiveCancelledBy,
       cancellationFee,
+      ...(isPassengerNoShow ? { isPassengerNoShow: true } : {}),
       ...(assignedDriverId ? { assignedDriverId } : {}),
       ...(passengerId ? { passengerId } : {}),
+      ...(promoted.promotedRideId ? { promotedRideId: promoted.promotedRideId } : {}),
+      ...(promoted.promotedPassengerId ? { promotedPassengerId: promoted.promotedPassengerId } : {}),
     };
   });
 }
@@ -1282,6 +1467,25 @@ export async function fulfillTaxiTripCheckout(params: {
       driverTrackingSnap && (typeof driverTrackingSnap.exists === "function" ? driverTrackingSnap.exists() : driverTrackingSnap.exists)
         ? (typeof driverTrackingSnap.data === "function" ? driverTrackingSnap.data() : driverTrackingSnap.data)
         : null;
+
+    let webhookQueuedRideData: Record<string, any> | null = null;
+    const webhookQueuedRideId =
+      typeof driverTrackingData?.queuedRideId === "string" &&
+      driverTrackingData.queuedRideId.trim() &&
+      driverTrackingData.queuedRideId !== rideId
+        ? driverTrackingData.queuedRideId.trim()
+        : null;
+    if (webhookQueuedRideId) {
+      try {
+        const qSnap = await tx.get(db.collection("ride_requests").doc(webhookQueuedRideId));
+        const qExists = qSnap && (typeof qSnap.exists === "function" ? qSnap.exists() : qSnap.exists);
+        if (qExists) {
+          webhookQueuedRideData = (typeof qSnap.data === "function" ? qSnap.data() : qSnap.data) || null;
+        }
+      } catch {
+        // Non-fatal in minimal test mocks
+      }
+    }
 
     const expectedTotalPence = Number(meta.totalAmountPence || intent.amount || 0);
     const paidAmountPence = Number(session.amount_total || 0);
@@ -1432,13 +1636,15 @@ export async function fulfillTaxiTripCheckout(params: {
       );
     }
 
-    releaseOrPromoteTrackingInTx({
+    const promoted = releaseOrPromoteTrackingInTx({
       tx,
       db,
       rideId,
       assignedDriverId,
       passengerId,
       driverTrackingData,
+      driverUserData: driverData,
+      queuedRideData: webhookQueuedRideData,
       driverStatusRef,
       forceOfflineDriver: shouldLockDriverAfterWebhook,
     });
@@ -1478,6 +1684,8 @@ export async function fulfillTaxiTripCheckout(params: {
       type: "taxi_trip",
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
+
+    return promoted;
   });
 
   return { success: true, rideId, sessionId: session.id };

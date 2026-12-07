@@ -26,6 +26,15 @@ import { triggerHaptic, ImpactStyle, hideNativeKeyboard, getGoogleMapsApiKey } f
 import { GoogleMap, useJsApiLoader, MarkerF, PolylineF, OverlayViewF, OverlayView } from "@react-google-maps/api";
 import { MapZoomControls } from "../shared/MapZoomControls";
 import { fetchLiveDemandZones } from "@/src/services/surgeHeatmapService";
+import {
+  CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
+  CANONICAL_VEHICLE_CATEGORIES,
+  computeUnifiedFarePreview,
+  matchPickupToDemandZone,
+  normalizeVehicleCategoryId,
+  resolveUnifiedWaitPolicy,
+  resolveVehicleMultipliers,
+} from "@/src/lib/anyrollerVehicleAndFare";
 
 const containerStyle = {
   width: '100%',
@@ -251,15 +260,23 @@ const libraries: any[] = ['places', 'geometry'];
 
 type BookingStep = "details" | "searching" | "confirmed" | "receipt";
 
-const CAR_CATEGORIES = [
-  { id: 'standard', name: 'Standard Car', multiplier: 1.0, wait: '3-5', capacity: 4, icon: Car },
-  { id: 'electric', name: 'Electric', multiplier: 1.15, wait: '4-7', capacity: 4, icon: Leaf },
-  { id: 'executive', name: 'Executive', multiplier: 1.5, wait: '5-8', capacity: 4, icon: Shield },
-  { id: 'luxury', name: 'Luxury', multiplier: 2.2, wait: '8-12', capacity: 4, icon: Star },
-  { id: '6seater', name: '6-Seater XL', multiplier: 1.4, wait: '6-10', capacity: 6, icon: Users },
-  { id: '8seater', name: '8-Seater Max', multiplier: 2.0, wait: '8-15', capacity: 8, icon: Users },
-  { id: 'wav', name: 'Wheelchair', multiplier: 2.5, wait: '10-20', capacity: 4, icon: Accessibility }
-];
+const CATEGORY_ICON_MAP: Record<string, any> = {
+  standard: Car,
+  electric: Leaf,
+  luxury: Star,
+  "6seater": Users,
+  "8seater": Users,
+  wav: Accessibility,
+};
+
+const CAR_CATEGORIES = CANONICAL_VEHICLE_CATEGORIES.map((cat) => ({
+  id: cat.id,
+  name: cat.name,
+  multiplier: cat.defaultMultiplier,
+  wait: cat.defaultWaitRange,
+  capacity: cat.capacity,
+  icon: CATEGORY_ICON_MAP[cat.id] || Car,
+}));
 
 const getTimestampMs = (val: any): number => {
   if (!val) return Date.now();
@@ -273,16 +290,19 @@ const getTimestampMs = (val: any): number => {
 
 function PassengerTimer({
   arrivedAt,
+  freeWaitMinutes = 3,
   driverWaitTimeLimitMins = 5,
 }: {
   arrivedAt: any;
+  freeWaitMinutes?: number;
   driverWaitTimeLimitMins?: number;
 }) {
   const [elapsed, setElapsed] = useState(0);
 
-  const limitMins = Number(driverWaitTimeLimitMins) > 0 ? Number(driverWaitTimeLimitMins) : 5;
-  const maxWaitSeconds = limitMins * 60;
-  const freeWaitSeconds = Math.max(60, maxWaitSeconds - 120);
+  const { maxWaitSeconds, freeWaitSeconds } = resolveUnifiedWaitPolicy({
+    freeWaitMinutes,
+    driverWaitTimeLimitMins,
+  });
 
   useEffect(() => {
     const ms = getTimestampMs(arrivedAt);
@@ -336,20 +356,23 @@ function CancelRideButton_ConfirmedPhase({
   acceptedAt, 
   arrivedAt, 
   status, 
+  freeWaitMinutes = 3,
   driverWaitTimeLimitMins = 5,
   onCancel 
 }: { 
   acceptedAt: any; 
   arrivedAt?: any; 
   status?: string; 
+  freeWaitMinutes?: number;
   driverWaitTimeLimitMins?: number;
   onCancel: () => void; 
 }) {
   const [elapsed, setElapsed] = useState(0);
 
-  const limitMins = Number(driverWaitTimeLimitMins) > 0 ? Number(driverWaitTimeLimitMins) : 5;
-  const maxWaitSeconds = limitMins * 60;
-  const freeWaitSeconds = Math.max(60, maxWaitSeconds - 120);
+  const { freeWaitSeconds } = resolveUnifiedWaitPolicy({
+    freeWaitMinutes,
+    driverWaitTimeLimitMins,
+  });
 
   useEffect(() => {
     const getElapsed = () => {
@@ -595,9 +618,28 @@ export default function PassengerBooking() {
   const [availableCategories, setAvailableCategories] = useState<Set<string>>(
     new Set(CAR_CATEGORIES.map((c) => c.id))
   );
+  const [categoryAvailability, setCategoryAvailability] = useState<
+    Record<string, { availableCount: number; availableSoonCount: number; estimatedEtaMins: number | null }>
+  >({});
+  const [serverLockedFareEstimate, setServerLockedFareEstimate] = useState<number | null>(null);
   const [showRideInfo, setShowRideInfo] = useState(false);
   const [rideInfoTimerTick, setRideInfoTimerTick] = useState(0);
   const [assignedDriverInfo, setAssignedDriverInfo] = useState<any>(null);
+  const [showStackedOptions, setShowStackedOptions] = useState(false);
+  const [showCancelPrompt, setShowCancelPrompt] = useState(false);
+  const [stackedAltCheck, setStackedAltCheck] = useState<{
+    loading: boolean;
+    freeDriversCount: number;
+    fastestFreeEtaMins: number | null;
+    availableSoonCount: number;
+    checkedAt: number | null;
+  }>({
+    loading: false,
+    freeDriversCount: 0,
+    fastestFreeEtaMins: null,
+    availableSoonCount: 0,
+    checkedAt: null,
+  });
   const lastSoundStatusRef = useRef<string | null>(null);
   const currentRideStatusRef = useRef<string | null>(null);
   const hasTriggeredTipModalRef = useRef(false);
@@ -613,25 +655,25 @@ export default function PassengerBooking() {
     priorityFee: 3.0,
     petFee: 3.0,
     maxTipGbp: 50.0,
+    freeWaitMinutes: 3,
     driverWaitTimeLimitMins: 5,
     allowMidJourneyEdits: true,
     commissionRate: 0.12,
     autoDispatchEnabled: true,
     dispatchRadiusMiles: 15,
     dispatchTimeoutSeconds: 15,
+    surgeModel: "fixed" as "fixed" | "multiplier",
     vehicleMultipliers: {
-      standard: 1.0,
-      electric: 1.15,
-      executive: 1.5,
-      luxury: 2.2,
-      '6seater': 1.4,
-      '8seater': 2.0,
-      wav: 2.5
+      ...CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
     } as Record<string, number>
   });
-  const limitMins = Number(fareConfig.driverWaitTimeLimitMins) > 0 ? Number(fareConfig.driverWaitTimeLimitMins) : 5;
-  const maxWaitSeconds = limitMins * 60;
-  const freeWaitSeconds = Math.max(60, maxWaitSeconds - 120);
+  const waitPolicy = resolveUnifiedWaitPolicy({
+    freeWaitMinutes: fareConfig.freeWaitMinutes,
+    driverWaitTimeLimitMins: fareConfig.driverWaitTimeLimitMins,
+  });
+  const limitMins = waitPolicy.driverWaitTimeLimitMins;
+  const maxWaitSeconds = waitPolicy.maxWaitSeconds;
+  const freeWaitSeconds = waitPolicy.freeWaitSeconds;
   const [isRecalculatingRoute, setIsRecalculatingRoute] = useState(false);
   const [alreadyDrivenMiles, setAlreadyDrivenMiles] = useState<number>(0);
 
@@ -646,29 +688,38 @@ export default function PassengerBooking() {
     return () => clearInterval(interval);
   }, []);
 
+  const fareConfigRef = useRef(fareConfig);
+  useEffect(() => {
+    fareConfigRef.current = fareConfig;
+  }, [fareConfig]);
+
   // Single authoritative remote pricing config listener
   useEffect(() => {
+    const parseNonNegative = (raw: unknown, fallback: number): number => {
+      if (raw === undefined || raw === null || raw === "") return fallback;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 ? n : fallback;
+    };
     const unsub = onSnapshot(doc(db, "platform_config", "rides"), (docSnap) => {
       if (docSnap.exists()) {
         const data = docSnap.data();
         setFareConfig(prev => ({
           ...prev,
           ...data,
-          baseFare: Number(data.baseFare) > 0 ? Number(data.baseFare) : prev.baseFare,
-          distanceRate: Number(data.distanceRate) > 0 ? Number(data.distanceRate) : prev.distanceRate,
-          timeRate: Number(data.timeRate) >= 0 && data.timeRate !== undefined ? Number(data.timeRate) : prev.timeRate,
-          waitRatePerMinute: Number(data.waitRatePerMinute) >= 0 && data.waitRatePerMinute !== undefined ? Number(data.waitRatePerMinute) : prev.waitRatePerMinute,
-          minFare: Number(data.minFare) > 0 ? Number(data.minFare) : prev.minFare,
-          priorityFee: Number(data.priorityFee) >= 0 && data.priorityFee !== undefined ? Number(data.priorityFee) : prev.priorityFee,
-          petFee: Number(data.petFee) >= 0 && data.petFee !== undefined ? Number(data.petFee) : prev.petFee,
+          baseFare: parseNonNegative(data.baseFare, prev.baseFare),
+          distanceRate: parseNonNegative(data.distanceRate, prev.distanceRate),
+          timeRate: parseNonNegative(data.timeRate, prev.timeRate),
+          waitRatePerMinute: parseNonNegative(data.waitRatePerMinute, prev.waitRatePerMinute),
+          minFare: parseNonNegative(data.minFare, prev.minFare),
+          priorityFee: parseNonNegative(data.priorityFee, prev.priorityFee),
+          petFee: parseNonNegative(data.petFee, prev.petFee),
           maxTipGbp: data.maxTipGbp !== undefined ? Math.min(50, Math.max(0, Number(data.maxTipGbp))) : prev.maxTipGbp,
+          freeWaitMinutes: parseNonNegative(data.freeWaitMinutes, prev.freeWaitMinutes),
           driverWaitTimeLimitMins: Number(data.driverWaitTimeLimitMins) > 0 ? Number(data.driverWaitTimeLimitMins) : prev.driverWaitTimeLimitMins,
           allowMidJourneyEdits: typeof data.allowMidJourneyEdits === "boolean" ? data.allowMidJourneyEdits : prev.allowMidJourneyEdits,
-          commissionRate: Number(data.commissionRate) >= 0 && data.commissionRate !== undefined ? Number(data.commissionRate) : prev.commissionRate,
-          vehicleMultipliers: {
-            ...prev.vehicleMultipliers,
-            ...(data.vehicleMultipliers || {}),
-          },
+          commissionRate: parseNonNegative(data.commissionRate, prev.commissionRate),
+          surgeModel: data.surgeModel === "fixed" || data.surgeModel === "multiplier" ? data.surgeModel : prev.surgeModel,
+          vehicleMultipliers: resolveVehicleMultipliers(data),
         }));
       }
     }, (err) => console.error("onSnapshot ERROR platform_config/rides:", err));
@@ -1052,6 +1103,10 @@ export default function PassengerBooking() {
             origin: new window.google.maps.LatLng(originPoint.lat, originPoint.lng),
             destination: new window.google.maps.LatLng(dropoffCoords.lat, dropoffCoords.lng),
             travelMode: window.google.maps.TravelMode.DRIVING,
+            drivingOptions: {
+              departureTime: new Date(),
+              trafficModel: window.google.maps.TrafficModel.BEST_GUESS,
+            },
           };
           if (validStops.length > 0) {
             routeReq.waypoints = validStops;
@@ -1082,12 +1137,13 @@ export default function PassengerBooking() {
                 }, 150);
               }
 
-              // Calculate distance/fare
+              // Calculate distance/fare (preferring live traffic duration)
               let totalDistanceMeters = 0;
               let totalDurationSeconds = 0;
               result.routes[0].legs.forEach((leg: any) => {
                 if (leg.distance) totalDistanceMeters += leg.distance.value;
-                if (leg.duration) totalDurationSeconds += leg.duration.value;
+                const legSecs = leg.duration_in_traffic?.value ?? leg.duration?.value;
+                if (legSecs) totalDurationSeconds += legSecs;
               });
               const routeMiles = totalDistanceMeters / 1609.34;
               const routeMins = totalDurationSeconds / 60;
@@ -1099,9 +1155,11 @@ export default function PassengerBooking() {
               setDurationMinutes(dMins);
 
               if (!currentRideId && !editId || hasModifiedRouteByUser) {
-                // Base Fare + Distance + Time
-                const calcFare = fareConfig.baseFare + (dMiles * fareConfig.distanceRate) + (dMins * fareConfig.timeRate);
-                setFareEstimate(Math.max(calcFare, fareConfig.minFare));
+                // Base Fare + Distance + Time using live Admin rates without re-triggering Directions API
+                const liveCfg = fareConfigRef.current;
+                const calcFare = liveCfg.baseFare + (dMiles * liveCfg.distanceRate) + (dMins * liveCfg.timeRate);
+                setFareEstimate(Math.max(calcFare, liveCfg.minFare));
+                setServerLockedFareEstimate(null);
               }
             }
           }).catch(() => {
@@ -1120,7 +1178,28 @@ export default function PassengerBooking() {
       setRouteLine([]);
       setIsRecalculatingRoute(false);
     }
-  }, [pickupCoords, dropoffCoords, stops, map, fareConfig, isLoaded, currentRideId, editId, hasModifiedRouteByUser, isEditingJourney, assignedDriverInfo?.status, assignedDriverInfo?.currentStopIndex]);
+  }, [pickupCoords, dropoffCoords, stops, map, isLoaded, currentRideId, editId, hasModifiedRouteByUser, isEditingJourney, assignedDriverInfo?.status, assignedDriverInfo?.currentStopIndex]);
+
+  // Recompute base fareEstimate instantly when Admin publishes rate changes (zero Maps API re-call)
+  useEffect(() => {
+    if (distanceMiles > 0 && ((!currentRideId && !editId) || hasModifiedRouteByUser)) {
+      const calcFare =
+        fareConfig.baseFare +
+        distanceMiles * fareConfig.distanceRate +
+        durationMinutes * fareConfig.timeRate;
+      setFareEstimate(Math.max(calcFare, fareConfig.minFare));
+    }
+  }, [
+    distanceMiles,
+    durationMinutes,
+    fareConfig.baseFare,
+    fareConfig.distanceRate,
+    fareConfig.timeRate,
+    fareConfig.minFare,
+    currentRideId,
+    editId,
+    hasModifiedRouteByUser,
+  ]);
 
 
   const autoGeocodedMountRef = useRef(false);
@@ -1168,40 +1247,40 @@ export default function PassengerBooking() {
       setNearbyDriversCount(0);
       setDriversAvailableSoonCount(0);
       setNearbyDriversLocations([]);
+      setCategoryAvailability({});
       setAvailableCategories(new Set(CAR_CATEGORIES.map((c) => c.id)));
       return;
     }
 
-    // Check if pickup is in a busy/surge zone
+    let cancelled = false;
+
+    // Check if pickup is in a busy/surge zone (shared canonical matcher + 15s live refresh)
     const checkZone = async () => {
       if (currentRideId && !isEditingJourney) return;
-      const zones = await fetchLiveDemandZones();
-      let isBusy = false;
-      let maxWait = 0;
-      let highestMult = 1.0;
-      let highestFee = 0.0;
-      let isFixedMode = true;
-      zones.forEach(z => {
-         const dist = window.google?.maps?.geometry?.spherical?.computeDistanceBetween(
-            new window.google.maps.LatLng(pickupCoords.lat, pickupCoords.lng),
-            new window.google.maps.LatLng(z.lat, z.lng)
-         );
-         if (dist && dist <= z.radius) {
-            if (z.waitWarning) isBusy = true;
-            if (z.maxWaitTimeMins && z.maxWaitTimeMins > maxWait) maxWait = z.maxWaitTimeMins;
-            if (z.surgeMultiplier > highestMult) highestMult = z.surgeMultiplier;
-            if (z.extraFee && z.extraFee > highestFee) highestFee = z.extraFee;
-            if (z.isFixedModel !== undefined) isFixedMode = z.isFixedModel;
-         }
-      });
-      setWaitWarning(isBusy);
-      setMaxWaitTimeMins(Math.floor(maxWait));
-      setActiveSurge({multiplier: highestMult, fee: highestFee, isFixed: isFixedMode});
+      try {
+        const zones = await fetchLiveDemandZones();
+        if (cancelled) return;
+        const matched = matchPickupToDemandZone(
+          pickupCoords.lat,
+          pickupCoords.lng,
+          zones,
+          fareConfig.surgeModel
+        );
+        setWaitWarning(matched.isBusy);
+        setMaxWaitTimeMins(matched.maxWaitTimeMins);
+        setActiveSurge({
+          multiplier: matched.surgeMultiplier,
+          fee: matched.surgeFixedAmount,
+          isFixed: matched.isFixedModel,
+        });
+      } catch (err) {
+        console.warn("Live demand zone refresh notice:", err);
+      }
     };
     checkZone();
+    const surgeInterval = step === "details" ? setInterval(checkZone, 15000) : null;
 
-    // Privacy-safe server polling for nearby online drivers (avoids PL-04 live_tracking permission-denied)
-    let cancelled = false;
+    // Privacy-safe server polling for nearby online drivers (full dispatch parity including dropoffCoords)
     const fetchNearby = async () => {
       try {
         const token = await user.getIdToken();
@@ -1210,6 +1289,12 @@ export default function PassengerBooking() {
           lat: String(pickupCoords.lat),
           lng: String(pickupCoords.lng),
           radiusMiles: String(radius),
+          ...(dropoffCoords
+            ? {
+                dropoffLat: String(dropoffCoords.lat),
+                dropoffLng: String(dropoffCoords.lng),
+              }
+            : {}),
           ...(isPetFriendly ? { isPetFriendly: "true" } : {}),
         });
         const res = await fetch(`/api/rides/nearby-drivers?${params.toString()}`, {
@@ -1229,12 +1314,17 @@ export default function PassengerBooking() {
             ? data.estimatedWaitEta
             : null;
         const serverCats: string[] = Array.isArray(data.availableCategories)
-          ? data.availableCategories
+          ? data.availableCategories.map((c: string) => normalizeVehicleCategoryId(c))
           : [];
+        const serverCatAvail =
+          data.categoryAvailability && typeof data.categoryAvailability === "object"
+            ? data.categoryAvailability
+            : {};
 
         setNearbyDriversCount(countNow);
         setDriversAvailableSoonCount(countSoon);
         setEstimatedWaitEta(serverEta);
+        setCategoryAvailability(serverCatAvail);
 
         const within1Mile = driversList.filter((d) => (d.distanceMiles ?? 99) <= 1);
         const topPins = (within1Mile.length > 0 ? within1Mile : driversList).slice(0, 5);
@@ -1265,14 +1355,186 @@ export default function PassengerBooking() {
     return () => {
       cancelled = true;
       if (interval) clearInterval(interval);
+      if (surgeInterval) clearInterval(surgeInterval);
     };
-  }, [pickupCoords, isPetFriendly, fareConfig?.dispatchRadiusMiles, user, step]);
+  }, [pickupCoords, dropoffCoords, isPetFriendly, fareConfig?.dispatchRadiusMiles, fareConfig?.surgeModel, user, step, currentRideId, isEditingJourney]);
+
+  const refreshStackedAlternativeCheck = async (force = false) => {
+    if (!user || !pickupCoords || !assignedDriverInfo?.uid) return;
+    if (
+      !force &&
+      stackedAltCheck.checkedAt !== null &&
+      Date.now() - stackedAltCheck.checkedAt < 10000
+    ) {
+      return;
+    }
+    setStackedAltCheck((prev) => ({ ...prev, loading: true }));
+    try {
+      const token = await user.getIdToken();
+      const radius = fareConfig?.dispatchRadiusMiles || 15;
+      const bookedCat = normalizeVehicleCategoryId(
+        assignedDriverInfo?.carCategory || selectedCategory || "standard"
+      );
+      const params = new URLSearchParams({
+        lat: String(pickupCoords.lat),
+        lng: String(pickupCoords.lng),
+        radiusMiles: String(radius),
+        vehicleCategory: bookedCat,
+        excludeDriverId: String(assignedDriverInfo.uid),
+        ...(dropoffCoords
+          ? {
+              dropoffLat: String(dropoffCoords.lat),
+              dropoffLng: String(dropoffCoords.lng),
+            }
+          : {}),
+        ...(assignedDriverInfo?.isPetFriendly || isPetFriendly ? { isPetFriendly: "true" } : {}),
+      });
+      const res = await fetch(`/api/rides/nearby-drivers?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        setStackedAltCheck((prev) => ({ ...prev, loading: false }));
+        return;
+      }
+      const data = await res.json();
+      const freeCount = Number(data.freeDriversCount ?? data.count ?? 0) || 0;
+      const soonCount = Number(data.availableSoonCount || 0) || 0;
+      const fastestFree =
+        typeof data.fastestFreeDriverEtaMins === "number" &&
+        Number.isFinite(data.fastestFreeDriverEtaMins)
+          ? data.fastestFreeDriverEtaMins
+          : null;
+      setNearbyDriversCount(freeCount);
+      setDriversAvailableSoonCount(soonCount);
+      setStackedAltCheck({
+        loading: false,
+        freeDriversCount: freeCount,
+        fastestFreeEtaMins: fastestFree,
+        availableSoonCount: soonCount,
+        checkedAt: Date.now(),
+      });
+    } catch {
+      setStackedAltCheck((prev) => ({ ...prev, loading: false }));
+    }
+  };
+
+  // Only poll live free-driver availability when the passenger opens Options/Cancel or a driver delay alert is shown
+  useEffect(() => {
+    const isWaitingOnStacked =
+      step === "confirmed" &&
+      assignedDriverInfo?.status === "accepted" &&
+      (Boolean(assignedDriverInfo?.isFinishingTrip) ||
+        Boolean(assignedDriverInfo?.stackedDriverDelay));
+    if (!isWaitingOnStacked) {
+      setShowStackedOptions(false);
+      setStackedAltCheck({
+        loading: false,
+        freeDriversCount: 0,
+        fastestFreeEtaMins: null,
+        availableSoonCount: 0,
+        checkedAt: null,
+      });
+      return;
+    }
+    const needsLiveComparison =
+      showStackedOptions ||
+      showCancelPrompt ||
+      Boolean(assignedDriverInfo?.stackedDriverDelay);
+    if (!needsLiveComparison) {
+      return;
+    }
+    void refreshStackedAlternativeCheck();
+    const id = setInterval(() => {
+      void refreshStackedAlternativeCheck(true);
+    }, 30000);
+    return () => clearInterval(id);
+  }, [
+    step,
+    showStackedOptions,
+    showCancelPrompt,
+    assignedDriverInfo?.status,
+    assignedDriverInfo?.isFinishingTrip,
+    assignedDriverInfo?.stackedDriverDelay,
+    assignedDriverInfo?.uid,
+    assignedDriverInfo?.carCategory,
+    pickupCoords?.lat,
+    pickupCoords?.lng,
+  ]);
+
+  const getStackedRetentionAdvice = () => {
+    const MIN_SWITCH_SAVINGS_MINS = 5;
+    const driverFirstName = (assignedDriverInfo?.name || "your driver").split(" ")[0];
+    const currentEtaMins =
+      liveEtaSeconds !== null && liveEtaSeconds > 0
+        ? Math.max(1, Math.ceil(liveEtaSeconds / 60))
+        : liveEtaMins !== null && liveEtaMins > 0
+          ? liveEtaMins
+          : null;
+
+    if (!stackedAltCheck.checkedAt) {
+      return {
+        tone: "checking" as const,
+        hasFasterFreeDriver: false,
+        currentEtaMins,
+        fastestFreeEtaMins: null,
+        headline: "Checking nearby drivers...",
+        body: `Checking whether any available driver nearby can realistically reach you at least ${MIN_SWITCH_SAVINGS_MINS} mins faster than ${driverFirstName}${currentEtaMins ? ` (~${currentEtaMins} mins)` : ""}.`,
+      };
+    }
+
+    const fastestFree = stackedAltCheck.fastestFreeEtaMins;
+    const altEffectiveEtaMins = fastestFree !== null ? fastestFree + 2 : null; // realistic +2m re-match buffer
+    const hasFasterFreeDriver =
+      stackedAltCheck.freeDriversCount > 0 &&
+      fastestFree !== null &&
+      altEffectiveEtaMins !== null &&
+      currentEtaMins !== null &&
+      altEffectiveEtaMins <= currentEtaMins - MIN_SWITCH_SAVINGS_MINS;
+
+    if (hasFasterFreeDriver && fastestFree !== null) {
+      return {
+        tone: "faster_available" as const,
+        hasFasterFreeDriver: true,
+        currentEtaMins,
+        fastestFreeEtaMins: fastestFree,
+        headline: "A faster free driver may be nearby",
+        body: `An available driver is ~${fastestFree} min${fastestFree === 1 ? "" : "s"} away (plus ~2 mins matching time) compared to ~${currentEtaMins} mins for ${driverFirstName}. Switching is free, though pickup isn't guaranteed until a new driver accepts.`,
+      };
+    }
+
+    if (stackedAltCheck.freeDriversCount === 0) {
+      return {
+        tone: "busy_area" as const,
+        hasFasterFreeDriver: false,
+        currentEtaMins,
+        fastestFreeEtaMins: null,
+        headline: "Cancelling may mean a longer wait",
+        body: `All other nearby drivers are currently busy. If you cancel or switch now, finding another driver could take 15–20+ mins with no guarantee of a quicker pickup. Staying with ${driverFirstName}${currentEtaMins ? ` (~${currentEtaMins} mins)` : ""} is your fastest confirmed option.`,
+      };
+    }
+
+    return {
+      tone: "stay_recommended" as const,
+      hasFasterFreeDriver: false,
+      currentEtaMins,
+      fastestFreeEtaMins: fastestFree,
+      headline: `Staying with ${driverFirstName} is likely faster`,
+      body: `Other available drivers nearby are ~${fastestFree} min${fastestFree === 1 ? "" : "s"} away (plus matching time). Cancelling or switching could take longer than waiting for ${driverFirstName}${currentEtaMins ? ` (~${currentEtaMins} mins)` : ""}.`,
+    };
+  };
 
   useEffect(() => {
     if (!availableCategories.has(selectedCategory)) {
       if (availableCategories.size > 0) {
         const firstAvail = CAR_CATEGORIES.find(c => availableCategories.has(c.id));
-        if (firstAvail) setSelectedCategory(firstAvail.id);
+        if (firstAvail) {
+          const prevName = CAR_CATEGORIES.find((c) => c.id === selectedCategory)?.name || selectedCategory;
+          setSelectedCategory(firstAvail.id);
+          toast.info(`No ${prevName} drivers nearby right now — switched to ${firstAvail.name}`, {
+            id: "auto-switch-category",
+            duration: 3500,
+          });
+        }
       }
     }
   }, [availableCategories, selectedCategory]);
@@ -1849,22 +2111,56 @@ export default function PassengerBooking() {
   const [driverPos, setDriverPos] = useState<{lat: number, lng: number} | null>(null);
   const [passengerPos, setPassengerPos] = useState<{lat: number, lng: number} | null>(null);
 
-  const getComputedFare = (catId: string) => {
-    const defaultMultipliers: Record<string, number> = {
-      standard: 1.0, electric: 1.15, executive: 1.5, luxury: 2.2, '6seater': 1.4, '8seater': 2.0, wav: 2.5
-    };
-    const catMultiplier = fareConfig.vehicleMultipliers?.[catId] || defaultMultipliers[catId] || 1.0;
-    const base = fareEstimate || 5.0;
-    let finalFare = Math.max(base * catMultiplier, fareConfig.minFare * catMultiplier);
-    
-    // Apply Surge
+  const getComputedFareBreakdown = (catId: string) => {
+    const normalizedCatId = normalizeVehicleCategoryId(catId);
+    const resolvedMultipliers = resolveVehicleMultipliers(fareConfig);
+    const catMultiplier = resolvedMultipliers[normalizedCatId] ?? 1.0;
+    const minFloor = fareConfig.minFare ?? 5.0;
+    const rawEstimate = fareEstimate !== null && fareEstimate !== undefined ? fareEstimate : minFloor;
+    const base = Math.max(rawEstimate, minFloor);
+    const vehicleSubtotal = Math.max(
+      rawEstimate * catMultiplier,
+      minFloor * catMultiplier,
+      minFloor
+    );
+    const vehicleExtra = vehicleSubtotal - base;
+    let finalFare = vehicleSubtotal;
     if (activeSurge.isFixed) {
-       finalFare += activeSurge.fee;
-    } else {
-       finalFare *= activeSurge.multiplier;
+      finalFare += activeSurge.fee;
+    } else if (activeSurge.multiplier > 1.0) {
+      finalFare *= activeSurge.multiplier;
     }
-    
-    return finalFare;
+    const surgeExtra = finalFare - vehicleSubtotal;
+    return {
+      base,
+      catMultiplier,
+      vehicleSubtotal,
+      vehicleExtra,
+      surgeExtra,
+      finalFare: Math.round(finalFare * 100) / 100,
+    };
+  };
+
+  const getComputedFare = (catId: string) => {
+    if (distanceMiles > 0) {
+      const preview = computeUnifiedFarePreview({
+        distanceMiles,
+        durationMinutes,
+        carCategory: catId,
+        baseFare: fareConfig.baseFare,
+        distanceRate: fareConfig.distanceRate,
+        timeRate: fareConfig.timeRate,
+        minFare: fareConfig.minFare,
+        priorityFee: fareConfig.priorityFee ?? 3.0,
+        petFee: fareConfig.petFee ?? 3.0,
+        vehicleMultipliers: fareConfig.vehicleMultipliers,
+        surgeModel: activeSurge.isFixed ? "fixed" : "multiplier",
+        surgeMultiplier: activeSurge.isFixed ? 1.0 : activeSurge.multiplier,
+        surgeFixedAmount: activeSurge.isFixed ? activeSurge.fee : 0,
+      });
+      return preview.subtotalWithSurge;
+    }
+    return getComputedFareBreakdown(catId).finalFare;
   };
 
   const searchingStartTimeRef = useRef<number | null>(null);
@@ -2027,6 +2323,9 @@ export default function PassengerBooking() {
          if (typeof updatedData.baseCalc === "number" && updatedData.baseCalc > 0) {
            setFareEstimate(updatedData.baseCalc);
          }
+         if (typeof updatedData.fareEstimate === "number" && updatedData.fareEstimate > 0) {
+           setServerLockedFareEstimate(updatedData.fareEstimate);
+         }
          setHasModifiedRouteByUser(false);
          setCurrentRideId(activeId);
          if (isUpdatingActiveRide) {
@@ -2072,6 +2371,9 @@ export default function PassengerBooking() {
          }
          if (typeof createdData.baseCalc === "number" && createdData.baseCalc > 0) {
            setFareEstimate(createdData.baseCalc);
+         }
+         if (typeof createdData.fareEstimate === "number" && createdData.fareEstimate > 0) {
+           setServerLockedFareEstimate(createdData.fareEstimate);
          }
          setCurrentRideId(createdData.rideId);
       }
@@ -2173,7 +2475,6 @@ export default function PassengerBooking() {
     }
   };
 
-  const [showCancelPrompt, setShowCancelPrompt] = useState(false);
   const [confirmingForceCashClear, setConfirmingForceCashClear] = useState(false);
   const [showAbandonPrompt, setShowAbandonPrompt] = useState(false);
   const [showDriverFoundOverlay, setShowDriverFoundOverlay] = useState(false);
@@ -2201,11 +2502,24 @@ export default function PassengerBooking() {
   }, [showDriverFoundOverlay]);
 
   const handleKeepWaiting = async () => {
-    if (!currentRideId) return;
+    if (!currentRideId || !user) return;
     try {
-      await updateDoc(doc(db, "ride_requests", currentRideId), {
-        stackedDriverDelay: deleteField()
+      const token = await user.getIdToken();
+      const res = await fetch("/api/rides/transition", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          rideId: currentRideId,
+          action: "dismiss_stacked_delay",
+        }),
       });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData?.error || "Could not dismiss delay notice");
+      }
       setAssignedDriverInfo((prev: any) => prev ? { ...prev, stackedDriverDelay: undefined } : null);
     } catch (err) {
       console.error(err);
@@ -2245,23 +2559,36 @@ export default function PassengerBooking() {
     if (!currentRideId) return;
 
     let fee = 0;
-    const limitMins = Number(fareConfig.driverWaitTimeLimitMins) > 0 ? Number(fareConfig.driverWaitTimeLimitMins) : 5;
-    const maxWaitSeconds = limitMins * 60;
-    const freeWaitSeconds = Math.max(60, maxWaitSeconds - 120);
+    const cancelWaitPolicy = resolveUnifiedWaitPolicy({
+      freeWaitMinutes: fareConfig.freeWaitMinutes,
+      driverWaitTimeLimitMins: fareConfig.driverWaitTimeLimitMins,
+    });
+
+    const isStackedFreeCancel =
+      assignedDriverInfo?.status === "accepted" &&
+      (Boolean(assignedDriverInfo?.isFinishingTrip) ||
+        Number(assignedDriverInfo?.stackedDriverDelay || 0) > 0);
 
     if (assignedDriverInfo?.status === "arrived" && assignedDriverInfo?.arrivedAt) {
       const elapsedArrived = Math.floor((Date.now() - assignedDriverInfo.arrivedAt) / 1000);
-      if (elapsedArrived >= freeWaitSeconds) {
+      if (elapsedArrived >= cancelWaitPolicy.freeWaitSeconds) {
         fee = fareConfig.baseFare;
       }
-    } else if (assignedDriverInfo?.acceptedAt) {
-      const diffMs = Date.now() - assignedDriverInfo.acceptedAt;
-      if (diffMs > 120000) { // 2 minutes
+    } else if (isStackedFreeCancel) {
+      // Strictly £0.00 fee while driver is still dropping off another passenger or delayed on Ride #1
+      fee = 0;
+    } else if (assignedDriverInfo?.promotedAt || assignedDriverInfo?.acceptedAt) {
+      const graceAnchor = assignedDriverInfo.promotedAt || assignedDriverInfo.acceptedAt;
+      const diffMs = Date.now() - graceAnchor;
+      if (diffMs > 120000) { // 2 minutes from promotedAt (or acceptedAt for non-stacked)
         fee = fareConfig.baseFare; 
       }
     }
 
     if (!showCancelPrompt) {
+        if (isStackedFreeCancel) {
+          void refreshStackedAlternativeCheck();
+        }
         setCancelFeeToApply(fee);
         setShowCancelPrompt(true);
         return; 
@@ -2458,36 +2785,58 @@ export default function PassengerBooking() {
           }
         }
         if (data.status === 'accepted' && data.driverId) {
+          const nextIsFinishingTrip =
+            data.isFinishingTrip !== undefined
+              ? Boolean(data.isFinishingTrip)
+              : Boolean(data.isStacked);
           if (lastSoundStatusRef.current !== 'accepted') {
              playSound('success');
              lastSoundStatusRef.current = 'accepted';
              // Only show the overlay if we just transitioned to accepted
              setShowDriverFoundOverlay(true);
           }
-          setAssignedDriverInfo(prev => ({ 
-             uid: data.driverId, 
-             name: data.driverName || "Driver", 
-             vehicle: data.vehicleInfo || "Taxi", 
-             plate: data.vehiclePlate || "UNKNOWN",
-             code: data.handshakeCode || "---", 
-             requirePasscode: data.driverRequirePasscode === true || profile?.requirePasscode === true,
-             phone: data.driverPhone || "", 
-             status: "accepted",
-             fareEstimate: data.fareEstimate || 0,
-             paidWaitSeconds: Number(data.paidWaitSeconds || 0),
-             hasCardOnFile: data.hasCardOnFile !== undefined ? Boolean(data.hasCardOnFile) : hasCardOnFile,
-             isPetFriendly: Boolean(data.isPetFriendly),
-             isPriority: Boolean(data.isPriority),
-             petFee: Number(data.petFee ?? fareConfig.petFee ?? 3),
-             priorityFee: Number(data.priorityFee ?? fareConfig.priorityFee ?? 3),
-             tipAmount: Number(data.tipAmount || 0),
-             journeyRevision: Number(data.journeyRevision || 0),
-             lastPassengerEditSummary: data.lastPassengerEditSummary,
-             rating: data.driverRating || "4.8",
-             acceptedAt: data.acceptedAt?.toMillis() || Date.now(),
-             isFinishingTrip: prev?.isFinishingTrip !== undefined ? prev.isFinishingTrip : (nearbyDriversCount === 0 && driversAvailableSoonCount > 0),
-             stackedDriverDelay: data.stackedDriverDelay
-          }));
+          setAssignedDriverInfo(prev => {
+             if (prev?.status === "accepted" && prev.isFinishingTrip === true && nextIsFinishingTrip === false) {
+                playSound('notification');
+                triggerHaptic(ImpactStyle.Medium);
+                toast.success("Your driver is now heading straight to you!", {
+                   description: `${data.driverName || prev.name || "Your driver"} has completed their nearby drop-off and is on the way.`,
+                   duration: 6000,
+                   position: "top-center",
+                });
+             }
+             return { 
+                uid: data.driverId, 
+                name: data.driverName || "Driver", 
+                vehicle: data.vehicleInfo || "Taxi", 
+                plate: data.vehiclePlate || "UNKNOWN",
+                code: data.handshakeCode || "---", 
+                requirePasscode: data.driverRequirePasscode === true || profile?.requirePasscode === true,
+                phone: data.driverPhone || "", 
+                status: "accepted",
+                fareEstimate: data.fareEstimate || 0,
+                paidWaitSeconds: Number(data.paidWaitSeconds || 0),
+                hasCardOnFile: data.hasCardOnFile !== undefined ? Boolean(data.hasCardOnFile) : hasCardOnFile,
+                isPetFriendly: Boolean(data.isPetFriendly),
+                isPriority: Boolean(data.isPriority),
+                petFee: Number(data.petFee ?? fareConfig.petFee ?? 3),
+                priorityFee: Number(data.priorityFee ?? fareConfig.priorityFee ?? 3),
+                tipAmount: Number(data.tipAmount || 0),
+                journeyRevision: Number(data.journeyRevision || 0),
+                lastPassengerEditSummary: data.lastPassengerEditSummary,
+                rating: data.driverRating || "4.8",
+                carCategory: normalizeVehicleCategoryId(data.carCategory || data.vehicleCategory || selectedCategory || "standard"),
+                acceptedAt: data.acceptedAt?.toMillis ? data.acceptedAt.toMillis() : (data.acceptedAt || Date.now()),
+                promotedAt: data.promotedAt?.toMillis ? data.promotedAt.toMillis() : (data.promotedAt || null),
+                isFinishingTrip: nextIsFinishingTrip,
+                stackedActiveDropoffLat: data.stackedActiveDropoffLat ?? null,
+                stackedActiveDropoffLng: data.stackedActiveDropoffLng ?? null,
+                stackedDriverDelay: data.stackedDriverDelay
+             };
+          });
+          if (typeof data.fareEstimate === "number" && data.fareEstimate > 0) {
+            setServerLockedFareEstimate(data.fareEstimate);
+          }
           setStep("confirmed"); triggerHaptic(ImpactStyle.Heavy);
         }
         if (data.status === 'arrived') {
@@ -2923,10 +3272,14 @@ export default function PassengerBooking() {
 
         if (Math.abs(currentDriverPos.lat - destinationCoords.lat) < 0.0001 && Math.abs(currentDriverPos.lng - destinationCoords.lng) < 0.0001) return;
 
-        // Skip if driver moved less than 30m since last directions fetch AND destination remains the same
+        // Skip if driver moved less than 80m since last directions fetch AND destination + stacked waypoint remain the same
+        const stackedKey = assignedDriverInfo?.isFinishingTrip
+          ? `stacked:${assignedDriverInfo.stackedActiveDropoffLat ?? ""}:${assignedDriverInfo.stackedActiveDropoffLng ?? ""}`
+          : "direct";
         const destChanged = !lastQueriedDestCoordsRef.current ||
           Math.abs(lastQueriedDestCoordsRef.current.lat - destinationCoords.lat) > 0.0001 ||
-          Math.abs(lastQueriedDestCoordsRef.current.lng - destinationCoords.lng) > 0.0001;
+          Math.abs(lastQueriedDestCoordsRef.current.lng - destinationCoords.lng) > 0.0001 ||
+          lastQueriedDestCoordsRef.current.stackedKey !== stackedKey;
 
         if (!destChanged && lastQueriedDriverPosRef.current) {
           const lat1 = lastQueriedDriverPosRef.current.lat;
@@ -2952,27 +3305,60 @@ export default function PassengerBooking() {
                   }))
               : [];
 
+          const stackedWaypoint =
+            assignedDriverInfo?.status === "accepted" &&
+            assignedDriverInfo?.isFinishingTrip &&
+            typeof assignedDriverInfo?.stackedActiveDropoffLat === "number" &&
+            typeof assignedDriverInfo?.stackedActiveDropoffLng === "number"
+              ? [
+                  {
+                    location: new window.google.maps.LatLng(
+                      assignedDriverInfo.stackedActiveDropoffLat,
+                      assignedDriverInfo.stackedActiveDropoffLng
+                    ),
+                    stopover: true,
+                  },
+                ]
+              : [];
+
+          const combinedWaypoints =
+            assignedDriverInfo?.status === "in_progress"
+              ? remainingStopWaypoints
+              : stackedWaypoint;
+
           directionsService.route({
             origin: new window.google.maps.LatLng(currentDriverPos.lat, currentDriverPos.lng),
             destination: new window.google.maps.LatLng(destinationCoords.lat, destinationCoords.lng),
-            waypoints: remainingStopWaypoints.length > 0 ? remainingStopWaypoints : undefined,
+            waypoints: combinedWaypoints.length > 0 ? combinedWaypoints : undefined,
             optimizeWaypoints: false,
             travelMode: window.google.maps.TravelMode.DRIVING,
+            drivingOptions: {
+              departureTime: new Date(),
+              trafficModel: window.google.maps.TrafficModel.BEST_GUESS,
+            },
           }, (result, status) => {
             if (status === window.google.maps.DirectionsStatus.OK && result && result.routes && result.routes[0]) {
               lastQueriedDriverPosRef.current = currentDriverPos; // Update saved coords after a successful query
-              lastQueriedDestCoordsRef.current = destinationCoords; // Track target destination coordinates
+              lastQueriedDestCoordsRef.current = { ...destinationCoords, stackedKey }; // Track target destination + stacked state
               const path = result.routes[0].overview_path.map(p => ({ lat: p.lat(), lng: p.lng() }));
               setLiveRouteLine(path);
               
               // Only overwrite liveEtaSeconds if driver terminal hasn't pushed a fresh Firestore ETA recently
-              const hasFreshServerEta = Date.now() - lastServerEtaSyncRef.current < 35000;
+              // (For stacked rides still finishing drop-off #1, always prefer the 2-leg traffic route + 2 min handoff buffer)
+              const hasFreshServerEta =
+                !assignedDriverInfo?.isFinishingTrip &&
+                Date.now() - lastServerEtaSyncRef.current < 35000;
               if (!hasFreshServerEta) {
                 let totalSecs = 0;
                 result.routes[0].legs.forEach((leg: any) => {
-                  if (leg.duration?.value) totalSecs += leg.duration.value;
+                  const legSecs = leg.duration_in_traffic?.value ?? leg.duration?.value;
+                  if (legSecs) totalSecs += legSecs;
                 });
                 
+                if (assignedDriverInfo?.status === "accepted" && assignedDriverInfo?.isFinishingTrip) {
+                   // Realistic 2-minute buffer for dropping off the current passenger before departing
+                   totalSecs += 120;
+                }
                 if (assignedDriverInfo?.status === "accepted" && assignedDriverInfo?.stackedDriverDelay) {
                    totalSecs += assignedDriverInfo.stackedDriverDelay * 60;
                 }
@@ -3001,7 +3387,7 @@ export default function PassengerBooking() {
       setLiveEtaMins(null);
       setLiveEtaSeconds(null);
     }
-  }, [assignedDriverInfo?.status, assignedDriverInfo?.currentStopIndex, dropoffCoords, pickupCoords, stops, isLoaded]);
+  }, [assignedDriverInfo?.status, assignedDriverInfo?.currentStopIndex, assignedDriverInfo?.isFinishingTrip, assignedDriverInfo?.stackedActiveDropoffLat, assignedDriverInfo?.stackedActiveDropoffLng, assignedDriverInfo?.stackedDriverDelay, dropoffCoords, pickupCoords, stops, isLoaded]);
 
   useEffect(() => {
     let timer: any;
@@ -4025,14 +4411,19 @@ export default function PassengerBooking() {
                           <Car className="w-[18px] h-[18px] shrink-0" />
                           <span>
                             {(() => {
+                               const selectedCatStats = categoryAvailability[selectedCategory];
+                               const effectiveEta =
+                                 typeof selectedCatStats?.estimatedEtaMins === "number"
+                                   ? selectedCatStats.estimatedEtaMins
+                                   : estimatedWaitEta;
                                if (nearbyDriversCount === 0 && driversAvailableSoonCount === 0) return "No drivers available nearby (Approx)";
                                if (waitWarning) {
                                    const wt = maxWaitTimeMins > 30 ? 30 : (maxWaitTimeMins || 20);
                                    return `High Demand - Wait ${wt}+ mins (Approx)`;
                                }
-                               if (estimatedWaitEta !== null) {
-                                  return estimatedWaitEta >= 20 ? "Driver available in 20+ mins (Approx)" :
-                                    `Driver available within ${Math.max(5, Math.ceil(estimatedWaitEta / 5) * 5)} mins (Approx)`;
+                               if (effectiveEta !== null) {
+                                  return effectiveEta >= 20 ? "Driver available in 20+ mins (Approx)" :
+                                    `Driver available within ~${Math.max(2, Math.ceil(effectiveEta))} mins (Approx)`;
                                }
                                return "Driver available soon (Approx)";
                             })()}
@@ -4043,13 +4434,20 @@ export default function PassengerBooking() {
                           {CAR_CATEGORIES.map((cat) => {
                             const active = selectedCategory === cat.id;
                             const isAvailable = availableCategories.has(cat.id);
+                            const catStats = categoryAvailability[cat.id];
+                            const catEtaLabel =
+                              typeof catStats?.estimatedEtaMins === "number"
+                                ? `~${Math.max(2, Math.ceil(catStats.estimatedEtaMins))}m`
+                                : !isAvailable
+                                  ? "No cars"
+                                  : null;
                             return (
                               <button 
                                 key={cat.id} 
                                 onClick={() => { if(isAvailable) setSelectedCategory(cat.id); }} 
                                 disabled={!isAvailable}
                                 className={cn(
-                                  "flex-none min-w-[125px] snap-center flex flex-row items-center p-2 rounded-[8px] transition-all border gap-2.5", 
+                                  "flex-none min-w-[130px] snap-center flex flex-row items-center p-2 rounded-[8px] transition-all border gap-2.5", 
                                   active ? "bg-[#2563EB] text-white border-[#2563EB] shadow-md shadow-blue-500/20 scale-[1.02]" : 
                                   isAvailable ? "bg-white text-slate-600 hover:bg-slate-50 border-black shadow-sm" : "bg-slate-50 text-slate-400 opacity-60 cursor-not-allowed border-black"
                                 )}
@@ -4061,6 +4459,11 @@ export default function PassengerBooking() {
                                     <span className="text-[10px] font-bold line-through opacity-60 mt-0.5">£{getComputedFare(cat.id).toFixed(2)}</span>
                                   ) : (
                                     <span className="text-sm font-bold mt-0.5 leading-none">£{getComputedFare(cat.id).toFixed(2)}</span>
+                                  )}
+                                  {catEtaLabel && (
+                                    <span className={cn("text-[9px] font-bold mt-0.5 leading-none", active ? "text-blue-100" : isAvailable ? "text-emerald-700" : "text-slate-400")}>
+                                      {catEtaLabel}
+                                    </span>
                                   )}
                                 </div>
                               </button>
@@ -4140,21 +4543,44 @@ export default function PassengerBooking() {
                         
                         {/* Fare Summary */}
                         {(() => {
-                           const base = Math.max(fareEstimate || 5.0, fareConfig.minFare);
-                           const defaultMultipliers: Record<string, number> = { standard: 1.0, electric: 1.15, executive: 1.5, luxury: 2.2, '6seater': 1.4, '8seater': 2.0, wav: 2.5 };
-                           const catMultiplier = fareConfig.vehicleMultipliers?.[selectedCategory] || defaultMultipliers[selectedCategory] || 1.0;
-                           const vehicleSubtotal = Math.max((fareEstimate || 5.0) * catMultiplier, fareConfig.minFare * catMultiplier);
-                           const vehicleExtra = vehicleSubtotal - base;
-                           const finalFare = getComputedFare(selectedCategory);
-                           const surgeExtra = finalFare - vehicleSubtotal;
+                           const breakdown = distanceMiles > 0
+                             ? computeUnifiedFarePreview({
+                                 distanceMiles,
+                                 durationMinutes,
+                                 carCategory: selectedCategory,
+                                 baseFare: fareConfig.baseFare,
+                                 distanceRate: fareConfig.distanceRate,
+                                 timeRate: fareConfig.timeRate,
+                                 minFare: fareConfig.minFare,
+                                 priorityFee: fareConfig.priorityFee ?? 3.0,
+                                 petFee: fareConfig.petFee ?? 3.0,
+                                 vehicleMultipliers: fareConfig.vehicleMultipliers,
+                                 surgeModel: activeSurge.isFixed ? "fixed" : "multiplier",
+                                 surgeMultiplier: activeSurge.isFixed ? 1.0 : activeSurge.multiplier,
+                                 surgeFixedAmount: activeSurge.isFixed ? activeSurge.fee : 0,
+                                 isPriority,
+                                 isPetFriendly,
+                               })
+                             : null;
+                           const fallbackBreakdown = getComputedFareBreakdown(selectedCategory);
+                           const base = breakdown ? breakdown.baseCalc : fallbackBreakdown.base;
+                           const vehicleExtra = breakdown ? breakdown.vehicleDelta : fallbackBreakdown.vehicleExtra;
+                           const surgeExtra = breakdown ? breakdown.surgeExtra : fallbackBreakdown.surgeExtra;
+                           const finalFare = breakdown ? breakdown.subtotalWithSurge : fallbackBreakdown.finalFare;
                            const pFee = fareConfig.priorityFee ?? 3.0;
                            const petAddOnFee = fareConfig.petFee ?? 3.0;
+                           const selectedCatName = CAR_CATEGORIES.find(c => c.id === selectedCategory)?.name || "Standard";
                            return (
                              <div className="bg-white shadow-sm rounded-[8px] pb-2 pt-3 px-3 border border-black">
                                <p className="text-[10px] font-bold uppercase text-slate-900 tracking-widest mb-2">Fare Breakdown</p>
                                <div className="space-y-1 mb-2 text-[13px] text-black font-medium">
                                  <div className="flex justify-between"><span>Journey Fare:</span><span>£{base.toFixed(2)}</span></div>
-                                 {vehicleExtra > 0 && <div className="flex justify-between text-slate-600"><span>Vehicle Upgrade ({CAR_CATEGORIES.find(c => c.id === selectedCategory)?.name}):</span><span>+£{vehicleExtra.toFixed(2)}</span></div>}
+                                 {Math.abs(vehicleExtra) >= 0.01 && (
+                                   <div className="flex justify-between text-slate-700">
+                                     <span>{vehicleExtra > 0 ? `Vehicle Upgrade (${selectedCatName})` : `Vehicle Tier Discount (${selectedCatName})`}:</span>
+                                     <span>{vehicleExtra > 0 ? "+" : "-"}£{Math.abs(vehicleExtra).toFixed(2)}</span>
+                                   </div>
+                                 )}
                                  {surgeExtra > 0 && <div className="flex justify-between text-red-600 font-bold"><span>High Demand Surge:</span><span>+£{surgeExtra.toFixed(2)}</span></div>}
                                  {isPriority && <div className="flex justify-between text-[#2563EB] font-bold"><span>Priority:</span><span>+£{pFee.toFixed(2)}</span></div>}
                                  {isPetFriendly && <div className="flex justify-between text-[#2563EB] font-bold"><span>Pet:</span><span>+£{petAddOnFee.toFixed(2)}</span></div>}
@@ -4345,7 +4771,14 @@ export default function PassengerBooking() {
 
                 <div className="w-full max-w-[320px] bg-[#f0f9ff] rounded-[16px] py-1.5 px-4 border border-black flex flex-col items-center justify-center shadow-[0_2px_10px_-4px_rgba(0,0,0,0.05)] mb-2 mt-1">
                   <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-0">Total Fare Estimate</p>
-                  <p className="text-2xl font-black text-[#0f172a] leading-tight mb-1">£{(getComputedFare(selectedCategory) + (isPriority ? (fareConfig.priorityFee ?? 3) : 0) + (isPetFriendly ? (fareConfig.petFee ?? 3) : 0) + (assignedDriverInfo?.tipAmount || 0)).toFixed(2)}</p>
+                  <p className="text-2xl font-black text-[#0f172a] leading-tight mb-1">
+                    £{(
+                      (serverLockedFareEstimate !== null
+                        ? serverLockedFareEstimate
+                        : getComputedFare(selectedCategory) + (isPriority ? (fareConfig.priorityFee ?? 3) : 0) + (isPetFriendly ? (fareConfig.petFee ?? 3) : 0)) +
+                      (assignedDriverInfo?.tipAmount || 0)
+                    ).toFixed(2)}
+                  </p>
                   
                   {hasCardOnFile ? (
                     <div className="inline-block bg-white border-2 border-emerald-600 px-2 py-0.5 rounded-md shadow-sm mb-1.5">
@@ -4363,7 +4796,7 @@ export default function PassengerBooking() {
                     {isPriority && (
                       <motion.div key="priority-active" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -10 }} className="mb-2 p-2.5 bg-emerald-500 rounded-xl text-center text-xs font-bold shadow-lg flex items-center justify-center gap-1.5 text-white">
                         <Check className="w-4 h-4 shrink-0" />
-                        Priority activated! £3 added to base fare.
+                        Priority activated! £{(fareConfig.priorityFee ?? 3).toFixed(2)} added to base fare.
                       </motion.div>
                     )}
                     {!isPriority && priorityInlineToast && priorityInlineToast.type === 'info' && (!showPriorityPrompt) && (
@@ -4454,28 +4887,58 @@ export default function PassengerBooking() {
                    </button>
                 </div>
                 <AnimatePresence>
-                   {assignedDriverInfo?.stackedDriverDelay && assignedDriverInfo.status === "accepted" && (
-                       <motion.div
-                          initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}
-                          className="bg-amber-50 border border-amber-200 rounded-2xl p-4 mb-5 shadow-sm"
-                       >
-                         <h3 className="font-black text-amber-900 text-[15px] mb-1 flex items-center gap-2">
-                           <AlertCircle className="w-4 h-4" /> Driver Delayed
-                         </h3>
-                         <p className="text-amber-800 text-[13px] font-semibold mb-3 leading-snug">
-                           Your driver's current trip has been extended by {assignedDriverInfo.stackedDriverDelay} mins. Would you like to keep waiting or find another driver?
-                           {nearbyDriversCount === 0 && driversAvailableSoonCount === 0 && (
-                             <span className="block mt-1.5 text-amber-900 bg-amber-200/50 p-2 rounded-lg font-bold">
-                               Note: There are currently no other drivers available in your area (15-20+ min wait expected).
+                   {assignedDriverInfo?.stackedDriverDelay && assignedDriverInfo.status === "accepted" && (() => {
+                       const advice = getStackedRetentionAdvice();
+                       return (
+                         <motion.div
+                            initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}
+                            className="bg-amber-50 border border-black rounded-2xl p-4 mb-5 shadow-sm"
+                         >
+                           <div className="flex items-center justify-between gap-2 mb-1">
+                             <h3 className="font-black text-black text-[15px] flex items-center gap-2">
+                               <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" /> Driver Delayed
+                             </h3>
+                             <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-md bg-white border border-black text-black">
+                               Free to switch / cancel
                              </span>
-                           )}
-                         </p>
-                         <div className="flex gap-3">
-                           <button onClick={handleKeepWaiting} className="flex-1 py-2.5 px-3 bg-[#f59e0b] text-white rounded-[12px] font-bold text-sm active:scale-95 transition-transform shadow-sm">Keep Waiting</button>
-                           <button onClick={handleFindAnotherDriver} className="flex-1 py-2.5 px-3 bg-white border border-amber-300 text-amber-800 rounded-[12px] font-bold text-sm active:scale-95 transition-transform">Find Another</button>
-                         </div>
-                       </motion.div>
-                   )}
+                           </div>
+                           <p className="text-black text-[13px] font-semibold mb-2.5 leading-snug">
+                             Your driver's current trip was extended by ~{assignedDriverInfo.stackedDriverDelay} mins.
+                           </p>
+                           <div className={cn(
+                             "rounded-xl p-2.5 mb-3 border border-black text-[12px] leading-snug",
+                             advice.hasFasterFreeDriver ? "bg-emerald-50 text-black" : "bg-white text-black"
+                           )}>
+                             <p className="font-black text-black mb-0.5">{advice.headline}</p>
+                             <p className="font-medium text-black">{advice.body}</p>
+                           </div>
+                           <div className="flex gap-2.5">
+                             <button
+                               onClick={handleKeepWaiting}
+                               className={cn(
+                                 "flex-1 py-2.5 px-3 rounded-[12px] font-black text-xs active:scale-95 transition-transform border border-black",
+                                 advice.hasFasterFreeDriver
+                                   ? "bg-white text-black"
+                                   : "bg-amber-400 text-black shadow-sm"
+                               )}
+                             >
+                               {advice.hasFasterFreeDriver ? "Keep Waiting" : "Keep Waiting (Fastest)"}
+                             </button>
+                             <button
+                               onClick={handleFindAnotherDriver}
+                               className={cn(
+                                 "flex-1 py-2.5 px-3 rounded-[12px] font-black text-xs active:scale-95 transition-transform border border-black",
+                                 advice.hasFasterFreeDriver
+                                   ? "bg-emerald-500 text-black shadow-sm"
+                                   : "bg-white text-black"
+                               )}
+                             >
+                               {advice.hasFasterFreeDriver ? "Switch Driver (Free)" : "Find Another (Free)"}
+                             </button>
+                           </div>
+                         </motion.div>
+                       );
+                   })()}
                 </AnimatePresence>
                 
                 {(assignedDriverInfo?.status === "arrived") && (
@@ -4514,6 +4977,7 @@ export default function PassengerBooking() {
                        <div className="bg-white border border-purple-200 px-2.5 py-1.5 rounded-lg text-purple-900 font-bold text-xs shadow-sm relative z-10 flex flex-col items-center justify-center min-w-[68px]">
                          <PassengerTimer
                            arrivedAt={assignedDriverInfo.arrivedAt}
+                           freeWaitMinutes={fareConfig.freeWaitMinutes}
                            driverWaitTimeLimitMins={fareConfig.driverWaitTimeLimitMins}
                          />
                        </div>
@@ -4521,17 +4985,104 @@ export default function PassengerBooking() {
                   </div>
                 ) : (
                   <AnimatePresence>
-                     {assignedDriverInfo?.isFinishingTrip && assignedDriverInfo?.status === "accepted" && (
-                       <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} className="mb-4">
-                         <div className="bg-[#f0fdf4] border border-[#bbf7d0]/60 text-[#166534] px-4 py-2.5 rounded-[12px] text-[13px] font-semibold flex items-center justify-center gap-2 shadow-[0_2px_4px_-1px_rgba(0,0,0,0.05)]">
-                           <span className="relative flex h-2.5 w-2.5">
-                             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                             <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
-                           </span>
-                           Finishing a trip nearby. Will head to you soon.
-                         </div>
-                       </motion.div>
-                     )}
+                     {assignedDriverInfo?.isFinishingTrip && assignedDriverInfo?.status === "accepted" && (() => {
+                       const advice = getStackedRetentionAdvice();
+                       return (
+                         <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} className="mb-4">
+                           <div className="bg-[#f0fdf4] border border-black text-black px-3.5 py-2.5 rounded-[12px] shadow-sm">
+                             <div className="flex items-center justify-between gap-2">
+                               <div className="flex items-center gap-2 min-w-0">
+                                 <span className="relative flex h-2.5 w-2.5 shrink-0">
+                                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500 opacity-75"></span>
+                                   <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-600"></span>
+                                 </span>
+                                 <div className="min-w-0">
+                                   <p className="text-[12.5px] font-black text-black leading-tight">
+                                     Dropping off a passenger nearby first
+                                   </p>
+                                   <p className="text-[11px] font-semibold text-black leading-tight mt-0.5">
+                                     Free cancellation (£0) until your driver heads to you
+                                   </p>
+                                 </div>
+                               </div>
+                               <button
+                                 type="button"
+                                 onClick={() => {
+                                   const next = !showStackedOptions;
+                                   setShowStackedOptions(next);
+                                   if (next) void refreshStackedAlternativeCheck();
+                                 }}
+                                 className="shrink-0 px-2.5 py-1.5 rounded-lg bg-white border border-black text-[11px] font-black text-black active:scale-95 transition-transform"
+                               >
+                                 {showStackedOptions ? "Hide" : "Options"}
+                               </button>
+                             </div>
+
+                             <AnimatePresence>
+                               {showStackedOptions && (
+                                 <motion.div
+                                   initial={{ opacity: 0, height: 0 }}
+                                   animate={{ opacity: 1, height: "auto" }}
+                                   exit={{ opacity: 0, height: 0 }}
+                                   className="mt-2.5 pt-2.5 border-t border-black/20 overflow-hidden"
+                                 >
+                                   <div className={cn(
+                                     "rounded-xl p-2.5 mb-2.5 border border-black text-[12px] leading-snug",
+                                     advice.hasFasterFreeDriver ? "bg-emerald-100 text-black" : "bg-white text-black"
+                                   )}>
+                                     <p className="font-black text-black mb-0.5">
+                                       {stackedAltCheck.loading && !stackedAltCheck.checkedAt
+                                         ? "Checking nearby drivers..."
+                                         : advice.headline}
+                                     </p>
+                                     <p className="font-medium text-black">{advice.body}</p>
+                                   </div>
+                                   <div className="flex gap-2">
+                                     <button
+                                       type="button"
+                                       onClick={() => setShowStackedOptions(false)}
+                                       className={cn(
+                                         "flex-1 py-2 px-2.5 rounded-xl font-black text-[11.5px] border border-black active:scale-95 transition-transform",
+                                         advice.hasFasterFreeDriver
+                                           ? "bg-white text-black"
+                                           : "bg-emerald-400 text-black"
+                                       )}
+                                     >
+                                       {advice.hasFasterFreeDriver ? "Keep Waiting" : "Keep Waiting (Best)"}
+                                     </button>
+                                     <button
+                                       type="button"
+                                       onClick={() => {
+                                         setShowStackedOptions(false);
+                                         void handleFindAnotherDriver();
+                                       }}
+                                       className={cn(
+                                         "flex-1 py-2 px-2.5 rounded-xl font-black text-[11.5px] border border-black active:scale-95 transition-transform",
+                                         advice.hasFasterFreeDriver
+                                           ? "bg-emerald-400 text-black"
+                                           : "bg-white text-black"
+                                       )}
+                                     >
+                                       {advice.hasFasterFreeDriver ? "Switch Driver (Free)" : "Find Another (Free)"}
+                                     </button>
+                                   </div>
+                                   <button
+                                     type="button"
+                                     onClick={() => {
+                                       setShowStackedOptions(false);
+                                       void handleCancelConfirmed();
+                                     }}
+                                     className="w-full mt-2 py-1.5 text-[11.5px] font-bold text-black underline underline-offset-2"
+                                   >
+                                     Cancel ride completely (£0 fee)
+                                   </button>
+                                 </motion.div>
+                               )}
+                             </AnimatePresence>
+                           </div>
+                         </motion.div>
+                       );
+                     })()}
                   </AnimatePresence>
                 )}
 
@@ -4724,6 +5275,7 @@ export default function PassengerBooking() {
                         acceptedAt={assignedDriverInfo?.acceptedAt || Date.now()} 
                         arrivedAt={assignedDriverInfo?.arrivedAt}
                         status={assignedDriverInfo?.status}
+                        freeWaitMinutes={fareConfig.freeWaitMinutes}
                         driverWaitTimeLimitMins={fareConfig.driverWaitTimeLimitMins}
                         onCancel={handleCancelConfirmed} 
                       />
@@ -4965,31 +5517,65 @@ export default function PassengerBooking() {
                     </div>
                   )}
 
-                  {showCancelPrompt && (
-                    <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-[2px]">
-                      <motion.div initial={{ opacity: 0, scale: 0.95, y: 10 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.95, y: 10 }} className="bg-white w-full max-w-sm rounded-[24px] p-6 shadow-2xl border border-black">
-                        <div className="w-12 h-12 bg-red-50 rounded-full flex items-center justify-center mb-4">
-                          <AlertCircle className="w-6 h-6 text-red-500" />
-                        </div>
-                        <h3 className="text-xl font-black text-slate-900 mb-2">Cancel Ride?</h3>
-                        <p className="text-[13px] font-medium text-slate-600 mb-6 leading-relaxed">
-                          {cancelFeeToApply > 0 ? (
-                            assignedDriverInfo?.status === "arrived" ? (
-                              <>Your driver has waited past the free waiting period. A cancellation fee of <span className="text-slate-900 font-bold">£{cancelFeeToApply.toFixed(2)}</span> will apply.</>
+                  {showCancelPrompt && (() => {
+                    const isStackedOrDelayed =
+                      assignedDriverInfo?.status === "accepted" &&
+                      (Boolean(assignedDriverInfo?.isFinishingTrip) ||
+                        Boolean(assignedDriverInfo?.stackedDriverDelay));
+                    const advice = isStackedOrDelayed ? getStackedRetentionAdvice() : null;
+                    return (
+                      <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-[2px]">
+                        <motion.div initial={{ opacity: 0, scale: 0.95, y: 10 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.95, y: 10 }} className="bg-white w-full max-w-sm rounded-[24px] p-6 shadow-2xl border border-black">
+                          <div className="w-12 h-12 bg-red-50 rounded-full flex items-center justify-center mb-4 border border-black">
+                            <AlertCircle className="w-6 h-6 text-red-500" />
+                          </div>
+                          <h3 className="text-xl font-black text-black mb-2">Cancel Ride?</h3>
+                          <p className="text-[13px] font-medium text-black mb-4 leading-relaxed">
+                            {cancelFeeToApply > 0 ? (
+                              assignedDriverInfo?.status === "arrived" ? (
+                                <>Your driver has waited past the free waiting period. A cancellation fee of <span className="text-black font-black">£{cancelFeeToApply.toFixed(2)}</span> will apply.</>
+                              ) : (
+                                <>Your driver has been on the way for over 2 minutes. A cancellation fee of <span className="text-black font-black">£{cancelFeeToApply.toFixed(2)}</span> will apply.</>
+                              )
+                            ) : isStackedOrDelayed ? (
+                              <>No cancellation fee (<span className="font-black text-black">£0.00</span>) applies while your driver is finishing another drop-off.</>
                             ) : (
-                              <>Your driver has been on the way for over 2 minutes. A cancellation fee of <span className="text-slate-900 font-bold">£{cancelFeeToApply.toFixed(2)}</span> will apply.</>
-                            )
-                          ) : (
-                            <>Are you sure you want to cancel your ride? No cancellation fee will be charged at this time.</>
+                              <>Are you sure you want to cancel your ride? No cancellation fee will be charged at this time.</>
+                            )}
+                          </p>
+                          {advice && (
+                            <div className={cn(
+                              "rounded-xl p-3 mb-4 border border-black text-[12px] leading-snug",
+                              advice.hasFasterFreeDriver ? "bg-emerald-50 text-black" : "bg-amber-50 text-black"
+                            )}>
+                              <p className="font-black text-black mb-0.5">{advice.headline}</p>
+                              <p className="font-medium text-black">{advice.body}</p>
+                            </div>
                           )}
-                        </p>
-                        <div className="flex gap-3">
-                          <button onClick={handleCancelConfirmed} className="flex-1 py-3 bg-red-500 text-white rounded-[12px] font-bold hover:bg-red-600 transition-colors shadow-[0_4px_14px_0_rgba(239,68,68,0.2)]">Yes, Cancel</button>
-                          <button onClick={() => setShowCancelPrompt(false)} className="flex-1 py-3 bg-slate-100 rounded-[12px] font-bold text-slate-700 hover:bg-slate-200 transition-colors">Go Back</button>
-                        </div>
-                      </motion.div>
-                    </div>
-                  )}
+                          {advice?.hasFasterFreeDriver && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowCancelPrompt(false);
+                                void handleFindAnotherDriver();
+                              }}
+                              className="w-full mb-2.5 py-3 bg-emerald-400 text-black border border-black rounded-[12px] font-black text-sm active:scale-95 transition-transform"
+                            >
+                              Switch to Faster Driver Instead (Free)
+                            </button>
+                          )}
+                          <div className="flex gap-3">
+                            <button onClick={handleCancelConfirmed} className="flex-1 py-3 bg-red-500 text-white rounded-[12px] font-bold hover:bg-red-600 transition-colors shadow-[0_4px_14px_0_rgba(239,68,68,0.2)]">
+                              {cancelFeeToApply === 0 && isStackedOrDelayed ? "Cancel Free (£0)" : "Yes, Cancel"}
+                            </button>
+                            <button onClick={() => setShowCancelPrompt(false)} className="flex-1 py-3 bg-slate-100 border border-black rounded-[12px] font-black text-black hover:bg-slate-200 transition-colors">
+                              {isStackedOrDelayed ? "Keep Waiting" : "Go Back"}
+                            </button>
+                          </div>
+                        </motion.div>
+                      </div>
+                    );
+                  })()}
                 </AnimatePresence>
 
                 <AnimatePresence>
@@ -5392,9 +5978,23 @@ export default function PassengerBooking() {
                 </motion.h2>
 
                 <motion.p initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }} transition={{ delay: 0.3 }} className="text-lg font-medium text-slate-700 text-center max-w-[320px] leading-relaxed">
-                  <span className="font-bold">{assignedDriverInfo.name?.split(' ')[0] || "Driver"}</span> is on {assignedDriverInfo.name && assignedDriverInfo.name.toLowerCase().includes("sim") || assignedDriverInfo.name && assignedDriverInfo.name.toLowerCase().includes("sara") ? "her" : "their"} way in a <br/>
-                  <span className="font-bold text-xl inline-block mt-1">{assignedDriverInfo.vehicle || "Silver Toyota"}</span>
+                  {assignedDriverInfo.isFinishingTrip ? (
+                    <>
+                      <span className="font-bold">{assignedDriverInfo.name?.split(' ')[0] || "Driver"}</span> is finishing a nearby drop-off first and will head straight to you next in a <br/>
+                      <span className="font-bold text-xl inline-block mt-1">{assignedDriverInfo.vehicle || "Silver Toyota"}</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="font-bold">{assignedDriverInfo.name?.split(' ')[0] || "Driver"}</span> is on {assignedDriverInfo.name && assignedDriverInfo.name.toLowerCase().includes("sim") || assignedDriverInfo.name && assignedDriverInfo.name.toLowerCase().includes("sara") ? "her" : "their"} way in a <br/>
+                      <span className="font-bold text-xl inline-block mt-1">{assignedDriverInfo.vehicle || "Silver Toyota"}</span>
+                    </>
+                  )}
                 </motion.p>
+                {assignedDriverInfo.isFinishingTrip && (
+                  <motion.div initial={{ y: 12, opacity: 0 }} animate={{ y: 0, opacity: 1 }} transition={{ delay: 0.33 }} className="mt-3 px-3.5 py-1.5 rounded-xl bg-amber-50 border border-black text-black text-xs font-black uppercase tracking-wider text-center">
+                    Dropping off another passenger nearby first
+                  </motion.div>
+                )}
                 
                 <motion.div initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }} transition={{ delay: 0.35 }} className="mt-8">
                   <div className="flex border-2 border-slate-900 rounded-[12px] overflow-hidden shadow-xl h-14 w-fit mx-auto">
@@ -5489,15 +6089,40 @@ export default function PassengerBooking() {
                      </div>
                      
                      {(() => {
-                        const base = Math.max(fareEstimate || 5.0, fareConfig.minFare);
-                        const defaultMultipliers: Record<string, number> = { standard: 1.0, electric: 1.15, executive: 1.5, luxury: 2.2, '6seater': 1.4, '8seater': 2.0, wav: 2.5 };
-                        const catMultiplier = fareConfig.vehicleMultipliers?.[selectedCategory] || defaultMultipliers[selectedCategory] || 1.0;
-                        const vehicleSubtotal = Math.max((fareEstimate || 5.0) * catMultiplier, fareConfig.minFare * catMultiplier);
-                        const vehicleExtra = vehicleSubtotal - base;
-                        const finalFare = getComputedFare(selectedCategory);
-                        const surgeExtra = finalFare - vehicleSubtotal;
+                        const breakdown = distanceMiles > 0
+                          ? computeUnifiedFarePreview({
+                              distanceMiles,
+                              durationMinutes,
+                              carCategory: selectedCategory,
+                              baseFare: fareConfig.baseFare,
+                              distanceRate: fareConfig.distanceRate,
+                              timeRate: fareConfig.timeRate,
+                              minFare: fareConfig.minFare,
+                              priorityFee: fareConfig.priorityFee ?? 3.0,
+                              petFee: fareConfig.petFee ?? 3.0,
+                              vehicleMultipliers: fareConfig.vehicleMultipliers,
+                              surgeModel: activeSurge.isFixed ? "fixed" : "multiplier",
+                              surgeMultiplier: activeSurge.isFixed ? 1.0 : activeSurge.multiplier,
+                              surgeFixedAmount: activeSurge.isFixed ? activeSurge.fee : 0,
+                              isPriority,
+                              isPetFriendly,
+                            })
+                          : null;
+                        const fallbackBreakdown = getComputedFareBreakdown(selectedCategory);
+                        const base = breakdown ? breakdown.baseCalc : fallbackBreakdown.base;
+                        const vehicleExtra = breakdown ? breakdown.vehicleDelta : fallbackBreakdown.vehicleExtra;
+                        const surgeExtra = breakdown ? breakdown.surgeExtra : fallbackBreakdown.surgeExtra;
+                        const finalFare = breakdown ? breakdown.subtotalWithSurge : fallbackBreakdown.finalFare;
                         const pFee = fareConfig.priorityFee ?? 3.0;
                         const petAddOn = fareConfig.petFee ?? 3.0;
+                        const selectedCatName = CAR_CATEGORIES.find(c => c.id === selectedCategory)?.name || "Standard";
+                        const lockedTotal =
+                          (assignedDriverInfo?.fareEstimate && assignedDriverInfo.fareEstimate > 0
+                            ? assignedDriverInfo.fareEstimate
+                            : serverLockedFareEstimate !== null
+                              ? serverLockedFareEstimate
+                              : finalFare + (isPriority ? pFee : 0) + (isPetFriendly ? petAddOn : 0)) +
+                          (assignedDriverInfo?.tipAmount || 0);
                         return (
                            <div className="rounded-[16px] p-5 flex flex-col bg-white shadow-sm border border-black">
                               <p className="font-extrabold text-[#0a1930] text-[11px] uppercase tracking-wider border-b border-black pb-3 mb-3">Fare Breakdown</p>
@@ -5505,10 +6130,12 @@ export default function PassengerBooking() {
                                  <span className="text-[#0a1930]">Journey Fare</span>
                                  <span className="text-[#0a1930]">£{base.toFixed(2)}</span>
                               </div>
-                              {vehicleExtra > 0 && (
-                                <div className="flex justify-between items-center text-[15px] mb-2 text-slate-600">
-                                   <span className="truncate pr-2">Vehicle Upgrade ({CAR_CATEGORIES.find(c => c.id === selectedCategory)?.name})</span>
-                                   <span>+£{vehicleExtra.toFixed(2)}</span>
+                              {Math.abs(vehicleExtra) >= 0.01 && (
+                                <div className="flex justify-between items-center text-[15px] mb-2 text-slate-700">
+                                   <span className="truncate pr-2">
+                                     {vehicleExtra > 0 ? `Vehicle Upgrade (${selectedCatName})` : `Vehicle Tier Discount (${selectedCatName})`}
+                                   </span>
+                                   <span>{vehicleExtra > 0 ? "+" : "-"}£{Math.abs(vehicleExtra).toFixed(2)}</span>
                                 </div>
                               )}
                               {surgeExtra > 0 && (
@@ -5537,7 +6164,7 @@ export default function PassengerBooking() {
                               )}
                               <div className="flex justify-between items-center pt-3 border-t border-black mt-2">
                                  <span className="font-extrabold text-[#0a1930] text-[18px]">Total Estimate</span>
-                                 <span className="font-black text-[#0a1930] text-[22px] tracking-tight">£{(finalFare + (isPriority ? pFee : 0) + (isPetFriendly ? petAddOn : 0) + (assignedDriverInfo?.tipAmount || 0)).toFixed(2)}</span>
+                                 <span className="font-black text-[#0a1930] text-[22px] tracking-tight">£{lockedTotal.toFixed(2)}</span>
                               </div>
                            </div>
                         )

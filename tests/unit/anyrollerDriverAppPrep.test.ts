@@ -308,15 +308,15 @@ describe("AnyRoller Standalone Android Driver App Backend Prep", () => {
         carCategory: "standard",
       };
 
-      // Busy driver with job stacking enabled and active dropoff close to next pickup -> eligible
+      // Busy driver with job stacking enabled, nearing dropoff (~2 mi left), and dropoff close to next pickup -> eligible
       const stackingOk = evaluateDriverOfferCandidate({
         driverUid: "d_stack",
         trackingData: {
           isOnline: true,
           status: "on_ride",
           allowJobStacking: true,
-          lat: farLat,
-          lng: farLng,
+          lat: 53.672,
+          lng: -1.785,
           dropoffLat: nearbyLat,
           dropoffLng: nearbyLng,
           lastHeartbeatAtMs: nowMs - 1_000,
@@ -841,8 +841,8 @@ describe("AnyRoller Standalone Android Driver App Backend Prep", () => {
             isOnline: true,
             status: "on_ride",
             isStackingEnabled: true,
-            lat: farLat,
-            lng: farLng,
+            lat: 53.672,
+            lng: -1.785,
             dropoffLat: nearbyLat,
             dropoffLng: nearbyLng,
             lastHeartbeatAtMs: nowMs,
@@ -1047,8 +1047,8 @@ describe("AnyRoller Standalone Android Driver App Backend Prep", () => {
           isOnline: true,
           status: "on_ride",
           isStackingEnabled: true,
-          lat: farLat,
-          lng: farLng,
+          lat: 53.672,
+          lng: -1.785,
           dropoffLat: nearbyLat,
           dropoffLng: nearbyLng,
           lastHeartbeatAtMs: nowMs - 2_000,

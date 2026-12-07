@@ -17,6 +17,8 @@ import {
   areUsersMutuallyBlocked,
   isUserAccountSuspended,
 } from "../lib/rideAccountGuards.ts";
+import { loadRidesFareConfig } from "./rideFareCalculator.ts";
+import { normalizeVehicleCategoryId } from "../lib/anyrollerVehicleAndFare.ts";
 
 export interface AuthenticatedDriverUser {
   uid: string;
@@ -146,6 +148,8 @@ export async function executeAcceptRideCommand(
   const effectiveDriverId = callerUid;
   let resolvedPassengerId: string | undefined;
   let resolvedStackedAccept = false;
+  const ridesConfig = await loadRidesFareConfig(db).catch(() => null);
+  const maxPendingFeesGbp = ridesConfig?.maxPendingPlatformFeesGbp ?? 50;
 
   await db.runTransaction(async (transaction: any) => {
     // 1. Read userRef, rideRef, and existing driver live_tracking BEFORE any writes
@@ -258,11 +262,21 @@ export async function executeAcceptRideCommand(
     }
 
     const pendingPlatformFees = Number(userData?.pendingPlatformFees || 0);
-    const maxPendingFeesGbp = 50;
     if (Number.isFinite(pendingPlatformFees) && pendingPlatformFees >= maxPendingFeesGbp) {
       throw new ForbiddenError(
-        "Your pending cash commission balance has reached the platform limit. Please settle fees before accepting new rides."
+        `Your pending cash commission balance has reached the £${maxPendingFeesGbp.toFixed(2)} platform limit. Please settle fees before accepting new rides.`
       );
+    }
+
+    // Strict Pet-Friendly opt-in parity at acceptance time
+    if (rideData.isPetFriendly === true) {
+      const driverPetFriendly =
+        userData?.isPetFriendly === true || userData?.petFriendly === true;
+      if (!driverPetFriendly) {
+        throw new ForbiddenError(
+          "This ride requires a Pet-Friendly vehicle. Enable Pet-Friendly Rides in your Driver Menu to accept pet trips."
+        );
+      }
     }
 
     const hasExplicitUserCategories = Boolean(
@@ -272,8 +286,9 @@ export async function executeAcceptRideCommand(
     );
     const requestedCategoryRaw = rideData.carCategory || rideData.vehicleCategory;
     if (hasExplicitUserCategories && requestedCategoryRaw) {
-      const normalizedReq = String(requestedCategoryRaw).trim().toLowerCase();
-      if (normalizedReq && normalizedReq !== "any" && normalizedReq !== "all") {
+      const rawReq = String(requestedCategoryRaw).trim().toLowerCase();
+      if (rawReq && rawReq !== "any" && rawReq !== "all") {
+        const normalizedReq = normalizeVehicleCategoryId(rawReq);
         const approvedCategories = resolveAuthoritativeDriverCategories(userData);
         if (!approvedCategories.includes(normalizedReq)) {
           throw new ForbiddenError(
@@ -319,23 +334,6 @@ export async function executeAcceptRideCommand(
     const driverRequirePasscode = userData?.requirePasscode === true;
     const driverPhotoUrl = userData?.photoURL || userData?.avatarUrl || null;
 
-    // 4. Atomic Transaction Writes
-    transaction.update(rideRef, {
-      driverId: effectiveDriverId,
-      assignedDriverId: effectiveDriverId,
-      status: "accepted",
-      driverName,
-      driverPhone,
-      vehicleInfo,
-      vehiclePlate,
-      driverRating,
-      driverRequirePasscode,
-      ...(driverPhotoUrl ? { driverPhotoUrl } : {}),
-      acceptedAt: admin.firestore.FieldValue.serverTimestamp(),
-      assignedAt: admin.firestore.FieldValue.serverTimestamp(),
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-
     // P0-6: Stacked ride safety — preserve active ride passenger tracking if already on_ride
     const existingTrackingExists =
       existingTrackingDoc &&
@@ -353,6 +351,62 @@ export async function executeAcceptRideCommand(
       existingTracking.activeRideId.length > 0 &&
       existingTracking.activeRideId !== rideId;
     resolvedStackedAccept = isStackedAccept;
+
+    if (isStackedAccept) {
+      if (
+        typeof existingTracking.queuedRideId === "string" &&
+        existingTracking.queuedRideId.trim().length > 0 &&
+        existingTracking.queuedRideId.trim() !== rideId
+      ) {
+        throw new ConflictError(
+          "You already have a stacked next ride queued. Finish your current trip first."
+        );
+      }
+      if (userData?.isStackingEnabled === false) {
+        throw new ForbiddenError(
+          "Ride Stacking is turned off in your settings. Enable Ride Stacking to accept queued rides."
+        );
+      }
+    }
+
+    const stackedActiveDropoffLat = Number(existingTracking.dropoffLat);
+    const stackedActiveDropoffLng = Number(existingTracking.dropoffLng);
+    const hasStackedActiveDropoff =
+      isStackedAccept &&
+      Number.isFinite(stackedActiveDropoffLat) &&
+      Number.isFinite(stackedActiveDropoffLng);
+
+    // 4. Atomic Transaction Writes
+    transaction.update(rideRef, {
+      driverId: effectiveDriverId,
+      assignedDriverId: effectiveDriverId,
+      status: "accepted",
+      driverName,
+      driverPhone,
+      vehicleInfo,
+      vehiclePlate,
+      driverRating,
+      driverRequirePasscode,
+      ...(driverPhotoUrl ? { driverPhotoUrl } : {}),
+      ...(isStackedAccept
+        ? {
+            isStacked: true,
+            isFinishingTrip: true,
+            ...(hasStackedActiveDropoff
+              ? {
+                  stackedActiveDropoffLat,
+                  stackedActiveDropoffLng,
+                }
+              : {}),
+          }
+        : {
+            isStacked: false,
+            isFinishingTrip: false,
+          }),
+      acceptedAt: admin.firestore.FieldValue.serverTimestamp(),
+      assignedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
 
     transaction.set(
       driverRef,

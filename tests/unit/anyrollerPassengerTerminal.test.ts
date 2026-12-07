@@ -227,9 +227,9 @@ describe("AnyRoller Web Passenger Terminal Remediation & Electric Vehicle Tier",
       expect(allNearby.count).toBe(2); // d_ev + d_nonpet (d_break excluded, d_stackable counted in availableSoonCount)
       expect(allNearby.availableSoonCount).toBe(1);
       expect(allNearby.availableCategories).toContain("electric");
-      expect(allNearby.availableCategories).toContain("executive");
+      expect(allNearby.availableCategories).toContain("luxury");
       expect(allNearby.availableCategories).toContain("6seater");
-      expect(allNearby.availableCategories).not.toContain("luxury");
+      expect(allNearby.availableCategories).not.toContain("executive");
       expect(allNearby.estimatedWaitEta).toBeTypeOf("number");
       // Ensure no raw driverId or PII leaks
       for (const pin of allNearby.drivers) {
@@ -532,7 +532,7 @@ describe("AnyRoller Web Passenger Terminal Remediation & Electric Vehicle Tier",
         "utf-8"
       );
 
-      expect(bookingSrc).toMatch(/id:\s*['"]electric['"]/);
+      expect(bookingSrc).toContain("CANONICAL_VEHICLE_CATEGORIES");
       expect(bookingSrc).toContain("/api/rides/nearby-drivers");
       expect(bookingSrc).toContain("/passenger-update");
       expect(bookingSrc).toContain("/reassign");

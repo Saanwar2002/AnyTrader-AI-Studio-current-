@@ -5835,6 +5835,12 @@ async function startServerInternal() {
     }
   });
 
+  app.post("/api/admin/rides/invalidate-demand-cache", requireAdmin, async (_req, res) => {
+    demandZonesCache = null;
+    configCache.delete("rides");
+    res.json({ success: true });
+  });
+
   // Privacy-safe nearby online drivers for passenger map (no driver UIDs, names, or PII)
   app.get("/api/rides/nearby-drivers", requireAuth, generalLimiter, async (req, res) => {
     try {
@@ -5842,19 +5848,28 @@ async function startServerInternal() {
       const caller = (req as any).user;
       const lat = Number(req.query.lat);
       const lng = Number(req.query.lng);
+      const dropoffLat = req.query.dropoffLat !== undefined ? Number(req.query.dropoffLat) : undefined;
+      const dropoffLng = req.query.dropoffLng !== undefined ? Number(req.query.dropoffLng) : undefined;
       const radiusMiles = req.query.radiusMiles !== undefined ? Number(req.query.radiusMiles) : undefined;
       const vehicleCategory =
         typeof req.query.vehicleCategory === "string" ? req.query.vehicleCategory : undefined;
       const isPetFriendly = req.query.isPetFriendly === "true";
+      const excludeDriverId =
+        typeof req.query.excludeDriverId === "string" && req.query.excludeDriverId.trim()
+          ? req.query.excludeDriverId.trim().slice(0, 128)
+          : undefined;
 
       const result = await getSanitizedNearbyDrivers({
         db,
         lat,
         lng,
+        dropoffLat,
+        dropoffLng,
         radiusMiles,
         vehicleCategory,
         isPetFriendly,
         excludeUid: caller?.uid,
+        excludeDriverId,
       });
       res.json(result);
     } catch (error: any) {
@@ -5923,6 +5938,25 @@ async function startServerInternal() {
             editSummary: result.editSummary,
           },
         });
+        if (
+          result.stackedUpdate?.queuedPassengerId &&
+          result.stackedUpdate.queuedRideId &&
+          result.stackedUpdate.addedDelayMins >= 2
+        ) {
+          void notifyRideCounterpartyPush({
+            db,
+            messagingClient: messaging,
+            rideId: result.stackedUpdate.queuedRideId,
+            recipientId: result.stackedUpdate.queuedPassengerId,
+            title: "Driver Delayed — Current Trip Extended",
+            body: `Your driver's current trip was extended by ~${result.stackedUpdate.addedDelayMins} mins. Open AnyRoller to keep waiting or find another driver.`,
+            eventType: "ride_stacked_delayed",
+            channelId: RIDE_UPDATES_CHANNEL_ID,
+            extraData: {
+              stackedDriverDelay: String(result.stackedUpdate.addedDelayMins),
+            },
+          });
+        }
       } else if (result.shouldRedispatch) {
         void runFairnessDispatchForRide({
           db,
@@ -6098,16 +6132,24 @@ async function startServerInternal() {
       });
 
       if (result.passengerId) {
+        const isStackedAccept = result.isStackedAccept === true;
         void notifyRideCounterpartyPush({
           db,
           messagingClient: getFirebaseMessagingClient(),
           rideId: result.rideId,
           recipientId: result.passengerId,
-          title: "Driver On The Way",
-          body: "A driver has accepted your ride request and is heading to your pickup.",
-          eventType: "ride_accepted",
+          title: isStackedAccept
+            ? "Driver Assigned — Finishing Nearby Drop-Off"
+            : "Driver On The Way",
+          body: isStackedAccept
+            ? "Your driver accepted your ride and is dropping off a passenger nearby first. They will head straight to you next!"
+            : "A driver has accepted your ride request and is heading to your pickup.",
+          eventType: isStackedAccept ? "ride_accepted_stacked" : "ride_accepted",
           channelId: RIDE_UPDATES_CHANNEL_ID,
-          extraData: { driverId: result.driverId },
+          extraData: {
+            driverId: result.driverId,
+            isStacked: String(isStackedAccept),
+          },
         });
       }
 
@@ -6440,6 +6482,18 @@ async function startServerInternal() {
             });
           }
         }
+        if (result.promotedRideId && result.promotedPassengerId) {
+          void notifyRideCounterpartyPush({
+            db,
+            messagingClient: messaging,
+            rideId: result.promotedRideId,
+            recipientId: result.promotedPassengerId,
+            title: "Your Driver Is Now On The Way!",
+            body: "Your driver has finished their nearby drop-off and is now heading directly to your pickup.",
+            eventType: "ride_stacked_promoted",
+            channelId: RIDE_UPDATES_CHANNEL_ID,
+          });
+        }
       }
 
       res.json(result);
@@ -6705,6 +6759,7 @@ async function startServerInternal() {
         caller,
         rideId: req.body?.rideId,
         cancelledBy: req.body?.cancelledBy,
+        reason: typeof req.body?.reason === "string" ? req.body.reason : undefined,
       });
 
       if (result?.success && !result.alreadyCancelled) {
@@ -6760,6 +6815,18 @@ async function startServerInternal() {
               extraData: { cancelledBy: "admin" },
             });
           }
+        }
+        if (result.promotedRideId && result.promotedPassengerId) {
+          void notifyRideCounterpartyPush({
+            db,
+            messagingClient: messaging,
+            rideId: result.promotedRideId,
+            recipientId: result.promotedPassengerId,
+            title: "Your Driver Is Now On The Way!",
+            body: "Your driver is now free and heading directly to your pickup.",
+            eventType: "ride_stacked_promoted",
+            channelId: RIDE_UPDATES_CHANNEL_ID,
+          });
         }
       }
 
@@ -12096,10 +12163,11 @@ Limit your response to just the text of the tip. Do not use quotes.`;
             : req.body?.tempConfig?.commissionCapGbp,
         globalTiersProviderModels: req.body?.globalTiersProviderModels,
       });
-      // Immediately clear server-side cached config so live routes see the new pricing/commission without delay
+      // Immediately clear server-side cached config & surge zones so live routes see the new pricing/commission without delay
       configCache.delete("global");
       configCache.delete("global_tiers");
       configCache.delete("rides");
+      demandZonesCache = null;
       res.json(result);
     } catch (err: any) {
       sendHttpError(res, err, req);

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { collection, onSnapshot, doc, setDoc, query, where, limit } from "firebase/firestore";
-import { db } from "../firebase";
+import { auth, db } from "../firebase";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "motion/react";
 import { 
@@ -464,9 +464,15 @@ export default function AnyRollerAdmin() {
                         } else {
                           await setDoc(doc(db, "platform_config", "rides"), {
                             surgeEnabled: val,
-                            // Ensure default values exist inside firestore so it doesn't break subcategories layout
-                            surgeModel: "multiplier"
+                            updatedAt: new Date().toISOString(),
                           }, { merge: true });
+                          const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : "";
+                          if (idToken) {
+                            fetch("/api/admin/rides/invalidate-demand-cache", {
+                              method: "POST",
+                              headers: { Authorization: `Bearer ${idToken}` },
+                            }).catch(() => {});
+                          }
                           toast.success(`Automated Surge turned ${val ? "ON" : "OFF"} successfully!`);
                         }
                       } catch (err) {
@@ -491,7 +497,7 @@ export default function AnyRollerAdmin() {
            ) : activeScreen === "live_map" ? (
              <LiveMap />
            ) : activeScreen === "active_rides" ? (
-             <RidesCommandCenter />
+             <RidesCommandCenter onNavigateTab={setActiveScreen} />
            ) : activeScreen === "ride_history" ? (
              <RideHistory />
            ) : activeScreen === "scheduled" ? (
