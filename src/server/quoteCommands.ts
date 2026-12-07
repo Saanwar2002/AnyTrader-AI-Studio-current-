@@ -203,9 +203,9 @@ export const CREATE_QUOTE_SCHEMA = z.object({
   partsWarranty: z.string().optional(),
   milestones: z.array(QUOTE_MILESTONE_SCHEMA).optional(),
   materialsIncluded: z.boolean().optional(),
-  materialsBreakdown: z.array(z.record(z.any())).optional(),
+  materialsBreakdown: z.array(z.record(z.string(), z.any())).optional(),
   attachments: z.array(z.string()).optional(),
-  metadata: z.record(z.any()).optional(),
+  metadata: z.record(z.string(), z.any()).optional(),
 }).strict();
 
 /**
@@ -227,9 +227,9 @@ export const UPDATE_QUOTE_SCHEMA = z.object({
   quoteScope: ACCEPTED_QUOTE_SCOPE_SCHEMA.optional(),
   milestones: z.array(QUOTE_MILESTONE_SCHEMA).optional(),
   materialsIncluded: z.boolean().optional(),
-  materialsBreakdown: z.array(z.record(z.any())).optional(),
+  materialsBreakdown: z.array(z.record(z.string(), z.any())).optional(),
   attachments: z.array(z.string()).optional(),
-  metadata: z.record(z.any()).optional(),
+  metadata: z.record(z.string(), z.any()).optional(),
 }).strict();
 
 /**
@@ -284,12 +284,12 @@ export const RESPOND_TO_REQUOTE_SCHEMA = z.object({
   quoteScope: ACCEPTED_QUOTE_SCOPE_SCHEMA.optional(),
   milestones: z.array(QUOTE_MILESTONE_SCHEMA).optional(),
   materialsIncluded: z.boolean().optional(),
-  materialsBreakdown: z.array(z.record(z.any())).optional(),
+  materialsBreakdown: z.array(z.record(z.string(), z.any())).optional(),
   attachments: z.array(z.string()).optional(),
-  metadata: z.record(z.any()).optional(),
+  metadata: z.record(z.string(), z.any()).optional(),
 }).strict();
 
-export type CreateQuoteInput = z.infer<typeof CREATE_QUOTE_SCHEMA>;
+export type CreateQuoteInput = z.input<typeof CREATE_QUOTE_SCHEMA>;
 export type UpdateQuoteInput = z.infer<typeof UPDATE_QUOTE_SCHEMA>;
 export type WithdrawQuoteInput = z.infer<typeof WITHDRAW_QUOTE_SCHEMA>;
 export type DeleteQuoteInput = z.infer<typeof DELETE_QUOTE_SCHEMA>;
@@ -344,7 +344,7 @@ export function validateQuoteCommandPayload(commandType: QuoteCommandType, rawPa
     );
   }
 
-  let result: z.SafeParseReturnType<any, any>;
+  let result: z.ZodSafeParseResult<any>;
   switch (commandType) {
     case "CreateQuote":
       result = CREATE_QUOTE_SCHEMA.safeParse(raw);
@@ -375,7 +375,7 @@ export function validateQuoteCommandPayload(commandType: QuoteCommandType, rawPa
   }
 
   if (!result.success) {
-    const errorDetails = result.error.errors.map((e) => `${e.path.join(".") || "field"}: ${e.message}`).join("; ");
+    const errorDetails = result.error.issues.map((e) => `${e.path.join(".") || "field"}: ${e.message}`).join("; ");
     throw new BadRequestError(`Invalid ${commandType} input schema: ${errorDetails}`);
   }
 

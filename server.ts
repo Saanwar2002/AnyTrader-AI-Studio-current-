@@ -13568,110 +13568,148 @@ Limit your response to just the text of the tip. Do not use quotes.`;
     res.status(404).json({ error: `API endpoint not found: ${req.method} ${req.path}` });
   });
 
-  // In dev or AI Studio preview containers, serve a self-unregistering cleanup Service Worker for /sw.js
-  // so no cached Workbox SW can ever hijack preview navigations or trigger reload loops.
-  if (process.env.NODE_ENV !== "production" || isAiStudioContainer) {
-    app.get("/sw.js", (_req, res) => {
-      res.setHeader("Content-Type", "application/javascript; charset=utf-8");
-      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-      res.setHeader("Pragma", "no-cache");
-      res.setHeader("Expires", "0");
-      res.status(200).send(
-        `self.addEventListener("install", () => { self.skipWaiting(); });\n` +
-        `self.addEventListener("activate", (event) => {\n` +
-        `  event.waitUntil((async () => {\n` +
-        `    try { const keys = await caches.keys(); await Promise.all(keys.map((k) => caches.delete(k))); } catch {}\n` +
-        `    try { await self.registration.unregister(); } catch {}\n` +
-        `  })());\n` +
-        `});\n`
-      );
-    });
-    app.get("/registerSW.js", (_req, res) => {
-      res.setHeader("Content-Type", "application/javascript; charset=utf-8");
-      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-      res.status(200).send("/* Service Worker disabled in development preview */\n");
-    });
-  }
+  const isAiStudioPreviewHostReq = (req: express.Request): boolean => {
+    const host = String(req.hostname || req.headers.host || "").split(":")[0].toLowerCase();
+    return (
+      /^ais-(dev|pre)-[a-z0-9-]+\.run\.app$/i.test(host) ||
+      host.endsWith(".aistudio.google.com") ||
+      host.endsWith(".ai.studio") ||
+      host.endsWith(".usercontent.goog")
+    );
+  };
 
-  // Serve prebuilt dist/ in production AND in AI Studio preview containers (when dist/index.html exists)
+  // In dev or AI Studio preview containers/hosts, serve a self-unregistering cleanup Service Worker for /sw.js
+  // so no cached Workbox SW can ever hijack preview navigations or trigger 100+ request precache / reload storms.
+  app.get("/sw.js", (req, res, next) => {
+    if (process.env.NODE_ENV === "production" && !isAiStudioContainer && !isAiStudioPreviewHostReq(req)) {
+      return next();
+    }
+    res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    res.status(200).send(
+      `self.addEventListener("install", () => { self.skipWaiting(); });\n` +
+      `self.addEventListener("activate", (event) => {\n` +
+      `  event.waitUntil((async () => {\n` +
+      `    try { const keys = await caches.keys(); await Promise.all(keys.map((k) => caches.delete(k))); } catch {}\n` +
+      `    try { await self.registration.unregister(); } catch {}\n` +
+      `  })());\n` +
+      `});\n`
+    );
+  });
+
+  app.get("/registerSW.js", (req, res, next) => {
+    if (process.env.NODE_ENV === "production" && !isAiStudioContainer && !isAiStudioPreviewHostReq(req)) {
+      return next();
+    }
+    res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.status(200).send("/* Service Worker disabled in development preview */\n");
+  });
+
+  // Serve prebuilt dist/ in production AND in AI Studio preview containers (whenever dist/index.html exists)
   // because AI Studio's ingress proxy rate-limits high burst traffic ("Rate exceeded." HTTP 429)
   // when Vite dev mode fans out 80+ unbundled ES module requests on a single page load.
+  // Evaluated dynamically (short TTL cache) so booting before `npm run build` finishes never locks the server in Vite dev mode.
   const distPath = path.join(process.cwd(), "dist");
-  const usePrebuiltDist =
+  const distIndexPath = path.join(distPath, "index.html");
+  let cachedHasDist = fs.existsSync(distIndexPath);
+  let lastDistCheckAt = Date.now();
+  const hasPrebuiltDist = (): boolean => {
+    if (process.env.NODE_ENV === "production") return true;
+    const now = Date.now();
+    if (now - lastDistCheckAt > 1500) {
+      cachedHasDist = fs.existsSync(distIndexPath);
+      lastDistCheckAt = now;
+    }
+    return cachedHasDist;
+  };
+  const shouldServePrebuiltDist = (req: express.Request): boolean =>
     process.env.NODE_ENV === "production" ||
-    (isAiStudioContainer && fs.existsSync(path.join(distPath, "index.html")));
+    ((isAiStudioContainer || isAiStudioPreviewHostReq(req)) && hasPrebuiltDist());
 
-  // Vite middleware for local development (initialized asynchronously so port 3000 binds immediately for health probes)
   let viteServerInstance: Awaited<ReturnType<typeof createViteServer>> | null = null;
-  if (!usePrebuiltDist) {
-    const hmrDisabled = process.env.DISABLE_HMR === "true" || isAiStudioContainer;
-    const vitePromise = createViteServer({
-      server: {
-        middlewareMode: true,
-        ...(hmrDisabled ? { hmr: false } : {}),
-      },
-      appType: "spa",
-    })
-      .then((v) => {
-        viteServerInstance = v;
-        return v;
+  let vitePromise: Promise<Awaited<ReturnType<typeof createViteServer>>> | null = null;
+  const getOrInitViteServer = () => {
+    if (!vitePromise) {
+      const hmrDisabled = process.env.DISABLE_HMR === "true" || isAiStudioContainer;
+      vitePromise = createViteServer({
+        server: {
+          middlewareMode: true,
+          ...(hmrDisabled ? { hmr: false } : {}),
+        },
+        appType: "spa",
       })
-      .catch((err) => {
-        console.error("[Vite] Failed to initialize dev middleware:", err);
-        throw err;
-      });
-    app.use((req, res, next) => {
+        .then((v) => {
+          viteServerInstance = v;
+          return v;
+        })
+        .catch((err) => {
+          vitePromise = null;
+          console.error("[Vite] Failed to initialize dev middleware:", err);
+          throw err;
+        });
+    }
+    return vitePromise;
+  };
+
+  const distStaticMiddleware = express.static(distPath, {
+    setHeaders: (res, filePath) => {
+      if (filePath.endsWith('sw.js') || filePath.endsWith('registerSW.js') || filePath.endsWith('manifest.webmanifest') || filePath.endsWith('manifest.json') || filePath.endsWith('index.html')) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+      } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      }
+    }
+  });
+
+  app.use((req, res, next) => {
+    if (!shouldServePrebuiltDist(req)) {
       if (viteServerInstance) {
         return viteServerInstance.middlewares(req, res, next);
       }
-      vitePromise
+      return getOrInitViteServer()
         .then((v) => v.middlewares(req, res, next))
         .catch(next);
-    });
-  } else {
-    app.use((req, res, next) => {
-      let decodedPath: string;
-      try {
-        decodedPath = decodeURIComponent(req.path);
-      } catch {
-        return res.status(404).end();
-      }
-      if (decodedPath.includes("\0")) {
-        return res.status(404).end();
-      }
-      const collapsedPath = decodedPath.replace(/\\+/g, "/").replace(/\/+/g, "/");
-      const normalizedPath = (path.posix.normalize(collapsedPath).replace(/\/+$/, "")) || "/";
-      if (
-        /^\/server\.cjs(\.map)?(\/|$)/i.test(normalizedPath) ||
-        /^\/assets\/aistudio(\/|$)/i.test(normalizedPath) ||
-        /\.map$/i.test(normalizedPath)
-      ) {
-        return res.status(404).end();
-      }
-      next();
-    });
-    app.use(express.static(distPath, {
-      setHeaders: (res, filePath) => {
-        if (filePath.endsWith('sw.js') || filePath.endsWith('registerSW.js') || filePath.endsWith('manifest.webmanifest') || filePath.endsWith('manifest.json') || filePath.endsWith('index.html')) {
-          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-          res.setHeader('Pragma', 'no-cache');
-          res.setHeader('Expires', '0');
-        } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
-          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-        }
-      }
-    }));
-    app.get("*", (req, res) => {
-      if (/^\/assets\//i.test(req.path) || /\.(?:js|mjs|css|map|wasm)$/i.test(req.path)) {
-        res.setHeader('Cache-Control', 'no-store');
-        return res.status(404).type('text/plain').send('Asset not found');
-      }
-      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-      res.setHeader('Pragma', 'no-cache');
-      res.setHeader('Expires', '0');
-      res.sendFile(path.join(distPath, "index.html"));
-    });
-  }
+    }
+
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(req.path);
+    } catch {
+      return res.status(404).end();
+    }
+    if (decodedPath.includes("\0")) {
+      return res.status(404).end();
+    }
+    const collapsedPath = decodedPath.replace(/\\+/g, "/").replace(/\/+/g, "/");
+    const normalizedPath = (path.posix.normalize(collapsedPath).replace(/\/+$/, "")) || "/";
+    if (
+      /^\/server\.cjs(\.map)?(\/|$)/i.test(normalizedPath) ||
+      /^\/assets\/aistudio(\/|$)/i.test(normalizedPath) ||
+      /\.map$/i.test(normalizedPath)
+    ) {
+      return res.status(404).end();
+    }
+    return distStaticMiddleware(req, res, next);
+  });
+
+  app.get("*", (req, res, next) => {
+    if (!shouldServePrebuiltDist(req)) {
+      return next();
+    }
+    if (/^\/assets\//i.test(req.path) || /\.(?:js|mjs|css|map|wasm)$/i.test(req.path)) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(404).type('text/plain').send('Asset not found');
+    }
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.sendFile(distIndexPath);
+  });
 
   // Terminal Express error-handling middleware: guarantees sanitized JSON responses
   // and prevents raw Express HTML stack traces (e.g. malformed JSON body parse errors).

@@ -1,7 +1,7 @@
 # Security Summary
 
-**Reviewed Files**: 162+ (server routes, security rules, role journeys, billing/OAuth popups, admin real-time listeners, test suite, and production dependencies)
-**Issues Resolved**: 20 (plus 2 manual / upstream items tracked as Needs Follow-Up)
+**Reviewed Files**: 167+ (server routes, security rules, role journeys, billing/OAuth popups, admin real-time listeners, test suite, and production dependencies)
+**Issues Resolved**: 22 (plus 1 manual operational item tracked as Needs Follow-Up)
 
 ### Issues Resolved
 
@@ -20,13 +20,13 @@
 | Consultancy Project Permission Failures | `src/components/ConsultancyProjects.tsx`, `src/components/shared/ProMatchmakerModal.tsx`, `src/components/ConsultancyBids.tsx`, `firestore.rules` | 15 | Project sub-components omitted `managerId` on reads/writes, `ProMatchmakerModal` ran an unfiltered `calendarEvents` scan and used `window.alert()`, and `fleet_driver` was missing from driver helper checks. | Medium | Fixed & Deployed | Scoped all project sub-component queries/writes with `managerId`/`consultantId`, scoped `calendarEvents` lookup in `ProMatchmakerModal` with `toast` feedback, added `managerId` support to consultancy rules and `fleet_driver` to `isAnyRollerDriver()`. |
 | Missing `/api/chat-push` Route (404) | `server.ts` | 7656 | 12 chat/ride push callers posted to `/api/chat-push`, returning 404 because only `/api/notifications/send-chat-push` was mounted. | Medium | Fixed | Mounted `/api/chat-push` behind `requireAuth` and `AbuseDefenseEngine.createMiddleware("NOTIFICATION_SEND")` delegating to `sendAuthoritativeChatPush`. |
 | Developer Debug Banner on Login Screen | `src/components/Login.tsx` | 342 | A leftover developer debugging banner mentioning a screenshot and preview URL appeared on the login screen. | Low | Fixed | Removed the debug banner cleanly from `Login.tsx`. |
-| Upstream Schema Library Major Upgrade | `package.json` | 84 | `zod` `^3.24.0` has a high-severity advisory for memory exhaustion on oversized constrained collections; the fix requires a breaking upgrade to `zod` v4 (`4.6.7`). | Low | Needs Follow-Up | Server JSON payload limits mitigate oversized inputs today; schedule a dedicated migration to `zod` v4 when ready. |
+| Upstream Schema Library Major Upgrade | `package.json` | 84 | `zod` `^3.24.0` carried a high-severity advisory for memory exhaustion on oversized constrained collections, requiring a major upgrade to `zod` v4 (`^4.6.7`). | High | Fixed | Upgraded `zod` to `^4.6.7`, synced `package-lock.json`, migrated 15 server schema/validation files to Zod v4 APIs (`z.record(z.string(), ...)`, `.error.issues`, `z.treeifyError()`, `z.input`), and decoupled partial-update schemas from create defaults, bringing `npm audit --omit=dev` to **0 critical / 0 high**. |
 | Storage Rules & Production Environment Secrets | `storage.rules`, `.env.example` | 1 | `firestore.rules` are now deployed live to `anytradercombined`; `storage.rules` must be deployed separately via Firebase CLI/Console, and live environment secrets (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `GEMINI_API_KEY`, `JWT_SECRET`, `CRON_SECRET`, `ALLOWED_ORIGINS`) must be verified in production hosting. | High | Needs Follow-Up | Deploy `storage.rules` (`firebase deploy --only storage`), verify all required production secrets, and run `npm run test:security-rules` in a CI/local environment with Java installed before launching. |
 | Unrestricted Server Fetch in AI Media Analysis | `src/services/geminiServer.ts` | 1066 | `analyzeJobPhoto()` and `analyzeDocument()` (reachable by any signed-in user via `POST /api/gemini/call`) passed client-supplied URLs straight to server-side `fetch()` without blocking internal metadata/loopback hosts, HTTP redirects, or oversized downloads. | High | Fixed | Added `fetchSafeRemoteMedia()` requiring strict `https:`, blocking `localhost`/`.internal`/`.local`/cloud metadata/raw IPv4 & IPv6 literals, disabling redirects, enforcing an 8-second timeout and 10 MB body limit, and bounding photo arrays to 6 items. |
 | Wildcard Popup Origin & Unchecked Xero URL | `src/components/SiteVisitAccountingPanel.tsx` | 97 | The Xero OAuth popup listener trusted any origin ending in `.run.app` or containing `"localhost"` (e.g., `localhost.attacker.example`), and `window.open()` accepted the returned `url` without verifying its protocol or host. | Medium | Fixed | Restricted trusted popup message origins strictly to `window.location.origin` or the configured API origin, and validated the OAuth launch URL with `sanitizeExternalUrl()` + exact `login.xero.com` hostname verification before calling `window.open()`. |
 | Unbounded Real-Time Admin Firestore Listeners | `src/services/adminAlertThresholdService.ts`, `src/components/AdminFlashDealsAndAiAnalyticsTab.tsx`, `src/components/EcosystemAdmin.tsx`, `src/components/AdminAdvertsTab.tsx` | 295 | Admin monitoring subscribed to entire `users`, `flash_deals`, `partners`, `campaigns`, and `advertisements` collections without query limits, threatening read-quota exhaustion at scale. | Medium | Fixed | Bounded all 7 admin `onSnapshot` collection listeners with `limit(150)`–`limit(250)` (and `orderBy("createdAt", "desc")` where checking recent activity). |
 | Live Gemini API Calls in Unit Tests | `tests/unit/task18PropertyJobLineage.test.ts` | 197 | `task18PropertyJobLineage.test.ts` executed singleton intelligence services against live Gemini endpoints whenever `GEMINI_API_KEY` was present in `.env`, failing offline/quota-limited test runs with HTTP 402. | Medium | Fixed | Injected a deterministic offline `LineageTestControlledProvider` in `beforeEach` (and restored defaults in `afterEach`), keeping the entire unit suite 100% network-free and passing. |
-| Stale Lockfile & Remaining High/Critical Overrides | `package.json`, `package-lock.json` | 71 | `package-lock.json` retained stale entries (`dompurify@3.4.15`, `react-router-dom@7.18.4`) alongside unpatched transitive `ws`, `cross-spawn`, and `websocket-driver` versions (2 critical, 5 high advisories). | High | Fixed | Added non-breaking overrides for `ws` (`>=8.23.1`), `cross-spawn` (`^7.1.2`), and `websocket-driver` (`>=0.8.3`) and resynced `package-lock.json`, cutting critical production advisories to **0** and high advisories to **1** (`zod` v4 upstream). |
+| Stale Lockfile & Remaining High/Critical Overrides | `package.json`, `package-lock.json` | 71 | `package-lock.json` retained stale entries (`dompurify@3.4.15`, `react-router-dom@7.18.4`) alongside unpatched transitive `ws`, `cross-spawn`, and `websocket-driver` versions (2 critical, 5 high advisories). | High | Fixed | Added non-breaking overrides for `ws` (`>=8.23.1`), `cross-spawn` (`^7.1.2`), and `websocket-driver` (`>=0.8.3`) and resynced `package-lock.json`, bringing production advisories down alongside the `zod` v4 upgrade to **0 critical / 0 high**. |
 
 ### Safeguards Verified
 
@@ -241,4 +241,55 @@ Replaced `.endsWith(".run.app")` and `.includes("localhost")` checks with exact 
 
 #### Conclusion
 **Fix Verified** — Only the app's own exact origin can deliver Xero OAuth completion messages, and the OAuth popup can only navigate to `https://login.xero.com`.
+
+---
+
+### 9. Schema Validation Library Upgrade (Zod v3 to v4)
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Outdated Schema Validation Library with Denial-of-Service Risk |
+| Impact | High |
+| Affected File | `package.json`, `package-lock.json`, and 15 `src/server/` validation modules |
+| Test Scenario | Running `npm audit --omit=dev` flagged a high-severity advisory in `zod <4.6.6` for memory exhaustion when validating malformed nested/constrained collections, alongside Zod v4 breaking behavior where `.partial()` inherits `.default()` values on partial updates. |
+
+#### How It Was Fixed
+Upgraded `zod` to `^4.6.7`, resynced `package-lock.json`, updated all 15 server schema modules to Zod v4 contracts (`z.record(z.string(), ...)`, `.error.issues`, `z.treeifyError()`, `'custom'` issue codes, `z.ZodSafeParseResult`, `{ error }` on `z.literal`, and `z.input<typeof CREATE_QUOTE_SCHEMA>`), and separated default-free `*_CORE_SHAPE` definitions for `CUSTOMER_UPDATE_SCHEMA`, `PRICE_BOOK_UPDATE_SCHEMA`, and `UPDATE_BOOKKEEPING_ENTRY_SCHEMA` so partial updates never inject default values for omitted fields.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | `package.json` & `package-lock.json` resolve `zod@^4.6.7` | Vulnerable 3.x parser is completely replaced across `node_modules` |
+| 2 | Partial PATCH commands (`updateBookkeepingEntryCommand`, `updateSiteVisitCustomerCommand`, `updatePriceBookItemCommand`) parse against default-free `*_CORE_SHAPE` update schemas | Omitted fields remain `undefined`, preserving existing client disbursement & consent states |
+| 3 | Full typecheck, production build, 2,297-test unit suite, and `npm audit --omit=dev` execute | **0 TypeScript errors**, **174/174 runnable test suites pass**, and production audit reports **0 critical / 0 high** (**Handled Safely**) |
+
+#### Conclusion
+**Fix Verified** — All server input schemas run on `zod` `^4.6.7` with zero remaining critical or high-severity production dependency advisories.
+
+---
+
+### 10. Business Team Invitation Role Flow & Non-Breaking Package Overrides
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Misclassified Role Assignment on Pending Team Invitations & Transitive Moderate Advisories |
+| Impact | Medium |
+| Affected File | `src/lib/invitationOnboarding.ts`, `src/components/Onboarding.tsx`, `src/components/InviteAcceptPage.tsx`, `src/App.tsx`, `src/server/accountBootstrap.ts`, `package.json`, `package-lock.json` |
+| Test Scenario | A new user invited to a Business Team (`type: "business_team"`, `role: "member"`) visits Onboarding with a pending invitation matching their email, or accepts `/team-invite` before finishing profile setup; meanwhile transitive production dependencies carry fixable moderate/low advisories in `fast-uri`, `fast-xml-parser`, `ip-address`, `qs`, `serialize-javascript`, and `terser`. |
+
+#### How It Was Fixed
+Separated admin staff invitations from `business_team` member invitations in shared helpers (`classifyInvitationKind`, `selectActiveOnboardingInvitation`, and `isIncompleteBusinessTeamStubProfile`), routed un-onboarded `/team-invite` users through `Onboarding` without requiring custom admin claims, updated `/api/account/bootstrap-profile` to merge cleanly onto partial invite stubs while preserving `businessId`, `businessTeamRole`, and `businessTeamPermissions`, and applied scoped non-breaking `overrides` in `package.json` reducing production advisories from 17 moderate / 1 low down to 12 moderate / 0 low (`0 critical / 0 high`).
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Invitee with `type: "business_team"` (`role: "member"`) loads `Onboarding.tsx` | `selectActiveOnboardingInvitation()` classifies it as `"business_team"` and preselects `"homeowner"` instead of `"admin"` |
+| 2 | New teammate accepts `/team-invite` first and is routed to profile setup | `App.tsx` detects `isIncompleteBusinessTeamStubProfile(profile)` and opens `Onboarding` rather than loading an uninitialized Dashboard |
+| 3 | Teammate submits `Onboarding` to `/api/account/bootstrap-profile` | `executeBootstrapProfileCommand` allows merging onto the stub doc, sets profile fields cleanly, and preserves `businessId` & `businessTeamRole: "member"` (**Handled Safely**) |
+
+#### Conclusion
+**Fix Verified** — Business team members can accept team invitations and complete onboarding smoothly without admin claims or `ConflictError`, verified by `tests/unit/businessTeamOnboardingFlow.test.ts` (5/5 passing) across a green **175/175 runnable test suite (2,302 tests)**.
+
 

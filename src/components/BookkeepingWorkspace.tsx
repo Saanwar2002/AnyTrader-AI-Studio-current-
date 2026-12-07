@@ -1062,7 +1062,7 @@ export default function BookkeepingWorkspace() {
     }
   };
 
-  const handleDownloadPdf = () => {
+  const handleDownloadPdf = async () => {
     if (!payload) return;
     try {
       const selectedPropLabel = selectedPropertyId
@@ -1070,7 +1070,7 @@ export default function BookkeepingWorkspace() {
           payload.summary.propertyBreakdown[0]?.propertyLabel ||
           selectedPropertyId
         : null;
-      downloadBookkeepingAccountantPdf({
+      await downloadBookkeepingAccountantPdf({
         businessName: payload.businessName,
         roleGroup: payload.access.roleGroup,
         roleGroupLabel: payload.access.roleGroupLabel,

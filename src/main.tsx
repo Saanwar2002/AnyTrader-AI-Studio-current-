@@ -16,7 +16,12 @@ installApiAuthInterceptor();
 // Register service worker only on standalone production hosts; in dev/AI Studio preview actively unregister stale /sw.js
 const isAiStudioPreviewHost =
   typeof window !== 'undefined' &&
-  /^ais-(dev|pre)-[a-z0-9-]+\.run\.app$/i.test(window.location.hostname);
+  (
+    /^ais-(dev|pre)-[a-z0-9-]+\.run\.app$/i.test(window.location.hostname) ||
+    window.location.hostname.endsWith('.aistudio.google.com') ||
+    window.location.hostname.endsWith('.ai.studio') ||
+    window.location.hostname.endsWith('.usercontent.goog')
+  );
 
 if ('serviceWorker' in navigator) {
   if (import.meta.env.DEV || isAiStudioPreviewHost) {
@@ -60,39 +65,22 @@ if ('serviceWorker' in navigator) {
       }).catch((err) => console.warn('[SW] Cache cleanup check error:', err));
     }
 
-    const updateSW = registerSW({
-      immediate: true,
+    registerSW({
+      immediate: false,
       onNeedRefresh() {
-        console.log('App update available. Activating new service worker...');
-        updateSW(true);
+        console.log('App update ready and will apply on next navigation.');
       },
       onOfflineReady() {
         console.log('App ready to work offline');
       },
       onRegisteredSW(_swUrl: string, registration?: ServiceWorkerRegistration) {
         if (registration) {
-          // Periodically check for updates every hour
+          // Periodically check for updates every 4 hours (avoiding cold-start bursts)
           setInterval(() => {
             registration.update().catch((e: any) => console.warn('[SW] Periodic update check failed:', e));
-          }, 60 * 60 * 1000);
+          }, 4 * 60 * 60 * 1000);
         }
       }
-    });
-
-    // Automatically refresh window when a new service worker controller takes over
-    let refreshing = false;
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!refreshing) {
-        refreshing = true;
-        console.log('[SW] Controller updated. Reloading page to ensure latest code execution...');
-        window.location.reload();
-      }
-    });
-
-    // Check for updates when the app comes back online
-    window.addEventListener('online', () => {
-      console.log('App is back online, checking for updates...');
-      updateSW(true);
     });
   }
 }

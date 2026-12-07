@@ -260,25 +260,25 @@ export async function executeJobLifecycleCommand(
   if (commandType === "StartJob") {
     const parsed = START_JOB_SCHEMA.safeParse(rawPayload);
     if (!parsed.success) {
-      throw new BadRequestError(parsed.error.errors.map(e => e.message).join("; "));
+      throw new BadRequestError(parsed.error.issues.map(e => e.message).join("; "));
     }
     validatedJobId = parsed.data.jobId;
   } else if (commandType === "CompleteJob") {
     const parsed = COMPLETE_JOB_SCHEMA.safeParse(rawPayload);
     if (!parsed.success) {
-      throw new BadRequestError(parsed.error.errors.map(e => e.message).join("; "));
+      throw new BadRequestError(parsed.error.issues.map(e => e.message).join("; "));
     }
     validatedJobId = parsed.data.jobId;
   } else if (commandType === "CancelJob") {
     const parsed = CANCEL_JOB_SCHEMA.safeParse(rawPayload);
     if (!parsed.success) {
-      throw new BadRequestError(parsed.error.errors.map(e => e.message).join("; "));
+      throw new BadRequestError(parsed.error.issues.map(e => e.message).join("; "));
     }
     validatedJobId = parsed.data.jobId;
   } else if (commandType === "RaiseJobDispute") {
     const parsed = DISPUTE_JOB_SCHEMA.safeParse(rawPayload);
     if (!parsed.success) {
-      throw new BadRequestError(parsed.error.errors.map(e => e.message).join("; "));
+      throw new BadRequestError(parsed.error.issues.map(e => e.message).join("; "));
     }
     validatedJobId = parsed.data.jobId;
   } else {

@@ -11,7 +11,6 @@
  * 7. Client Recharges / Disbursements Schedule (when present — strictly excluded from Agency Operating P&L)
  */
 
-import { jsPDF } from "jspdf";
 import {
   getBookkeepingCategoryLabel,
   type BookkeepingEntry,
@@ -28,7 +27,7 @@ function fmtGbp(val: number): string {
   })}`;
 }
 
-export function downloadBookkeepingAccountantPdf(params: {
+export async function downloadBookkeepingAccountantPdf(params: {
   businessName: string;
   roleGroup?: BookkeepingRoleGroup;
   roleGroupLabel: string;
@@ -40,7 +39,7 @@ export function downloadBookkeepingAccountantPdf(params: {
   vatNumber?: string | null;
   entries: readonly BookkeepingEntry[];
   summary: BookkeepingPeriodSummary;
-}): void {
+}): Promise<void> {
   const {
     businessName,
     roleGroup,
@@ -57,6 +56,7 @@ export function downloadBookkeepingAccountantPdf(params: {
   const isLandlord = roleGroup === "landlord";
   const isAgency = roleGroup === "agency_property";
 
+  const { jsPDF } = await import("jspdf");
   const doc = new jsPDF({ unit: "mm", format: "a4" });
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();

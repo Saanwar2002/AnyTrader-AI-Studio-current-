@@ -52,9 +52,7 @@ export const submitVerificationDocumentSchema = z
       ),
     expiryDate: z.string().trim().min(1, "Expiry date is required.").max(32),
     gdprConsent: z.literal(true, {
-      errorMap: () => ({
-        message: "UK GDPR processing consent is required before submitting a verification document.",
-      }),
+      error: "UK GDPR processing consent is required before submitting a verification document.",
     }),
     policyOrRegNumber: z.string().trim().max(64).optional(),
   })

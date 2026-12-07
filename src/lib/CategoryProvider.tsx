@@ -1,9 +1,11 @@
-import React, { createContext, useContext, useEffect, useState } from "react";
+import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import { db, collection, onSnapshot } from "@/src/firebase";
 import { UNSORTED_TRADE_CATEGORIES } from "@/src/constants";
 import { categoryRegistry } from "@/src/services/categoryRegistrySync";
 import { syncCategoryRegistryWithServer } from "@/src/services/gemini";
 import { getCategoryMetadata } from "@/src/lib/fuzzyMatch";
+import { useAuth } from "@/src/components/AuthProvider";
+import { isAdminAccount } from "@/src/lib/accountRoles";
 
 export interface Category {
   id: number;
@@ -33,8 +35,11 @@ const CategoryContext = createContext<CategoryContextType>({
 export const useCategories = () => useContext(CategoryContext);
 
 export const CategoryProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { profile } = useAuth();
+  const isAdminUser = isAdminAccount(profile);
   const [categories, setCategories] = useState<Category[]>([]);
   const [loading, setLoading] = useState(true);
+  const lastSyncedSigRef = useRef<string>("");
 
   useEffect(() => {
     const unsub = onSnapshot(collection(db, "platform_categories"), (snapshot: any) => {
@@ -53,7 +58,6 @@ export const CategoryProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
         setCategories(baseline);
         categoryRegistry.syncCategories(baseline);
-        syncCategoryRegistryWithServer(baseline);
         setLoading(false);
         return;
       }
@@ -108,11 +112,18 @@ export const CategoryProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       
       setCategories(sortedData);
       categoryRegistry.syncCategories(sortedData);
-      syncCategoryRegistryWithServer(sortedData);
       setLoading(false);
     });
     return () => unsub();
   }, []);
+
+  useEffect(() => {
+    if (!isAdminUser || categories.length === 0) return;
+    const sig = `${categories.length}:${categories.map((c) => c.docId || c.id).join(",")}`;
+    if (lastSyncedSigRef.current === sig) return;
+    lastSyncedSigRef.current = sig;
+    void syncCategoryRegistryWithServer(categories);
+  }, [isAdminUser, categories]);
 
   const getCategoryMetadataByName = (categoryName: string) => {
     const found = categories.find(c => c.name.toLowerCase() === categoryName.toLowerCase());

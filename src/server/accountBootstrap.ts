@@ -9,6 +9,7 @@ import {
 } from "../lib/traderCompliance.ts";
 import { CURRENT_TERMS_VERSION } from "../constants/termsAndPrivacy.ts";
 import { computePhoneFingerprintHash } from "./accountUpgrade.ts";
+import { isIncompleteBusinessTeamStubProfile } from "../lib/invitationOnboarding.ts";
 
 function extractOutwardPostcode(rawPostcode?: string | null): string {
   const cleaned = String(rawPostcode || "").trim().toUpperCase().replace(/\s+/g, "");
@@ -321,7 +322,11 @@ export async function executeBootstrapProfileCommand(
   try {
     await firestoreDb.runTransaction(async (transaction: any) => {
       const existingSnap = await transaction.get(userRef);
-      if (existingSnap && existingSnap.exists) {
+      const existingData = existingSnap?.exists
+        ? (typeof existingSnap.data === "function" ? existingSnap.data() : existingSnap.data) || {}
+        : null;
+      const isStubInviteDoc = isIncompleteBusinessTeamStubProfile(existingData);
+      if (existingSnap && existingSnap.exists && !isStubInviteDoc) {
         throw new ConflictError("Profile already exists.");
       }
 
@@ -446,7 +451,7 @@ export async function executeBootstrapProfileCommand(
         }
       }
 
-      transaction.set(userRef, userProfileData);
+      transaction.set(userRef, userProfileData, { merge: true });
 
       // Slice 1 P0 #6: Server-authoritative affiliate referral attribution increment
       if (verifiedAffiliateId) {

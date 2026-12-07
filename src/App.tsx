@@ -23,6 +23,7 @@ import {
   isTradeProviderAccount,
 } from "./lib/accountRoles";
 import { resolveBookkeepingRoleGroup } from "./lib/bookkeepingCore";
+import { isIncompleteBusinessTeamStubProfile } from "./lib/invitationOnboarding";
 import PlatformSwitcher from "./components/shared/PlatformSwitcher";
 import { AppUpdateModal } from "./components/common/AppUpdateModal";
 import { ShareViewModal } from "./components/ShareViewModal";
@@ -34,29 +35,39 @@ import { RecurringJobManager } from "./components/RecurringJobManager";
 import { registerForPushNotifications, subscribeForegroundWebPush } from "./lib/pushNotifications";
 import { playSound } from "./lib/sound";
 
-// Lazy loading helper with auto-retry for resilient chunk fetching
+// Lazy loading helper with exponential backoff retries so transient 429s never cause reload storms
 function lazyWithRetry<T extends React.ComponentType<any>>(componentImport: () => Promise<{ default: T } | any>) {
   return React.lazy(async () => {
-    try {
-      return await componentImport();
-    } catch (error) {
-      console.warn("Failed to load component dynamically, retrying once...", error);
+    const delays = [800, 2000, 4500];
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
       try {
-        await new Promise((r) => setTimeout(r, 600));
         return await componentImport();
-      } catch (retryError) {
+      } catch (error) {
+        lastError = error;
+        if (attempt < delays.length) {
+          const jitter = Math.floor(Math.random() * 400);
+          await new Promise((r) => setTimeout(r, delays[attempt] + jitter));
+        }
+      }
+    }
+    const errMsg = String((lastError as any)?.message || lastError || "");
+    const isRateLimited = errMsg.includes("429") || errMsg.toLowerCase().includes("rate");
+    if (!isRateLimited) {
+      try {
         const key = "vite_lazy_reload";
         const lastReload = sessionStorage.getItem(key);
-        if (!lastReload || Date.now() - parseInt(lastReload, 10) > 30000) {
-          console.warn("Refreshing page to load updated application bundle...");
+        if (!lastReload || Date.now() - parseInt(lastReload, 10) > 120000) {
           sessionStorage.setItem(key, Date.now().toString());
           window.location.reload();
           return new Promise<{ default: T }>(() => {});
         }
-        console.error("Second dynamic import attempt failed:", retryError);
-        throw retryError;
+      } catch {
+        // Ignore sessionStorage restrictions
       }
     }
+    console.error("Dynamic module load failed after retries:", lastError);
+    throw lastError;
   });
 }
 
@@ -470,7 +481,7 @@ export default function App() {
               <Route path="/driver-dashboard" element={<Navigate to="/login?redirect=/billing" replace />} />
               <Route path="*" element={<Login />} />
             </>
-          ) : !profile ? (
+          ) : !profile || isIncompleteBusinessTeamStubProfile(profile) ? (
             <Route path="*" element={<Onboarding />} />
           ) : (
             <>

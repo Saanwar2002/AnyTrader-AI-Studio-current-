@@ -21,7 +21,7 @@ export const CandidateObservationSchema = z.object({
   evidenceIds: z.array(z.string().min(1).max(100)).min(1, 'Observation must reference at least one evidenceId').max(50),
   capturedAt: z.string().max(50).optional(),
   sourceField: z.string().max(100).optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 
 export const CandidateInferenceSchema = z.object({
@@ -35,7 +35,7 @@ export const CandidateInferenceSchema = z.object({
   supportingObservationIds: z.array(z.string().min(1).max(100)).max(50).optional(),
   severity: z.enum(['low', 'medium', 'high', 'critical']).or(z.string().max(50)).optional(),
   urgency: z.enum(['immediate', 'medium_term', 'planned']).or(z.string().max(50)).optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 
 export const CandidateProblemSchema = z.object({
@@ -143,7 +143,7 @@ export const AIExtractionCandidateSchema = z.object({
 
   if (!hasSubItem) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       message: 'AI candidate extraction must contain at least one observation, inference, problem, intervention, outcome, condition, or building component',
       path: ['observations'],
     });

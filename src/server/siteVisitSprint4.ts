@@ -178,7 +178,7 @@ export async function draftSiteVisitLinesWithAiCommand(options: {
 
   const parsed = AI_DRAFT_LINES_SCHEMA.safeParse(options.rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const input = parsed.data;
 

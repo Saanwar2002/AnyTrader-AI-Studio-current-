@@ -76,7 +76,7 @@ export async function executeInviteTraderToJobCommand(options: {
     claimedDealId: options.claimedDealId || undefined,
   });
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const { jobId, traderId, claimedDealId } = parsed.data;
 
@@ -244,7 +244,7 @@ export async function executeDeclineJobInviteCommand(options: {
     note: options.note || "",
   });
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const { jobId, reason, note } = parsed.data;
   const traderId = identity.uid;
@@ -535,7 +535,7 @@ export async function executeCreateBomOrderCommand(options: {
   const parsed = CREATE_BOM_ORDER_SCHEMA.safeParse(payload);
   if (!parsed.success) {
     throw new BadRequestError(
-      parsed.error.errors.map((e) => `${e.path.join(".") || "field"}: ${e.message}`).join("; ")
+      parsed.error.issues.map((e) => `${e.path.join(".") || "field"}: ${e.message}`).join("; ")
     );
   }
   const input = parsed.data;

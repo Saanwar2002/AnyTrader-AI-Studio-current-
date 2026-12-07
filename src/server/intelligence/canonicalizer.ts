@@ -24,6 +24,7 @@ import {
   normalizeDomainCode,
   sanitizeTerm,
 } from './canonicalVocabulary';
+import { z } from 'zod';
 import { CanonicalIntelligenceSchema } from './canonicalSchema';
 import {
   buildProvenance,
@@ -474,7 +475,7 @@ export function canonicalizeIntelligence(input: CanonicalIntelligenceInput): Can
   // 13. Validate strictly against Zod Schema
   const parseResult = CanonicalIntelligenceSchema.safeParse(canonicalDocument);
   if (!parseResult.success) {
-    throw new CanonicalIntelligenceError('Canonical intelligence schema validation failed', parseResult.error.format());
+    throw new CanonicalIntelligenceError('Canonical intelligence schema validation failed', z.treeifyError(parseResult.error));
   }
 
   return canonicalDocument;

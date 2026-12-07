@@ -87,7 +87,7 @@ export const JOB_CREATE_INPUT_SCHEMA = z.object({
   urgency: ACCEPTED_JOB_URGENCY_SCHEMA.default("standard"),
   urgencyLabel: z.string().max(60).optional().nullable(),
   isEmergency: z.boolean().optional(),
-  budget: z.union([z.number(), z.string(), z.record(z.any())]).optional().nullable(),
+  budget: z.union([z.number(), z.string(), z.record(z.string(), z.any())]).optional().nullable(),
   estimateMin: z.number().optional().nullable(),
   estimateMax: z.number().optional().nullable(),
   propertyId: z.string().optional().nullable(),
@@ -95,7 +95,7 @@ export const JOB_CREATE_INPUT_SCHEMA = z.object({
   propertyPassportId: z.string().optional().nullable(),
   assetId: z.string().optional().nullable(),
   assetName: z.string().optional().nullable(),
-  location: z.record(z.any()).optional().nullable(),
+  location: z.record(z.string(), z.any()).optional().nullable(),
   city: z.string().optional().nullable(),
   area: z.string().optional().nullable(),
   address: z.string().optional().nullable(),
@@ -117,7 +117,7 @@ export const JOB_CREATE_INPUT_SCHEMA = z.object({
   isDirectQuote: z.boolean().optional(),
   isDirectJob: z.boolean().optional(),
   visibility: z.enum(["public", "private", "direct"]).optional(),
-  claimedDeal: z.record(z.any()).optional().nullable(),
+  claimedDeal: z.record(z.string(), z.any()).optional().nullable(),
   paymentPreference: z.string().max(60).optional().nullable(),
   quoteScope: ACCEPTED_JOB_QUOTE_SCOPE_SCHEMA.optional().nullable(),
   estimatedCompletionTime: z.union([z.string(), z.number()]).optional().nullable(),
@@ -134,7 +134,7 @@ export const JOB_CREATE_INPUT_SCHEMA = z.object({
   contactPhone: z.string().optional().nullable(),
   mobileNumber: z.string().optional().nullable(),
   contactEmail: z.string().optional().nullable(),
-  metadata: z.record(z.any()).optional(),
+  metadata: z.record(z.string(), z.any()).optional(),
   isInstantMatch: z.boolean().optional(),
 }).strict();
 
@@ -161,7 +161,7 @@ export function validateCreateJobInput(payload: unknown): CreateJobInput {
 
   const result = JOB_CREATE_INPUT_SCHEMA.safeParse(raw);
   if (!result.success) {
-    const errorDetails = result.error.errors.map((e) => `${e.path.join(".") || "field"}: ${e.message}`).join("; ");
+    const errorDetails = result.error.issues.map((e) => `${e.path.join(".") || "field"}: ${e.message}`).join("; ");
     throw new BadRequestError(`Invalid job creation input schema: ${errorDetails}`);
   }
 

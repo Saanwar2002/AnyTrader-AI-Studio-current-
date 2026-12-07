@@ -97,7 +97,7 @@ export const EvidenceRegistrationSchema = z.object({
   sourceReliability: z.number().min(0).max(1).optional(),
   temporalFreshness: z.number().min(0).max(1).optional(),
   integrityStatus: z.enum(['verified', 'unverified', 'reference_only', 'hash_pending']).default('unverified'),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
   verified: z.boolean().default(false),
 }).refine((data) => {
   // If verified is true, contentHash MUST be a valid 64-char hex SHA-256 and byteSize must be > 0
@@ -165,8 +165,8 @@ export const QualityReviewInputSchema = z.object({
   action: z.enum(['approve', 'reject', 'correct']),
   reviewerId: z.string().min(1),
   reason: z.string().min(1).max(1000),
-  originalCandidate: z.record(z.unknown()),
-  correctedResult: z.record(z.unknown()).optional(),
+  originalCandidate: z.record(z.string(), z.unknown()),
+  correctedResult: z.record(z.string(), z.unknown()).optional(),
 }).refine((data) => {
   if (data.action === 'correct' && !data.correctedResult) {
     return false;

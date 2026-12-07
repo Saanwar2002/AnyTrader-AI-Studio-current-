@@ -25,7 +25,7 @@ export const CanonicalObservationSchema = z.object({
   evidenceIds: z.array(z.string().min(1)).min(1, 'Observation must reference at least one evidenceId'),
   capturedAt: z.string().optional(),
   sourceField: z.string().optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 
 /**
@@ -42,7 +42,7 @@ export const CanonicalInferenceSchema = z.object({
   supportingObservationIds: z.array(z.string().min(1)).optional(),
   severity: SeverityLevelSchema.optional(),
   urgency: UrgencyLevelSchema.optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 
 /**
@@ -136,7 +136,7 @@ export const CanonicalIntelligenceSchema = z
       for (const evId of obs.evidenceIds) {
         if (!rootEvidenceSet.has(evId)) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             message: `Observation[${i}] references evidenceId '${evId}' which is not in root evidenceIds`,
             path: ['observations', i, 'evidenceIds'],
           });
@@ -149,7 +149,7 @@ export const CanonicalIntelligenceSchema = z
       for (const evId of inf.supportingEvidenceIds) {
         if (!rootEvidenceSet.has(evId)) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             message: `Inference[${i}] references evidenceId '${evId}' which is not in root evidenceIds`,
             path: ['inferences', i, 'supportingEvidenceIds'],
           });
@@ -162,7 +162,7 @@ export const CanonicalIntelligenceSchema = z
       for (const evId of prob.evidenceIds) {
         if (!rootEvidenceSet.has(evId)) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             message: `Problem[${i}] references evidenceId '${evId}' which is not in root evidenceIds`,
             path: ['problems', i, 'evidenceIds'],
           });
@@ -175,7 +175,7 @@ export const CanonicalIntelligenceSchema = z
       for (const evId of interv.evidenceIds) {
         if (!rootEvidenceSet.has(evId)) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             message: `Intervention[${i}] references evidenceId '${evId}' which is not in root evidenceIds`,
             path: ['interventions', i, 'evidenceIds'],
           });
@@ -188,7 +188,7 @@ export const CanonicalIntelligenceSchema = z
       for (const evId of outc.evidenceIds) {
         if (!rootEvidenceSet.has(evId)) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             message: `Outcome[${i}] references evidenceId '${evId}' which is not in root evidenceIds`,
             path: ['outcomes', i, 'evidenceIds'],
           });
@@ -201,7 +201,7 @@ export const CanonicalIntelligenceSchema = z
       for (const evId of cond.evidenceIds) {
         if (!rootEvidenceSet.has(evId)) {
           ctx.addIssue({
-            code: z.ZodIssueCode.custom,
+            code: 'custom',
             message: `Condition[${i}] references evidenceId '${evId}' which is not in root evidenceIds`,
             path: ['conditions', i, 'evidenceIds'],
           });

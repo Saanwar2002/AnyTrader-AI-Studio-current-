@@ -3,13 +3,14 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { ShieldCheck, Users, CheckCircle2, AlertTriangle, Loader2, ArrowRight } from "lucide-react";
 import { useAuth } from "./AuthProvider";
 import { savePendingLoginRedirect } from "@/src/lib/authRedirect";
+import { isIncompleteBusinessTeamStubProfile } from "@/src/lib/invitationOnboarding";
 
 interface InviteAcceptPageProps {
   kind: "admin" | "business_team";
 }
 
 export default function InviteAcceptPage({ kind }: InviteAcceptPageProps) {
-  const { user, isAuthReady } = useAuth();
+  const { user, profile, isAuthReady } = useAuth();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
 
@@ -63,8 +64,10 @@ export default function InviteAcceptPage({ kind }: InviteAcceptPageProps) {
           throw new Error(data?.error || "Invitation could not be verified or has expired.");
         }
 
-        // Refresh ID token claims so newly granted admin permissions take effect immediately
-        await user.getIdToken(true).catch(() => {});
+        // Refresh ID token claims only for admin invitations (business_team members do not require admin claims)
+        if (kind === "admin") {
+          await user.getIdToken(true).catch(() => {});
+        }
 
         if (cancelled) return;
         const nextDest = kind === "admin" ? "/admin" : "/dashboard";
@@ -73,7 +76,7 @@ export default function InviteAcceptPage({ kind }: InviteAcceptPageProps) {
         setMessage(
           kind === "admin"
             ? "Your Admin Staff invitation has been accepted and your permissions are now active."
-            : `You have joined ${data?.businessName || "the business team"} on AnyTrader.`
+            : `You have joined ${data?.businessName || "the business team"} as a team member on AnyTrader.`
         );
       } catch (err: any) {
         if (cancelled) return;
@@ -131,22 +134,37 @@ export default function InviteAcceptPage({ kind }: InviteAcceptPageProps) {
           </div>
         )}
 
-        {status === "success" && (
-          <div className="space-y-4">
-            <div className="p-4 rounded-xl bg-emerald-50 border border-black text-left flex items-start gap-3">
-              <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
-              <p className="text-xs font-bold text-black leading-relaxed">{message}</p>
+        {status === "success" && (() => {
+          const teamMemberNeedsOnboarding =
+            kind === "business_team" && (!profile || isIncompleteBusinessTeamStubProfile(profile));
+          const targetRoute = teamMemberNeedsOnboarding ? "/" : destination;
+          const buttonLabel =
+            kind === "admin"
+              ? "Open Admin Portal"
+              : teamMemberNeedsOnboarding
+              ? "Complete Profile Setup"
+              : "Go to Dashboard";
+
+          return (
+            <div className="space-y-4">
+              <div className="p-4 rounded-xl bg-emerald-50 border border-black text-left flex items-start gap-3">
+                <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+                <p className="text-xs font-bold text-black leading-relaxed">
+                  {message}
+                  {teamMemberNeedsOnboarding ? " Complete your short profile setup to access your workspace." : ""}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => navigate(targetRoute, { replace: true })}
+                className="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white border border-black font-black text-sm flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <span>{buttonLabel}</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => navigate(destination, { replace: true })}
-              className="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white border border-black font-black text-sm flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <span>{kind === "admin" ? "Open Admin Portal" : "Go to Dashboard"}</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
-          </div>
-        )}
+          );
+        })()}
 
         {status === "error" && (
           <div className="space-y-4">

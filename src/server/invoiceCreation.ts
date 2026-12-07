@@ -128,7 +128,7 @@ export async function createManualInvoiceCommand(options: {
 
   const parsed = CREATE_MANUAL_INVOICE_SCHEMA.safeParse(rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
 
   const input = parsed.data;
@@ -251,7 +251,7 @@ export async function updateManualInvoiceStatusCommand(options: {
 
   const parsed = UPDATE_MANUAL_INVOICE_STATUS_SCHEMA.safeParse(rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const { status: targetStatus, paymentMethod } = parsed.data;
 

@@ -128,42 +128,72 @@ function hashKey(value: string): string {
 // Zod Validation Schemas
 // ---------------------------------------------------------------------------
 
+const CUSTOMER_CORE_SHAPE = {
+  name: z.string().trim().min(1, "Customer name is required").max(160),
+  companyName: z.string().trim().max(160),
+  email: z.string().trim().email("Enter a valid email address").max(180).or(z.literal("")),
+  phone: z.string().trim().max(40),
+  billingAddress: z.string().trim().max(400),
+  siteAddress: z.string().trim().max(400),
+  postcode: z.string().trim().max(20),
+  notes: z.string().trim().max(1000),
+  customerType: z.enum(["private", "anytrader_homeowner"]),
+  anyTraderHomeownerUid: z.string().trim().max(128),
+  whatsappOptIn: z.boolean(),
+  whatsappConsentSource: z.enum([
+    "site_visit_form",
+    "customer_directory",
+    "written_agreement",
+    "verbal_recorded",
+  ]),
+};
+
 const CUSTOMER_CREATE_SCHEMA = z
   .object({
-    name: z.string().trim().min(1, "Customer name is required").max(160),
-    companyName: z.string().trim().max(160).optional().default(""),
-    email: z.string().trim().email("Enter a valid email address").max(180).or(z.literal("")).optional().default(""),
-    phone: z.string().trim().max(40).optional().default(""),
-    billingAddress: z.string().trim().max(400).optional().default(""),
-    siteAddress: z.string().trim().max(400).optional().default(""),
-    postcode: z.string().trim().max(20).optional().default(""),
-    notes: z.string().trim().max(1000).optional().default(""),
-    customerType: z.enum(["private", "anytrader_homeowner"]).optional().default("private"),
-    anyTraderHomeownerUid: z.string().trim().max(128).optional().default(""),
-    whatsappOptIn: z.boolean().optional().default(false),
-    whatsappConsentSource: z
-      .enum(["site_visit_form", "customer_directory", "written_agreement", "verbal_recorded"])
+    name: CUSTOMER_CORE_SHAPE.name,
+    companyName: CUSTOMER_CORE_SHAPE.companyName.optional().default(""),
+    email: CUSTOMER_CORE_SHAPE.email.optional().default(""),
+    phone: CUSTOMER_CORE_SHAPE.phone.optional().default(""),
+    billingAddress: CUSTOMER_CORE_SHAPE.billingAddress.optional().default(""),
+    siteAddress: CUSTOMER_CORE_SHAPE.siteAddress.optional().default(""),
+    postcode: CUSTOMER_CORE_SHAPE.postcode.optional().default(""),
+    notes: CUSTOMER_CORE_SHAPE.notes.optional().default(""),
+    customerType: CUSTOMER_CORE_SHAPE.customerType.optional().default("private"),
+    anyTraderHomeownerUid: CUSTOMER_CORE_SHAPE.anyTraderHomeownerUid.optional().default(""),
+    whatsappOptIn: CUSTOMER_CORE_SHAPE.whatsappOptIn.optional().default(false),
+    whatsappConsentSource: CUSTOMER_CORE_SHAPE.whatsappConsentSource
       .optional()
       .default("customer_directory"),
   })
   .strict();
 
-const CUSTOMER_UPDATE_SCHEMA = CUSTOMER_CREATE_SCHEMA.partial().strict();
+const CUSTOMER_UPDATE_SCHEMA = z.object(CUSTOMER_CORE_SHAPE).partial().strict();
+
+const PRICE_BOOK_CORE_SHAPE = {
+  name: z.string().trim().min(1, "Item name is required").max(160),
+  description: z.string().trim().max(400),
+  sku: z.string().trim().max(40),
+  category: z.enum(["labour", "parts", "service", "custom"]),
+  unit: z.enum(["each", "hour", "day", "metre", "job"]),
+  costPrice: z.number().min(0, "Cost price cannot be negative").max(500000),
+  sellPrice: z.number().positive("Selling price must be greater than £0.00").max(500000),
+  vatRate: z.union([z.literal(0), z.literal(5), z.literal(20)]),
+};
 
 const PRICE_BOOK_ITEM_SCHEMA = z
   .object({
-    name: z.string().trim().min(1, "Item name is required").max(160),
-    description: z.string().trim().max(400).optional().default(""),
-    sku: z.string().trim().max(40).optional().default(""),
-    category: z.enum(["labour", "parts", "service", "custom"]).optional().default("service"),
-    unit: z.enum(["each", "hour", "day", "metre", "job"]).optional().default("each"),
-    costPrice: z.number().min(0, "Cost price cannot be negative").max(500000).optional().default(0),
-    sellPrice: z.number().positive("Selling price must be greater than £0.00").max(500000),
-    vatRate: z.union([z.literal(0), z.literal(5), z.literal(20)]).optional().default(0),
+    name: PRICE_BOOK_CORE_SHAPE.name,
+    description: PRICE_BOOK_CORE_SHAPE.description.optional().default(""),
+    sku: PRICE_BOOK_CORE_SHAPE.sku.optional().default(""),
+    category: PRICE_BOOK_CORE_SHAPE.category.optional().default("service"),
+    unit: PRICE_BOOK_CORE_SHAPE.unit.optional().default("each"),
+    costPrice: PRICE_BOOK_CORE_SHAPE.costPrice.optional().default(0),
+    sellPrice: PRICE_BOOK_CORE_SHAPE.sellPrice,
+    vatRate: PRICE_BOOK_CORE_SHAPE.vatRate.optional().default(0),
   })
   .strict();
 
-const PRICE_BOOK_UPDATE_SCHEMA = PRICE_BOOK_ITEM_SCHEMA.partial().strict();
+const PRICE_BOOK_UPDATE_SCHEMA = z.object(PRICE_BOOK_CORE_SHAPE).partial().strict();
 
 const TEAM_MEMBER_UPSERT_SCHEMA = z
   .object({
@@ -527,7 +557,7 @@ export async function createSiteVisitCustomerCommand(options: {
 
   const parsed = CUSTOMER_CREATE_SCHEMA.safeParse(options.rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const input = parsed.data;
 
@@ -599,7 +629,7 @@ export async function updateSiteVisitCustomerCommand(options: {
 
   const parsed = CUSTOMER_UPDATE_SCHEMA.safeParse(options.rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const input = parsed.data;
 
@@ -707,7 +737,7 @@ export async function createPriceBookItemCommand(options: {
 
   const parsed = PRICE_BOOK_ITEM_SCHEMA.safeParse(options.rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const input = parsed.data;
 
@@ -760,7 +790,7 @@ export async function updatePriceBookItemCommand(options: {
 
   const parsed = PRICE_BOOK_UPDATE_SCHEMA.safeParse(options.rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const input = parsed.data;
 
@@ -891,7 +921,7 @@ export async function upsertSiteVisitTeamMemberCommand(options: {
 
   const parsed = TEAM_MEMBER_UPSERT_SCHEMA.safeParse(options.rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const input = parsed.data;
 
@@ -1120,7 +1150,7 @@ export async function createSiteVisitCommand(options: {
 
   const parsed = CREATE_SITE_VISIT_SCHEMA.safeParse(rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const input = parsed.data;
 
@@ -1236,7 +1266,7 @@ export async function updateSiteVisitCommand(options: {
 
   const parsed = UPDATE_SITE_VISIT_SCHEMA.safeParse(rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const input = parsed.data;
 
@@ -1356,7 +1386,7 @@ export async function completeSiteVisitCommand(options: {
 
   const parsed = COMPLETE_SITE_VISIT_SCHEMA.safeParse(rawBody || {});
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const input = parsed.data;
 
@@ -1873,7 +1903,7 @@ export async function approveSiteVisitInvoiceCommand(options: {
 
   const parsed = APPROVE_INVOICE_SCHEMA.safeParse(rawBody || {});
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const input = parsed.data;
 
@@ -1973,7 +2003,7 @@ export async function rejectSiteVisitInvoiceCommand(options: {
 
   const parsed = REJECT_INVOICE_SCHEMA.safeParse(rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
 
   const ref = db.collection("invoices").doc(cleanId);
@@ -2029,7 +2059,7 @@ export async function voidSiteVisitInvoiceCommand(options: {
 
   const parsed = VOID_INVOICE_SCHEMA.safeParse(rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
 
   const ref = db.collection("invoices").doc(cleanId);
@@ -2099,7 +2129,7 @@ export async function recordSiteVisitManualPaymentCommand(options: {
 
   const parsed = RECORD_PAYMENT_SCHEMA.safeParse(rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const input = parsed.data;
 

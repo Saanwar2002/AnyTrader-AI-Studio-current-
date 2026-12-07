@@ -24,6 +24,10 @@ import { CURRENT_TERMS_VERSION } from "@/src/constants/termsAndPrivacy";
 import { TermsModal } from "./TermsModal";
 import { Logo } from "./Logo";
 import {
+  isIncompleteBusinessTeamStubProfile,
+  selectActiveOnboardingInvitation,
+} from "@/src/lib/invitationOnboarding";
+import {
   CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
   CANONICAL_VEHICLE_CATEGORIES,
   normalizeVehicleCategoriesList,
@@ -41,7 +45,7 @@ const PROPERTY_BUSINESS_CATEGORIES = [
 ] as const;
 
 export default function Onboarding() {
-  const { user } = useAuth();
+  const { user, profile: existingProfile } = useAuth();
   const { categories } = useCategories();
   const [searchParams] = useSearchParams();
   const [step, setStep] = useState(1);
@@ -80,6 +84,14 @@ export default function Onboarding() {
   }, []);
   const [invitationId, setInvitationId] = useState<string | null>(null);
   const [inviteToken, setInviteToken] = useState<string | null>(null);
+  const [invitationKind, setInvitationKind] = useState<"admin" | "business_team" | null>(null);
+  const [businessTeamInvite, setBusinessTeamInvite] = useState<{
+    invitationId?: string;
+    businessId?: string;
+    businessName?: string;
+    role: string;
+    accepted?: boolean;
+  } | null>(null);
   const [name, setName] = useState(user?.displayName || "");
   const [phone, setPhone] = useState("");
   const [postcode, setPostcode] = useState("");
@@ -178,6 +190,23 @@ export default function Onboarding() {
         console.warn("Could not check admin custom claims:", claimErr);
       }
 
+      // If user already accepted a /team-invite link and has a stub profile awaiting onboarding,
+      // preselect a standard non-admin role without requiring admin custom claims.
+      if (isIncompleteBusinessTeamStubProfile(existingProfile)) {
+        setInvitationKind("business_team");
+        setBusinessTeamInvite((prev) =>
+          prev || {
+            businessId: String(existingProfile?.businessId || ""),
+            role: String(existingProfile?.businessTeamRole || "member"),
+            accepted: true,
+          }
+        );
+        setPermissions(
+          Array.isArray(existingProfile?.businessTeamPermissions) ? existingProfile.businessTeamPermissions : []
+        );
+        setRole((prev) => prev || "homeowner");
+      }
+
       if (!user.email) {
         setCheckingInvite(false);
         return;
@@ -186,9 +215,14 @@ export default function Onboarding() {
       const urlInviteId = searchParams.get("id");
       const urlInviteToken = searchParams.get("token");
       if (urlInviteId && urlInviteToken) {
+        const isTeamUrlInvite = urlInviteId.startsWith("team_inv_");
         try {
           const authToken = await user.getIdToken();
-          const acceptRes = await fetch(`/api/admin/invitations/${encodeURIComponent(urlInviteId)}/accept`, {
+          const endpoint = isTeamUrlInvite
+            ? `/api/business/team/invitations/${encodeURIComponent(urlInviteId)}/accept`
+            : `/api/admin/invitations/${encodeURIComponent(urlInviteId)}/accept`;
+
+          const acceptRes = await fetch(endpoint, {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
@@ -198,7 +232,23 @@ export default function Onboarding() {
           });
           if (acceptRes.ok) {
             const accepted = await acceptRes.json();
+            if (isTeamUrlInvite) {
+              setInvitationKind("business_team");
+              setBusinessTeamInvite({
+                invitationId: urlInviteId,
+                businessId: accepted.businessId,
+                businessName: accepted.businessName,
+                role: "member",
+                accepted: true,
+              });
+              setInvitationId(urlInviteId);
+              setInviteToken(urlInviteToken);
+              setRole((prev) => prev || "homeowner");
+              setCheckingInvite(false);
+              return;
+            }
             await user.getIdToken(true);
+            setInvitationKind("admin");
             setHasAdminClaim(true);
             setRole("admin");
             setPermissions(accepted.permissions || []);
@@ -208,7 +258,12 @@ export default function Onboarding() {
             return;
           } else {
             const errJson = await acceptRes.json().catch(() => ({} as any));
-            setError(errJson?.error || "Staff invitation link could not be verified or has expired.");
+            setError(
+              errJson?.error ||
+                (isTeamUrlInvite
+                  ? "Business team invitation link could not be verified or has expired."
+                  : "Staff invitation link could not be verified or has expired.")
+            );
           }
         } catch (tokenErr: any) {
           console.warn("[Onboarding] Invitation token acceptance error:", tokenErr?.message || tokenErr);
@@ -223,18 +278,29 @@ export default function Onboarding() {
           where("status", "==", "pending")
         );
         const snapshot = await getDocs(q);
-        const nowMs = Date.now();
-        const activeDoc = snapshot.docs.find((d) => {
-          const data = d.data();
-          return !data.expiresAt || Date.parse(data.expiresAt) > nowMs;
-        });
+        const match = selectActiveOnboardingInvitation(
+          snapshot.docs.map((d) => ({ id: d.id, data: d.data() })),
+          Date.now()
+        );
 
-        if (activeDoc) {
-          const invite = activeDoc.data();
-          setHasAdminClaim(true);
-          setRole("admin");
-          setPermissions(invite.permissions || []);
-          setInvitationId(activeDoc.id);
+        if (match) {
+          const invite = match.invite;
+          setInvitationKind(match.kind);
+          setPermissions(Array.isArray(invite.permissions) ? invite.permissions : []);
+          setInvitationId(match.id);
+          if (match.kind === "admin") {
+            setHasAdminClaim(true);
+            setRole("admin");
+          } else {
+            setBusinessTeamInvite({
+              invitationId: match.id,
+              businessId: typeof invite.businessId === "string" ? invite.businessId : undefined,
+              businessName: typeof invite.businessName === "string" ? invite.businessName : undefined,
+              role: String(invite.role || "member"),
+              accepted: false,
+            });
+            setRole((prev) => prev || "homeowner");
+          }
         }
       } catch (err: any) {
         // Non-blocking: absence of invitation permissions or pending records should proceed smoothly
@@ -249,7 +315,7 @@ export default function Onboarding() {
     };
 
     checkInvitation();
-  }, [user, searchParams]);
+  }, [user, existingProfile, searchParams]);
 
   const handleCertificationUpload = async (cert: string, file: File) => {
     if (!user) {
@@ -732,7 +798,7 @@ export default function Onboarding() {
       
       // Uploaded verification documents enter the authoritative Admin Verification Queue as "pending"
 
-      if (invitationId && inviteToken) {
+      if (invitationKind === "admin" && invitationId && inviteToken) {
         try {
           const idToken = await user.getIdToken();
           await fetch(`/api/admin/invitations/${encodeURIComponent(invitationId)}/accept`, {
@@ -840,6 +906,21 @@ export default function Onboarding() {
                   {stepProgress.label}
                 </span>
               </div>
+
+              {businessTeamInvite && (
+                <div className="p-3.5 rounded-2xl bg-indigo-50 border border-black text-left space-y-1">
+                  <p className="text-xs font-black text-black">
+                    {businessTeamInvite.accepted
+                      ? `Team Membership Active — ${businessTeamInvite.businessName || "Business Team"}`
+                      : `Team Invitation from ${businessTeamInvite.businessName || "Business Team"}`}
+                  </p>
+                  <p className="text-[11px] font-medium text-black leading-relaxed">
+                    {businessTeamInvite.accepted
+                      ? "Your account is linked as a business team member. Complete your personal profile details below to enter your workspace."
+                      : "Complete your standard profile below (no admin permissions required), then accept your team invitation from your email or in-app notifications."}
+                  </p>
+                </div>
+              )}
 
               <div className="space-y-3">
                 <div>

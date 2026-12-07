@@ -19,8 +19,36 @@ export default defineConfig(({mode}) => {
           cleanupOutdatedCaches: true,
           clientsClaim: true,
           skipWaiting: true,
+          // Precache ONLY the lightweight app shell & icons — never fire a 100+ request burst
+          // downloading every lazy route chunk simultaneously during PWA install/startup.
+          globPatterns: [
+            'index.html',
+            'manifest.json',
+            'favicon.svg',
+            'mask-icon.svg',
+            'pwa-192.jpg',
+            'pwa-512.jpg',
+            'app-icon.jpg',
+            'apple-touch-icon.jpg',
+            'assets/index-*.js',
+            'assets/index-*.css',
+          ],
           navigateFallbackDenylist: [/^\/api/, /^\/\.well-known\//, /^\/__cookie_check\.html/],
           runtimeCaching: [
+            {
+              urlPattern: /\/assets\/.*\.(?:js|css)$/i,
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'anytrader-assets-v1',
+                expiration: {
+                  maxEntries: 80,
+                  maxAgeSeconds: 60 * 60 * 24 * 30
+                },
+                cacheableResponse: {
+                  statuses: [0, 200]
+                }
+              }
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
@@ -96,16 +124,17 @@ export default defineConfig(({mode}) => {
       emptyOutDir: true,
       rollupOptions: {
         output: {
+          // Consolidate tiny shared helper chunks (<35KB) to prevent HTTP request burst limits behind ingress proxies
+          experimentalMinChunkSize: 35_000,
           manualChunks(id) {
             if (id.includes('node_modules')) {
               if (id.includes('firebase')) return 'vendor-firebase';
-              if (id.includes('lucide-react')) return 'vendor-icons';
               if (id.includes('recharts') || id.includes('d3')) return 'vendor-charts';
-              if (id.includes('motion')) return 'vendor-animation';
               if (id.includes('@react-google-maps/api')) return 'vendor-maps';
               if (id.includes('leaflet') || id.includes('react-leaflet')) return 'vendor-leaflet';
               if (id.includes('jspdf')) return 'vendor-pdf';
               if (id.includes('@google/genai')) return 'vendor-genai';
+              // Merge boot-critical UI deps (lucide-react, motion, react, router, etc.) into single vendor chunk
               return 'vendor';
             }
           }

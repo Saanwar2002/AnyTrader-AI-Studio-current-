@@ -1053,49 +1053,90 @@ export async function recordPlatformBillingChargeForBookkeeping(options: {
 // Manual Entry CRUD (Income w/ Notes, Expenses, HMRC Mileage)
 // ---------------------------------------------------------------------------
 
+const BOOKKEEPING_ENTRY_CORE_SHAPE = {
+  entryType: z.enum(["income", "expense", "mileage"]),
+  entryDate: z.string().trim().min(8).max(30),
+  counterpartyName: z.string().trim().min(1).max(160),
+  description: z.string().trim().min(1).max(300),
+  notes: z.string().trim().max(1000),
+  categoryCode: z.string().trim().min(1).max(60),
+  grossAmountGbp: z.number().min(0).max(10_000_000),
+  vatAmountGbp: z.number().min(0).max(2_000_000),
+  paymentMethod: z.enum([
+    "bank_transfer",
+    "card",
+    "cash",
+    "trade_account",
+    "stripe_platform",
+    "other",
+  ]),
+  isAllowableForTax: z.boolean(),
+  accountingTreatment: z.enum(["agency_operating", "client_disbursement"]),
+  rechargeStatus: z.enum(["na", "pending", "settled"]),
+  linkType: z.enum(["general", "platform_job", "site_visit", "consultancy_project", "property"]),
+  linkedJobId: z.string().trim().max(120).nullable(),
+  linkedSiteVisitId: z.string().trim().max(120).nullable(),
+  linkedProjectId: z.string().trim().max(120).nullable(),
+  linkedPropertyId: z.string().trim().max(120).nullable(),
+  linkedLabel: z.string().trim().max(180).nullable(),
+  sourceRefId: z.string().trim().max(140).nullable(),
+  // Mileage inputs
+  vehicleType: z.enum(["car_van", "motorcycle"]),
+  originLabel: z.string().trim().max(140),
+  destinationLabel: z.string().trim().max(140),
+  isRoundTrip: z.boolean(),
+  singleWayMiles: z.number().positive().max(2000),
+  // Receipt / Remittance evidence
+  receiptStoragePath: z.string().trim().max(500).nullable(),
+  receiptMimeType: z.string().trim().max(100).nullable(),
+  receiptOriginalName: z.string().trim().max(200).nullable(),
+  aiExtractionUsed: z.boolean(),
+  aiConfidence: z.enum(["high", "medium", "low"]).nullable(),
+};
+
 const CREATE_BOOKKEEPING_ENTRY_SCHEMA = z
   .object({
-    entryType: z.enum(["income", "expense", "mileage"]),
-    entryDate: z.string().trim().min(8).max(30),
-    counterpartyName: z.string().trim().min(1).max(160).optional(),
-    description: z.string().trim().min(1).max(300).optional(),
-    notes: z.string().trim().max(1000).optional().default(""),
-    categoryCode: z.string().trim().min(1).max(60).optional(),
-    grossAmountGbp: z.number().min(0).max(10_000_000).optional(),
-    vatAmountGbp: z.number().min(0).max(2_000_000).optional().default(0),
-    paymentMethod: z
-      .enum(["bank_transfer", "card", "cash", "trade_account", "stripe_platform", "other"])
+    entryType: BOOKKEEPING_ENTRY_CORE_SHAPE.entryType,
+    entryDate: BOOKKEEPING_ENTRY_CORE_SHAPE.entryDate,
+    counterpartyName: BOOKKEEPING_ENTRY_CORE_SHAPE.counterpartyName.optional(),
+    description: BOOKKEEPING_ENTRY_CORE_SHAPE.description.optional(),
+    notes: BOOKKEEPING_ENTRY_CORE_SHAPE.notes.optional().default(""),
+    categoryCode: BOOKKEEPING_ENTRY_CORE_SHAPE.categoryCode.optional(),
+    grossAmountGbp: BOOKKEEPING_ENTRY_CORE_SHAPE.grossAmountGbp.optional(),
+    vatAmountGbp: BOOKKEEPING_ENTRY_CORE_SHAPE.vatAmountGbp.optional().default(0),
+    paymentMethod: BOOKKEEPING_ENTRY_CORE_SHAPE.paymentMethod
       .optional()
       .default("bank_transfer"),
-    isAllowableForTax: z.boolean().optional().default(true),
-    accountingTreatment: z
-      .enum(["agency_operating", "client_disbursement"])
+    isAllowableForTax: BOOKKEEPING_ENTRY_CORE_SHAPE.isAllowableForTax.optional().default(true),
+    accountingTreatment: BOOKKEEPING_ENTRY_CORE_SHAPE.accountingTreatment
       .optional()
       .default("agency_operating"),
-    rechargeStatus: z.enum(["na", "pending", "settled"]).optional().default("na"),
-    linkType: z
-      .enum(["general", "platform_job", "site_visit", "consultancy_project", "property"])
-      .optional()
-      .default("general"),
-    linkedJobId: z.string().trim().max(120).nullable().optional(),
-    linkedSiteVisitId: z.string().trim().max(120).nullable().optional(),
-    linkedProjectId: z.string().trim().max(120).nullable().optional(),
-    linkedPropertyId: z.string().trim().max(120).nullable().optional(),
-    linkedLabel: z.string().trim().max(180).nullable().optional(),
-    sourceRefId: z.string().trim().max(140).nullable().optional(),
+    rechargeStatus: BOOKKEEPING_ENTRY_CORE_SHAPE.rechargeStatus.optional().default("na"),
+    linkType: BOOKKEEPING_ENTRY_CORE_SHAPE.linkType.optional().default("general"),
+    linkedJobId: BOOKKEEPING_ENTRY_CORE_SHAPE.linkedJobId.optional(),
+    linkedSiteVisitId: BOOKKEEPING_ENTRY_CORE_SHAPE.linkedSiteVisitId.optional(),
+    linkedProjectId: BOOKKEEPING_ENTRY_CORE_SHAPE.linkedProjectId.optional(),
+    linkedPropertyId: BOOKKEEPING_ENTRY_CORE_SHAPE.linkedPropertyId.optional(),
+    linkedLabel: BOOKKEEPING_ENTRY_CORE_SHAPE.linkedLabel.optional(),
+    sourceRefId: BOOKKEEPING_ENTRY_CORE_SHAPE.sourceRefId.optional(),
     // Mileage inputs
-    vehicleType: z.enum(["car_van", "motorcycle"]).optional(),
-    originLabel: z.string().trim().max(140).optional(),
-    destinationLabel: z.string().trim().max(140).optional(),
-    isRoundTrip: z.boolean().optional().default(false),
-    singleWayMiles: z.number().positive().max(2000).optional(),
+    vehicleType: BOOKKEEPING_ENTRY_CORE_SHAPE.vehicleType.optional(),
+    originLabel: BOOKKEEPING_ENTRY_CORE_SHAPE.originLabel.optional(),
+    destinationLabel: BOOKKEEPING_ENTRY_CORE_SHAPE.destinationLabel.optional(),
+    isRoundTrip: BOOKKEEPING_ENTRY_CORE_SHAPE.isRoundTrip.optional().default(false),
+    singleWayMiles: BOOKKEEPING_ENTRY_CORE_SHAPE.singleWayMiles.optional(),
     // Receipt / Remittance evidence
-    receiptStoragePath: z.string().trim().max(500).nullable().optional(),
-    receiptMimeType: z.string().trim().max(100).nullable().optional(),
-    receiptOriginalName: z.string().trim().max(200).nullable().optional(),
-    aiExtractionUsed: z.boolean().optional().default(false),
-    aiConfidence: z.enum(["high", "medium", "low"]).nullable().optional(),
+    receiptStoragePath: BOOKKEEPING_ENTRY_CORE_SHAPE.receiptStoragePath.optional(),
+    receiptMimeType: BOOKKEEPING_ENTRY_CORE_SHAPE.receiptMimeType.optional(),
+    receiptOriginalName: BOOKKEEPING_ENTRY_CORE_SHAPE.receiptOriginalName.optional(),
+    aiExtractionUsed: BOOKKEEPING_ENTRY_CORE_SHAPE.aiExtractionUsed.optional().default(false),
+    aiConfidence: BOOKKEEPING_ENTRY_CORE_SHAPE.aiConfidence.optional(),
   })
+  .strict();
+
+const UPDATE_BOOKKEEPING_ENTRY_SCHEMA = z
+  .object(BOOKKEEPING_ENTRY_CORE_SHAPE)
+  .partial()
   .strict();
 
 function validateTenantReceiptPath(ownerUid: string, rawPath?: string | null): string | null {
@@ -1146,7 +1187,7 @@ export async function createBookkeepingEntryCommand(options: {
 
   const parsed = CREATE_BOOKKEEPING_ENTRY_SCHEMA.safeParse(options.rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const input = parsed.data;
 
@@ -1379,9 +1420,9 @@ export async function updateBookkeepingEntryCommand(options: {
     );
   }
 
-  const parsed = CREATE_BOOKKEEPING_ENTRY_SCHEMA.partial().safeParse(options.rawBody);
+  const parsed = UPDATE_BOOKKEEPING_ENTRY_SCHEMA.safeParse(options.rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const patch = parsed.data;
   const nowIso = new Date().toISOString();

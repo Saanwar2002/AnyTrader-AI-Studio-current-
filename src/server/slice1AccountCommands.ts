@@ -39,9 +39,7 @@ function getServerTimestamp(nowIso: string): any {
 export const acceptTermsSchema = z.object({
   termsVersion: z.string().trim().min(1).max(40).default(CURRENT_TERMS_VERSION),
   compulsoryAgreed: z.literal(true, {
-    errorMap: () => ({
-      message: "You must accept the compulsory Terms & Conditions and Privacy Policy to continue.",
-    }),
+    error: "You must accept the compulsory Terms & Conditions and Privacy Policy to continue.",
   }),
   marketingOptIn: z.boolean().optional().default(false),
   partnerDataSharingOptIn: z.boolean().optional().default(false),

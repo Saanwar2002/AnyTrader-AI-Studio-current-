@@ -645,7 +645,7 @@ export async function sendSiteVisitInvoiceCommand(options: {
 
   const parsed = SEND_INVOICE_SCHEMA.safeParse(options.rawBody);
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const input = parsed.data;
 
@@ -839,7 +839,7 @@ export async function syncSiteVisitToPropertyPassportCommand(options: {
 
   const parsed = SYNC_PASSPORT_SCHEMA.safeParse(options.rawBody || {});
   if (!parsed.success) {
-    throw new BadRequestError(parsed.error.errors.map((e) => e.message).join("; "));
+    throw new BadRequestError(parsed.error.issues.map((e) => e.message).join("; "));
   }
   const input = parsed.data;
 
