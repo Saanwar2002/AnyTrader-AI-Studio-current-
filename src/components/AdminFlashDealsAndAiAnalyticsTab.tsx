@@ -93,7 +93,7 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
     setIsLoading(true);
 
     const unsubDeals = onSnapshot(
-      collection(db, "flash_deals"),
+      query(collection(db, "flash_deals"), orderBy("createdAt", "desc"), limit(200)),
       (snapshot) => {
         const list: FlashDeal[] = [];
         snapshot.forEach((d) => list.push({ id: d.id, ...d.data() } as FlashDeal));

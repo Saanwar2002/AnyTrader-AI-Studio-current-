@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { auth } from "@/src/firebase";
 import { getApiUrl } from "@/src/lib/apiUrl";
+import { sanitizeExternalUrl } from "@/src/lib/safeExternalUrl";
 import { toast } from "sonner";
 import {
   CheckCircle2,
@@ -96,10 +97,15 @@ export const SiteVisitAccountingPanel: React.FC<SiteVisitAccountingPanelProps> =
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       const origin = event.origin || "";
+      let configuredApiOrigin = "";
+      try {
+        configuredApiOrigin = new URL(getApiUrl("/api/site-visit/integrations/xero/callback"), window.location.origin).origin;
+      } catch {
+        configuredApiOrigin = "";
+      }
       const trusted =
         origin === window.location.origin ||
-        origin.endsWith(".run.app") ||
-        origin.includes("localhost");
+        (configuredApiOrigin !== "" && origin === configuredApiOrigin);
       if (!trusted) return;
       if (event.data?.type === "XERO_OAUTH_SUCCESS") {
         toast.success(`Connected Xero organisation: ${event.data.tenantName || "Xero"}`);
@@ -144,7 +150,13 @@ export const SiteVisitAccountingPanel: React.FC<SiteVisitAccountingPanelProps> =
     try {
       const qs = businessId ? `?businessId=${encodeURIComponent(businessId)}` : "";
       const { url } = await authedFetch(`/api/site-visit/integrations/xero/auth-url${qs}`);
-      const popup = window.open(url, "xero_oauth_popup", "width=620,height=720");
+      const safeUrl = sanitizeExternalUrl(url, { allowLocalhostHttp: false, allowBlob: false });
+      const isTrustedXeroHost = safeUrl ? new URL(safeUrl).hostname === "login.xero.com" : false;
+      if (!safeUrl || !isTrustedXeroHost) {
+        toast.error("Invalid Xero authorization URL returned by server.");
+        return;
+      }
+      const popup = window.open(safeUrl, "xero_oauth_popup", "width=620,height=720");
       if (!popup) {
         toast.error("Please allow popups for this site to connect Xero.");
       }

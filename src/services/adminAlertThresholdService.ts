@@ -291,8 +291,10 @@ export function startAdminThresholdBreachListener(
     }
   }, (err: any) => console.debug("Alert rules listener note:", err));
 
-  // 2. Listen to Users Collection (Check for rapid profile creations & clustering)
-  const unsubUsers = onSnapshot(collection(db, "users"), (snapshot: any) => {
+  // 2. Listen to Recent Users (Bounded to recent signups to prevent full-collection scans)
+  const unsubUsers = onSnapshot(
+    query(collection(db, "users"), orderBy("createdAt", "desc"), limit(150)),
+    (snapshot: any) => {
     const users = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() as any }));
     const now = Date.now();
     const fifteenMinutesAgo = now - (15 * 60 * 1000);
@@ -347,8 +349,10 @@ export function startAdminThresholdBreachListener(
     }
   }, (err: any) => console.debug("Users threshold listener note:", err));
 
-  // 3. Listen to Flash Deals Collection (Check for deal spam & predatory discount depths)
-  const unsubDeals = onSnapshot(collection(db, "flash_deals"), (snapshot: any) => {
+  // 3. Listen to Recent Flash Deals (Bounded to prevent full-collection scans)
+  const unsubDeals = onSnapshot(
+    query(collection(db, "flash_deals"), orderBy("createdAt", "desc"), limit(150)),
+    (snapshot: any) => {
     const deals = snapshot.docs.map((d: any) => ({ id: d.id, ...d.data() as any }));
     const now = Date.now();
     const oneHourAgo = now - (60 * 60 * 1000);

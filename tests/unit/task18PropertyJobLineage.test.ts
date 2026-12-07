@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import {
   resolveAuthoritativeJobPropertyId,
   jobIntelligenceService,
@@ -10,8 +10,88 @@ import {
   canonicalizeIntelligence,
   setGlobalRawArtifactBucket,
   evidenceLineageValidator,
-  computeSha256
+  computeSha256,
+  GeminiIntelligenceProvider,
+  IntelligenceModelProvider
 } from '../../src/server/intelligence/index';
+
+// Deterministic offline test provider so unit tests never fire external Gemini network requests
+class LineageTestControlledProvider implements IntelligenceModelProvider {
+  async extractJobCandidate(
+    _jobId: string,
+    untrustedEvidence: Array<{ id: string; type: string; content: string }>
+  ) {
+    const primaryEvidenceId = untrustedEvidence[0]?.id || 'ev_default';
+    const candidate = {
+      category: 'Roofing',
+      buildingComponent: 'Roof',
+      observedProblem: 'Slate tiles displaced on south gable',
+      extractedScope: ['Inspect displaced slate tiles', 'Re-seat and secure roof slates'],
+      recommendedIntervention: 'Re-seat displaced slate tiles on south gable',
+      candidateConfidence: 0.9,
+      identifiedEvidenceReferences: [primaryEvidenceId],
+    };
+    return {
+      candidate,
+      metrics: {
+        model: 'lineage-test-controlled-v1',
+        inputTokens: 100,
+        outputTokens: 60,
+        totalTokens: 160,
+        estimatedCostUsd: 0.00001,
+        processingDurationMs: 5,
+      },
+      rawResponseText: JSON.stringify(candidate),
+    };
+  }
+
+  async rollupPropertyCandidate(
+    _propertyId: string,
+    _jobHistories: Array<{ jobId: string; category: string; problem: string; scope: string[] }>,
+    untrustedEvidence: Array<{ id: string; type: string; content: string }>
+  ) {
+    const primaryEvidenceId = untrustedEvidence[0]?.id || 'ev_prop_default';
+    const candidate = {
+      buildingComponents: [
+        {
+          component: 'Roof',
+          condition: 'Fair - slate tiles re-seated',
+          confidence: 0.9,
+          evidenceIds: [primaryEvidenceId],
+        },
+      ],
+      observedConditions: [
+        {
+          condition: 'Minor gable slate displacement history',
+          severity: 'low' as const,
+          component: 'Roof',
+          evidenceIds: [primaryEvidenceId],
+        },
+      ],
+      recommendedInterventions: [
+        {
+          intervention: 'Inspect gutters and roof tiles annually',
+          urgency: 'planned' as const,
+          estimatedBenchmarkCost: { min: 120, max: 240 },
+          component: 'Roof',
+        },
+      ],
+      overallHealthScore: 87,
+    };
+    return {
+      candidate,
+      metrics: {
+        model: 'lineage-test-controlled-v1',
+        inputTokens: 140,
+        outputTokens: 80,
+        totalTokens: 220,
+        estimatedCostUsd: 0.00002,
+        processingDurationMs: 5,
+      },
+      rawResponseText: JSON.stringify(candidate),
+    };
+  }
+}
 
 // Mock in-memory Firestore database with chaining and transaction support
 function createMockFirestoreDb(initialData: {
@@ -152,10 +232,20 @@ describe('Task 18: Authoritative Property ↔ Job Lineage', () => {
       }),
     };
 
+    const controlledProvider = new LineageTestControlledProvider();
+    jobIntelligenceService.setProvider(controlledProvider);
+    propertyIntelligenceService.setProvider(controlledProvider);
+
     setGlobalRawArtifactBucket(mockBucket);
     evidenceRegistry.clear();
     evidenceRegistry.setDb(mockDb as any);
     evidenceLineageValidator.setDb(mockDb as any);
+  });
+
+  afterEach(() => {
+    const defaultProvider = new GeminiIntelligenceProvider();
+    jobIntelligenceService.setProvider(defaultProvider);
+    propertyIntelligenceService.setProvider(defaultProvider);
   });
 
   describe('1. resolveAuthoritativeJobPropertyId', () => {

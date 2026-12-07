@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { Plus, Loader2, Save, Trash2, Zap, LayoutGrid, Calendar, Eye, Briefcase, ShieldCheck, Star, Gift, ShieldAlert, Award, FileText } from "lucide-react";
-import { collection, query, orderBy, onSnapshot, doc, setDoc, updateDoc, deleteDoc, serverTimestamp } from "firebase/firestore";
+import { collection, query, orderBy, limit, onSnapshot, doc, setDoc, updateDoc, deleteDoc, serverTimestamp } from "firebase/firestore";
 import { Link } from "react-router-dom";
 import { db, auth } from "../firebase";
 import { cn } from "../lib/utils";
@@ -57,7 +57,7 @@ export default function AdminAdvertsTab() {
       }
     });
 
-    const q = query(collection(db, "advertisements"), orderBy("createdAt", "desc"));
+    const q = query(collection(db, "advertisements"), orderBy("createdAt", "desc"), limit(150));
     const unsubAds = onSnapshot(q, (snapshot) => {
       setAdverts(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
       setIsLoading(false);

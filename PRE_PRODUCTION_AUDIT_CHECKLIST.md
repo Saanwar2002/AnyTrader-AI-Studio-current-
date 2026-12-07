@@ -33,6 +33,32 @@
 - [ ] **Task 15 `[AnyRoller]`:** Wire `DriverMenu.tsx` Stripe Connect "Start Setup Wizard" & "Manage" buttons and remove hardcoded `"**** 4242"`
 - [ ] **Task 16 `[AnyRoller]`:** Fix `DriverDocuments.tsx` to upload real files to Firebase Storage instead of saving `https://fake-url.com/<filename>`
 
+> **Code Inspection Note (2026-12-07):** Pre-production code verification confirmed all three items are already implemented in code (`PassengerBooking.tsx` checks real attached cards via `/api/payment-methods/:uid`, `DriverMenu.tsx` routes Connect actions to `/billing` without `"**** 4242"`, and `DriverDocuments.tsx` uploads real files to Firebase Storage and calls `POST /api/driver/documents/submit`). Kept unchecked above pending formal owner sign-off.
+
+---
+
+## Remaining Pre-Production Launch Actions (Audited 2026-12-07)
+
+Full details and verification traces are also recorded in `/walkthrough.md` (`# Security Summary`) and `/DEVELOPMENT.md`.
+
+### 1. Hosting & Production Secrets (Cloud Run / Production Env)
+- [ ] **Stripe & Webhook Secrets (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `VITE_STRIPE_PUBLISHABLE_KEY`):** Configure live `sk_live_` / `whsec_` / `pk_live_` keys in production hosting and confirm `ALLOW_MOCK_PAYMENTS="false"` and `ALLOW_DEGRADED_AUTH="false"`.
+- [ ] **Core Security & Cron Secrets (`JWT_SECRET`, `CRON_SECRET`, `PHONE_FINGERPRINT_PEPPER`, `INTEGRATION_ENCRYPTION_KEY`):** Provision high-entropy production secrets (especially `INTEGRATION_ENCRYPTION_KEY` for AES-256-GCM Xero token storage and `PHONE_FINGERPRINT_PEPPER` for trader phone anti-cycling hashes).
+- [ ] **CORS & Canonical Origins (`APP_URL`, `PUBLIC_APP_URL`, `ALLOWED_ORIGINS`, `VITE_APP_URL`, `VITE_API_URL`):** Pin exact production web and custom domain origins (`ALLOWED_ORIGINS` must not be empty in production).
+- [ ] **Gemini API Quota & Key (`GEMINI_API_KEY`):** Verify active billing credits/quota on the production `GEMINI_API_KEY` (sandbox key hit HTTP `402 RESOURCE_EXHAUSTED` during live test observation).
+- [ ] **Optional Messaging / Accounting Secrets (If Enabled in Prod):** Set `XERO_CLIENT_ID` / `XERO_CLIENT_SECRET`, Meta WhatsApp tokens (`META_WHATSAPP_*`), Twilio fallback credentials (`TWILIO_*`), and transactional email keys (`RESEND_API_KEY` / `SENDGRID_API_KEY` / `SMTP_PASS`).
+
+### 2. Firebase Rules, Indexes & Anti-Abuse Protections
+- [ ] **Run Java-Backed Emulator Security & Concurrency Suite (`npm run test:security-rules` & `npm run test:emulator`):** The sandbox lacks a Java runtime (`which java` empty), so Firestore/Storage security-rule and concurrency tests could not run here. Execute them in local/CI with Java 17+ before release.
+- [ ] **Deploy Storage Rules & Verify Indexes (`firebase deploy --only storage,firestore`):** Confirm `storage.rules` (raster-only MIME allowlist, private `/bookkeeping`, `/driver_documents`, etc.) and all 90 composite indexes in `firestore.indexes.json` are deployed to `anytradercombined` (`ai-studio-anytrader-44dab8b3-bbc9-4352-b725-2cbe7a1dfd2a`).
+- [ ] **Enable Firebase App Check Enforcement (`VITE_RECAPTCHA_SITE_KEY`, `APP_CHECK_MONITOR_ONLY` → `ENFORCE_APP_CHECK`):** Roll out `APP_CHECK_MONITOR_ONLY="true"` first, verify client Web/Android Play Integrity/iOS App Attest tokens, then flip `ENFORCE_APP_CHECK="true"`.
+- [ ] **API Key Restrictions & Mobile Deep-Link Signing:** Restrict `VITE_GOOGLE_MAPS_API_KEY` / Android / iOS keys by HTTP referrer / package fingerprint in Google Cloud Console, and populate `ANDROID_APP_PACKAGE`, `ANDROID_SHA256_CERT_FINGERPRINTS`, `ANDROID_DRIVER_APP_PACKAGE`, `ANDROID_DRIVER_SHA256_CERT_FINGERPRINTS`, `IOS_TEAM_ID`, and `IOS_BUNDLE_ID` so `/.well-known/assetlinks.json` and `/.well-known/apple-app-site-association` stop returning `503`.
+
+### 3. Code & Operational Follow-Ups (Non-Blocking Today, Recommended Post-Launch/Next Cycle)
+- [ ] **Upgrade `zod` v3 → v4 (`>=4.6.7`) (`package.json`):** Clears the sole remaining `high` severity production advisory (`npm audit --omit=dev`: `0 critical`, `1 high`, `17 moderate`, `1 low` nested in transitive dependencies like `firebase`/`@google/genai`). Currently mitigated by Express payload size limits.
+- [ ] **Dual-Role `live_tracking` Namespace Monitoring (`PassengerBooking.tsx:3098` & `DriverTerminal.tsx`):** Both Passenger GPS sharing (while `currentRideId` is active) and Driver live status write to `live_tracking/{uid}` using `{ merge: true }`. If a user frequently switches between Passenger and Driver roles on the same UID, consider separating `passenger_tracking/{uid}` or clearing `isPassenger` cleanly on role switch in a future release.
+- [ ] **Business Team Invitation Role Flow (`Onboarding.tsx` vs `BusinessTeamManagement.tsx`):** Tracked from earlier PL-08 review — `type: "business_team"` (`role: "member"`) invitees should be cleanly routed without requiring custom admin claims.
+
 ---
 
 ## Detailed Findings Log

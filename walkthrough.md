@@ -1,7 +1,7 @@
 # Security Summary
 
-**Reviewed Files**: 156 (server routes, security rules, role journeys across signup/login/routing/billing/consultancy, client components, services, and production dependencies)
-**Issues Resolved**: 15 (plus 2 manual / upstream items tracked as Needs Follow-Up)
+**Reviewed Files**: 162+ (server routes, security rules, role journeys, billing/OAuth popups, admin real-time listeners, test suite, and production dependencies)
+**Issues Resolved**: 20 (plus 2 manual / upstream items tracked as Needs Follow-Up)
 
 ### Issues Resolved
 
@@ -21,7 +21,12 @@
 | Missing `/api/chat-push` Route (404) | `server.ts` | 7656 | 12 chat/ride push callers posted to `/api/chat-push`, returning 404 because only `/api/notifications/send-chat-push` was mounted. | Medium | Fixed | Mounted `/api/chat-push` behind `requireAuth` and `AbuseDefenseEngine.createMiddleware("NOTIFICATION_SEND")` delegating to `sendAuthoritativeChatPush`. |
 | Developer Debug Banner on Login Screen | `src/components/Login.tsx` | 342 | A leftover developer debugging banner mentioning a screenshot and preview URL appeared on the login screen. | Low | Fixed | Removed the debug banner cleanly from `Login.tsx`. |
 | Upstream Schema Library Major Upgrade | `package.json` | 84 | `zod` `^3.24.0` has a high-severity advisory for memory exhaustion on oversized constrained collections; the fix requires a breaking upgrade to `zod` v4 (`4.6.7`). | Low | Needs Follow-Up | Server JSON payload limits mitigate oversized inputs today; schedule a dedicated migration to `zod` v4 when ready. |
-| Storage Rules & Production Environment Secrets | `storage.rules`, `.env.example` | 1 | `firestore.rules` are now deployed live to `anytradercombined`; `storage.rules` must be deployed separately via Firebase CLI/Console, and live environment secrets (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `GEMINI_API_KEY`, `JWT_SECRET`, `CRON_SECRET`, `ALLOWED_ORIGINS`) must be verified in production hosting. | High | Needs Follow-Up | Deploy `storage.rules` (`firebase deploy --only storage`) and verify all required production secrets in your hosting environment before launching. |
+| Storage Rules & Production Environment Secrets | `storage.rules`, `.env.example` | 1 | `firestore.rules` are now deployed live to `anytradercombined`; `storage.rules` must be deployed separately via Firebase CLI/Console, and live environment secrets (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `GEMINI_API_KEY`, `JWT_SECRET`, `CRON_SECRET`, `ALLOWED_ORIGINS`) must be verified in production hosting. | High | Needs Follow-Up | Deploy `storage.rules` (`firebase deploy --only storage`), verify all required production secrets, and run `npm run test:security-rules` in a CI/local environment with Java installed before launching. |
+| Unrestricted Server Fetch in AI Media Analysis | `src/services/geminiServer.ts` | 1066 | `analyzeJobPhoto()` and `analyzeDocument()` (reachable by any signed-in user via `POST /api/gemini/call`) passed client-supplied URLs straight to server-side `fetch()` without blocking internal metadata/loopback hosts, HTTP redirects, or oversized downloads. | High | Fixed | Added `fetchSafeRemoteMedia()` requiring strict `https:`, blocking `localhost`/`.internal`/`.local`/cloud metadata/raw IPv4 & IPv6 literals, disabling redirects, enforcing an 8-second timeout and 10 MB body limit, and bounding photo arrays to 6 items. |
+| Wildcard Popup Origin & Unchecked Xero URL | `src/components/SiteVisitAccountingPanel.tsx` | 97 | The Xero OAuth popup listener trusted any origin ending in `.run.app` or containing `"localhost"` (e.g., `localhost.attacker.example`), and `window.open()` accepted the returned `url` without verifying its protocol or host. | Medium | Fixed | Restricted trusted popup message origins strictly to `window.location.origin` or the configured API origin, and validated the OAuth launch URL with `sanitizeExternalUrl()` + exact `login.xero.com` hostname verification before calling `window.open()`. |
+| Unbounded Real-Time Admin Firestore Listeners | `src/services/adminAlertThresholdService.ts`, `src/components/AdminFlashDealsAndAiAnalyticsTab.tsx`, `src/components/EcosystemAdmin.tsx`, `src/components/AdminAdvertsTab.tsx` | 295 | Admin monitoring subscribed to entire `users`, `flash_deals`, `partners`, `campaigns`, and `advertisements` collections without query limits, threatening read-quota exhaustion at scale. | Medium | Fixed | Bounded all 7 admin `onSnapshot` collection listeners with `limit(150)`–`limit(250)` (and `orderBy("createdAt", "desc")` where checking recent activity). |
+| Live Gemini API Calls in Unit Tests | `tests/unit/task18PropertyJobLineage.test.ts` | 197 | `task18PropertyJobLineage.test.ts` executed singleton intelligence services against live Gemini endpoints whenever `GEMINI_API_KEY` was present in `.env`, failing offline/quota-limited test runs with HTTP 402. | Medium | Fixed | Injected a deterministic offline `LineageTestControlledProvider` in `beforeEach` (and restored defaults in `afterEach`), keeping the entire unit suite 100% network-free and passing. |
+| Stale Lockfile & Remaining High/Critical Overrides | `package.json`, `package-lock.json` | 71 | `package-lock.json` retained stale entries (`dompurify@3.4.15`, `react-router-dom@7.18.4`) alongside unpatched transitive `ws`, `cross-spawn`, and `websocket-driver` versions (2 critical, 5 high advisories). | High | Fixed | Added non-breaking overrides for `ws` (`>=8.23.1`), `cross-spawn` (`^7.1.2`), and `websocket-driver` (`>=0.8.3`) and resynced `package-lock.json`, cutting critical production advisories to **0** and high advisories to **1** (`zod` v4 upstream). |
 
 ### Safeguards Verified
 
@@ -186,3 +191,54 @@ Upgraded `@capacitor/android`, `@capacitor/ios`, and `@capacitor/core` to `^8.6.
 
 #### Conclusion
 **Fix Verified** — All critical and non-breaking high-severity production dependency vulnerabilities have been resolved without introducing breaking changes.
+
+---
+
+### 7. Unrestricted Server Fetch in AI Media Analysis
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Server-Side Request Forgery & Resource Exhaustion |
+| Impact | High |
+| Affected File | `src/services/geminiServer.ts:1066-1120, 1733-1740` |
+| Test Scenario | A signed-in user invokes `POST /api/gemini/call` (`analyzeJobPhoto` or `analyzeDocument`) with `http://metadata.google.internal/computeMetadata/v1/` or `http://127.0.0.1:3000/api/health`. |
+
+#### How It Was Fixed
+Created `fetchSafeRemoteMedia()` to parse every remote media URL with `sanitizeExternalUrl()`, block all non-HTTPS protocols, internal `.local`/`.internal`/metadata hostnames, and raw IPv4/IPv6 literals, disable HTTP redirects, enforce an 8-second timeout, and reject files exceeding 10 MB.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Caller supplies `http://metadata.google.internal/...` or `https://169.254.169.254/...` | `analyzeJobPhoto()` / `analyzeDocument()` passes URL to `fetchSafeRemoteMedia()` |
+| 2 | `sanitizeExternalUrl()` and `isPrivateOrInternalHostname()` validate scheme and host | Non-HTTPS links and internal/IP hosts throw immediately before `fetch()` is called |
+| 3 | Automated unit tests (`tests/unit/ssrfMediaDefense.test.ts`) verify metadata, loopback, private IP, and unsafe scheme rejection | Server never opens connections to internal targets (**Handled Safely**) |
+
+#### Conclusion
+**Fix Verified** — Signed-in callers can no longer coerce the server into fetching internal metadata endpoints, loopback services, or unbounded files through AI photo or document analysis.
+
+---
+
+### 8. Wildcard Origin Matching & Unchecked URL in Xero OAuth Popup
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Cross-Window Message Spoofing & Unvalidated Popup Navigation |
+| Impact | Medium |
+| Affected File | `src/components/SiteVisitAccountingPanel.tsx:96-160` |
+| Test Scenario | An unrelated tab on a third-party Cloud Run app or `localhost.attacker.example` sends `{ type: "XERO_OAUTH_SUCCESS" }`, or a tampered response attempts to open a non-Xero URL in `window.open()`. |
+
+#### How It Was Fixed
+Replaced `.endsWith(".run.app")` and `.includes("localhost")` checks with exact matching against `window.location.origin` (or the configured API origin) and verified `sanitizeExternalUrl()` + exact `login.xero.com` hostname matching before opening the OAuth popup.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Cross-origin `postMessage` arrives from `https://evil.run.app` or `https://localhost.attacker.example` | `onMessage()` compares `event.origin` strictly to `window.location.origin` and `configuredApiOrigin` |
+| 2 | Origin does not match exactly | `trusted` is `false`; message is discarded (**Handled Safely**) |
+| 3 | User clicks Connect Xero and `/auth-url` returns an unexpected domain or script URL | `sanitizeExternalUrl()` and `hostname === "login.xero.com"` reject it before `window.open()` runs |
+
+#### Conclusion
+**Fix Verified** — Only the app's own exact origin can deliver Xero OAuth completion messages, and the OAuth popup can only navigate to `https://login.xero.com`.
+

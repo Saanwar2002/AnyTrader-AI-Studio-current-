@@ -1063,8 +1063,59 @@ export async function analyzeFraudRisk(
   }
 }
 
+const MAX_REMOTE_MEDIA_BYTES = 10 * 1024 * 1024; // 10 MB
+
+function isPrivateOrInternalHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host === "metadata.google.internal" ||
+    host === "metadata" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".localhost")
+  ) {
+    return true;
+  }
+  // Reject IPv6 addresses / ULA / loopback literals
+  if (host.includes(":")) return true;
+  // Reject raw IPv4 addresses (including 127.x, 10.x, 169.254.x, 172.16-31.x, 192.168.x, 100.64-127.x)
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return true;
+  return false;
+}
+
+export async function fetchSafeRemoteMedia(rawUrl: string): Promise<{ buffer: ArrayBuffer; mimeType: string }> {
+  const safeUrl = sanitizeExternalUrl(rawUrl, { allowLocalhostHttp: false, allowBlob: false });
+  if (!safeUrl) {
+    throw new Error("Blocked unsafe media URL: only valid HTTPS URLs are permitted.");
+  }
+  const parsed = new URL(safeUrl);
+  if (parsed.protocol !== "https:" || isPrivateOrInternalHostname(parsed.hostname)) {
+    throw new Error("Blocked restricted or internal media host.");
+  }
+  const response = await fetch(parsed.toString(), {
+    method: "GET",
+    redirect: "error",
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!response.ok) {
+    throw new Error(`Upstream media fetch failed with status ${response.status}`);
+  }
+  const contentLength = Number(response.headers.get("content-length") || 0);
+  if (Number.isFinite(contentLength) && contentLength > MAX_REMOTE_MEDIA_BYTES) {
+    throw new Error("Remote media exceeds maximum 10 MB limit.");
+  }
+  const buffer = await response.arrayBuffer();
+  if (buffer.byteLength > MAX_REMOTE_MEDIA_BYTES) {
+    throw new Error("Remote media exceeds maximum 10 MB limit.");
+  }
+  const mimeType = (response.headers.get("content-type") || "image/jpeg").split(";")[0].trim();
+  return { buffer, mimeType };
+}
+
 export async function analyzeJobPhoto(imageUrls: string[]): Promise<{ category: string; urgency: string; reasoning: string }> {
-  if (!imageUrls || imageUrls.length === 0) throw new Error("No images provided");
+  if (!Array.isArray(imageUrls) || imageUrls.length === 0) throw new Error("No images provided");
 
   const prompt = `
     Analyze these job photos from a homeowner. 
@@ -1082,13 +1133,13 @@ export async function analyzeJobPhoto(imageUrls: string[]): Promise<{ category: 
   `;
 
   try {
-    const imageParts = await Promise.all(imageUrls.map(async (url) => {
-      const response = await fetch(url);
-      const buffer = await response.arrayBuffer();
+    const boundedUrls = imageUrls.slice(0, 6);
+    const imageParts = await Promise.all(boundedUrls.map(async (url) => {
+      const { buffer, mimeType } = await fetchSafeRemoteMedia(url);
       return {
         inlineData: {
           data: Buffer.from(buffer).toString("base64"),
-          mimeType: "image/jpeg",
+          mimeType: mimeType || "image/jpeg",
         },
       };
     }));
@@ -1732,12 +1783,11 @@ export async function analyzeDocument(
   `;
 
   try {
-    const response = await fetch(imageUrl);
-    const buffer = await response.arrayBuffer();
+    const { buffer, mimeType } = await fetchSafeRemoteMedia(imageUrl);
     const imagePart = {
       inlineData: {
         data: Buffer.from(buffer).toString("base64"),
-        mimeType: "image/jpeg",
+        mimeType: mimeType || "image/jpeg",
       },
     };
 

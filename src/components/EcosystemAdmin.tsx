@@ -79,11 +79,11 @@ export default function EcosystemAdmin() {
       return;
     }
 
-    const unsubPartners = onSnapshot(collection(db, "partners"), (snap) => {
+    const unsubPartners = onSnapshot(query(collection(db, "partners"), limit(150)), (snap) => {
       setPartners(snap.docs.map(doc => ({ id: doc.id, ...doc.data() })));
     });
 
-    const unsubCampaigns = onSnapshot(collection(db, "campaigns"), (snap) => {
+    const unsubCampaigns = onSnapshot(query(collection(db, "campaigns"), limit(150)), (snap) => {
       setCampaigns(snap.docs.map(doc => ({ id: doc.id, ...doc.data() })));
     });
 
@@ -92,7 +92,7 @@ export default function EcosystemAdmin() {
     });
 
     // Watchdog: Fetch traders with expiring docs
-    const unsubUsers = onSnapshot(query(collection(db, "users"), where("role", "in", ["tradesperson", "trader", "business"])), (snap) => {
+    const unsubUsers = onSnapshot(query(collection(db, "users"), where("role", "in", ["tradesperson", "trader", "business"]), limit(250)), (snap) => {
       const traders = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
       const now = new Date();
       const thirtyDaysFromNow = new Date();
