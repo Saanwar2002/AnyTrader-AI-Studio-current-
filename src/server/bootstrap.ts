@@ -79,8 +79,14 @@ export async function verifyFirestoreReadiness(
     return snap !== undefined;
   })();
 
+  // Attach a no-op rejection handler so if timeoutPromise wins the race,
+  // a late Firestore gRPC PERMISSION_DENIED / UNAUTHENTICATED rejection
+  // never crashes Node.js as an unhandledPromiseRejection.
+  queryPromise.catch(() => {});
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<boolean>((_, reject) => {
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       reject(new Error(`[Bootstrap] Firestore readiness verification timed out after ${timeoutMs}ms.`));
     }, timeoutMs);
     if (typeof timer.unref === "function") {
@@ -96,6 +102,10 @@ export async function verifyFirestoreReadiness(
     return true;
   } catch (err: any) {
     throw new Error(`[Bootstrap] Firestore readiness verification failed: ${err?.message || err}`);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
   }
 }
 

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from "react";
-import { collection, onSnapshot, doc, deleteDoc, query, limit } from "firebase/firestore";
+import { collection, onSnapshot, query, limit } from "firebase/firestore";
 import { auth, db } from "../../firebase";
 import {
   Search,
@@ -18,8 +18,10 @@ import {
 } from "lucide-react";
 import { motion } from "framer-motion";
 import { toast } from "sonner";
+import { useAdminCapabilities } from "../../lib/adminCapabilities";
 
 export default function DriversList() {
+  const { canMutate, canSuperAdmin, isReadOnly } = useAdminCapabilities();
   const [users, setUsers] = useState<any[]>([]);
   const [driverStatuses, setDriverStatuses] = useState<Record<string, any>>({});
   const [loading, setLoading] = useState(true);
@@ -178,16 +180,39 @@ export default function DriversList() {
   };
 
   const confirmDeleteDriver = async () => {
+    if (!canSuperAdmin) {
+      toast.error("Super Admin privileges are required to delete accounts.");
+      setPendingDeleteDriverId(null);
+      return;
+    }
     if (!pendingDeleteDriverId) return;
     const targetId = pendingDeleteDriverId;
     setPendingDeleteDriverId(null);
     try {
-      await deleteDoc(doc(db, "users", targetId));
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) throw new Error("Admin session required.");
+
+      const res = await fetch(
+        `/api/admin/anyroller/users/${encodeURIComponent(targetId)}/delete`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ reason: "AnyRoller Admin driver deletion" }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to delete driver account.");
+      }
+
       setUsers((prev) => prev.filter((u) => u.id !== targetId));
-      toast.success("Driver account permanently deleted.");
-    } catch (err) {
+      toast.success("Driver account permanently deleted and presence purged.");
+    } catch (err: any) {
       console.error("Failed to delete driver", err);
-      toast.error("Failed to delete driver account.");
+      toast.error(err?.message || "Failed to delete driver account.");
     }
   };
 
@@ -259,7 +284,15 @@ export default function DriversList() {
               <tbody className="divide-y divide-slate-200">
                 {filteredDrivers.map((driver) => {
                   const statusDoc = driverStatuses[driver.id] || {};
-                  const isOnline = statusDoc.isOnline === true || statusDoc.status === "online";
+                  const isBusy =
+                    statusDoc.status === "busy" ||
+                    statusDoc.onBreak === true ||
+                    statusDoc.isBusy === true;
+                  const isOnline =
+                    statusDoc.online === true ||
+                    statusDoc.isOnline === true ||
+                    statusDoc.status === "online" ||
+                    statusDoc.status === "busy";
                   const isSuspended = Boolean(driver.isDisabled || driver.isSuspended);
                   const blockedPassengers: string[] = Array.isArray(driver.blockedPassengers)
                     ? driver.blockedPassengers
@@ -314,11 +347,23 @@ export default function DriversList() {
                         <div className="flex items-center gap-2">
                           <div
                             className={`w-2 h-2 rounded-full ${
-                              isOnline ? "bg-emerald-500 animate-pulse" : "bg-slate-300"
+                              isOnline
+                                ? isBusy
+                                  ? "bg-amber-500"
+                                  : "bg-emerald-500 animate-pulse"
+                                : "bg-slate-300"
                             }`}
                           />
-                          <span className={`text-xs font-bold ${isOnline ? "text-emerald-700" : "text-slate-600"}`}>
-                            {isOnline ? (statusDoc.isBusy ? "ON TRIP" : "ONLINE") : "OFFLINE"}
+                          <span
+                            className={`text-xs font-bold ${
+                              isOnline
+                                ? isBusy
+                                  ? "text-amber-700"
+                                  : "text-emerald-700"
+                                : "text-slate-600"
+                            }`}
+                          >
+                            {isOnline ? (isBusy ? "ON RIDE / BREAK" : "ONLINE") : "OFFLINE"}
                           </span>
                         </div>
                         {statusDoc.lastActiveAt && (
@@ -370,6 +415,7 @@ export default function DriversList() {
                       <td className="px-6 py-4 text-right">
                         <div className="flex justify-end gap-2">
                           <button
+                            disabled={!canMutate}
                             onClick={() => {
                               setSuspensionReason("");
                               setSuspensionModal({
@@ -378,7 +424,8 @@ export default function DriversList() {
                                 currentlySuspended: isSuspended,
                               });
                             }}
-                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all border border-black ${
+                            title={isReadOnly ? "Read-only admin" : undefined}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all border border-black disabled:opacity-40 disabled:cursor-not-allowed ${
                               isSuspended
                                 ? "bg-amber-100 text-black hover:bg-amber-200"
                                 : "bg-white text-red-700 hover:bg-red-50"
@@ -387,9 +434,10 @@ export default function DriversList() {
                             {isSuspended ? "Reactivate" : "Suspend"}
                           </button>
                           <button
+                            disabled={!canSuperAdmin}
                             onClick={() => setPendingDeleteDriverId(driver.id)}
-                            className="px-3 py-1.5 rounded-lg text-xs font-bold transition-all border border-black bg-slate-50 text-black hover:bg-red-50 hover:text-red-700"
-                            title="Delete Driver"
+                            className="px-3 py-1.5 rounded-lg text-xs font-bold transition-all border border-black bg-slate-50 text-black hover:bg-red-50 hover:text-red-700 disabled:opacity-40 disabled:cursor-not-allowed"
+                            title={canSuperAdmin ? "Delete Driver (Super Admin)" : "Super Admin required to delete accounts"}
                           >
                             <Trash className="w-3.5 h-3.5" />
                           </button>
@@ -493,8 +541,8 @@ export default function DriversList() {
                     <span className="text-xs font-mono font-bold text-black truncate">{passengerUid}</span>
                     <button
                       onClick={() => handleAdminUnblockPassenger(blocklistModalDriver.id, passengerUid)}
-                      disabled={unblockingUid === passengerUid}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold bg-white border border-black rounded-md text-black hover:bg-emerald-50 shrink-0"
+                      disabled={!canMutate || unblockingUid === passengerUid}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold bg-white border border-black rounded-md text-black hover:bg-emerald-50 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <Unlock className="w-3 h-3" />
                       {unblockingUid === passengerUid ? "Removing..." : "Unblock"}

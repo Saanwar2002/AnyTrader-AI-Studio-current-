@@ -109,7 +109,24 @@ export function calculateInvoiceSummary(
 ): InvoiceSummaryMath {
   const rawTier = tradespersonProfile?.tierId || tradespersonProfile?.tier || "payg";
   const laborAmount = Math.round(Number(acceptedQuote?.amount || 0) * 100) / 100;
-  const materialsAmount = Math.round(Number(job?.materialsCost || acceptedQuote?.materialsCost || 0) * 100) / 100;
+  const rawScope = String(acceptedQuote?.quoteScope || "full_project").trim().toLowerCase();
+  const isAllInclusiveScope =
+    ["full_project", "materials_included", "complete_package", "full_package", "all_inclusive"].includes(rawScope) ||
+    acceptedQuote?.materialsIncluded === true;
+  const hasConfirmedSeparateMaterialsOrder = Boolean(
+    job?.bomOrderPaid === true ||
+    job?.hasBOMOrder === true ||
+    Number(acceptedQuote?.extraMaterialsAmount || 0) > 0 ||
+    (!isAllInclusiveScope && Number(acceptedQuote?.materialsCost || 0) > 0)
+  );
+  const rawSeparateMaterials = Number(acceptedQuote?.extraMaterialsAmount || 0) > 0
+    ? Number(acceptedQuote.extraMaterialsAmount)
+    : hasConfirmedSeparateMaterialsOrder
+    ? Number(job?.bomOrderTotal || job?.materialsCost || acceptedQuote?.materialsCost || 0)
+    : 0;
+  const materialsAmount = isAllInclusiveScope && Number(acceptedQuote?.extraMaterialsAmount || 0) <= 0 && job?.bomOrderPaid !== true
+    ? 0
+    : Math.max(0, Math.round(rawSeparateMaterials * 100) / 100);
   const explicitQuoteFee = Number(acceptedQuote?.platformFee);
   const hasAuthoritativeQuoteFee =
     acceptedQuote?.platformFee !== undefined &&

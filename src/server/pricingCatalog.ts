@@ -14,7 +14,7 @@ import {
   DEFAULT_ANYTRADER_COMMISSION_CAP_GBP,
   normalizeTraderTier,
   type NormalizedTraderTier,
-} from "../services/stripeIntegrationService.ts";
+} from "../lib/traderTierPricing.ts";
 import {
   BANNER_AD_DAILY_RATE_GBP,
   calculateBannerAdCostPence,
@@ -39,6 +39,7 @@ import {
   isDriverGoldActive,
   resolveLiveDriverPricingConfig,
 } from "../lib/driverPricingAndBookkeeping.ts";
+import { calculateCanonicalGothamPlan } from "../lib/gothamPricing.ts";
 
 export { DEFAULT_ANYTRADER_COMMISSIONS, DEFAULT_ANYTRADER_COMMISSION_CAP_GBP };
 
@@ -226,7 +227,8 @@ export const SERVER_PRICING_CATALOG: Record<string, CatalogItem> = {
  */
 export function calculateGothamSaaSPlanServer(
   doors: number,
-  billingCycle: "monthly" | "annual" = "monthly"
+  billingCycle: "monthly" | "annual" = "monthly",
+  globalConfig?: Record<string, any> | null
 ): {
   doorsCount: number;
   ratePerDoor: number;
@@ -235,33 +237,14 @@ export function calculateGothamSaaSPlanServer(
   chargeAmountPence: number;
   tierName: string;
 } {
-  const safeDoors = Math.max(1, Math.min(100000, Math.floor(Number(doors) || 100)));
-  let ratePerDoor = 4.50; // Starter: 1-100 doors
-  let tierName = "Starter Housing Authority";
-
-  if (safeDoors > 1000) {
-    ratePerDoor = 2.50; // Enterprise: 1,001+ doors
-    tierName = "Enterprise Housing Authority";
-  } else if (safeDoors > 100) {
-    ratePerDoor = 3.50; // Growth: 101-1,000 doors
-    tierName = "Growth Housing Authority";
-  }
-
-  const monthlyTotal = safeDoors * ratePerDoor;
-  const annualTotal = Math.round(monthlyTotal * 12 * 0.85); // 15% discount for annual billing
-
-  const monthlyTotalPence = Math.round(monthlyTotal * 100);
-  const annualTotalPence = Math.round(annualTotal * 100);
-
-  const chargeAmountPence = billingCycle === "annual" ? annualTotalPence : monthlyTotalPence;
-
+  const canonical = calculateCanonicalGothamPlan(doors, billingCycle, globalConfig);
   return {
-    doorsCount: safeDoors,
-    ratePerDoor,
-    monthlyTotalPence,
-    annualTotalPence,
-    chargeAmountPence,
-    tierName,
+    doorsCount: canonical.doorsCount,
+    ratePerDoor: canonical.ratePerDoor,
+    monthlyTotalPence: canonical.monthlyTotalPence,
+    annualTotalPence: canonical.annualTotalPence,
+    chargeAmountPence: canonical.chargeAmountPence,
+    tierName: canonical.authorityTierName,
   };
 }
 
@@ -689,7 +672,7 @@ export async function resolveAuthoritativeLineItem(
   ) {
     const doors = Number(metadata.gothamDoorsCount || body.doorsCount || 100);
     const cycle = (metadata.gothamBillingCycle || "monthly") as "monthly" | "annual";
-    const gothamPlan = calculateGothamSaaSPlanServer(doors, cycle);
+    const gothamPlan = calculateGothamSaaSPlanServer(doors, cycle, globalConfig);
 
     return {
       mode: "subscription",

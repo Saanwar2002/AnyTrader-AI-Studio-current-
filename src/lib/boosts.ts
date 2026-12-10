@@ -1,4 +1,5 @@
 import { Zap, ShieldCheck, Star, CheckCircle2, Clock } from "lucide-react";
+import { DEFAULT_INSTANT_MATCH_PRICE_GBP } from "@/src/lib/paidAddonPricing";
 
 export const getInstantMatchCopy = (category: string) => {
   const highUrgency = ["Plumbing", "Heating", "Boiler", "Locksmith", "Electrician", "Gas", "Drainage", "Roofing", "Appliance", "Glazing", "Plumber", "Fix", "Fault"];
@@ -6,15 +7,7 @@ export const getInstantMatchCopy = (category: string) => {
 
   const safeCategory = (category || "").toLowerCase();
 
-  let price = 2.99;
-  
-  if (['building', 'extension', 'kitchen', 'bathroom', 'solar', 'renewable'].some(c => safeCategory.includes(c))) {
-    price = 7.99;
-  } else if (['roofing', 'hvac', 'damp'].some(c => safeCategory.includes(c))) {
-    price = 4.99;
-  } else if (['locksmith', 'plumbing', 'cleaning', 'handyman'].some(c => safeCategory.includes(c))) {
-    price = 1.99; // some have super high conversion at lower price points
-  }
+  const price = DEFAULT_INSTANT_MATCH_PRICE_GBP;
 
   if (highUrgency.some(c => safeCategory.includes(c))) {
     return {

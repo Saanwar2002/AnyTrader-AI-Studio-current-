@@ -11,17 +11,21 @@ export default function PlatformFeeSuccess() {
   const [status, setStatus] = useState<"checking" | "settled" | "pending" | "missing_session">("checking");
   const [settledAmount, setSettledAmount] = useState<number | null>(null);
   const [pendingBalance, setPendingBalance] = useState<number | null>(null);
-  const [checkedAt] = useState<string>(() => new Date().toLocaleString());
+  const [maxPendingFeesCap, setMaxPendingFeesCap] = useState<number>(50);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [checkedAt, setCheckedAt] = useState<string>(() => new Date().toLocaleString());
 
-  const fetchSettlementStatus = useCallback(async (): Promise<"settled" | "pending" | "missing_session"> => {
+  const fetchSettlementStatus = useCallback(async (isManual = false): Promise<"settled" | "pending" | "missing_session"> => {
     if (!user) return "pending";
     const searchParams = new URLSearchParams(window.location.search);
     const sessionId = (searchParams.get("session_id") || "").trim();
     if (!sessionId) {
       setStatus("missing_session");
+      setCheckedAt(new Date().toLocaleString());
       return "missing_session";
     }
 
+    if (isManual) setIsRefreshing(true);
     try {
       const token = await user.getIdToken();
       const response = await fetch(
@@ -32,7 +36,11 @@ export default function PlatformFeeSuccess() {
           },
         }
       );
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
+      setCheckedAt(new Date().toLocaleString());
+      if (Number.isFinite(Number(data.maxPendingPlatformFeesGbp)) && Number(data.maxPendingPlatformFeesGbp) > 0) {
+        setMaxPendingFeesCap(Number(data.maxPendingPlatformFeesGbp));
+      }
       if (response.ok && data.settled === true) {
         setSettledAmount(Number(data.settledAmount || 0));
         setPendingBalance(0);
@@ -44,11 +52,20 @@ export default function PlatformFeeSuccess() {
         setPendingBalance(Number(data.pendingPlatformFees));
       }
       setStatus("pending");
+      if (isManual && !response.ok) {
+        toast.error(data.error || "Unable to verify settlement status right now. Please try again.");
+      }
       return "pending";
     } catch (err) {
       console.error("Error verifying fee settlement status:", err);
+      setCheckedAt(new Date().toLocaleString());
       setStatus("pending");
+      if (isManual) {
+        toast.error("Connection issue checking Stripe confirmation. Please try again.");
+      }
       return "pending";
+    } finally {
+      if (isManual) setIsRefreshing(false);
     }
   }, [user]);
 
@@ -162,21 +179,25 @@ export default function PlatformFeeSuccess() {
         <div className="w-full text-center mb-8 px-4">
           <p className="text-[11px] font-medium text-zinc-400 leading-relaxed">
             {status === "settled"
-              ? "Your cash job platform commissions have been verified by Stripe and reconciled in the ledger."
+              ? "Your cash job platform commissions have been verified by Stripe and reconciled in the ledger. You are clear to go online for dispatch."
               : status === "missing_session"
                 ? "No Stripe checkout session reference was provided in this URL. Check your Earnings dashboard to verify your fee balance."
-                : "We are waiting for Stripe's signed webhook confirmation. If this takes more than a few seconds, tap Refresh Status below."}
+                : displayAmount >= maxPendingFeesCap
+                  ? `We are waiting for Stripe's signed webhook confirmation to clear your £${maxPendingFeesCap.toFixed(0)} dispatch cap. Tap Refresh Status below to check again.`
+                  : "We are waiting for Stripe's signed webhook confirmation. If this takes more than a few seconds, tap Refresh Status below."}
           </p>
         </div>
 
         <div className="w-full space-y-3">
           {status !== "settled" && status !== "missing_session" && (
             <button
-              onClick={() => fetchSettlementStatus()}
-              className="w-full h-11 bg-amber-400 text-black rounded-xl font-black text-xs flex items-center justify-center gap-2 uppercase tracking-widest active:scale-[0.98] transition-all border border-amber-300 hover:bg-amber-300"
+              type="button"
+              disabled={isRefreshing}
+              onClick={() => fetchSettlementStatus(true)}
+              className="w-full h-11 bg-amber-400 text-black rounded-xl font-black text-xs flex items-center justify-center gap-2 uppercase tracking-widest active:scale-[0.98] transition-all border border-amber-300 hover:bg-amber-300 disabled:opacity-60"
             >
-              <RefreshCw className="w-4 h-4" />
-              Refresh Status
+              <RefreshCw className={`w-4 h-4 ${isRefreshing ? "animate-spin" : ""}`} />
+              {isRefreshing ? "Checking Stripe..." : "Refresh Status"}
             </button>
           )}
 

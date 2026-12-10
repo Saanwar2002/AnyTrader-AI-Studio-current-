@@ -369,3 +369,40 @@ export async function executeJobScheduleActionViaApi(options: {
   }
   return data;
 }
+
+/**
+ * Phase 3: Two-step Completion Sign-Off Request (Assigned Trader -> Homeowner)
+ */
+export async function requestCompletionSignOffViaCommand(options: {
+  user: User;
+  jobId: string;
+  completionNotes?: string;
+}): Promise<{
+  success: boolean;
+  jobId: string;
+  completionRequestedAt: string;
+  completionRequestNotes?: string | null;
+}> {
+  const { user, jobId, completionNotes } = options;
+  if (!user || !user.uid) {
+    throw new Error("Authentication required.");
+  }
+  if (!jobId) {
+    throw new Error("Job ID is required.");
+  }
+  const token = await user.getIdToken();
+  const response = await fetch(getApiUrl(`/api/jobs/${encodeURIComponent(jobId)}/request-completion`), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ completionNotes: completionNotes?.trim() || undefined }),
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(data?.error || data?.message || `Failed to request completion sign-off (${response.status})`);
+  }
+  return data;
+}
+

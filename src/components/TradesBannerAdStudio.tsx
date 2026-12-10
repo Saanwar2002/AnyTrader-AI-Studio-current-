@@ -40,6 +40,25 @@ export default function TradesBannerAdStudio() {
   // Live real-time wallet balance from profile or fallback
   const [liveWalletBalance, setLiveWalletBalance] = useState<number>(profile?.adWalletBalance || 0);
   const [pendingDeleteAdId, setPendingDeleteAdId] = useState<string | null>(null);
+  const [isBannerAdsEnabled, setIsBannerAdsEnabled] = useState<boolean>(true);
+
+  // Subscribe to global Admin banner advertising kill-switch
+  useEffect(() => {
+    const unsubConfig = onSnapshot(
+      doc(db, "platform_config", "advertising"),
+      (snap) => {
+        if (snap.exists()) {
+          setIsBannerAdsEnabled(snap.data()?.isBannerAdsEnabled !== false);
+        } else {
+          setIsBannerAdsEnabled(true);
+        }
+      },
+      () => {
+        setIsBannerAdsEnabled(true);
+      }
+    );
+    return () => unsubConfig();
+  }, []);
 
   // Subscribe to user doc for real-time wallet balance
   useEffect(() => {
@@ -140,14 +159,6 @@ export default function TradesBannerAdStudio() {
           priceId: "price_ad_wallet_topup",
           tierName: `Ad Wallet Topup (£${val.toFixed(2)})`,
           mode: "payment",
-          price_data: {
-            currency: 'gbp',
-            unit_amount: Math.round(val * 100),
-            product_data: {
-              name: `Ad Wallet Topup (£${val.toFixed(2)})`,
-              description: "Credits balance for TradeOS Banner Ads & Local Sponsored Slots."
-            }
-          },
           successUrl: `${window.location.origin}/trader/banner-ads?topup=success`,
           cancelUrl: `${window.location.origin}/trader/banner-ads`,
           metadata: {
@@ -176,6 +187,10 @@ export default function TradesBannerAdStudio() {
   const handleCreateCampaign = async () => {
     if (!user) {
       toast.error("Please sign in to create an ad campaign.");
+      return;
+    }
+    if (!isBannerAdsEnabled) {
+      toast.error("Banner advertisements are currently paused by platform administration.");
       return;
     }
     
@@ -399,17 +414,45 @@ export default function TradesBannerAdStudio() {
           </button>
           <button 
             onClick={() => {
+              if (!isBannerAdsEnabled) {
+                toast.error("Banner advertisements are currently paused by platform administration.");
+                return;
+              }
               setHeadline("");
               setDurationDays(7);
               setShowModal(true);
             }} 
-            className="w-full sm:w-auto bg-amber-400 hover:bg-amber-300 text-slate-950 px-6 py-3.5 rounded-2xl font-black text-sm transition flex items-center justify-center gap-2 shrink-0 shadow-md active:scale-95 cursor-pointer"
+            disabled={!isBannerAdsEnabled}
+            className="w-full sm:w-auto bg-amber-400 hover:bg-amber-300 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 px-6 py-3.5 rounded-2xl font-black text-sm transition flex items-center justify-center gap-2 shrink-0 shadow-md active:scale-95 cursor-pointer"
           >
             <Plus className="w-4 h-4 stroke-[3]" />
-            Launch New Promotion
+            {isBannerAdsEnabled ? "Launch New Promotion" : "Banner Ads Paused"}
           </button>
         </div>
       </div>
+
+      {!isBannerAdsEnabled && (
+        <div className="bg-amber-50 border border-black rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <PauseCircle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+            <div>
+              <p className="text-sm font-black text-black">
+                Banner Promotions Temporarily Paused by Admin
+              </p>
+              <p className="text-xs text-black/80 mt-0.5">
+                New £2/day dashboard banner launches are temporarily disabled while platform administration updates banner placements. Your Ad Wallet balance remains safe and can still be used in Search Top-3 CPC.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate("/ad-studio")}
+            className="px-4 py-2 rounded-xl bg-white border border-black text-black text-xs font-black hover:bg-slate-100 shrink-0 cursor-pointer"
+          >
+            Open Search CPC Studio →
+          </button>
+        </div>
+      )}
 
       {/* Ad Wallet & Pricing Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -527,14 +570,19 @@ export default function TradesBannerAdStudio() {
             </div>
             <button 
               onClick={() => {
+                if (!isBannerAdsEnabled) {
+                  toast.error("Banner advertisements are currently paused by platform administration.");
+                  return;
+                }
                 setHeadline("");
                 setDurationDays(7);
                 setShowModal(true);
               }} 
-              className="bg-slate-900 hover:bg-slate-800 text-white px-6 py-3 rounded-xl font-black text-xs transition inline-flex items-center gap-2 cursor-pointer shadow-md"
+              disabled={!isBannerAdsEnabled}
+              className="bg-slate-900 hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed text-white px-6 py-3 rounded-xl font-black text-xs transition inline-flex items-center gap-2 cursor-pointer shadow-md"
             >
               <Plus className="w-4 h-4" />
-              Launch Your First Promotion
+              {isBannerAdsEnabled ? "Launch Your First Promotion" : "Banner Ads Paused"}
             </button>
           </div>
         ) : (
@@ -902,7 +950,7 @@ export default function TradesBannerAdStudio() {
                 </button>
                 <button 
                   onClick={handleCreateCampaign}
-                  disabled={isSaving}
+                  disabled={isSaving || !isBannerAdsEnabled}
                   className="bg-amber-400 hover:bg-amber-300 text-slate-950 px-6 py-3 rounded-xl font-black text-xs transition flex items-center gap-2 shadow-md disabled:opacity-50 cursor-pointer"
                 >
                   {isSaving ? (

@@ -3,7 +3,7 @@ import { useAuth } from "./AuthProvider";
 import { BiometricService } from "@/src/services/biometricService";
 import { Fingerprint, ScanFace } from "lucide-react";
 import { EmailAuthProvider, reauthenticateWithCredential } from "firebase/auth";
-import { auth, logout, db, doc, updateDoc, setDoc, handleFirestoreError, OperationType, storage, ref, uploadBytes, getDownloadURL, uploadStorageFile, collection, collectionGroup, query, where, or, and, orderBy, getDoc, getDocs, onSnapshot, sendNotification } from "@/src/firebase";
+import { auth, logout, db, doc, updateDoc, setDoc, addDoc, serverTimestamp, handleFirestoreError, OperationType, storage, ref, uploadBytes, getDownloadURL, uploadStorageFile, collection, collectionGroup, query, where, or, and, orderBy, getDoc, getDocs, onSnapshot, sendNotification } from "@/src/firebase";
 import { 
   LogOut, User, Mail, MapPin, Calendar, Shield, Edit2, Check, X, Loader2, Download, FileCheck, Upload, Clock, Star, Image as ImageIcon, Trash2, Briefcase, ChevronRight, Plus,
   Bell, Layout, Home, CreditCard, Bot, BarChart3, Search, History, Zap, HelpCircle, FileText, Pencil, Camera, GripVertical, Info, BookOpen, AlertCircle, Users, ChevronDown,
@@ -60,6 +60,7 @@ import DocumentComplianceReminderBanner from "./shared/DocumentComplianceReminde
 import { cn } from "@/src/lib/utils";
 import { sanitizePublicProfilePayload } from "@/src/lib/publicProfileProjection";
 import {
+  canAccessGothamHousingPortal,
   resolveProfileRoleView,
   isTradeProviderAccount,
 } from "@/src/lib/accountRoles";
@@ -722,6 +723,10 @@ export default function Profile() {
   const [isDeletingAccount, setIsDeletingAccount] = useState(false);
   const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
   const [phoneValidationError, setPhoneValidationError] = useState<string | null>(null);
+  const [businessWorkEmail, setBusinessWorkEmail] = useState("");
+  const [isSubmittingBusinessLink, setIsSubmittingBusinessLink] = useState(false);
+  const [savingAccessibilityPref, setSavingAccessibilityPref] = useState(false);
+  const [savingLanguagePref, setSavingLanguagePref] = useState(false);
   const [showBecomeTraderModal, setShowBecomeTraderModal] = useState(false);
   const [isVerificationExpanded, setIsVerificationExpanded] = useState(false);
   const [isNotificationsExpanded, setIsNotificationsExpanded] = useState(false);
@@ -1318,15 +1323,6 @@ export default function Profile() {
           priceId: "price_appointments",
           tierName: "Appointment System Add-on",
           mode: "subscription",
-          price_data: {
-            currency: "gbp",
-            unit_amount: Math.round(appointmentsPrice * 100),
-            recurring: { interval: "month" },
-            product_data: {
-              name: "Appointment System Add-on",
-              description: "Allow customers to book real-time appointments directly from your profile."
-            }
-          },
           successUrl: `${window.location.origin}/profile?appointments=success`,
           cancelUrl: `${window.location.origin}/profile`,
           metadata: {
@@ -1795,23 +1791,34 @@ export default function Profile() {
 
   const profileLoadedForHash = Boolean(profile);
   useEffect(() => {
-    if (location.hash) {
-      const id = location.hash.substring(1);
+    const params = new URLSearchParams(location.search);
+    const tabParam = String(params.get("tab") || "").toLowerCase();
+    const hashId = location.hash ? location.hash.substring(1) : "";
+
+    let id = hashId;
+    if (tabParam === "documents" || tabParam === "verification") {
+      setIsVerificationExpanded(true);
+      if (!id) id = "verification";
+    } else if (tabParam === "video" || tabParam === "video-verification") {
+      id = "trader-video-verification";
+    }
+
+    if (id) {
       if (id === "verification") {
         setIsVerificationExpanded(true);
       } else if (id === "payments") {
         setExpandedMenuId("#payments");
       }
-      const element = document.getElementById(id);
-      if (element) {
-        setTimeout(() => {
+      setTimeout(() => {
+        const element = document.getElementById(id);
+        if (element) {
           element.scrollIntoView({ behavior: "smooth", block: "start" });
-        }, 120);
-      }
+        }
+      }, 140);
     } else if (!profileLoadedForHash) {
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
-  }, [location.hash, profileLoadedForHash]);
+  }, [location.hash, location.search, profileLoadedForHash]);
 
   const handleSaveNotifications = async (settingsOverride?: any) => {
     if (!user) return;
@@ -2622,15 +2629,14 @@ export default function Profile() {
         { icon: Layout, label: "Business HQ", path: "/" },
         { icon: Building, label: "Property Portfolio", path: "/portfolio" },
         { icon: Briefcase, label: "My Projects & Repairs", path: "/my-jobs" },
-        { icon: ClipboardList, label: "Corporate & Housing Portal", path: "/corporate" },
+        { icon: ClipboardList, label: "Gotham Housing & Portfolio Portal", path: "/gotham-portal" },
         { icon: BarChart3, label: "Spend Analytics", path: "/analytics" },
         { icon: Search, label: "Find Verified Trades", path: "/find-trades" },
       ]
     },
     {
-      title: "Tools & Rides",
+      title: "Tools",
       items: [
-        { icon: Repeat, label: "Book a Ride (AnyRoller)", path: "#switch_portal" },
         { icon: BookOpen, label: "📖 Platform User Guide", path: "#userguide" },
         { icon: Bot, label: "AI Price Chatbot", path: "#tradebot" },
       ]
@@ -2690,7 +2696,8 @@ export default function Profile() {
             metadata: {
               tierName: showCheckoutForTier.name,
               userId: user.uid,
-              ...(resolvedPriceId === "price_landlord" ? { tier: "landlord", subscriptionType: "landlord" } : {})
+              ...(resolvedPriceId === "price_landlord" ? { tier: "landlord", subscriptionType: "landlord" } : {}),
+              ...(resolvedPriceId === "price_driver_gold" ? { tier: "driver_gold", subscriptionType: "driver_gold", type: "driver_gold" } : {})
             }
           }),
         });
@@ -2936,6 +2943,64 @@ export default function Profile() {
     : profile.currentPeriodEnd;
 
   if (roleView.shouldShowAnyRollerPassengerView) {
+    const referralCode =
+      (typeof profile?.referralCode === "string" && profile.referralCode.trim()) ||
+      (user?.uid ? `AR-${user.uid.slice(0, 6).toUpperCase()}` : "ANYROLLER");
+    const referralLink =
+      typeof window !== "undefined" ? `${window.location.origin}/ref/${referralCode}` : `https://anytrader.uk/ref/${referralCode}`;
+    const accessibilityPrefs = (profile?.preferences?.accessibility || {}) as {
+      wavPreferred?: boolean;
+      stepFreePickup?: boolean;
+      audioVisualAssistance?: boolean;
+    };
+    const currentLanguage = typeof profile?.language === "string" && profile.language ? profile.language : "en-GB";
+    const passengerTierLabel =
+      typeof profile?.riderTier === "string" && profile.riderTier.trim()
+        ? profile.riderTier.trim()
+        : profile?.subscriptionStatus === "active" && typeof profile?.tierId === "string" && profile.tierId.trim()
+        ? profile.tierId.replace(/_/g, " ")
+        : "AnyRoller Rider";
+
+    const handleToggleAccessibilityPref = async (
+      key: "wavPreferred" | "stepFreePickup" | "audioVisualAssistance"
+    ) => {
+      if (!user?.uid || savingAccessibilityPref) return;
+      setSavingAccessibilityPref(true);
+      try {
+        const nextAccessibility = {
+          ...accessibilityPrefs,
+          [key]: !accessibilityPrefs[key],
+        };
+        const nextPreferences = {
+          ...(profile?.preferences || {}),
+          accessibility: nextAccessibility,
+        };
+        await updateDoc(doc(db, "users", user.uid), { preferences: nextPreferences });
+        setProfile((prev: any) => ({ ...prev, preferences: nextPreferences }));
+        toast.success("Accessibility preference saved.");
+      } catch (err) {
+        console.error("Failed to save accessibility preference:", err);
+        toast.error("Could not update accessibility preference.");
+      } finally {
+        setSavingAccessibilityPref(false);
+      }
+    };
+
+    const handleChangePassengerLanguage = async (nextLang: string) => {
+      if (!user?.uid || savingLanguagePref) return;
+      setSavingLanguagePref(true);
+      try {
+        await updateDoc(doc(db, "users", user.uid), { language: nextLang });
+        setProfile((prev: any) => ({ ...prev, language: nextLang }));
+        toast.success("Language preference updated.");
+      } catch (err) {
+        console.error("Failed to save language preference:", err);
+        toast.error("Could not update language preference.");
+      } finally {
+        setSavingLanguagePref(false);
+      }
+    };
+
     const passengerGroups = [
       {
         title: "Account",
@@ -2957,7 +3022,7 @@ export default function Profile() {
       },
       {
         title: "Safety & Support",
-        bg: "bg-[#e8f4fc]", // blue tint matching screenshot
+        bg: "bg-[#e8f4fc]",
         items: [
            { 
              icon: User, 
@@ -2989,9 +3054,130 @@ export default function Profile() {
 
     const renderPassengerMenuContent = (path: string) => {
       switch(path) {
+        case "#promotions":
+          return (
+            <div className="p-4 bg-slate-50 border-t border-black space-y-3">
+              <div className="p-4 bg-white border border-black rounded-2xl space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-black uppercase tracking-wider text-black">Active Ride Credits</span>
+                  <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 border border-black text-xs font-black text-black">
+                    £{Number(profile?.rideCredits || 0).toFixed(2)}
+                  </span>
+                </div>
+                <p className="text-xs font-medium text-black">
+                  Eligible ride credits and referral rewards are automatically applied when you pay for your next AnyRoller trip.
+                </p>
+                <div className="flex gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedMenuId("#referrals")}
+                    className="flex-1 py-2.5 px-3 bg-black text-white rounded-xl text-xs font-bold hover:bg-slate-800 transition-colors cursor-pointer"
+                  >
+                    Invite Friends
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate("/billing")}
+                    className="flex-1 py-2.5 px-3 bg-white text-black border border-black rounded-xl text-xs font-bold hover:bg-slate-100 transition-colors cursor-pointer"
+                  >
+                    Payment Methods
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        case "#referrals":
+          return (
+            <div className="p-4 bg-slate-50 border-t border-black space-y-3">
+              <div className="p-4 bg-white border border-black rounded-2xl space-y-3">
+                <div>
+                  <p className="text-xs font-black uppercase tracking-wider text-black">Your Referral Code</p>
+                  <p className="text-xs font-medium text-black mt-1">
+                    Share your personal invite code. When a friend completes their first AnyRoller journey, your reward is logged to your account.
+                  </p>
+                </div>
+                <div className="p-3 bg-slate-50 border border-black rounded-xl flex items-center justify-between gap-2">
+                  <span className="font-mono font-black text-sm text-black tracking-wider">{referralCode}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(referralCode);
+                      toast.success("Referral code copied!");
+                    }}
+                    className="px-3 py-1.5 bg-black text-white rounded-lg text-xs font-bold cursor-pointer hover:bg-slate-800"
+                  >
+                    Copy Code
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(referralLink);
+                    toast.success("Invite link copied to clipboard!");
+                  }}
+                  className="w-full py-2.5 bg-blue-600 text-white border border-black rounded-xl text-xs font-bold hover:bg-blue-700 transition-colors cursor-pointer"
+                >
+                  Copy Invite Link
+                </button>
+              </div>
+            </div>
+          );
+        case "#accessibility":
+          return (
+            <div className="p-4 bg-slate-50 border-t border-black space-y-2.5">
+              {[
+                {
+                  key: "wavPreferred" as const,
+                  title: "Prefer Wheelchair Accessible (WAV)",
+                  desc: "Prioritise WAV-certified vehicles when available.",
+                },
+                {
+                  key: "stepFreePickup" as const,
+                  title: "Step-Free Pickup Assistance",
+                  desc: "Flag kerbside / step-free boarding guidance for drivers.",
+                },
+                {
+                  key: "audioVisualAssistance" as const,
+                  title: "Arrival Audio & Visual Alerts",
+                  desc: "Emphasise arrival chimes and high-contrast trip updates.",
+                },
+              ].map((opt) => {
+                const enabled = Boolean(accessibilityPrefs[opt.key]);
+                return (
+                  <div
+                    key={opt.key}
+                    className="p-3.5 bg-white border border-black rounded-2xl flex items-center justify-between gap-3"
+                  >
+                    <div>
+                      <p className="font-bold text-black text-xs">{opt.title}</p>
+                      <p className="text-[11px] font-medium text-slate-600 mt-0.5">{opt.desc}</p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={enabled}
+                      disabled={savingAccessibilityPref}
+                      onClick={() => handleToggleAccessibilityPref(opt.key)}
+                      className={cn(
+                        "relative inline-flex h-5 w-10 shrink-0 cursor-pointer items-center rounded-full border border-black transition-colors duration-200 disabled:opacity-50",
+                        enabled ? "bg-emerald-600" : "bg-slate-200"
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full bg-white border border-black transition duration-200",
+                          enabled ? "translate-x-5" : "translate-x-0.5"
+                        )}
+                      />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          );
         case "#passcode":
           return (
-            <div className="p-4 bg-slate-50 border-t border border-black0">
+            <div className="p-4 bg-slate-50 border-t border-black">
               <div className="p-4 bg-white border border-black rounded-2xl shadow-sm">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-4">
@@ -2999,8 +3185,8 @@ export default function Profile() {
                       <ShieldCheck className="w-5 h-5 text-emerald-600" />
                     </div>
                     <div>
-                      <h3 className="font-bold text-slate-900 text-sm">PIN Verification</h3>
-                      <p className="text-[10px] text-slate-500 mt-0.5">Driver will ask for a PIN (last 4 digits) before trip.</p>
+                      <h3 className="font-bold text-black text-sm">PIN Verification</h3>
+                      <p className="text-[10px] text-slate-600 mt-0.5">Driver will ask for a PIN (last 4 digits) before trip.</p>
                     </div>
                   </div>
                   <button
@@ -3034,19 +3220,19 @@ export default function Profile() {
           return (
             <div className="p-4 bg-slate-50 border-t border-black rounded-b-3xl">
               {isAddingEmergency && (
-                <div className="p-4 bg-blue-50 rounded-2xl border border-blue-100 space-y-3 mb-4">
+                <div className="p-4 bg-blue-50 rounded-2xl border border-black space-y-3 mb-4">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <input 
                       type="text" 
                       placeholder="Contact Name"
-                      className="p-3 bg-white border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                      className="p-3 bg-white border border-black rounded-xl text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                       value={newEmergencyContact.name}
                       onChange={(e) => setNewEmergencyContact({ ...newEmergencyContact, name: e.target.value })}
                     />
                     <input 
                       type="tel" 
                       placeholder="Phone Number"
-                      className="p-3 bg-white border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                      className="p-3 bg-white border border-black rounded-xl text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500/20"
                       value={newEmergencyContact.phone}
                       onChange={(e) => setNewEmergencyContact({ ...newEmergencyContact, phone: e.target.value })}
                     />
@@ -3063,7 +3249,7 @@ export default function Profile() {
               <div className="grid grid-cols-1 gap-3">
                 {(profile.emergencyContacts || []).length === 0 ? (
                   <div className="py-6 text-center bg-white rounded-2xl border border-dashed border-black">
-                    <p className="text-slate-500 text-sm font-medium">No emergency contacts listed.</p>
+                    <p className="text-black text-sm font-medium">No emergency contacts listed.</p>
                   </div>
                 ) : (
                   profile.emergencyContacts.map((contact: any, index: number) => (
@@ -3073,13 +3259,13 @@ export default function Profile() {
                           <Phone className="w-3.5 h-3.5" />
                         </div>
                         <div>
-                          <p className="font-bold text-slate-900 text-xs">{contact.name}</p>
-                          <p className="text-[10px] text-slate-500 font-bold">{contact.phone}</p>
+                          <p className="font-bold text-black text-xs">{contact.name}</p>
+                          <p className="text-[10px] text-slate-600 font-bold">{contact.phone}</p>
                         </div>
                       </div>
                       <button 
                         onClick={() => handleRemoveEmergencyContact(index)}
-                        className="p-2 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
+                        className="p-2 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -3089,15 +3275,124 @@ export default function Profile() {
               </div>
             </div>
           );
+        case "#help":
+          return (
+            <div className="p-4 bg-slate-50 border-t border-black space-y-3">
+              <div className="flex items-center justify-between gap-2 p-3 bg-white border border-black rounded-2xl">
+                <div>
+                  <p className="text-xs font-black text-black">Left an item in a vehicle?</p>
+                  <p className="text-[11px] font-medium text-slate-600">File a Lost &amp; Found report linked to your recent ride.</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => navigate("/my-rides?report=lost_found")}
+                  className="px-3 py-2 bg-black text-white rounded-xl text-xs font-bold shrink-0 cursor-pointer hover:bg-slate-800"
+                >
+                  Lost &amp; Found
+                </button>
+              </div>
+              <SupportTicketPanel user={user} profile={profile} />
+            </div>
+          );
+        case "#chat":
+          return (
+            <div className="p-4 bg-slate-50 border-t border-black">
+              <div className="p-4 bg-white border border-black rounded-2xl space-y-3">
+                <p className="text-xs font-bold text-black">
+                  Message your assigned driver during an active ride, view conversation threads, or open a support ticket with our UK operations team.
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => navigate("/my-rides")}
+                    className="py-2.5 px-3 bg-black text-white rounded-xl text-xs font-bold cursor-pointer hover:bg-slate-800"
+                  >
+                    Active Ride Chat
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate("/messages")}
+                    className="py-2.5 px-3 bg-white text-black border border-black rounded-xl text-xs font-bold cursor-pointer hover:bg-slate-100"
+                  >
+                    All Messages
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setExpandedMenuId("#help")}
+                  className="w-full py-2.5 px-3 bg-blue-50 text-black border border-black rounded-xl text-xs font-bold cursor-pointer hover:bg-blue-100"
+                >
+                  Contact Support Team
+                </button>
+              </div>
+            </div>
+          );
+        case "#language":
+          return (
+            <div className="p-4 bg-slate-50 border-t border-black">
+              <div className="p-4 bg-white border border-black rounded-2xl space-y-2.5">
+                <p className="text-xs font-black text-black">Preferred Display &amp; Communication Language</p>
+                <div className="grid grid-cols-2 gap-2">
+                  {[
+                    { code: "en-GB", label: "English (UK)" },
+                    { code: "cy", label: "Cymraeg (Welsh)" },
+                    { code: "fr", label: "Français" },
+                    { code: "es", label: "Español" },
+                    { code: "pl", label: "Polski" },
+                    { code: "ur", label: "اردو (Urdu)" },
+                  ].map((lang) => {
+                    const active = currentLanguage === lang.code;
+                    return (
+                      <button
+                        key={lang.code}
+                        type="button"
+                        disabled={savingLanguagePref}
+                        onClick={() => handleChangePassengerLanguage(lang.code)}
+                        className={cn(
+                          "py-2 px-3 rounded-xl border border-black text-xs font-bold text-left transition-colors cursor-pointer disabled:opacity-50",
+                          active ? "bg-black text-white" : "bg-slate-50 text-black hover:bg-slate-100"
+                        )}
+                      >
+                        {lang.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          );
+        case "#privacy":
+          return (
+            <div className="p-4 bg-slate-50 border-t border-black space-y-2.5">
+              <div className="p-4 bg-white border border-black rounded-2xl space-y-2.5">
+                <p className="text-xs font-medium text-black">
+                  Manage your UK GDPR data rights, review platform Terms &amp; Privacy notices, or export a copy of your account history.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowProfileTermsModal(true)}
+                  className="w-full py-2.5 px-3 bg-slate-50 hover:bg-slate-100 text-black border border-black rounded-xl text-xs font-bold text-left flex items-center justify-between cursor-pointer"
+                >
+                  <span>Terms of Service &amp; Privacy Policy</span>
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  disabled={isExportingGdpr}
+                  onClick={handleDownloadGdprData}
+                  className="w-full py-2.5 px-3 bg-slate-50 hover:bg-slate-100 text-black border border-black rounded-xl text-xs font-bold text-left flex items-center justify-between cursor-pointer disabled:opacity-50"
+                >
+                  <span>{isExportingGdpr ? "Preparing GDPR Data Export..." : "Download My Data (GDPR Export)"}</span>
+                  <Download className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          );
         case "#uimode":
         case "#settings":
           return renderUiModeSelector();
         default:
-          return (
-            <div className="p-6 text-center bg-slate-50 border-t border-black rounded-b-3xl">
-              <p className="text-slate-500 font-medium text-sm">Settings coming soon.</p>
-            </div>
-          );
+          return null;
       }
     };
 
@@ -3118,7 +3413,7 @@ export default function Profile() {
         <div className="relative z-10 max-w-[420px] mx-auto pt-16 px-5">
           
           {/* Main User Card */}
-          <div className="bg-white rounded-[2rem] pt-14 pb-6 px-6 shadow-sm border border-black/50 flex flex-col items-center mb-8 relative">
+          <div className="bg-white rounded-[2rem] pt-14 pb-6 px-6 shadow-sm border border-black flex flex-col items-center mb-8 relative">
             
             {/* Avatar overlapping top */}
             <div className="absolute -top-12">
@@ -3129,18 +3424,18 @@ export default function Profile() {
             </div>
             
             {/* Rating pill overlapping top right */}
-            <div className="absolute -top-4 right-2 flex items-center gap-2 bg-white px-3 py-1.5 rounded-full shadow-md border border-slate-50 z-20">
+            <div className="absolute -top-4 right-2 flex items-center gap-2 bg-white px-3 py-1.5 rounded-full shadow-md border border-black z-20">
                <Star className="w-5 h-5 text-yellow-400 fill-yellow-400" />
                <div className="flex flex-col">
-                 <span className="text-[12px] font-black text-slate-800 leading-tight">{profile.rating?.toFixed(1) || "5.0"} Star</span>
-                 <span className="text-[9px] uppercase text-slate-500 font-bold tracking-tight">Rider Rating</span>
+                 <span className="text-[12px] font-black text-black leading-tight">{profile.rating?.toFixed(1) || "5.0"} Star</span>
+                 <span className="text-[9px] uppercase text-slate-600 font-bold tracking-tight">Rider Rating</span>
                </div>
             </div>
 
             <div className="text-center mt-2">
-              <h2 className="text-2xl font-black text-[#0f172a] mb-2">{profile.name}</h2>
-              <div className="inline-flex items-center justify-center px-4 py-1 rounded-full bg-[#fdf3c7]">
-                 <span className="text-[11px] font-black text-[#926c15] tracking-wide">Gold Member</span>
+              <h2 className="text-2xl font-black text-black mb-2">{profile.name}</h2>
+              <div className="inline-flex items-center justify-center px-4 py-1 rounded-full bg-slate-100 border border-black">
+                 <span className="text-[11px] font-black text-black tracking-wide capitalize">{passengerTierLabel}</span>
               </div>
             </div>
           </div>
@@ -3149,13 +3444,13 @@ export default function Profile() {
           <div className="space-y-5">
             {passengerGroups.map((group, idx) => (
               <div key={idx} className="space-y-2">
-                <h3 className="px-1 text-[15px] font-black text-slate-900">{group.title}</h3>
-                <div className={cn("rounded-3xl shadow-sm overflow-hidden", group.bg)}>
+                <h3 className="px-1 text-[15px] font-black text-black">{group.title}</h3>
+                <div className={cn("rounded-3xl shadow-sm overflow-hidden border border-black", group.bg)}>
                   {group.items.map((item, i) => {
                     const isExpanded = expandedMenuId === item.path;
                     const isLast = i === group.items.length - 1;
                     return (
-                      <div key={i} className={cn("flex flex-col", !isLast && "border-b border-black/[0.04]")}>
+                      <div key={i} className={cn("flex flex-col", !isLast && "border-b border-black/15")}>
                         <button 
                           onClick={() => {
                             if (item.path.startsWith('/')) navigate(item.path);
@@ -3164,12 +3459,12 @@ export default function Profile() {
                           className="w-full flex items-center justify-between p-4 hover:bg-black/[0.02] transition-colors group"
                         >
                           <div className="flex items-center gap-4">
-                             <item.icon className="w-5 h-5 text-[#0f172a] opacity-80" strokeWidth={2.5} />
-                             <span className="font-bold text-[#0f172a] text-[15px]">{item.label}</span>
+                             <item.icon className="w-5 h-5 text-black opacity-85" strokeWidth={2.5} />
+                             <span className="font-bold text-black text-[15px]">{item.label}</span>
                           </div>
                           <div className="flex items-center gap-3">
                              {item.rightElem}
-                             <ChevronRight className="w-5 h-5 text-black group-hover:text-black transition-colors" strokeWidth={2.5} />
+                             <ChevronRight className={cn("w-5 h-5 text-black transition-transform", isExpanded && "rotate-90")} strokeWidth={2.5} />
                           </div>
                         </button>
                         <AnimatePresence>
@@ -3204,6 +3499,53 @@ export default function Profile() {
           </div>
 
         </div>
+
+        <TermsModal
+          isOpen={showProfileTermsModal}
+          onClose={() => setShowProfileTermsModal(false)}
+        />
+
+        {showLogoutConfirm && (
+          <div
+            className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-[100] flex items-center justify-center p-4"
+            onClick={() => setShowLogoutConfirm(false)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white rounded-2xl p-6 max-w-sm w-full shadow-2xl border border-black"
+            >
+              <div className="flex flex-col items-center text-center space-y-4">
+                <div className="w-16 h-16 bg-red-50 rounded-2xl flex items-center justify-center border border-black">
+                  <LogOut className="w-8 h-8 text-red-600" />
+                </div>
+                <div>
+                  <h3 className="text-xl font-black text-black">Log Out</h3>
+                  <p className="text-black mt-2 text-sm font-medium">
+                    Are you sure you want to log out of your account?
+                  </p>
+                </div>
+                <div className="flex gap-3 w-full pt-4">
+                  <button
+                    type="button"
+                    onClick={() => setShowLogoutConfirm(false)}
+                    className="flex-1 p-3 rounded-xl border border-black text-black font-bold hover:bg-slate-50 transition-colors cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="flex-1 p-3 rounded-xl bg-red-600 text-white font-black border border-black hover:bg-red-700 transition-colors shadow-sm cursor-pointer"
+                  >
+                    Log Out
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -4136,58 +4478,124 @@ export default function Profile() {
                                      <div className="p-6 md:p-5 bg-slate-50/50">
                                        {profile.corporateAccountId ? (
                                           <div className="p-6 bg-white border border-black rounded-2xl shadow-sm text-center">
-                                            <div className="w-16 h-16 bg-blue-100 rounded-2xl flex items-center justify-center mx-auto mb-4">
+                                            <div className="w-16 h-16 bg-blue-100 rounded-2xl flex items-center justify-center mx-auto mb-4 border border-black">
                                               <Briefcase className="w-8 h-8 text-blue-600" />
                                             </div>
-                                            <h3 className="text-xl font-bold text-slate-900 mb-1">Business Profile Linked</h3>
-                                            <p className="text-sm text-slate-500 mb-6">Your account is linked to your corporate account.</p>
+                                            <h3 className="text-xl font-bold text-black mb-1">Business Profile Linked</h3>
+                                            <p className="text-sm text-black mb-6">Your account is linked to corporate account <span className="font-mono font-bold">{profile.corporateAccountId}</span>.</p>
                                             
                                             <div className="flex flex-col gap-3 max-w-sm mx-auto">
+                                              {canAccessGothamHousingPortal(profile) ? (
+                                                <button 
+                                                  type="button"
+                                                  onClick={() => navigate('/corporate')}
+                                                  className="flex items-center justify-center gap-2 w-full py-3 bg-slate-900 text-white font-bold rounded-xl hover:bg-slate-800 transition-colors cursor-pointer"
+                                                >
+                                                  <span>Go to Corporate Portal</span>
+                                                </button>
+                                              ) : (
+                                                <p className="text-xs font-medium text-black bg-slate-50 border border-black rounded-xl p-3">
+                                                  Corporate portal access is managed by your organisation administrator.
+                                                </p>
+                                              )}
                                               <button 
-                                                onClick={() => navigate('/corporate')}
-                                                className="flex items-center justify-center gap-2 w-full py-3 bg-slate-900 text-white font-bold rounded-xl hover:bg-slate-800 transition-colors"
+                                                type="button"
+                                                disabled={isSubmittingBusinessLink}
+                                                onClick={async () => {
+                                                  if (!user?.uid) return;
+                                                  setIsSubmittingBusinessLink(true);
+                                                  try {
+                                                    await addDoc(collection(db, "support_tickets"), {
+                                                      userId: user.uid,
+                                                      category: "corporate_onboarding",
+                                                      subject: "Unlink Business Profile Request",
+                                                      description: `User requested unlinking corporateAccountId=${profile.corporateAccountId}.`,
+                                                      status: "open",
+                                                      createdAt: serverTimestamp(),
+                                                    });
+                                                    toast.success("Unlink request logged with support. We will disconnect your corporate profile shortly.");
+                                                  } catch (err) {
+                                                    console.error("Failed to request corporate unlink:", err);
+                                                    toast.error("Could not submit unlink request. Please try again.");
+                                                  } finally {
+                                                    setIsSubmittingBusinessLink(false);
+                                                  }
+                                                }}
+                                                className="text-sm font-bold text-red-600 hover:text-red-700 transition-colors cursor-pointer disabled:opacity-50"
                                               >
-                                                <span>Go to Corporate Portal</span>
-                                              </button>
-                                              <button 
-                                                className="text-sm font-bold text-slate-400 hover:text-red-500 transition-colors"
-                                              >
-                                                Unlink Business Profile
+                                                {isSubmittingBusinessLink ? "Submitting..." : "Request Unlink Business Profile"}
                                               </button>
                                             </div>
                                           </div>
                                        ) : (
                                           <div className="p-6 bg-white border border-black rounded-2xl shadow-sm text-center">
-                                            <div className="w-16 h-16 bg-slate-100 rounded-2xl flex items-center justify-center mx-auto mb-4">
-                                              <Briefcase className="w-8 h-8 text-slate-400" />
+                                            <div className="w-16 h-16 bg-slate-100 rounded-2xl flex items-center justify-center mx-auto mb-4 border border-black">
+                                              <Briefcase className="w-8 h-8 text-black" />
                                             </div>
-                                            <h3 className="text-xl font-bold text-slate-900 mb-1">Set up a Business Profile</h3>
-                                            <p className="text-sm text-slate-500 mb-6">Add a business email to keep work rides and receipts separate. If your company uses AnyRoller Corporate, this will link your account.</p>
+                                            <h3 className="text-xl font-bold text-black mb-1">Set up a Business Profile</h3>
+                                            <p className="text-sm text-black mb-6">Submit your work email to request corporate account linking and separate business ride receipts.</p>
                                             
                                             <div className="flex flex-col sm:flex-row items-center gap-3 max-w-lg mx-auto">
                                               <div className="relative flex-1 w-full">
-                                                <Mail className="w-5 h-5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-300" />
+                                                <Mail className="w-5 h-5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                                                 <input 
                                                   type="email" 
+                                                  value={businessWorkEmail}
+                                                  onChange={(e) => setBusinessWorkEmail(e.target.value)}
                                                   placeholder="Work email address" 
-                                                  className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-black rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all font-medium text-slate-900 placeholder:text-slate-400"
+                                                  className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-black rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all font-medium text-black placeholder:text-slate-400"
                                                 />
                                               </div>
                                               <button 
-                                                className="w-full sm:w-auto px-6 py-3 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 active:scale-95 transition-all whitespace-nowrap shadow-sm shadow-blue-500/20"
+                                                type="button"
+                                                disabled={isSubmittingBusinessLink}
+                                                onClick={async () => {
+                                                  const cleaned = businessWorkEmail.trim().toLowerCase();
+                                                  if (!cleaned || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleaned)) {
+                                                    toast.error("Please enter a valid work email address.");
+                                                    return;
+                                                  }
+                                                  if (!user?.uid) return;
+                                                  setIsSubmittingBusinessLink(true);
+                                                  try {
+                                                    await addDoc(collection(db, "support_tickets"), {
+                                                      userId: user.uid,
+                                                      category: "corporate_onboarding",
+                                                      subject: "AnyRoller Corporate Profile Link Request",
+                                                      description: `Work email submitted for AnyRoller Corporate linking: ${cleaned}`,
+                                                      status: "open",
+                                                      createdAt: serverTimestamp(),
+                                                    });
+                                                    setBusinessWorkEmail("");
+                                                    toast.success("Corporate link request submitted! Our onboarding team will confirm via your work email.");
+                                                  } catch (err) {
+                                                    console.error("Failed to submit corporate link request:", err);
+                                                    toast.error("Could not submit corporate link request. Please try again.");
+                                                  } finally {
+                                                    setIsSubmittingBusinessLink(false);
+                                                  }
+                                                }}
+                                                className="w-full sm:w-auto px-6 py-3 bg-blue-600 text-white font-bold rounded-xl border border-black hover:bg-blue-700 active:scale-95 transition-all whitespace-nowrap shadow-sm shadow-blue-500/20 cursor-pointer disabled:opacity-50"
                                               >
-                                                Link Account
+                                                {isSubmittingBusinessLink ? "Submitting..." : "Request Link"}
                                               </button>
                                             </div>
                                             
-                                            <div className="mt-8 pt-6 border-t border border-black inline-block w-full">
-                                              <p className="text-xs text-slate-500 mb-3">Does your company need an AnyRoller Corporate account?</p>
-                                              <button 
-                                                onClick={() => navigate('/corporate')}
-                                                className="text-sm font-bold text-blue-600 hover:text-blue-800 transition-colors"
-                                              >
-                                                Learn about AnyRoller Corporate &rarr;
-                                              </button>
+                                            <div className="mt-8 pt-6 border-t border-black inline-block w-full">
+                                              <p className="text-xs text-black font-medium mb-3">Does your company need an AnyRoller Corporate account?</p>
+                                              {canAccessGothamHousingPortal(profile) ? (
+                                                <button 
+                                                  type="button"
+                                                  onClick={() => navigate('/corporate')}
+                                                  className="text-sm font-bold text-blue-600 hover:text-blue-800 transition-colors cursor-pointer"
+                                                >
+                                                  Open Corporate Portal &rarr;
+                                                </button>
+                                              ) : (
+                                                <p className="text-xs font-bold text-black">
+                                                  Enter your work email above and our UK corporate onboarding team will set up your company account.
+                                                </p>
+                                              )}
                                             </div>
                                           </div>
                                        )}

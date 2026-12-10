@@ -11,6 +11,11 @@ import { GoogleMap, useJsApiLoader, MarkerF, InfoWindowF, PolylineF } from "@rea
 import { getGoogleMapsApiKey } from "@/src/lib/capacitor";
 import { toast } from "sonner";
 import { cn } from "@/src/lib/utils";
+import {
+  DEFAULT_MAX_DAILY_DRIVER_HOURS,
+  resolveMaxDailyDriverHours,
+} from "@/src/lib/anyrollerVehicleAndFare";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 // Premium Anti-Glare Golden Map Options
 const premiumMapOptions = {
@@ -83,6 +88,7 @@ function getDistanceMiles(lat1: number, lon1: number, lat2: number, lon2: number
 }
 
 export default function DispatchEngine() {
+  const { canMutate, isReadOnly } = useAdminCapabilities();
   const [dbRides, setDbRides] = useState<any[]>([]);
   const [dbDrivers, setDbDrivers] = useState<any[]>([]);
   const [config, setConfig] = useState<any>({
@@ -90,8 +96,8 @@ export default function DispatchEngine() {
     dispatchRadiusMiles: 15,
     dispatchTimeoutSeconds: 15,
     staggeredPriorityMatching: true,
-    biddingFallbackEnabled: true,
-    maxDailyDriverHours: 24,
+    stackedRidesEnabled: true,
+    maxDailyDriverHours: DEFAULT_MAX_DAILY_DRIVER_HOURS,
   });
 
   const [isLoadingConfig, setIsLoadingConfig] = useState(true);
@@ -145,8 +151,8 @@ export default function DispatchEngine() {
           dispatchRadiusMiles: data.dispatchRadiusMiles ?? data.dispatchMaxRadius ?? prev.dispatchRadiusMiles ?? 15,
           dispatchTimeoutSeconds: data.dispatchTimeoutSeconds ?? data.offerTimeoutSeconds ?? prev.dispatchTimeoutSeconds ?? 15,
           staggeredPriorityMatching: data.staggeredPriorityMatching ?? prev.staggeredPriorityMatching ?? true,
-          biddingFallbackEnabled: data.biddingFallbackEnabled ?? prev.biddingFallbackEnabled ?? true,
-          maxDailyDriverHours: data.maxDailyDriverHours ?? prev.maxDailyDriverHours ?? 24,
+          stackedRidesEnabled: data.stackedRidesEnabled ?? prev.stackedRidesEnabled ?? true,
+          maxDailyDriverHours: resolveMaxDailyDriverHours(data.maxDailyDriverHours ?? prev.maxDailyDriverHours),
         }));
       }
     });
@@ -227,6 +233,10 @@ export default function DispatchEngine() {
 
   // Toggle Automated Dispatch rules easily
   const handleToggleAutoDispatch = async () => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot toggle automated dispatch.");
+      return;
+    }
     const newVal = !config.autoDispatchEnabled;
     setConfig(prev => ({ ...prev, autoDispatchEnabled: newVal }));
     try {
@@ -241,6 +251,10 @@ export default function DispatchEngine() {
 
   // Save general parameters to /platform_config/rides
   const handleSaveOperationalPolicies = async () => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot modify dispatch policies.");
+      return;
+    }
     setIsSavingRules(true);
     try {
       await setDoc(doc(db, "platform_config", "rides"), {
@@ -249,10 +263,10 @@ export default function DispatchEngine() {
         dispatchTimeoutSeconds: Number(config.dispatchTimeoutSeconds),
         offerTimeoutSeconds: Number(config.dispatchTimeoutSeconds),
         staggeredPriorityMatching: !!config.staggeredPriorityMatching,
-        biddingFallbackEnabled: !!config.biddingFallbackEnabled,
-        maxDailyDriverHours: Number(config.maxDailyDriverHours ?? 12)
+        stackedRidesEnabled: !!config.stackedRidesEnabled,
+        maxDailyDriverHours: resolveMaxDailyDriverHours(config.maxDailyDriverHours)
       }, { merge: true });
-      toast.success("Dispatch algorithms and bidding policies synchronized successfully");
+      toast.success("Dispatch rules, staggered priority, and stacked ride policies synchronized live.");
     } catch (e) {
       toast.error("Failure updating operational rules parameters");
     } finally {
@@ -262,6 +276,10 @@ export default function DispatchEngine() {
 
   // Confirm manual assignment triggering via authoritative server endpoint
   const executeManualDispatchAllocation = async (driver: any) => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot manually dispatch rides.");
+      return;
+    }
     if (!currentFocusedRide || !driver?.id) return;
 
     try {
@@ -322,8 +340,10 @@ export default function DispatchEngine() {
             <p className="text-[10px] text-slate-400 font-medium">Auto-pilot routing rules</p>
           </div>
           <button 
+            disabled={!canMutate}
             onClick={handleToggleAutoDispatch}
-            className={`relative inline-flex h-7 w-12 items-center rounded-full transition-all duration-300 ${
+            title={isReadOnly ? "Read-only admin" : undefined}
+            className={`relative inline-flex h-7 w-12 items-center rounded-full transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed ${
               config.autoDispatchEnabled ? "bg-[#00D26A]" : "bg-slate-200"
             }`}
           >
@@ -833,15 +853,15 @@ export default function DispatchEngine() {
                             </div>
                             <button
                               onClick={() => executeManualDispatchAllocation(driver)}
-                              disabled={driver.isBusy}
+                              disabled={driver.isBusy || !canMutate}
                               className={cn(
-                                "text-[10px] font-black uppercase tracking-wider py-1.5 px-3 rounded-lg shadow-sm border cursor-pointer",
-                                driver.isBusy 
+                                "text-[10px] font-black uppercase tracking-wider py-1.5 px-3 rounded-lg shadow-sm border cursor-pointer disabled:opacity-50",
+                                driver.isBusy || !canMutate
                                   ? "bg-slate-100 text-slate-400 border-slate-100 pointer-events-none" 
                                   : "bg-black text-white border-black hover:bg-gray-800"
                               )}
                             >
-                              Dispatch
+                              {isReadOnly ? "Locked" : "Dispatch"}
                             </button>
                           </div>
                         );
@@ -937,40 +957,42 @@ export default function DispatchEngine() {
             </div>
           </div>
 
-          {/* Staggered preference checkboxes */}
+          {/* Live server-wired dispatch engine toggles */}
           <div className="flex flex-col gap-3 py-1">
             <div className="flex items-start gap-2">
               <input 
                 id="policy-staggered"
                 type="checkbox" 
+                disabled={!canMutate}
                 checked={config.staggeredPriorityMatching}
                 onChange={(e) => setConfig(prev => ({ ...prev, staggeredPriorityMatching: e.target.checked }))}
                 className="w-4 h-4 text-black border-slate-300 rounded accent-black mt-0.5 cursor-pointer"
               />
-              <div className="flex flex-col leading-tight cursor-pointer" onClick={() => setConfig(prev => ({ ...prev, staggeredPriorityMatching: !prev.staggeredPriorityMatching }))}>
+              <div className="flex flex-col leading-tight cursor-pointer" onClick={() => canMutate && setConfig(prev => ({ ...prev, staggeredPriorityMatching: !prev.staggeredPriorityMatching }))}>
                 <label className="text-xs font-black text-black uppercase tracking-wider">
-                  Tier-Preferential Priority
+                  Staggered Priority Waves (Wave 1/2 → Broadcast)
                 </label>
-                <span className="text-[9px] text-slate-400 font-bold mt-0.5">
-                  Prioritize top-tier or eco-drivers before standard classes.
+                <span className="text-[9px] text-slate-500 font-bold mt-0.5">
+                  Send exclusive fairness-ranked offers first; disable to broadcast immediately to all eligible drivers in radius.
                 </span>
               </div>
             </div>
 
-            <div className="flex items-start gap-2 pt-1 border-t border-slate-50">
+            <div className="flex items-start gap-2 pt-1 border-t border-slate-100">
               <input 
-                id="policy-bidding"
+                id="policy-stacked-rides"
                 type="checkbox" 
-                checked={config.biddingFallbackEnabled}
-                onChange={(e) => setConfig(prev => ({ ...prev, biddingFallbackEnabled: e.target.checked }))}
+                disabled={!canMutate}
+                checked={config.stackedRidesEnabled}
+                onChange={(e) => setConfig(prev => ({ ...prev, stackedRidesEnabled: e.target.checked }))}
                 className="w-4 h-4 text-black border-slate-300 rounded accent-black mt-0.5 cursor-pointer"
               />
-              <div className="flex flex-col leading-tight cursor-pointer" onClick={() => setConfig(prev => ({ ...prev, biddingFallbackEnabled: !prev.biddingFallbackEnabled }))}>
+              <div className="flex flex-col leading-tight cursor-pointer" onClick={() => canMutate && setConfig(prev => ({ ...prev, stackedRidesEnabled: !prev.stackedRidesEnabled }))}>
                 <label className="text-xs font-black text-black uppercase tracking-wider">
-                  Open Bidding Fallback Loop
+                  Stacked Rides (Back-to-Back Dispatch)
                 </label>
-                <span className="text-[9px] text-slate-400 font-bold mt-0.5">
-                  Route to bid feed if no matching drivers accept after 2 rounds.
+                <span className="text-[9px] text-slate-500 font-bold mt-0.5">
+                  Allow drivers nearing drop-off to receive their next nearby ride offer before finishing their active trip.
                 </span>
               </div>
             </div>
@@ -981,9 +1003,9 @@ export default function DispatchEngine() {
         <div className="mt-8 pt-4 border-t border-slate-100 flex justify-end">
           <button
             type="button"
-            disabled={isSavingRules}
+            disabled={isSavingRules || !canMutate}
             onClick={handleSaveOperationalPolicies}
-            className="px-5 py-2.5 bg-black text-white hover:bg-gray-800 disabled:opacity-50 text-xs font-black uppercase tracking-widest rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
+            className="px-5 py-2.5 bg-black text-white hover:bg-gray-800 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-black uppercase tracking-widest rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
           >
             {isSavingRules ? (
               <>
@@ -993,7 +1015,7 @@ export default function DispatchEngine() {
             ) : (
               <>
                 <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                Commit Allocation Policies
+                {isReadOnly ? "Read-Only Mode (Save Locked)" : "Commit Allocation Policies"}
               </>
             )}
           </button>

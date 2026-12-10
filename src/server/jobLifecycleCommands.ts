@@ -342,7 +342,7 @@ export async function executeJobLifecycleCommand(
       jobData.acceptedTradespersonId || jobData.acceptedTraderId || jobData.tradespersonId || jobData.traderId || "";
     const ownerUid = jobData.homeownerId || jobData.userId || jobData.ownerId || "";
     const [traderSnap, traderPublicSnap, acceptedQuoteSnap, arrivalPinSnap] = await Promise.all([
-      (commandType === "StartJob" || commandType === "CompleteJob") && assignedTraderId
+      (commandType === "StartJob" || commandType === "CompleteJob" || commandType === "CancelJob") && assignedTraderId
         ? transaction.get(db.collection("users").doc(assignedTraderId))
         : Promise.resolve(null),
       commandType === "CompleteJob" && assignedTraderId
@@ -489,6 +489,7 @@ export async function executeJobLifecycleCommand(
           const nextRevenue = Math.round((Number(traderData.completedJobsRevenue || 0) + safeQuoteAmount) * 100) / 100;
           const nextPhantomSaved = Math.round((Number(traderData.phantomFeesSaved || 0) + potentialFee) * 100) / 100;
           const nextBoostedDone = Number(traderData.boostedEmergencyJobsDone || 0) + (isBoostedEmergency ? 1 : 0);
+          const nextActiveJobsCount = Math.max(0, Math.floor(Number(traderData.activeJobsCount ?? 1)) - 1);
 
           pendingExtraWrites.push(() => {
             transaction.update(db.collection("users").doc(assignedTraderId), {
@@ -498,6 +499,7 @@ export async function executeJobLifecycleCommand(
               completedJobsRevenue: nextRevenue,
               phantomFeesSaved: nextPhantomSaved,
               boostedEmergencyJobsDone: nextBoostedDone,
+              activeJobsCount: nextActiveJobsCount,
               updatedAt: nowIso,
             });
             const pubExists = traderPublicSnap
@@ -561,6 +563,24 @@ export async function executeJobLifecycleCommand(
           cancellationReason,
           updatedAt: nowIso,
         };
+
+        // Decrement activeJobsCount on assigned trader if job was already accepted or in progress
+        if (
+          assignedTraderId &&
+          ["accepted", "in_progress"].includes(currentStatus) &&
+          traderSnap &&
+          (typeof traderSnap.exists === "function" ? traderSnap.exists() : Boolean(traderSnap.exists))
+        ) {
+          const traderData =
+            (typeof traderSnap.data === "function" ? traderSnap.data() : traderSnap.data) || {};
+          const nextActiveJobsCount = Math.max(0, Math.floor(Number(traderData.activeJobsCount ?? 1)) - 1);
+          pendingExtraWrites.push(() => {
+            transaction.update(db.collection("users").doc(assignedTraderId), {
+              activeJobsCount: nextActiveJobsCount,
+              updatedAt: nowIso,
+            });
+          });
+        }
 
         // Atomic counterpart cancellation notification (AT-CJ-NOTIF-04)
         const cancelRecipients = [ownerUid, assignedTraderId].filter(
@@ -1158,6 +1178,138 @@ export async function executeJobScheduleActionCommand(
     isConfirmedByTradesperson: txResult.isConfirmedByTradesperson,
     rescheduleProposal: txResult.rescheduleProposal,
     calendarSynced: txResult.calendarSynced,
+  };
+}
+
+/**
+ * Two-Step Completion Sign-Off Request (Phase 3):
+ * Allows the assigned tradesperson to notify the homeowner that site work is complete
+ * and request inspection, escrow release, and final homeowner completion sign-off,
+ * without unilaterally forcing job status to `completed` before homeowner review.
+ */
+export async function executeRequestCompletionSignOffCommand(options: {
+  db: any;
+  identity: CanonicalIdentity;
+  jobId: string;
+  completionNotes?: string;
+  messagingClient?: any;
+}): Promise<{
+  success: boolean;
+  jobId: string;
+  completionRequestedAt: string;
+  completionNotes: string;
+}> {
+  const { db, identity, jobId, completionNotes = "", messagingClient } = options;
+  if (!db) throw new BadRequestError("Database service is not initialized.");
+  if (!identity || !identity.uid) throw new ForbiddenError("Authentication required.");
+  if (!jobId) throw new BadRequestError("Job ID is required.");
+
+  const nowIso = new Date().toISOString();
+  const cleanNotes = String(completionNotes || "").trim().slice(0, 2000);
+  const jobRef = db.collection("jobs").doc(jobId);
+
+  const txResult = await db.runTransaction(async (transaction: any) => {
+    const jobSnap = await transaction.get(jobRef);
+    if (!jobSnap.exists) {
+      throw new NotFoundError(`Job '${jobId}' was not found.`);
+    }
+    const jobData = jobSnap.data() || {};
+    const ownerUid = jobData.homeownerId || jobData.userId || jobData.ownerId || "";
+    const assignedTraderId =
+      jobData.acceptedTradespersonId || jobData.acceptedTraderId || jobData.tradespersonId || jobData.traderId || "";
+    const isAdmin = identity.accountType === "admin" || (identity as any).isAdmin === true;
+
+    if (identity.uid !== assignedTraderId && !isAdmin) {
+      throw new ForbiddenError("Only the assigned tradesperson can request completion sign-off.");
+    }
+
+    const currentStatus = String(jobData.status || "");
+    if (currentStatus !== "in_progress") {
+      throw new ConflictError(
+        `Completion sign-off can only be requested while a job is in progress (current status: '${currentStatus}').`
+      );
+    }
+
+    if (jobData.progressionFrozen === true || jobData.assignedTraderSuspended === true) {
+      throw new ForbiddenError("Job progression is frozen pending safety review.");
+    }
+
+    transaction.update(jobRef, {
+      completionRequestedAt: nowIso,
+      completionRequestedByUid: identity.uid,
+      completionRequestNotes: cleanNotes || "Tradesperson has finished on-site works and requested your final sign-off.",
+      updatedAt: nowIso,
+    });
+
+    return {
+      ownerUid,
+      jobTitle: String(jobData.title || `#${jobId}`),
+    };
+  });
+
+  await domainEvents.dispatch(
+    "JOB_COMPLETION_REQUESTED",
+    jobId,
+    identity.uid,
+    { jobId, completionNotes: cleanNotes, timestamp: nowIso },
+    undefined,
+    db
+  );
+
+  if (txResult.ownerUid && txResult.ownerUid !== identity.uid) {
+    try {
+      const notifCol = db.collection("notifications");
+      if (notifCol && typeof notifCol.doc === "function") {
+        const notifRef = notifCol.doc();
+        const title = "Completion Sign-Off Requested";
+        const message = `Your tradesperson has finished work on "${txResult.jobTitle}" and requested your final sign-off and payment release.`;
+        await notifRef.set({
+          userId: txResult.ownerUid,
+          senderId: identity.uid,
+          title,
+          message,
+          type: "status",
+          link: `/job/${jobId}`,
+          actionPath: `/job/${jobId}`,
+          jobId,
+          read: false,
+          isRead: false,
+          createdAt: nowIso,
+        });
+
+        if (messagingClient) {
+          dispatchAuthoritativeFcmPush(db, messagingClient, {
+            recipientId: txResult.ownerUid,
+            title,
+            body: message,
+            channelId: "job_leads",
+            notificationId: notifRef.id,
+            eventType: "status",
+            data: { link: `/job/${jobId}`, jobId, type: "status" },
+          }).catch(() => {});
+        }
+
+        enqueueWhatsAppFallback(db, {
+          recipientUid: txResult.ownerUid,
+          senderUid: identity.uid,
+          senderLabel: title,
+          contextId: jobId,
+          contextType: "anytrader_job",
+          contextSummary: message,
+          deepLinkPath: `/job/${jobId}`,
+          notificationId: notifRef.id,
+        }).catch(() => {});
+      }
+    } catch (notifErr) {
+      console.warn("[RequestCompletionSignOff] Non-blocking notification failed:", notifErr);
+    }
+  }
+
+  return {
+    success: true,
+    jobId,
+    completionRequestedAt: nowIso,
+    completionNotes: cleanNotes,
   };
 }
 

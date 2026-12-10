@@ -293,20 +293,79 @@ export function generateGoogleCalendarUrl(params: {
 }
 
 /**
- * Safely opens Google Calendar URL in a new window/tab, falling back to location navigation if popups are blocked.
+ * Strictly validates that a URL targets Google Calendar over HTTPS.
+ */
+export function sanitizeGoogleCalendarUrl(rawUrl: string | null | undefined): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "calendar.google.com") {
+      return parsed.toString();
+    }
+    if (host === "www.google.com" && parsed.pathname.toLowerCase().startsWith("/calendar")) {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Safely opens a validated Google Calendar URL in a new tab.
+ * Returns false if the URL is invalid or if the popup was blocked (never hijacks an iframe with window.location.href).
  */
 export function openGoogleCalendarUrl(url: string): boolean {
-  if (!url) return false;
+  const safeUrl = sanitizeGoogleCalendarUrl(url);
+  if (!safeUrl || typeof window === "undefined") return false;
   try {
-    const win = window.open(url, "_blank", "noopener,noreferrer");
-    if (!win || win.closed || typeof win.closed === "undefined") {
-      window.location.href = url;
+    const win = window.open(safeUrl, "_blank", "noopener,noreferrer");
+    if (win && !win.closed && typeof win.closed !== "undefined") {
+      return true;
     }
-    return true;
-  } catch (err) {
-    window.location.href = url;
-    return true;
+    return false;
+  } catch {
+    return false;
   }
+}
+
+/**
+ * Attempts to open a Google Calendar URL in a new tab; when popups are blocked (e.g. inside an iFrame
+ * or mobile WebView), copies the calendar link to the clipboard so callers can show a clear fallback message.
+ */
+export async function openOrCopyGoogleCalendarUrl(
+  url: string
+): Promise<{ opened: boolean; copied: boolean; safeUrl: string | null }> {
+  const safeUrl = sanitizeGoogleCalendarUrl(url);
+  if (!safeUrl) {
+    return { opened: false, copied: false, safeUrl: null };
+  }
+  if (openGoogleCalendarUrl(safeUrl)) {
+    return { opened: true, copied: false, safeUrl };
+  }
+  let copied = false;
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(safeUrl);
+      copied = true;
+    } else if (typeof document !== "undefined") {
+      const textarea = document.createElement("textarea");
+      textarea.value = safeUrl;
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      copied = document.execCommand("copy");
+      document.body.removeChild(textarea);
+    }
+  } catch {
+    copied = false;
+  }
+  return { opened: false, copied, safeUrl };
 }
 
 /**

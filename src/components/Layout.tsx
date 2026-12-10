@@ -31,6 +31,7 @@ import {
   isTradeProviderAccount,
 } from "@/src/lib/accountRoles";
 import { resolveBookkeepingRoleGroup } from "@/src/lib/bookkeepingCore";
+import { sanitizeNotificationTargetRoute } from "@/src/lib/notificationPreferencesHelpers";
 
 const getIconComponent = (iconName: string) => {
   const icons: any = { Wrench, Hammer, HardHat, Shield, Zap, Droplets, Paintbrush, Truck, Scissors, Wind, Thermometer, Briefcase, PenTool, Box };
@@ -274,24 +275,48 @@ export default function Layout() {
       limit(100)
     );
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
+    let visibilityTimer: number | null = null;
+    const recomputeVisibleUnread = (docs: any[]) => {
       const now = new Date();
       const types = new Set<string>();
-      const visibleUnread = snapshot.docs.filter(doc => {
-        const data = doc.data();
+      let earliestFutureMs: number | null = null;
+
+      const visibleUnread = docs.filter((d) => {
+        const data = d.data();
         if (!data.visibleAt) {
           if (data.type) types.add(data.type);
           return true;
         }
         const visibleAt = data.visibleAt.toDate ? data.visibleAt.toDate() : new Date(data.visibleAt);
-        if (visibleAt <= now) {
+        const visibleMs = visibleAt.getTime();
+        if (Number.isNaN(visibleMs) || visibleMs <= now.getTime()) {
           if (data.type) types.add(data.type);
           return true;
         }
+        if (earliestFutureMs === null || visibleMs < earliestFutureMs) {
+          earliestFutureMs = visibleMs;
+        }
         return false;
       });
+
       setUnreadCount(visibleUnread.length);
       setUnreadTypes(types);
+
+      if (visibilityTimer !== null) {
+        window.clearTimeout(visibilityTimer);
+        visibilityTimer = null;
+      }
+      if (earliestFutureMs !== null) {
+        const delayMs = Math.min(Math.max(500, earliestFutureMs - Date.now() + 250), 2147483000);
+        visibilityTimer = window.setTimeout(() => {
+          recomputeVisibleUnread(docs);
+        }, delayMs);
+      }
+    };
+
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const now = new Date();
+      recomputeVisibleUnread(snapshot.docs);
 
       if (initialNotificationsLoaded.current) {
         snapshot.docChanges().forEach(change => {
@@ -316,9 +341,14 @@ export default function Layout() {
                 data.actionUrl ||
                 data.url ||
                 (data.jobId ? `/job/${data.jobId}` : data.conversationId ? `/chat/${data.conversationId}` : data.chatId ? `/chat/${data.chatId}` : "/notifications");
-              const resolvedDest = typeof rawDest === "string"
-                ? rawDest.trim().replace(/^\/jobs\//i, "/job/")
-                : "/notifications";
+              const normalizedRawDest =
+                typeof rawDest === "string"
+                  ? rawDest.trim().replace(/^\/jobs\//i, "/job/")
+                  : "/notifications";
+              const resolvedDest = sanitizeNotificationTargetRoute(
+                normalizedRawDest,
+                "/notifications"
+              );
               toast.info(data.title || "New Notification", {
                 description: data.message || "You have a new alert.",
                 duration: 5000,
@@ -343,7 +373,13 @@ export default function Layout() {
       handleFirestoreError(error, OperationType.LIST, "notifications");
     });
 
-    return () => unsubscribe();
+    return () => {
+      if (visibilityTimer !== null) {
+        window.clearTimeout(visibilityTimer);
+        visibilityTimer = null;
+      }
+      unsubscribe();
+    };
   }, [user?.uid]);
 
   const handleLogout = async () => {
@@ -1524,11 +1560,14 @@ export default function Layout() {
 
                   <div className="pt-2 border-t border-black">
                      <button 
-                       onClick={() => toast.info("Lost & Found report service coming soon. Please contact live support for immediate assistance.")}
-                       className="w-full p-3 flex items-center gap-3 text-slate-500 hover:text-slate-900 transition-colors"
+                       onClick={() => {
+                         setIsMenuOpen(false);
+                         navigate("/my-rides?report=lost_found");
+                       }}
+                       className="w-full p-3 flex items-center gap-3 text-black hover:bg-slate-50 rounded-xl transition-colors cursor-pointer"
                      >
-                        <Info className="w-4 h-4 text-slate-400" />
-                        <span className="text-xs font-bold">Lost & Found</span>
+                        <Info className="w-4 h-4 text-black" />
+                        <span className="text-xs font-bold">Lost &amp; Found</span>
                      </button>
                   </div>
                 </div>

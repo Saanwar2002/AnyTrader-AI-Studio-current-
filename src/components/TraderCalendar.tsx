@@ -40,7 +40,7 @@ import {
   requestCalendarAccessToken,
   disconnectGoogleCalendar,
   syncJobToGoogleCalendar,
-  openGoogleCalendarUrl,
+  openOrCopyGoogleCalendarUrl,
 } from "@/src/services/googleCalendarService";
 import { toast } from "sonner";
 import {
@@ -159,8 +159,14 @@ export default function TraderCalendar() {
         if (res.method === "api") {
           toast.success("Synced directly to your Google Calendar.");
         } else {
-          openGoogleCalendarUrl(res.url);
-          toast.success("Opened Google Calendar event template.");
+          const outcome = await openOrCopyGoogleCalendarUrl(res.url);
+          if (outcome.opened) {
+            toast.success("Opened Google Calendar event template.");
+          } else if (outcome.copied) {
+            toast.info("Popup blocked — Google Calendar link copied to your clipboard. Paste it into a browser tab to save.");
+          } else {
+            toast.info("Popup blocked by your browser. Please allow popups or use Download .ics to add this event.");
+          }
         }
         setSyncedJobIds((prev) => (prev.includes(item.id) ? prev : [...prev, item.id]));
       } else {

@@ -16,7 +16,7 @@ import { Link } from "react-router-dom";
 import { useAuth } from "../AuthProvider";
 import {
   syncJobToGoogleCalendar,
-  openGoogleCalendarUrl,
+  openOrCopyGoogleCalendarUrl,
 } from "@/src/services/googleCalendarService";
 import {
   parseCalendarDateSafe,
@@ -99,8 +99,14 @@ export function TraderUpcomingAppointments() {
         if (res.method === "api") {
           toast.success("Synced to Google Calendar.");
         } else {
-          openGoogleCalendarUrl(res.url);
-          toast.success("Opened Google Calendar event template.");
+          const outcome = await openOrCopyGoogleCalendarUrl(res.url);
+          if (outcome.opened) {
+            toast.success("Opened Google Calendar event template.");
+          } else if (outcome.copied) {
+            toast.info("Popup blocked — Google Calendar link copied to clipboard.");
+          } else {
+            toast.info("Popup blocked by your browser. Please allow popups to open Google Calendar.");
+          }
         }
         setSyncedIds((prev) => (prev.includes(apt.id) ? prev : [...prev, apt.id]));
       } else {

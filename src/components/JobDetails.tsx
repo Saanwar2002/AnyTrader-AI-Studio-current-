@@ -30,11 +30,15 @@ import {
   rejectQuoteViaCommand, 
   requestRequoteViaCommand, 
   respondToRequoteViaCommand,
-  acceptQuoteViaServer
+  acceptQuoteViaServer,
+  proposeVariationViaCommand,
+  approveVariationViaCommand,
+  rejectVariationViaCommand,
 } from "@/src/services/quoteCommandService";
 import { SEO } from "./SEO";
 import { isDealApplicableOnDay, formatDealScheduleText } from "@/src/lib/flashDeals";
-import { normalizeQuoteScope, isCompletePackageScope } from "@/src/lib/marketplaceContracts";
+import { normalizeQuoteScope, isCompletePackageScope, formatQuoteScopeLabel } from "@/src/lib/marketplaceContracts";
+import { buildQuoteMilestonesForDepositTerm } from "@/src/lib/jobFeedHelpers";
 import { isTradeProviderAccount } from "@/src/lib/accountRoles";
 import { isSiteVisitEligibleAccount } from "@/src/lib/siteVisitEntitlements";
 import {
@@ -70,12 +74,19 @@ import {
   executeJobScheduleActionViaApi,
   startJobViaCommand, 
   completeJobViaCommand, 
+  requestCompletionSignOffViaCommand,
   cancelJobViaCommand, 
   disputeJobViaCommand,
   submitMilestoneWorkViaApi,
   reviewMilestoneWorkViaApi
 } from "@/src/services/jobCommandService";
 import { distributeJobNotifications } from "@/src/services/notificationService";
+import {
+  CANONICAL_EMERGENCY_BOOST_PRICE_ID,
+  CANONICAL_MILESTONE_FUNDING_PRICE_ID,
+  formatGbpPrice,
+  resolveEmergencyBoostPriceGbp,
+} from "@/src/lib/paidAddonPricing";
 import {
   buildGoogleCalendarUrl,
   buildOutlookCalendarUrl,
@@ -798,13 +809,7 @@ const libraries: any[] = ['places', 'geometry'];
       );
 
       const isQuickTrack = finalAmount < 400;
-      const defaultMilestones = !isQuickTrack ? [
-        { id: "m1", title: "Commencement & Materials", amount: Math.floor(finalAmount * 0.3), description: "Commencement and initial materials" },
-        { id: "m2", title: "Mid-way Progress", amount: Math.floor(finalAmount * 0.4), description: "Mid-way milestone verification" },
-        { id: "m3", title: "Final Completion & Handover", amount: finalAmount - Math.floor(finalAmount * 0.3) - Math.floor(finalAmount * 0.4), description: "Final completion and sign-off" }
-      ] : [
-        { id: "m1", title: "Service Delivery", amount: finalAmount, description: "Full job service completion" }
-      ];
+      const defaultMilestones = buildQuoteMilestonesForDepositTerm(finalAmount, depositTerm);
 
       const resolvedStartDate = isImmediateStart 
         ? new Date().toISOString().split('T')[0] 
@@ -847,7 +852,7 @@ const libraries: any[] = ['places', 'geometry'];
         partsWarranty: partsWarranty || "standard_parts",
         milestones: defaultMilestones,
         materialsIncluded: isCompletePackageScope(quoteScope),
-        ...(validLineItems.length > 0 ? { materialsBreakdown: validLineItems } : {}),
+        ...(validLineItems.length > 0 ? { lineItems: validLineItems, materialsBreakdown: validLineItems } : {}),
         ...(Object.keys(quoteMetadata).length > 0 ? { metadata: quoteMetadata } : {}),
       };
 
@@ -857,17 +862,7 @@ const libraries: any[] = ['places', 'geometry'];
           user: user as any,
           jobId: id,
           quoteId: existingQuote.id,
-          payload: {
-            amount: finalAmount,
-            coverNote: (quoteMessage || "").trim(),
-            message: (quoteMessage || "").trim(),
-            estimatedDuration: estimatedTimeline || "1 Full day (8h)",
-            startDate: resolvedStartDate,
-            milestones: defaultMilestones,
-            materialsIncluded: isCompletePackageScope(quoteScope),
-            ...(validLineItems.length > 0 ? { materialsBreakdown: validLineItems } : {}),
-            ...(Object.keys(quoteMetadata).length > 0 ? { metadata: quoteMetadata } : {}),
-          },
+          payload: quotePayload,
         });
       } else if (existingQuote) {
         commandResult = await updateQuoteViaCommand({
@@ -884,11 +879,8 @@ const libraries: any[] = ['places', 'geometry'];
         });
       }
 
-      // Server quoteCommands.ts atomically tracks Priority Offers quotas/cooldowns and notifies the homeowner.
-      if (limitData.isJobExclusive) {
-        setFinalizingQuoteId(commandResult.quoteId);
-        setIsFinalizingMaterials(true);
-      }
+      // Server quoteCommands.ts atomically tracks Priority Offers quotas/cooldowns and notifies the homeowner immediately.
+      void commandResult;
 
       toast.success(
         existingQuote?.status === "requote_requested"
@@ -1000,13 +992,26 @@ const libraries: any[] = ['places', 'geometry'];
           propertyPassportSpecs: job.propertyPassportSpecs
         });
         if (extractedBOM && extractedBOM.length > 0) {
-          const totalMaterials = extractedBOM.reduce((sum, i) => sum + i.totalCost, 0);
-          await updateDoc(doc(db, "jobs", id), {
-            billOfMaterials: extractedBOM,
-            materialsCost: totalMaterials,
-            hasPendingBOM: true,
-            updatedAt: serverTimestamp()
+          const totalMaterials = Math.round(extractedBOM.reduce((sum, i) => sum + Number(i.totalCost || 0), 0) * 100) / 100;
+          await updateJobViaCommand({
+            user: user as any,
+            jobId: id,
+            payload: {
+              billOfMaterials: extractedBOM,
+              aiEstimatedMaterialsCost: totalMaterials,
+              hasPendingBOM: true,
+            },
           });
+          setJob((prev: any) =>
+            prev
+              ? {
+                  ...prev,
+                  billOfMaterials: extractedBOM,
+                  aiEstimatedMaterialsCost: totalMaterials,
+                  hasPendingBOM: true,
+                }
+              : prev
+          );
 
           await sendNotification(
             quote.tradespersonId,
@@ -1221,6 +1226,8 @@ const libraries: any[] = ['places', 'geometry'];
         quoteId: finalizingQuoteId,
         payload: {
           materialsIncluded: true,
+          materialsFinalized: true,
+          materialList: materialList.length > 0 ? materialList : [],
           metadata: {
             materialsFinalized: true,
             materialList: materialList.length > 0 ? materialList : [],
@@ -1364,15 +1371,7 @@ const libraries: any[] = ['places', 'geometry'];
         },
         body: JSON.stringify({
           userId: user.uid,
-          price_data: {
-            currency: 'gbp',
-            unit_amount: milestoneAmount * 100, // pence
-            product_data: {
-              name: `Milestone: ${milestone.title || 'Project Stage'}`,
-              description: `Escrow stage payment for Job #${id}`
-            }
-          },
-          priceId: "price_mock_milestone", // Fallback identifier
+          priceId: CANONICAL_MILESTONE_FUNDING_PRICE_ID,
           mode: "payment",
           metadata: {
             type: "milestone_funding",
@@ -1523,7 +1522,7 @@ const libraries: any[] = ['places', 'geometry'];
   const [revisionAmount, setRevisionAmount] = useState("");
   const [revisionReason, setRevisionReason] = useState("");
   const [revisionMessage, setRevisionMessage] = useState("");
-  const [revisionScope, setRevisionScope] = useState<"labour_only" | "complete_package">("complete_package");
+  const [revisionScope, setRevisionScope] = useState<"labour_only" | "complete_package" | "materials_only">("complete_package");
   const [revisionPaymentPreference, setRevisionPaymentPreference] = useState<"fixed_price" | "hourly" | "negotiable">("fixed_price");
   const [showDisputeModal, setShowDisputeModal] = useState(false);
   const [disputeReason, setDisputeReason] = useState("");
@@ -1533,6 +1532,10 @@ const libraries: any[] = ['places', 'geometry'];
   const [showQrModal, setShowQrModal] = useState(false);
   const [qrCodeData, setQrCodeData] = useState<string | null>(null);
   const [isProcessingQr, setIsProcessingQr] = useState(false);
+  const [quickTrackPinInput, setQuickTrackPinInput] = useState("");
+  const [completionRequestNotes, setCompletionRequestNotes] = useState("");
+  const [showCompletionRequestBox, setShowCompletionRequestBox] = useState(false);
+  const [isRequestingCompletion, setIsRequestingCompletion] = useState(false);
   const [withdrawingQuote, setWithdrawingQuote] = useState<any | null>(null);
   const [withdrawReason, setWithdrawReason] = useState("");
   const [disputePhotos, setDisputePhotos] = useState<File[]>([]);
@@ -1560,6 +1563,9 @@ const libraries: any[] = ['places', 'geometry'];
     sms: false
   });
   const [payoutSummary, setPayoutSummary] = useState<PayoutBreakdown | null>(null);
+  const [resolvedCommissionRate, setResolvedCommissionRate] = useState<number>(12);
+  const [priorityQuotaInfo, setPriorityQuotaInfo] = useState<any>(null);
+  const [exclusiveClockMs, setExclusiveClockMs] = useState<number>(() => Date.now());
   const [livePricingConfig, setLivePricingConfig] = useState<{ globalTiers: any; globalConfig: any }>({
     globalTiers: null,
     globalConfig: null,
@@ -1584,13 +1590,14 @@ const libraries: any[] = ['places', 'geometry'];
   
   useEffect(() => {
     const amount = parseFloat(quoteAmount);
+    const traderTier = profile?.tierId || profile?.tier || 'payg';
+    const resolvedComm = resolveClientCommissionConfig(
+      traderTier,
+      livePricingConfig.globalTiers,
+      livePricingConfig.globalConfig
+    );
+    setResolvedCommissionRate(resolvedComm.commissionRate);
     if (!isNaN(amount) && amount > 0) {
-      const traderTier = profile?.tierId || profile?.tier || 'payg';
-      const resolvedComm = resolveClientCommissionConfig(
-        traderTier,
-        livePricingConfig.globalTiers,
-        livePricingConfig.globalConfig
-      );
       const summary = calculatePayoutBreakdown(
         amount,
         traderTier,
@@ -1726,20 +1733,28 @@ const libraries: any[] = ['places', 'geometry'];
     }
   };
 
-  const handleSimulateScan = async (quote: any) => {
-    if (!qrCodeData || !user || !id) return;
+  const handleQuickTrackPinRelease = async (quote: any, explicitPin?: string) => {
+    if (!user || !id) return;
+    const pinToUse = String(
+      explicitPin || quickTrackPinInput || homeownerArrivalPin || enteredPin || job?.verificationPin || job?.handshakeCode || ""
+    ).trim();
+    if (!pinToUse || pinToUse.length < 4) {
+      toast.error("Please enter the homeowner's 4-digit completion PIN to release funds.");
+      return;
+    }
     setIsProcessingQr(true);
     try {
       const token = await user.getIdToken();
       const milestones = Array.isArray(quote?.milestones) ? quote.milestones : [];
       const targetMilestone =
         milestones.find((m: any) =>
-          ["funded", "submitted", "approved"].includes(String(m?.status || "").toLowerCase())
+          ["funded", "in_progress", "submitted", "approved"].includes(String(m?.status || "").toLowerCase())
         ) || milestones[0];
-      const targetMilestoneId = targetMilestone?.id || "deposit";
-      const idempotencyKey = qrCodeData
-        ? `rel_${qrCodeData}`
-        : `rel_qr_${id}_${targetMilestoneId}_${Date.now().toString(36)}`;
+      if (!targetMilestone) {
+        throw new Error("No funded escrow milestone found to release.");
+      }
+      const targetMilestoneId = targetMilestone.id || "m1";
+      const idempotencyKey = `rel_qt_${id}_${targetMilestoneId}_${user.uid.substring(0, 6)}`;
 
       const response = await fetch("/api/release-milestone", {
         method: "POST",
@@ -1754,23 +1769,50 @@ const libraries: any[] = ['places', 'geometry'];
           milestoneId: targetMilestoneId,
           idempotencyKey,
           isQrHandshake: true,
-          handshakeCode: homeownerArrivalPin || enteredPin || job.verificationPin || job.handshakeCode
+          handshakeCode: pinToUse
         })
       });
 
       if (!response.ok) {
         const err = await response.json().catch(() => ({}));
-        throw new Error(err.error || "Failed to finalize QR handshake release.");
+        throw new Error(err.error || "Failed to verify completion PIN and release funds.");
       }
 
-      toast.success("QR handshake payment released!");
+      toast.success("Completion verified and escrow payout released!");
+      setQuickTrackPinInput("");
       setShowQrModal(false);
       setQrCodeData(null);
     } catch (err: any) {
-      console.error("QR Handshake failed:", err);
-      toast.error(err?.message || "Failed to finalize QR handshake release.");
+      console.error("Quick Track Handshake failed:", err);
+      toast.error(err?.message || "Failed to finalize completion payout release.");
     } finally {
       setIsProcessingQr(false);
+    }
+  };
+
+  const handleRequestCompletionSignOff = async () => {
+    if (!user || !id) return;
+    setIsRequestingCompletion(true);
+    try {
+      const res = await requestCompletionSignOffViaCommand({
+        user,
+        jobId: id,
+        completionNotes: completionRequestNotes,
+      });
+      setJob((prev: any) => ({
+        ...prev,
+        completionRequestedAt: res.completionRequestedAt,
+        completionRequestedByUid: user.uid,
+        completionRequestNotes: res.completionRequestNotes || null,
+      }));
+      setShowCompletionRequestBox(false);
+      setCompletionRequestNotes("");
+      toast.success("Completion sign-off requested. The homeowner has been notified to confirm and release payment.");
+    } catch (err: any) {
+      console.error("Request completion sign-off failed:", err);
+      toast.error(err?.message || "Failed to request completion sign-off.");
+    } finally {
+      setIsRequestingCompletion(false);
     }
   };
 
@@ -1844,7 +1886,55 @@ const libraries: any[] = ['places', 'geometry'];
 
   const handleRequestRevision = async () => {
     if (!id || !user || !myQuote) return;
-    
+
+    const revAmount = parseFloat(revisionAmount);
+    if (!Number.isFinite(revAmount) || revAmount <= 0) {
+      toast.error("Please enter a valid proposed total amount in £.");
+      return;
+    }
+
+    const isMidJobContract =
+      myQuote.status === "accepted" &&
+      (job?.status === "accepted" || job?.status === "in_progress");
+
+    if (isMidJobContract) {
+      const currentVariations = Number(myQuote.variationCount || 0);
+      if (currentVariations >= 5) {
+        setError("Maximum mid-job variation limit (5) reached for this contract.");
+        toast.error("Maximum mid-job variation limit (5) reached for this contract.");
+        return;
+      }
+      if (!revisionMessage.trim() || revisionMessage.trim().length < 5) {
+        toast.error("Please explain clearly why the price or scope needs to change (at least 5 characters).");
+        return;
+      }
+      setIsProcessing(true);
+      try {
+        await proposeVariationViaCommand({
+          user: user as any,
+          jobId: id,
+          quoteId: myQuote.id,
+          payload: {
+            newAmount: revAmount,
+            reason: revisionMessage.trim(),
+            quoteScope: normalizeQuoteScope(revisionScope || myQuote.quoteScope),
+            paymentPreference: (revisionPaymentPreference || myQuote.paymentPreference) as any,
+          },
+        });
+        setIsEditingRevision(false);
+        setRevisionAmount("");
+        setRevisionMessage("");
+        toast.success("Mid-job variation proposal sent to the homeowner for approval.");
+      } catch (err: any) {
+        console.error("Error proposing variation:", err);
+        setError(err?.message || "Failed to propose variation.");
+        toast.error(err?.message || "Failed to propose variation.");
+      } finally {
+        setIsProcessing(false);
+      }
+      return;
+    }
+
     const currentRevisions = myQuote.revisionCount || 0;
     if (currentRevisions >= 5) {
       setError("Maximum revision limit (5) reached for this quote.");
@@ -1853,7 +1943,6 @@ const libraries: any[] = ['places', 'geometry'];
 
     setIsProcessing(true);
     try {
-      const revAmount = parseFloat(revisionAmount);
       if (myQuote.status === "requote_requested") {
         await respondToRequoteViaCommand({
           user: user as any,
@@ -1874,13 +1963,12 @@ const libraries: any[] = ['places', 'geometry'];
             amount: revAmount,
             coverNote: revisionMessage,
             message: revisionMessage,
-            quoteScope: (revisionScope || myQuote.quoteScope) as any,
+            quoteScope: normalizeQuoteScope(revisionScope || myQuote.quoteScope),
             paymentPreference: (revisionPaymentPreference || myQuote.paymentPreference) as any,
           },
         });
       }
-      
-      // Server quote command authoritatively notifies the homeowner.
+
       setIsEditingRevision(false);
       setRevisionAmount("");
       setRevisionMessage("");
@@ -1896,9 +1984,22 @@ const libraries: any[] = ['places', 'geometry'];
 
   const handleApproveRevision = async (quote: any) => {
     if (!id || !user) return;
+    if (!quote?.pendingVariation || quote.pendingVariation.status !== "pending") {
+      toast.info("No pending mid-job variation proposal to approve.");
+      return;
+    }
     setIsProcessing(true);
     try {
-      toast.info("Please accept the quote directly to approve and fund milestones.");
+      await approveVariationViaCommand({
+        user: user as any,
+        jobId: id,
+        quoteId: quote.id,
+        variationId: quote.pendingVariation.id,
+      });
+      toast.success(`Variation approved! Updated contract total: £${Number(quote.pendingVariation.proposedAmount).toFixed(2)}`);
+    } catch (err: any) {
+      console.error("Error approving variation:", err);
+      toast.error(err?.message || "Failed to approve variation.");
     } finally {
       setIsProcessing(false);
     }
@@ -1906,6 +2007,30 @@ const libraries: any[] = ['places', 'geometry'];
 
   const handleRejectRevision = async (quote: any) => {
     if (!id || !user) return;
+    if (quote?.pendingVariation && quote.pendingVariation.status === "pending") {
+      setIsProcessing(true);
+      try {
+        await rejectVariationViaCommand({
+          user: user as any,
+          jobId: id,
+          quoteId: quote.id,
+          variationId: quote.pendingVariation.id,
+          reason: isHomeowner ? "Declined by homeowner" : "Withdrawn by tradesperson",
+        });
+        toast.success(
+          isHomeowner
+            ? "Variation declined. Your original agreed price remains unchanged."
+            : "Variation proposal withdrawn."
+        );
+      } catch (err: any) {
+        console.error("Error declining variation:", err);
+        toast.error(err?.message || "Failed to decline variation.");
+      } finally {
+        setIsProcessing(false);
+      }
+      return;
+    }
+
     setIsProcessing(true);
     try {
       await rejectQuoteViaCommand({
@@ -1932,8 +2057,7 @@ const libraries: any[] = ['places', 'geometry'];
           };
         });
       }
-      
-      // Server RejectQuote command authoritatively notifies the tradesperson.
+
       toast.success("Quote revision declined.");
     } catch (err: any) {
       console.error("Error rejecting revision:", err);
@@ -2131,11 +2255,17 @@ const libraries: any[] = ['places', 'geometry'];
       await updateDoc(doc(db, "jobs", id), {
         beforePhotos: arrayUnion(...urls)
       });
+      setJob((prev: any) => ({
+        ...prev,
+        beforePhotos: [...(Array.isArray(prev?.beforePhotos) ? prev.beforePhotos : []), ...urls],
+      }));
       toast.success("Before photo(s) uploaded.");
-    } catch (error) {
+    } catch (error: any) {
+      toast.error(error?.message || "Failed to upload before photo.");
       handleFirestoreError(error, OperationType.UPDATE, `jobs/${id}`);
     } finally {
       setIsUploadingBeforePhoto(false);
+      e.target.value = "";
     }
   };
 
@@ -2286,14 +2416,74 @@ const libraries: any[] = ['places', 'geometry'];
   const hasQuoted = Boolean(myQuote);
   const needsRequote = myQuote?.status === "requote_requested";
 
+  const jobExclusiveUntilMs = React.useMemo(() => {
+    if (!job?.exclusiveUntil) return 0;
+    const raw = job.exclusiveUntil;
+    if (typeof raw?.toMillis === "function") return raw.toMillis();
+    if (typeof raw?.seconds === "number") return raw.seconds * 1000;
+    const parsed = Date.parse(String(raw));
+    return Number.isFinite(parsed) ? parsed : 0;
+  }, [job?.exclusiveUntil]);
+
+  const isExclusiveWindowActive =
+    jobExclusiveUntilMs > exclusiveClockMs &&
+    !isExplicitlyInvitedTrader &&
+    !isHomeowner &&
+    isJobOpenForQuotes;
+
+  useEffect(() => {
+    if (jobExclusiveUntilMs <= Date.now()) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setExclusiveClockMs(now);
+      if (now >= jobExclusiveUntilMs) {
+        window.clearInterval(timer);
+      }
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [jobExclusiveUntilMs]);
+
+  useEffect(() => {
+    if (!user || !id || !isExclusiveWindowActive || hasQuoted) {
+      setPriorityQuotaInfo(null);
+      return;
+    }
+    let cancelled = false;
+    user.getIdToken().then((idToken) =>
+      fetch("/api/check-quote-limit", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ userId: user.uid, jobId: id }),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!cancelled && data) setPriorityQuotaInfo(data);
+        })
+        .catch(() => {})
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, id, isExclusiveWindowActive, hasQuoted]);
+
   useEffect(() => {
     if (needsRequote && myQuote) {
       setQuoteAmount(myQuote.amount?.toString() || "");
       setQuoteMessage(myQuote.message || "");
       setPaymentPreference(myQuote.paymentPreference || "fixed_price");
       setQuoteScope(myQuote.quoteScope || "complete_package");
-      if (myQuote.lineItems && myQuote.lineItems.length > 0) {
-        setLineItems(myQuote.lineItems);
+      const existingItems = myQuote.lineItems || myQuote.materialsBreakdown || myQuote.metadata?.lineItems;
+      if (Array.isArray(existingItems) && existingItems.length > 0) {
+        setLineItems(
+          existingItems.map((it: any, idx: number) => ({
+            id: String(it.id || idx + 1),
+            description: String(it.description || it.name || ""),
+            amount: String(it.amount ?? ""),
+          }))
+        );
         setUseLineItems(true);
       }
       if (myQuote.depositTerm) setDepositTerm(myQuote.depositTerm);
@@ -3583,11 +3773,9 @@ const libraries: any[] = ['places', 'geometry'];
                     onClick={() => setShowEmergencyBoostConfirm(true)}
                     className="bg-red-600 text-white px-4 py-2 rounded-xl text-sm font-bold flex items-center gap-2 cursor-pointer"
                   >
-                    <Zap className="w-4 h-4" /> Boost for £{Number(
-                      livePricingConfig.globalConfig?.paidAddons?.emergencyBoost?.price ??
-                      livePricingConfig.globalConfig?.emergencyBoostFee ??
-                      4.99
-                    ).toFixed(2)}
+                    <Zap className="w-4 h-4" /> Boost for {formatGbpPrice(
+                      resolveEmergencyBoostPriceGbp(livePricingConfig.globalConfig)
+                    )}
                   </button>
                 ) : (
                   <button
@@ -3817,13 +4005,13 @@ const libraries: any[] = ['places', 'geometry'];
                      job.quoteScope.replace('_', ' ')}
                   </p>
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    {job.quoteScope === 'complete_package' 
+                    {isCompletePackageScope(job.quoteScope) 
                       ? 'The tradesperson will be responsible for sourcing and providing all necessary materials for this job.' 
                       : 'The homeowner is expected to have all necessary materials ready. The quote will only cover the cost of professional labour.'}
                   </p>
                 </div>
 
-                {job.quoteScope === "labour_only" && (
+                {isLabourOnlyScope(job.quoteScope) && (
                   <div className="mt-4 pt-4 border-t border-slate-50">
                     <div className="flex items-center justify-between mb-3">
                       <div className="flex items-center gap-2">
@@ -4235,13 +4423,12 @@ const libraries: any[] = ['places', 'geometry'];
             {sortedQuotes.map((quote) => {
               const tpProfile = tradespersonProfiles[quote.tradespersonId];
               
-              // Check if tradesperson is currently within their material editing window (10 mins)
+              // Only hold detailed quote view if the quote explicitly opted into a material finalization window
               let isInFinalizationWindow = false;
-              let windowExpiresAt: Date | null = null;
-              if (quote.createdAt) {
+              if (quote.requiresMaterialFinalization === true && !quote.materialsFinalized && quote.createdAt) {
                 const createdAt = quote.createdAt?.toDate ? quote.createdAt.toDate() : new Date(quote.createdAt);
-                windowExpiresAt = new Date(createdAt.getTime() + 10 * 60000); // 10 mins
-                if (windowExpiresAt > new Date() && !quote.materialsFinalized) {
+                const windowExpiresAt = new Date(createdAt.getTime() + 10 * 60000);
+                if (windowExpiresAt > new Date()) {
                   isInFinalizationWindow = true;
                 }
               }
@@ -4377,23 +4564,41 @@ const libraries: any[] = ['places', 'geometry'];
                           <Calendar className="w-3.5 h-3.5 text-blue-600" />
                           <span>{quote.isImmediateStart ? "Immediately" : `Starts: ${new Date(quote.startDate).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}`}</span>
                         </div>
-                        {quote.estimatedTimeline && (
+                        {(quote.estimatedTimeline || quote.estimatedDuration) && (
                           <div className="flex items-center gap-2 text-xs font-bold text-slate-500 bg-slate-50 self-start px-3 py-1.5 rounded-lg border border-black">
                             <Clock className="w-3.5 h-3.5 text-indigo-600" />
-                            <span>Timeline: {quote.estimatedTimeline}</span>
+                            <span>Timeline: {quote.estimatedTimeline || quote.estimatedDuration}</span>
                           </div>
                         )}
                       </div>
                     )}
                     
-                    {quote.quoteScope === 'labour_only' && (
-                      <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 flex gap-2 items-start mt-2">
+                    {isLabourOnlyScope(quote.quoteScope) && (
+                      <div className="bg-amber-50 border border-black rounded-xl p-3 flex gap-2 items-start mt-2">
                         <AlertTriangle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
-                        <div className="text-xs text-amber-800">
+                        <div className="text-xs text-black">
                           <span className="font-bold">Labour Only Quote:</span> This price covers the tradesperson's time and labour only. You are responsible for purchasing and providing all necessary materials and tools for this job.
                         </div>
                       </div>
                     )}
+
+                    {(() => {
+                      const items = quote.lineItems || quote.materialsBreakdown || quote.metadata?.lineItems;
+                      if (!Array.isArray(items) || items.length === 0) return null;
+                      return (
+                        <div className="mt-2 p-3.5 bg-slate-50 border border-black rounded-2xl space-y-2">
+                          <h4 className="text-[10px] font-black text-black uppercase tracking-wider">Itemized Breakdown</h4>
+                          <div className="space-y-1.5">
+                            {items.map((item: any, idx: number) => (
+                              <div key={item.id || idx} className="flex items-center justify-between gap-2 text-xs text-black">
+                                <span className="font-medium">{item.description || item.name || `Item ${idx + 1}`}</span>
+                                <span className="font-black">£{Number(item.amount || 0).toFixed(2)}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {quote.materialList && quote.materialList.length > 0 && (
                        <div className="mt-3 p-4 bg-slate-50 border border-black rounded-2xl">
@@ -4412,66 +4617,84 @@ const libraries: any[] = ['places', 'geometry'];
                        </div>
                     )}
 
-                    {quote.pendingRevision && (
-                      <div className="bg-blue-50 border border-blue-100 p-4 rounded-2xl space-y-3">
-                        <div className="flex items-center justify-between">
+                    {quote.pendingVariation && quote.pendingVariation.status === "pending" && (
+                      <div className="bg-blue-50 border border-black p-4 rounded-2xl space-y-3">
+                        <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
-                            <RotateCcw className="w-4 h-4 text-blue-600" />
-                            <p className="text-xs font-bold text-blue-600 uppercase tracking-wider">Quote Revision Requested</p>
+                            <RotateCcw className="w-4 h-4 text-blue-700" />
+                            <p className="text-xs font-black text-black uppercase tracking-wider">Mid-Job Variation Proposed</p>
                           </div>
-                          {quote.revisionCount !== undefined && (
-                            <div className="flex items-center gap-1.5">
-                              <div className="flex gap-0.5">
-                                {[1, 2, 3, 4, 5].map(i => (
-                                  <div 
-                                    key={i} 
-                                    className={cn(
-                                      "w-2.5 h-1 rounded-full",
-                                      i <= quote.revisionCount ? "bg-blue-400" : "bg-blue-100"
-                                    )} 
-                                  />
-                                ))}
-                              </div>
-                              <span className="text-[8px] font-bold text-blue-400 uppercase tracking-tighter">
-                                {Math.max(0, 5 - quote.revisionCount)} left
-                              </span>
-                            </div>
-                          )}
+                          <span className="text-[10px] font-black text-blue-900 bg-white border border-black px-2 py-0.5 rounded-md">
+                            {Number(quote.pendingVariation.deltaAmount || 0) >= 0 ? "+" : "-"}£{Math.abs(Number(quote.pendingVariation.deltaAmount || 0)).toFixed(2)}
+                          </span>
                         </div>
-                        <div className="space-y-1">
-                          <p className="text-lg font-black text-blue-900">New Amount: £{quote.pendingRevision.amount}</p>
+                        <div className="space-y-1.5">
+                          <p className="text-base font-black text-black">
+                            £{Number(quote.pendingVariation.previousAmount ?? quote.amount).toFixed(2)} → £{Number(quote.pendingVariation.proposedAmount).toFixed(2)}
+                          </p>
                           <div className="flex flex-wrap gap-2">
-                            {quote.pendingRevision.quoteScope && quote.pendingRevision.quoteScope !== quote.quoteScope && (
-                              <span className="text-[9px] font-bold text-blue-600 bg-blue-100 px-2 py-0.5 rounded-full uppercase">
-                                Scope: {quote.pendingRevision.quoteScope.replace('_', ' ')}
+                            {quote.pendingVariation.quoteScope && quote.pendingVariation.quoteScope !== quote.quoteScope && (
+                              <span className="text-[10px] font-bold text-black bg-white border border-black px-2 py-0.5 rounded-md uppercase">
+                                Scope: {formatQuoteScopeLabel(quote.pendingVariation.quoteScope)}
                               </span>
                             )}
-                            {quote.pendingRevision.paymentPreference && quote.pendingRevision.paymentPreference !== quote.paymentPreference && (
-                              <span className="text-[9px] font-bold text-blue-600 bg-blue-100 px-2 py-0.5 rounded-full uppercase">
-                                Payment: {quote.pendingRevision.paymentPreference.replace('_', ' ')}
+                            {quote.pendingVariation.paymentPreference && quote.pendingVariation.paymentPreference !== quote.paymentPreference && (
+                              <span className="text-[10px] font-bold text-black bg-white border border-black px-2 py-0.5 rounded-md uppercase">
+                                Payment: {String(quote.pendingVariation.paymentPreference).replace(/_/g, " ")}
                               </span>
                             )}
                           </div>
-                          <p className="text-xs text-blue-700 italic">"{quote.pendingRevision.message}"</p>
+                          <p className="text-xs text-black italic">"{quote.pendingVariation.reason}"</p>
+                          <p className="text-[11px] text-black/80">
+                            {Number(quote.pendingVariation.deltaAmount || 0) > 0
+                              ? "If approved, a separate variation milestone will be added for the extra amount while your funded milestones remain protected."
+                              : "If approved, pending unfunded milestones will be reduced to reflect the lower agreed price."}
+                          </p>
                         </div>
-                        {isHomeowner && (
+                        {isHomeowner ? (
                           <div className="flex gap-2 pt-1">
-                            <button 
+                            <button
                               onClick={() => handleApproveRevision(quote)}
                               disabled={isProcessing}
-                              className="flex-1 bg-blue-600 text-white py-2 rounded-xl text-xs font-bold hover:bg-blue-700 transition-colors disabled:opacity-50"
+                              className="flex-1 bg-blue-700 text-white py-2.5 rounded-xl text-xs font-black hover:bg-blue-800 transition-colors disabled:opacity-50 cursor-pointer"
                             >
-                              Approve Change
+                              Approve Variation
                             </button>
-                            <button 
+                            <button
                               onClick={() => handleRejectRevision(quote)}
                               disabled={isProcessing}
-                              className="flex-1 border border-blue-200 text-blue-600 py-2 rounded-xl text-xs font-bold hover:bg-blue-50 transition-colors disabled:opacity-50"
+                              className="flex-1 bg-white border border-black text-black py-2.5 rounded-xl text-xs font-black hover:bg-slate-50 transition-colors disabled:opacity-50 cursor-pointer"
                             >
-                              Decline
+                              Decline Change
                             </button>
                           </div>
-                        )}
+                        ) : user?.uid === quote.tradespersonId ? (
+                          <button
+                            onClick={() => handleRejectRevision(quote)}
+                            disabled={isProcessing}
+                            className="w-full bg-white border border-black text-black py-2 rounded-xl text-xs font-black hover:bg-slate-50 transition-colors disabled:opacity-50 cursor-pointer"
+                          >
+                            Withdraw Variation Proposal
+                          </button>
+                        ) : null}
+                      </div>
+                    )}
+
+                    {Array.isArray(quote.variations) && quote.variations.some((v: any) => v.status === "approved") && (
+                      <div className="bg-emerald-50 border border-black p-3 rounded-2xl space-y-1.5">
+                        <p className="text-[10px] font-black text-black uppercase tracking-wider">
+                          Approved Contract Variations ({quote.variations.filter((v: any) => v.status === "approved").length})
+                        </p>
+                        {quote.variations
+                          .filter((v: any) => v.status === "approved")
+                          .map((v: any, idx: number) => (
+                            <div key={v.id || idx} className="flex items-center justify-between gap-2 text-[11px] text-black">
+                              <span className="truncate font-medium">{v.reason}</span>
+                              <span className="font-black shrink-0">
+                                {Number(v.deltaAmount || 0) >= 0 ? "+" : "-"}£{Math.abs(Number(v.deltaAmount || 0)).toFixed(2)}
+                              </span>
+                            </div>
+                          ))}
                       </div>
                     )}
                     
@@ -4640,7 +4863,7 @@ const libraries: any[] = ['places', 'geometry'];
                         <div className="text-[11px] text-slate-300 flex items-center gap-1.5">
                           <span>Materials Estimate:</span>
                           <strong className="text-amber-400 font-mono text-xs sm:text-sm">
-                            £{(job.materialsCost || quote.materialsCost || 85).toFixed(2)}
+                            £{Number(job.materialsCost || job.aiEstimatedMaterialsCost || quote.materialsCost || 85).toFixed(2)}
                           </strong>
                           <span className="text-emerald-400 text-[10px] font-semibold bg-emerald-950/40 px-1.5 py-0.5 rounded border border-emerald-500/20">
                             Trade Pricing
@@ -4690,58 +4913,138 @@ const libraries: any[] = ['places', 'geometry'];
                       <span className="text-[10px] font-bold text-slate-400 uppercase tracking-tighter sm:text-right">Settlement Secured via Stripe</span>
                     </div>
 
-                    {quote.paymentTrack === 'quick' ? (
-                      <div className="space-y-4">
-                        <div className="bg-white p-4 rounded-xl border border-black flex items-center justify-between shadow-sm">
-                          <div className="flex items-center gap-3">
-                            <div className="w-10 h-10 rounded-xl bg-blue-50 flex items-center justify-center text-blue-600">
-                              <QrCode className="w-6 h-6" />
-                            </div>
-                            <div>
-                              <p className="text-xs font-bold text-slate-900">Digital Handshake</p>
-                              <p className="text-[10px] font-medium text-slate-500">Scan QR code at completion</p>
-                            </div>
-                          </div>
-                          <div className="text-right">
-                            <p className="text-lg font-black text-[#1e3a5f]">£{quote.amount}</p>
-                            <p className="text-[10px] text-slate-400 uppercase font-bold">Single Payout</p>
-                          </div>
-                        </div>
+                    {quote.paymentTrack === 'quick' && (quote.milestones || []).length <= 1 ? (
+                      (() => {
+                        const singleMilestone = (quote.milestones || [])[0] || {
+                          id: "m1",
+                          title: "Service Delivery",
+                          amount: Number(quote.amount || 0),
+                          status: "pending",
+                        };
+                        const qtStatus = String(singleMilestone.status || "pending").toLowerCase();
+                        const isQtPending = qtStatus === "pending" || qtStatus === "pending_funding";
+                        const isQtFunded = ["funded", "in_progress", "submitted", "approved"].includes(qtStatus);
+                        const isQtReleased = qtStatus === "released" || qtStatus === "funds_released";
+                        const homeownerPinDisplay = homeownerArrivalPin || job?.verificationPin || job?.handshakeCode || "";
 
-                        {!isHomeowner ? (
-                          <button 
-                            onClick={() => handleGenerateQr(quote)}
-                            disabled={isProcessingQr || quote.milestones?.[0]?.status === 'funds_released'}
-                            className="w-full bg-[#1e3a5f] text-white p-3 rounded-xl text-xs font-bold hover:bg-[#162a45] transition-all flex items-center justify-center gap-2 disabled:opacity-50"
-                          >
-                            {isProcessingQr ? <Loader2 className="w-4 h-4 animate-spin" /> : <QrCode className="w-4 h-4" />}
-                            {quote.milestones?.[0]?.status === 'funds_released' ? 'Handshake Complete' : 'Generate Completion QR'}
-                          </button>
-                        ) : (
-                          quote.milestones?.[0]?.status !== 'funds_released' && (
-                            <div className="p-3 bg-blue-50 border border-blue-100 rounded-xl flex items-start gap-2">
-                              <Info className="w-4 h-4 text-blue-600 mt-0.5 shrink-0" />
-                              <p className="text-[10px] text-blue-800 leading-relaxed font-medium">
-                                To finalize this service, scan the QR code on the tradesperson's phone once the work is done. This initiates the immediate payout process.
-                              </p>
+                        return (
+                          <div className="space-y-3">
+                            <div className="bg-white p-4 rounded-xl border border-black flex items-center justify-between shadow-sm">
+                              <div className="flex items-center gap-3">
+                                <div className="w-10 h-10 rounded-xl bg-blue-50 border border-black flex items-center justify-center text-blue-700">
+                                  <ShieldCheck className="w-5 h-5" />
+                                </div>
+                                <div>
+                                  <p className="text-xs font-black text-black">Quick Track Escrow Settlement</p>
+                                  <p className="text-[11px] font-medium text-black/75 capitalize">
+                                    Status: {isQtReleased ? "Released & Settled" : isQtFunded ? "Escrow Funded — Ready on Completion" : "Awaiting Payment Authorization"}
+                                  </p>
+                                </div>
+                              </div>
+                              <div className="text-right">
+                                <p className="text-lg font-black text-black">£{Number(singleMilestone.amount || quote.amount || 0).toFixed(2)}</p>
+                                <p className="text-[10px] text-black/60 uppercase font-bold">Single Payout</p>
+                              </div>
                             </div>
-                          )
-                        )}
 
-                        {quote.milestones?.[0]?.status === 'funds_released' && (
-                          <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl flex items-start gap-3">
-                            <div className="w-8 h-8 rounded-full bg-amber-100 flex items-center justify-center shrink-0">
-                              <Clock className="w-4 h-4 text-amber-600" />
-                            </div>
-                            <div className="space-y-1">
-                              <p className="text-xs font-bold text-amber-900">24-Hour Guarantee Window Active</p>
-                              <p className="text-[10px] text-amber-800 leading-tight">
-                                Your payment has been captured. You have until **{quote.guaranteeExpiresAt ? format(new Date(quote.guaranteeExpiresAt), 'hh:mm a, dd MMM') : '24 hours'}** to raise any quality concerns. After this, the platform guarantee will expire.
-                              </p>
-                            </div>
+                            {isQtPending && (
+                              isHomeowner ? (
+                                <button
+                                  onClick={() => handleFundMilestone(quote, singleMilestone)}
+                                  disabled={isProcessing}
+                                  className="w-full bg-[#1e3a5f] text-white p-3.5 rounded-xl text-xs font-black hover:bg-[#162a45] transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                                >
+                                  {isProcessing ? <Loader2 className="w-4 h-4 animate-spin" /> : <CreditCard className="w-4 h-4" />}
+                                  Authorize Escrow Payment (£{Number(singleMilestone.amount || quote.amount || 0).toFixed(2)})
+                                </button>
+                              ) : (
+                                <div className="p-3 bg-amber-50 border border-black rounded-xl text-xs text-black font-medium">
+                                  Awaiting homeowner escrow payment authorization before work completion release.
+                                </div>
+                              )
+                            )}
+
+                            {isQtFunded && (
+                              isHomeowner ? (
+                                <div className="space-y-2.5">
+                                  <button
+                                    onClick={() => handleReleaseMilestone(quote, singleMilestone)}
+                                    disabled={isProcessing}
+                                    className={cn(
+                                      "w-full text-white p-3.5 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer",
+                                      confirmReleaseMilestoneId === singleMilestone.id
+                                        ? "bg-emerald-700 ring-2 ring-emerald-400"
+                                        : "bg-green-600 hover:bg-green-700"
+                                    )}
+                                  >
+                                    <CheckCircle2 className="w-4 h-4" />
+                                    {confirmReleaseMilestoneId === singleMilestone.id
+                                      ? `Confirm Payout Release (£${Number(singleMilestone.amount || quote.amount || 0).toFixed(2)})`
+                                      : `Approve & Release Funds (£${Number(singleMilestone.amount || quote.amount || 0).toFixed(2)})`}
+                                  </button>
+                                  {homeownerPinDisplay && (
+                                    <div className="p-3 bg-white border border-black rounded-xl flex items-center justify-between gap-2">
+                                      <span className="text-[11px] font-bold text-black">Your On-Site Completion PIN:</span>
+                                      <span className="font-mono text-sm font-black tracking-widest bg-slate-100 border border-black px-2.5 py-1 rounded-lg text-black">
+                                        {homeownerPinDisplay}
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="bg-white border border-black rounded-xl p-3.5 space-y-2.5">
+                                  <p className="text-xs font-black text-black">Complete & Release Payout via Homeowner PIN</p>
+                                  <p className="text-[11px] text-black/75">
+                                    Escrow is funded. Ask the homeowner to release funds in their app or share their 4-digit completion PIN below.
+                                  </p>
+                                  <div className="flex gap-2">
+                                    <input
+                                      type="text"
+                                      inputMode="numeric"
+                                      maxLength={6}
+                                      placeholder="4-digit PIN"
+                                      value={quickTrackPinInput}
+                                      onChange={(e) => setQuickTrackPinInput(e.target.value.replace(/[^0-9A-Za-z]/g, ""))}
+                                      className="flex-1 p-2.5 rounded-xl border border-black text-sm font-mono font-black text-black bg-slate-50"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => handleQuickTrackPinRelease(quote, quickTrackPinInput)}
+                                      disabled={isProcessingQr || quickTrackPinInput.trim().length < 4}
+                                      className="px-4 py-2.5 bg-[#1e3a5f] text-white rounded-xl text-xs font-black hover:bg-[#162a45] disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {isProcessingQr ? <Loader2 className="w-4 h-4 animate-spin" /> : "Verify & Release"}
+                                    </button>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleGenerateQr(quote)}
+                                    disabled={isProcessingQr}
+                                    className="w-full bg-slate-50 border border-black text-black py-2 rounded-xl text-[11px] font-bold hover:bg-slate-100 flex items-center justify-center gap-1.5 cursor-pointer"
+                                  >
+                                    <QrCode className="w-3.5 h-3.5" />
+                                    Show Handshake Reference QR
+                                  </button>
+                                </div>
+                              )
+                            )}
+
+                            {isQtReleased && (
+                              <div className="p-4 bg-amber-50 border border-black rounded-2xl flex items-start gap-3">
+                                <div className="w-8 h-8 rounded-full bg-amber-100 border border-black flex items-center justify-center shrink-0">
+                                  <Clock className="w-4 h-4 text-black" />
+                                </div>
+                                <div className="space-y-1">
+                                  <p className="text-xs font-black text-black">Payment Released · 24-Hour Guarantee Window Active</p>
+                                  <p className="text-[11px] text-black/80 leading-tight">
+                                    Your payment has been captured. You have until {quote.guaranteeExpiresAt ? format(new Date(quote.guaranteeExpiresAt), 'hh:mm a, dd MMM') : '24 hours'} to raise any quality concerns.
+                                  </p>
+                                </div>
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </div>
+                        );
+                      })()
                     ) : (
                       <div className="space-y-3">
                         {(quote.milestones || []).map((milestone: any, idx: number) => {
@@ -4991,24 +5294,34 @@ const libraries: any[] = ['places', 'geometry'];
                          </div>
                        ) : (
                          <div className="flex items-center gap-2 mt-1">
-                           <button 
-                             onClick={() => {
-                               if (confirmAcceptQuoteId === quote.id) {
-                                 handleAcceptQuote(quote);
-                                 setConfirmAcceptQuoteId(null);
-                               } else {
-                                 setConfirmAcceptQuoteId(quote.id);
-                                 setConfirmDeclineQuoteId(null);
-                                 setTimeout(() => setConfirmAcceptQuoteId(null), 3000);
-                               }
-                             }}
-                             className={cn("flex-1 text-white px-1 py-2 rounded-full text-[10px] sm:text-xs font-bold transition-all shadow-sm whitespace-nowrap",
-                               confirmAcceptQuoteId === quote.id ? "bg-green-700 ring-2 ring-green-600 ring-offset-1" : "bg-green-600 hover:bg-green-700"
-                             )}
-                             title={confirmAcceptQuoteId === quote.id ? "Confirm Accept" : "Accept Quote"}
-                           >
-                             {confirmAcceptQuoteId === quote.id ? "Confirm Accept" : "Accept"}
-                           </button>
+                           {quote.status === "requote_requested" ? (
+                             <button
+                               type="button"
+                               disabled
+                               className="flex-1 bg-amber-50 border border-black text-black px-2 py-2 rounded-xl text-[10px] sm:text-xs font-black whitespace-nowrap cursor-not-allowed opacity-85"
+                             >
+                               Awaiting Trader Revision
+                             </button>
+                           ) : (
+                             <button 
+                               onClick={() => {
+                                 if (confirmAcceptQuoteId === quote.id) {
+                                   handleAcceptQuote(quote);
+                                   setConfirmAcceptQuoteId(null);
+                                 } else {
+                                   setConfirmAcceptQuoteId(quote.id);
+                                   setConfirmDeclineQuoteId(null);
+                                   setTimeout(() => setConfirmAcceptQuoteId(null), 3000);
+                                 }
+                               }}
+                               className={cn("flex-1 text-white px-1 py-2 rounded-full text-[10px] sm:text-xs font-bold transition-all shadow-sm whitespace-nowrap",
+                                 confirmAcceptQuoteId === quote.id ? "bg-green-700 ring-2 ring-green-600 ring-offset-1" : "bg-green-600 hover:bg-green-700"
+                               )}
+                               title={confirmAcceptQuoteId === quote.id ? "Confirm Accept" : "Accept Quote"}
+                             >
+                               {confirmAcceptQuoteId === quote.id ? "Confirm Accept" : "Accept"}
+                             </button>
+                           )}
                            <button 
                              onClick={() => {
                                if (confirmDeclineQuoteId === quote.id) {
@@ -5027,12 +5340,14 @@ const libraries: any[] = ['places', 'geometry'];
                            >
                              {confirmDeclineQuoteId === quote.id ? "Confirm Decline" : "Decline"}
                            </button>
-                           <button 
-                             onClick={() => setActiveQuoteId(quote.id)}
-                             className="flex-1 border border-amber-300 text-amber-600 bg-white hover:bg-amber-50 px-1 py-2 rounded-full text-[10px] sm:text-xs font-bold transition-all whitespace-nowrap shadow-sm"
-                           >
-                             Request Requote
-                           </button>
+                           {quote.status !== "requote_requested" && Number(quote.revisionCount || 0) < 5 && (
+                             <button 
+                               onClick={() => setActiveQuoteId(quote.id)}
+                               className="flex-1 border border-amber-300 text-amber-600 bg-white hover:bg-amber-50 px-1 py-2 rounded-full text-[10px] sm:text-xs font-bold transition-all whitespace-nowrap shadow-sm"
+                             >
+                               Request Requote
+                             </button>
+                           )}
                          </div>
                        )}
                      </div>
@@ -5261,6 +5576,48 @@ const libraries: any[] = ['places', 'geometry'];
             </div>
           ) : (
             <div id="quote-form-section" className="bg-white p-6 rounded-3xl border border-black shadow-sm space-y-4">
+              {isExclusiveWindowActive && !hasQuoted && (
+                (() => {
+                  const minsLeft = Math.max(1, Math.ceil((jobExclusiveUntilMs - exclusiveClockMs) / 60000));
+                  const blockedByPriority = priorityQuotaInfo && priorityQuotaInfo.allowed === false;
+                  const usedToday = Number(priorityQuotaInfo?.exclusiveSlotsUsedToday ?? 0);
+                  const limitToday = Number(priorityQuotaInfo?.exclusiveSlotsLimit ?? 3);
+                  const remainingToday = Math.max(0, limitToday - usedToday);
+                  return (
+                    <div className={cn(
+                      "p-3.5 rounded-2xl border border-black space-y-2",
+                      blockedByPriority ? "bg-amber-50" : "bg-blue-50"
+                    )}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-black text-black uppercase tracking-wider flex items-center gap-1.5">
+                          <Zap className="w-3.5 h-3.5 text-amber-600 fill-amber-500" />
+                          Priority Offers Early Access ({minsLeft}m left)
+                        </span>
+                        {!blockedByPriority && priorityQuotaInfo?.isJobExclusive && (
+                          <span className="text-[10px] font-black text-black bg-white border border-black px-2 py-0.5 rounded-md">
+                            {remainingToday}/{limitToday} Priority Slots Left Today
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-black leading-snug">
+                        {blockedByPriority
+                          ? (priorityQuotaInfo.error || `This lead is in its 2-hour Priority Offers early-access window. Opens to everyone in ${minsLeft} min.`)
+                          : "Your Priority Offers add-on gives you early access to quote before general release."}
+                      </p>
+                      {blockedByPriority && !profile?.addons?.exclusive_leads && (
+                        <button
+                          type="button"
+                          onClick={() => navigate("/dashboard")}
+                          className="inline-flex items-center gap-1.5 bg-[#1e3a5f] text-white px-3 py-1.5 rounded-xl text-[11px] font-black hover:bg-blue-900 cursor-pointer"
+                        >
+                          <Zap className="w-3.5 h-3.5" />
+                          Upgrade to Priority Offers
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()
+              )}
               {new URLSearchParams(window.location.search).get('quickQuote') === 'true' && (
                 <div className="bg-slate-50 p-4 rounded-2xl border border-black space-y-3 mb-2">
                   <div className="flex items-center justify-between">
@@ -5643,7 +6000,7 @@ const libraries: any[] = ['places', 'geometry'];
                       className="p-3 bg-white rounded-xl border border-slate-200 flex flex-col gap-1.5"
                     >
                       <div className="flex items-center justify-between text-[11px] font-medium text-slate-500">
-                        <span>Platform Fee ({(profile?.tier === 'pro' ? '10%' : profile?.tier === 'premium' ? '5%' : '15%')})</span>
+                        <span>Platform Fee ({resolvedCommissionRate}%)</span>
                         <span>-£{payoutSummary.platformCommission.toFixed(2)}</span>
                       </div>
                       <div className="flex items-center justify-between text-[11px] font-medium text-slate-500">
@@ -5670,7 +6027,7 @@ const libraries: any[] = ['places', 'geometry'];
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-bold text-slate-500 uppercase">Message</label>
                   <div className="flex items-center gap-3">
-                    {quoteScope === "labour_only" && (
+                    {isLabourOnlyScope(quoteScope) && (
                       <button 
                         onClick={handleGenerateQuoteMaterials}
                         disabled={isGeneratingMaterials}
@@ -5771,11 +6128,42 @@ const libraries: any[] = ['places', 'geometry'];
 
         {isHomeowner && job.status === "in_progress" && (
           <div className="space-y-3">
+            {job.completionRequestedAt && (
+              <div className="bg-emerald-50 border border-black rounded-2xl p-4 space-y-2">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
+                  <p className="text-xs font-black text-black uppercase tracking-wider">
+                    Completion Sign-Off Requested by Tradesperson
+                  </p>
+                </div>
+                {job.completionRequestNotes && (
+                  <p className="text-xs text-black italic">"{job.completionRequestNotes}"</p>
+                )}
+                <p className="text-[11px] text-black/80">
+                  Please inspect the work and confirm below to mark the job completed and finalize your invoice.
+                </p>
+              </div>
+            )}
+            {(() => {
+              const accQ = quotes.find((q) => q.status === "accepted");
+              const unreleasedFunded = (accQ?.milestones || []).filter((m: any) =>
+                ["funded", "in_progress", "submitted", "approved"].includes(String(m?.status || "").toLowerCase())
+              );
+              if (unreleasedFunded.length === 0) return null;
+              return (
+                <div className="bg-amber-50 border border-black rounded-2xl p-3 text-[11px] text-black font-medium flex items-start gap-2">
+                  <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <span>
+                    You still have {unreleasedFunded.length} funded escrow stage(s) awaiting release above. Remember to release funds once you are satisfied with the work.
+                  </span>
+                </div>
+              );
+            })()}
             <button 
               onClick={handleCompleteJob}
-              className="w-full bg-green-600 text-white p-5 rounded-2xl font-bold hover:bg-green-700 transition-all shadow-lg shadow-green-100 active:scale-95"
+              className="w-full bg-green-600 text-white p-5 rounded-2xl font-bold hover:bg-green-700 transition-all shadow-lg shadow-green-100 active:scale-95 cursor-pointer"
             >
-              Mark as Completed
+              {job.completionRequestedAt ? "Confirm Work & Mark Completed" : "Mark as Completed"}
             </button>
             <button 
               onClick={() => setShowDisputeModal(true)}
@@ -5828,105 +6216,185 @@ const libraries: any[] = ['places', 'geometry'];
           </div>
         )}
 
-        {!isHomeowner && job.status === "in_progress" && isAssignedTrader && (
+        {!isHomeowner && (job.status === "accepted" || job.status === "in_progress") && isAssignedTrader && (
           <div className="space-y-3">
-            <button 
-              onClick={() => setShowDisputeModal(true)}
-              className="w-full bg-white border border-red-200 text-red-600 p-4 rounded-2xl font-bold hover:bg-red-50 transition-all flex items-center justify-center gap-2"
-            >
-              <AlertTriangle className="w-5 h-5" />
-              Raise a Dispute
-            </button>
-            
-            {!isEditingRevision ? (
+            {job.status === "in_progress" && (
+              job.completionRequestedAt ? (
+                <div className="bg-emerald-50 border border-black rounded-2xl p-4 space-y-1.5">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <p className="text-xs font-black text-black uppercase tracking-wider">
+                      Sign-Off Requested — Awaiting Homeowner Confirmation
+                    </p>
+                  </div>
+                  {job.completionRequestNotes && (
+                    <p className="text-xs text-black/80 italic">"{job.completionRequestNotes}"</p>
+                  )}
+                </div>
+              ) : showCompletionRequestBox ? (
+                <div className="bg-white border border-black rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-black text-black uppercase tracking-wider">Request Homeowner Sign-Off</h4>
+                    <button
+                      type="button"
+                      onClick={() => setShowCompletionRequestBox(false)}
+                      className="text-black/60 hover:text-black"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <textarea
+                    rows={2}
+                    placeholder="Optional handover notes (e.g., tested and cleaned up)..."
+                    value={completionRequestNotes}
+                    onChange={(e) => setCompletionRequestNotes(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-black text-xs text-black bg-slate-50 resize-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleRequestCompletionSignOff}
+                    disabled={isRequestingCompletion}
+                    className="w-full bg-emerald-600 text-white py-3 rounded-xl text-xs font-black hover:bg-emerald-700 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    {isRequestingCompletion ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+                    Send Completion Sign-Off Request
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowCompletionRequestBox(true)}
+                  className="w-full bg-emerald-600 text-white p-4 rounded-2xl font-black text-sm hover:bg-emerald-700 transition-all flex items-center justify-center gap-2 cursor-pointer shadow-sm"
+                >
+                  <CheckCircle2 className="w-5 h-5" />
+                  Request Homeowner Sign-Off &amp; Completion
+                </button>
+              )
+            )}
+
+            {job.status === "in_progress" && (
               <button 
-                onClick={() => {
-                  setRevisionAmount(myQuote.amount.toString());
-                  setRevisionMessage("");
-                  setRevisionScope(myQuote.quoteScope || "complete_package");
-                  setRevisionPaymentPreference(myQuote.paymentPreference || "fixed_price");
-                  setIsEditingRevision(true);
-                }}
-                disabled={(myQuote.revisionCount || 0) >= 4}
-                className="w-full bg-white border-2 border-dashed border-black text-slate-600 p-5 rounded-2xl font-bold hover:border-blue-600 hover:text-blue-600 transition-all flex items-center justify-center gap-2 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:border-black disabled:hover:text-slate-600"
+                onClick={() => setShowDisputeModal(true)}
+                className="w-full bg-white border border-red-200 text-red-600 p-4 rounded-2xl font-bold hover:bg-red-50 transition-all flex items-center justify-center gap-2"
               >
-                <Edit2 className="w-5 h-5" />
-                {(myQuote.revisionCount || 0) >= 4 ? "Max Revisions Reached" : "Request Quote/Scope Change"}
+                <AlertTriangle className="w-5 h-5" />
+                Raise a Dispute
               </button>
-            ) : (
-              <div className="bg-white p-6 rounded-3xl border border-black shadow-sm space-y-4">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-bold text-slate-900">Request Quote Change</h3>
-                  <button onClick={() => setIsEditingRevision(false)} className="text-slate-400 hover:text-slate-600">
-                    <X className="w-5 h-5" />
-                  </button>
-                </div>
-                <div className="space-y-4">
-                  <div className="space-y-1">
-                    <label className="text-xs font-bold text-slate-500 uppercase">New Amount (£)</label>
-                    <div className="relative">
-                      <PoundSterling className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                      <input 
-                        type="number" 
-                        className="w-full p-3 pl-9 rounded-xl border border-black focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                        value={revisionAmount}
-                        onChange={(e) => setRevisionAmount(e.target.value)}
-                      />
+            )}
+
+            {myQuote && myQuote.status === "accepted" && (
+              !isEditingRevision ? (
+                <button 
+                  onClick={() => {
+                    setRevisionAmount(String(myQuote.amount || ""));
+                    setRevisionMessage("");
+                    setRevisionScope((normalizeQuoteScope(myQuote.quoteScope) === "labor_only" ? "labour_only" : normalizeQuoteScope(myQuote.quoteScope) === "materials_only" ? "materials_only" : "complete_package"));
+                    setRevisionPaymentPreference(myQuote.paymentPreference || "fixed_price");
+                    setIsEditingRevision(true);
+                  }}
+                  disabled={Number(myQuote.variationCount || 0) >= 5 || myQuote.pendingVariation?.status === "pending"}
+                  className="w-full bg-white border border-black text-black p-4 rounded-2xl font-black text-sm hover:bg-slate-50 transition-all flex items-center justify-center gap-2 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <Edit2 className="w-4 h-4" />
+                  {myQuote.pendingVariation?.status === "pending"
+                    ? "Variation Awaiting Homeowner Approval"
+                    : Number(myQuote.variationCount || 0) >= 5
+                    ? "Max Variations Reached (5/5)"
+                    : "Propose Price / Scope Variation"}
+                </button>
+              ) : (
+                (() => {
+                  const lockedFloor = (myQuote.milestones || []).reduce((sum: number, m: any) => {
+                    const st = String(m?.status || "").toLowerCase();
+                    return ["funded", "in_progress", "submitted", "approved", "released", "funds_released"].includes(st)
+                      ? sum + Number(m?.amount || 0)
+                      : sum;
+                  }, 0);
+                  const currentTotal = Number(myQuote.amount || 0);
+                  const parsedNew = parseFloat(revisionAmount);
+                  const deltaPreview = Number.isFinite(parsedNew) ? parsedNew - currentTotal : 0;
+
+                  return (
+                    <div className="bg-white p-5 rounded-2xl border border-black shadow-sm space-y-4">
+                      <div className="flex items-center justify-between">
+                        <h3 className="font-black text-black text-sm">Propose Mid-Job Price / Scope Variation</h3>
+                        <button onClick={() => setIsEditingRevision(false)} className="text-black/60 hover:text-black">
+                          <X className="w-5 h-5" />
+                        </button>
+                      </div>
+                      <div className="bg-slate-50 border border-black rounded-xl p-3 flex items-center justify-between text-xs text-black">
+                        <span>Current Agreed Total: <strong>£{currentTotal.toFixed(2)}</strong></span>
+                        {lockedFloor > 0 && (
+                          <span>Protected Floor: <strong>£{lockedFloor.toFixed(2)}</strong></span>
+                        )}
+                      </div>
+                      <div className="space-y-3">
+                        <div className="space-y-1">
+                          <label className="text-xs font-black text-black uppercase">New Proposed Total (£)</label>
+                          <div className="relative">
+                            <PoundSterling className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-black/60" />
+                            <input 
+                              type="number" 
+                              className="w-full p-3 pl-9 rounded-xl border border-black text-black font-black bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                              value={revisionAmount}
+                              onChange={(e) => setRevisionAmount(e.target.value)}
+                            />
+                          </div>
+                          {Number.isFinite(parsedNew) && parsedNew > 0 && (
+                            <p className="text-[11px] font-bold text-black">
+                              Change: {deltaPreview >= 0 ? "+" : "-"}£{Math.abs(deltaPreview).toFixed(2)}
+                              {lockedFloor > 0 && parsedNew < lockedFloor ? " (Cannot be lower than funded/released floor)" : ""}
+                            </p>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-2 gap-3">
+                          <div className="space-y-1">
+                            <label className="text-xs font-black text-black uppercase">Scope</label>
+                            <select 
+                              className="w-full p-2.5 rounded-xl border border-black text-black text-xs font-bold bg-white"
+                              value={revisionScope}
+                              onChange={(e) => setRevisionScope(e.target.value as any)}
+                            >
+                              <option value="complete_package">Full Package</option>
+                              <option value="labour_only">Labour Only</option>
+                              <option value="materials_only">Materials Only</option>
+                            </select>
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-xs font-black text-black uppercase">Payment</label>
+                            <select 
+                              className="w-full p-2.5 rounded-xl border border-black text-black text-xs font-bold bg-white"
+                              value={revisionPaymentPreference}
+                              onChange={(e) => setRevisionPaymentPreference(e.target.value as any)}
+                            >
+                              <option value="fixed_price">Fixed Price</option>
+                              <option value="hourly">Hourly</option>
+                              <option value="negotiable">Negotiable</option>
+                            </select>
+                          </div>
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-xs font-black text-black uppercase">Reason for Variation</label>
+                          <textarea 
+                            rows={3}
+                            className="w-full p-3 rounded-xl border border-black text-black text-xs resize-none bg-white"
+                            placeholder="Explain clearly why extra work, parts, or scope changes are required..."
+                            value={revisionMessage}
+                            onChange={(e) => setRevisionMessage(e.target.value)}
+                          />
+                        </div>
+                        <button 
+                          onClick={handleRequestRevision}
+                          disabled={!revisionAmount || !revisionMessage.trim() || isProcessing || (lockedFloor > 0 && parsedNew < lockedFloor)}
+                          className="w-full bg-[#1e3a5f] text-white p-3.5 rounded-xl font-black text-xs hover:bg-blue-900 transition-colors disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+                        >
+                          {isProcessing ? <Loader2 className="w-4 h-4 animate-spin" /> : "Send Variation Proposal to Homeowner"}
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <label className="text-xs font-bold text-slate-500 uppercase">Scope</label>
-                      <select 
-                        className="w-full p-3 rounded-xl border border-black focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 text-sm"
-                        value={revisionScope}
-                        onChange={(e) => setRevisionScope(e.target.value as any)}
-                      >
-                        <option value="complete_package">Full Package</option>
-                        <option value="labour_only">Labour Only</option>
-                      </select>
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-xs font-bold text-slate-500 uppercase">Payment</label>
-                      <select 
-                        className="w-full p-3 rounded-xl border border-black focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 text-sm"
-                        value={revisionPaymentPreference}
-                        onChange={(e) => setRevisionPaymentPreference(e.target.value as any)}
-                      >
-                        <option value="fixed_price">Fixed Price</option>
-                        <option value="hourly">Hourly</option>
-                        <option value="negotiable">Negotiable</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-xs font-bold text-slate-500 uppercase">Reason for Change</label>
-                    <textarea 
-                      rows={3}
-                      className="w-full p-3 rounded-xl border border-black focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 resize-none text-sm"
-                      placeholder="Explain why the price or scope needs to change..."
-                      value={revisionMessage}
-                      onChange={(e) => setRevisionMessage(e.target.value)}
-                    />
-                  </div>
-                  <button 
-                    onClick={handleRequestRevision}
-                    disabled={!revisionAmount || !revisionMessage || isProcessing}
-                    className="w-full bg-blue-600 text-white p-4 rounded-2xl font-bold hover:bg-blue-700 transition-colors disabled:opacity-50 flex items-center justify-center gap-2"
-                  >
-                    {isProcessing ? <Loader2 className="w-5 h-5 animate-spin" /> : "Send Request to Homeowner"}
-                  </button>
-                </div>
-                {job.status === "accepted" && !isHomeowner && (
-                  <button 
-                    onClick={() => setShowRescheduleModal(true)}
-                    className="text-[10px] font-bold text-indigo-600 hover:text-indigo-700 flex items-center gap-1 bg-indigo-50 px-2 py-1 rounded-md transition-colors"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    Reschedule
-                  </button>
-                )}
-              </div>
+                  );
+                })()
+              )
             )}
           </div>
         )}
@@ -6593,50 +7061,21 @@ const libraries: any[] = ['places', 'geometry'];
                 <p className="text-xs text-slate-500 px-4">Show this to the homeowner to initiate the secure payout for your session.</p>
               </div>
 
-              <div className="aspect-square bg-slate-50 rounded-3xl border-4 border-black p-6 flex items-center justify-center relative overflow-hidden group">
-                {/* Simulated QR Code */}
-                <div className="w-full h-full border-2 border-slate-900 flex flex-wrap p-2 gap-1">
-                  {Array.from({ length: 64 }).map((_, i) => (
-                    <div 
-                      key={i} 
-                      className={cn(
-                        "w-4 h-4 rounded-sm",
-                        Math.random() > 0.5 ? "bg-slate-900" : "bg-transparent"
-                      )} 
-                    />
-                  ))}
-                  {/* QR Core Blocks */}
-                  <div className="absolute top-8 left-8 w-12 h-12 border-4 border-slate-900 bg-white" />
-                  <div className="absolute top-8 right-8 w-12 h-12 border-4 border-slate-900 bg-white" />
-                  <div className="absolute bottom-8 left-8 w-12 h-12 border-4 border-slate-900 bg-white" />
-                </div>
-                
-                {/* Simulated Scan Overlay for Demo */}
-                {!isHomeowner && (
-                  <div 
-                    onClick={() => {
-                        const q = quotes.find(q => q.status === 'accepted');
-                        if(q) handleSimulateScan(q);
-                    }}
-                    className="absolute inset-0 bg-blue-600/0 md:hover:bg-blue-600/10 cursor-pointer flex items-center justify-center md:group-hover:opacity-100 transition-all opacity-100 md:opacity-0"
-                  >
-                    <div className="bg-white px-4 py-2 rounded-full shadow-lg text-[10px] font-bold text-blue-600 uppercase tracking-widest flex items-center gap-2">
-                      <Zap className="w-4 h-4" />
-                      Simulate Handshake Scan
-                    </div>
-                  </div>
-                )}
+              <div className="aspect-square bg-white rounded-3xl border border-black p-6 flex items-center justify-center">
+                <QRCodeSVG value={qrCodeData} size={208} level="M" includeMargin={false} />
               </div>
 
-              <div className="space-y-4">
-                <div className="p-4 bg-slate-50 rounded-2xl border border-black">
-                  <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Secure Token Reference</p>
-                  <p className="text-xs font-mono text-slate-600 truncate">{qrCodeData}</p>
+              <div className="space-y-3">
+                <div className="p-3 bg-slate-50 rounded-2xl border border-black">
+                  <p className="text-[10px] font-bold text-black/60 uppercase mb-1">Secure Token Reference</p>
+                  <p className="text-xs font-mono text-black truncate">{qrCodeData}</p>
                 </div>
-                
+                <p className="text-[11px] text-black/75">
+                  Homeowners can release funded Quick Track escrow directly in their app or provide their 4-digit completion PIN to confirm release.
+                </p>
                 <button 
                   onClick={() => setShowQrModal(false)}
-                  className="w-full text-slate-400 text-xs font-bold hover:text-slate-600 transition-colors"
+                  className="w-full bg-slate-100 border border-black text-black py-2.5 rounded-xl text-xs font-black hover:bg-slate-200 transition-colors cursor-pointer"
                 >
                   Close Code
                 </button>
@@ -7100,13 +7539,8 @@ const libraries: any[] = ['places', 'geometry'];
       />
 
       {showEmergencyBoostConfirm && (() => {
-        const emergencyBoostPrice = Number(
-          livePricingConfig.globalConfig?.paidAddons?.emergencyBoost?.price ??
-          livePricingConfig.globalConfig?.emergencyBoostFee ??
-          5
-        );
-        const safeBoostPrice = Number.isFinite(emergencyBoostPrice) && emergencyBoostPrice > 0 ? emergencyBoostPrice : 5;
-        const formattedBoostPrice = `£${safeBoostPrice.toFixed(2)}`;
+        const safeBoostPrice = resolveEmergencyBoostPriceGbp(livePricingConfig.globalConfig);
+        const formattedBoostPrice = formatGbpPrice(safeBoostPrice);
         return (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-[130] flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl p-6 max-w-sm w-full shadow-2xl border border-black space-y-4">
@@ -7146,15 +7580,7 @@ const libraries: any[] = ['places', 'geometry'];
                       },
                       body: JSON.stringify({
                         userId: user?.uid,
-                        price_data: {
-                          currency: 'gbp',
-                          unit_amount: Math.round(safeBoostPrice * 100),
-                          product_data: {
-                            name: 'Emergency Job Boost',
-                            description: 'Priority placement at the top of trader feeds'
-                          }
-                        },
-                        priceId: "price_mock_boost",
+                        priceId: CANONICAL_EMERGENCY_BOOST_PRICE_ID,
                         mode: "payment",
                         metadata: {
                           type: "boost",

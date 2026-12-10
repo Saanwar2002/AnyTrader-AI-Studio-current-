@@ -182,6 +182,20 @@ export async function executeAcceptRideCommand(
     const rideData =
       (typeof rideDoc.data === "function" ? rideDoc.data() : rideDoc.data) || {};
 
+    const preReadPassengerId = String(rideData.passengerId || rideData.riderId || rideData.userId || "").trim();
+    let existingPassengerTrackingData: Record<string, any> | null = null;
+    if (preReadPassengerId && preReadPassengerId !== effectiveDriverId) {
+      try {
+        const paxTrackSnap = await transaction.get(db.collection("live_tracking").doc(preReadPassengerId));
+        const paxTrackExists = paxTrackSnap && (typeof paxTrackSnap.exists === "function" ? paxTrackSnap.exists() : paxTrackSnap.exists);
+        if (paxTrackExists) {
+          existingPassengerTrackingData = (typeof paxTrackSnap.data === "function" ? paxTrackSnap.data() : paxTrackSnap.data) || null;
+        }
+      } catch {
+        existingPassengerTrackingData = null;
+      }
+    }
+
     if (
       rideData.status !== "pending" &&
       rideData.status !== "searching" &&
@@ -464,13 +478,14 @@ export async function executeAcceptRideCommand(
       );
     }
 
-    // P0-3: Stamp assigned driverId onto live_tracking/{passengerId} so the driver can read
-    // the passenger's live blue GPS dot without hitting firestore.rules permission-denied.
+    // R2-01: Stamp isolated ride-scoped live_tracking/passenger_{rideId} so the assigned driver
+    // can read the passenger's pickup pin without colliding with dual-role driver presence docs.
     if (passengerId && !isStackedAccept) {
-      const passengerTrackingRef = db.collection("live_tracking").doc(passengerId);
+      const isolatedPassengerTrackingRef = db.collection("live_tracking").doc(`passenger_${rideId}`);
       transaction.set(
-        passengerTrackingRef,
+        isolatedPassengerTrackingRef,
         {
+          rideId,
           passengerId,
           driverId: effectiveDriverId,
           activeRideId: rideId,
@@ -479,6 +494,28 @@ export async function executeAcceptRideCommand(
         },
         { merge: true }
       );
+
+      // Legacy compatibility mirror for older Android driver builds: ONLY write to live_tracking/{passengerId}
+      // when that doc is NOT an active dual-role driver presence document.
+      const isDualRoleActiveDriverDoc =
+        existingPassengerTrackingData !== null &&
+        (existingPassengerTrackingData.isOnline === true ||
+          (existingPassengerTrackingData.driverId === passengerId &&
+            existingPassengerTrackingData.isPassenger !== true));
+      if (passengerId !== effectiveDriverId && !isDualRoleActiveDriverDoc) {
+        const legacyPassengerTrackingRef = db.collection("live_tracking").doc(passengerId);
+        transaction.set(
+          legacyPassengerTrackingRef,
+          {
+            passengerId,
+            driverId: effectiveDriverId,
+            activeRideId: rideId,
+            isPassenger: true,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
     }
   });
 

@@ -397,12 +397,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       triggerReauthPrompt
     }}>
       {loading ? (
-        <div className="min-h-screen flex items-center justify-center bg-slate-50">
-          <div className="flex flex-col items-center gap-4">
-            <Loader2 className="w-12 h-12 text-blue-600 animate-spin" />
-            <p className="text-slate-600 font-medium animate-pulse">Initializing AnyTrader...</p>
-          </div>
-        </div>
+        <div className="min-h-screen bg-white" aria-busy="true" />
       ) : (
         <>
           {children}

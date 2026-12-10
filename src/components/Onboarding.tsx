@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { useAuth } from "./AuthProvider";
 import { useSearchParams } from "react-router-dom";
-import { db, doc, setDoc, serverTimestamp, handleFirestoreError, OperationType, collection, query, where, getDocs, updateDoc, onSnapshot, auth, logout, increment, storage, ref, uploadBytes, getDownloadURL } from "@/src/firebase";
+import { db, doc, getDoc, setDoc, serverTimestamp, handleFirestoreError, OperationType, collection, query, where, getDocs, updateDoc, onSnapshot, auth, logout, increment, storage, ref, uploadBytes, getDownloadURL } from "@/src/firebase";
 import { RecaptchaVerifier, linkWithPhoneNumber, PhoneAuthProvider } from "firebase/auth";
 import { motion } from "motion/react";
 import { User, Briefcase, Loader2, MapPin, Shield, CheckCircle2, ChevronRight, ChevronLeft, Upload, AlertCircle, Info, PoundSterling, Award, Gift, Home, Building2, Star, CarFront, Check, LogOut, Search, X, Wrench } from "lucide-react";
@@ -27,6 +27,10 @@ import {
   isIncompleteBusinessTeamStubProfile,
   selectActiveOnboardingInvitation,
 } from "@/src/lib/invitationOnboarding";
+import {
+  buildClientFallbackPublicProfilePayload,
+  buildClientFallbackUserPayload,
+} from "@/src/lib/onboardingFallback";
 import {
   CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
   CANONICAL_VEHICLE_CATEGORIES,
@@ -734,63 +738,37 @@ export default function Onboarding() {
       if (!profileSavedServerSide) {
         console.log("[Onboarding] Writing allowlisted user profile doc directly via Firebase Client SDK, uid:", user.uid);
         const normalizedRole = String(finalRole || "");
-        const safeClientRole =
+        const safeClientRole: "homeowner" | "tradesperson" | "business" | "fleet_driver" =
           normalizedRole === "business" || normalizedRole === "tradesperson" || normalizedRole === "fleet_driver"
             ? normalizedRole
             : "homeowner";
-        const clientFallbackProfile = {
-          id: user.uid,
+        const userRef = doc(db, "users", user.uid);
+        const existingUserSnap = await getDoc(userRef).catch(() => null);
+        const clientFallbackProfile = buildClientFallbackUserPayload({
           uid: user.uid,
           email: user.email || "",
           isAnonymous: Boolean(user.isAnonymous),
-          name: profile.name,
-          displayName: profile.name,
-          phone: profile.phone,
-          role: safeClientRole,
-          businessLayer: profile.businessLayer,
-          businessCategory: profile.businessCategory,
-          category: profile.category,
-          primaryTrade: profile.primaryTrade,
-          postcode: profile.postcode,
-          city: profile.city,
-          county: profile.county,
-          trades: profile.trades,
-          subcategories: profile.subcategories,
-          vehicleCategories: profile.vehicleCategories,
-          isPetFriendly: profile.isPetFriendly,
-          referralCode: profile.referralCode,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        await setDoc(doc(db, "users", user.uid), clientFallbackProfile, { merge: true });
+          safeClientRole,
+          profile,
+          existingUserDoc: Boolean(existingUserSnap?.exists()),
+          nowValue: serverTimestamp(),
+        });
+        await setDoc(userRef, clientFallbackProfile, { merge: true });
       }
 
       // Sync non-PII public profile from client ONLY when server bootstrap fell back to client
       // and strictly for verified-eligible trade execution profiles (matching firestore.rules allowlist).
       if (!profileSavedServerSide && canonicalCapabilities.includes("tradesperson") && isServiceProviderProfile(profile)) {
         try {
-          await setDoc(doc(db, "public_profiles", user.uid), {
-            id: user.uid,
+          const publicProfileRef = doc(db, "public_profiles", user.uid);
+          const existingPubSnap = await getDoc(publicProfileRef).catch(() => null);
+          const publicFallbackPayload = buildClientFallbackPublicProfilePayload({
             uid: user.uid,
-            name: profile.name,
-            displayName: profile.name,
-            role: profile.role,
-            primaryTrade: profile.primaryTrade || "",
-            trades: profile.trades || [],
-            category: profile.category || "",
-            categories: profile.trades || [],
-            subcategories: profile.subcategories || [],
-            city: profile.city || "",
-            rating: 0,
-            trustScore: 0,
-            totalReviews: 0,
-            verifiedTrader: false,
-            isVerified: false,
-            videoVerified: false,
-            verificationStatus: "unverified",
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          }, { merge: true });
+            profile,
+            existingPublicProfileDoc: Boolean(existingPubSnap?.exists()),
+            nowValue: serverTimestamp(),
+          });
+          await setDoc(publicProfileRef, publicFallbackPayload, { merge: true });
         } catch (pubErr) {
           console.warn("Public profile creation skipped:", pubErr);
         }

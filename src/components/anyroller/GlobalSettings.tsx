@@ -1,12 +1,18 @@
 import React, { useState } from "react";
 import { useRemoteConfig } from "../RemoteConfigProvider";
 import { 
-  Settings, Zap, Shield, HelpCircle, RefreshCw, X, Play, RotateCcw, Landmark, Clock, ArrowRight, ExternalLink
+  Settings, Zap, Shield, HelpCircle, RefreshCw, X, Play, RotateCcw, Landmark, Clock, ArrowRight, ExternalLink, Lock
 } from "lucide-react";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "motion/react";
+import { useAdminCapabilities } from "../../lib/adminCapabilities";
 
-const GlobalSettings: React.FC = () => {
+interface GlobalSettingsProps {
+  onNavigateTab?: (tabId: string) => void;
+}
+
+const GlobalSettings: React.FC<GlobalSettingsProps> = ({ onNavigateTab }) => {
+  const { canSuperAdmin, label: capabilityLabel } = useAdminCapabilities();
   const { 
     values: config, 
     loading, 
@@ -29,6 +35,10 @@ const GlobalSettings: React.FC = () => {
   }, [config]);
 
   const handleApplySimOverrides = () => {
+    if (!canSuperAdmin) {
+      toast.error("Super Admin privileges are required to modify local preview simulator overrides.");
+      return;
+    }
     const rateNum = parseFloat(localCommission);
     const minsNum = parseInt(localWaitTime);
 
@@ -48,12 +58,16 @@ const GlobalSettings: React.FC = () => {
       isDemoMode: false
     });
 
-    toast.success("Simulation overrides applied successfully across all portals!");
+    toast.success("Local browser preview simulator overrides applied (does not alter live Firestore pricing).");
   };
 
   const handleResetToDefaults = () => {
+    if (!canSuperAdmin) {
+      toast.error("Super Admin privileges are required.");
+      return;
+    }
     resetToDefaults();
-    toast.success("Reset successfully connected live to Firebase Remote Config cloud server!");
+    toast.success("Reset local preview simulator back to Firebase Remote Config cloud defaults.");
   };
 
   const handleManualSync = async () => {
@@ -92,13 +106,42 @@ const GlobalSettings: React.FC = () => {
         </div>
       </div>
 
-      {/* Authoritative Production Config Notice */}
-      <div className="mb-6 bg-blue-50 border border-black rounded-xl p-4 text-xs text-black flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-        <div>
-          <span className="font-black uppercase tracking-wider block mb-0.5">Live Production Source of Truth</span>
-          <span>
-            Live Standard &amp; Gold Driver commissions, Gold Driver monthly pricing, Driver Bookkeeping annual pricing, and driver wait limits are controlled in <span className="font-bold">Pricing &amp; Fares</span> and <span className="font-bold">Driver Tiers</span> (Firestore). The controls below are for local browser Remote Config simulation only.
+      {/* Authoritative Production Config Hub (1-Click Jump Cards) */}
+      <div className="mb-6 bg-blue-50 border border-black rounded-xl p-5 text-xs text-black space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <span className="font-black uppercase tracking-wider block mb-0.5">
+              Authoritative Production Settings (Live Firestore)
+            </span>
+            <span>
+              Live fares, commissions, dispatch rules, surge zones, and driver tiers are managed in the authoritative Firestore tabs below. The panel beneath is a <span className="font-bold">Super-Admin Local Preview Simulator</span> (browser-only) and never changes live production pricing.
+            </span>
+          </div>
+          <span className="px-2.5 py-1 rounded-lg bg-white border border-black font-black text-[10px] uppercase tracking-wider shrink-0">
+            Role: {capabilityLabel}
           </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {[
+            { id: "pricing", title: "Pricing & Fares", desc: "Base fare, per-mile, commissions, Gold & Bookkeeping" },
+            { id: "dispatch", title: "Dispatch Engine", desc: "Radius, timeouts, staggered waves & stacked rides" },
+            { id: "zones", title: "Zones & Surge", desc: "Live surge multipliers, fixed fees & working zones" },
+            { id: "tiers", title: "Driver Tiers", desc: "Standard & Gold driver perks & global limits" },
+          ].map((target) => (
+            <button
+              key={target.id}
+              type="button"
+              onClick={() => onNavigateTab?.(target.id)}
+              className="p-3.5 bg-white border border-black rounded-xl text-left hover:bg-slate-900 hover:text-white transition-colors group"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-black uppercase tracking-wider">{target.title}</span>
+                <ArrowRight className="w-3.5 h-3.5 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+              </div>
+              <p className="text-[11px] opacity-75 mt-1 leading-snug">{target.desc}</p>
+            </button>
+          ))}
         </div>
       </div>
 
@@ -275,13 +318,24 @@ const GlobalSettings: React.FC = () => {
                 </div>
 
                 {/* Submit button */}
-                <div className="mt-8 pt-4 border-t border-slate-100 flex items-center justify-end gap-3">
+                <div className="mt-8 pt-4 border-t border-slate-100 flex items-center justify-between gap-3">
+                  {!canSuperAdmin ? (
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-black bg-amber-50 border border-black px-3 py-1.5 rounded-lg">
+                      <Lock className="w-3.5 h-3.5" />
+                      Super Admin Required for Local Preview Simulator
+                    </span>
+                  ) : (
+                    <span className="text-[11px] font-bold text-black/60">
+                      Browser-only preview override (zero impact on live Firestore config)
+                    </span>
+                  )}
                   <button
                     type="button"
+                    disabled={!canSuperAdmin}
                     onClick={handleApplySimOverrides}
-                    className="px-5 py-2.5 bg-[#007AFF] text-white hover:bg-[#005EC2] text-xs font-bold uppercase rounded-[6px] shadow-[0_4px_12px_rgba(0,122,255,0.2)] active:scale-[0.98] transition-all cursor-pointer flex items-center gap-1"
+                    className="px-5 py-2.5 bg-[#007AFF] text-white hover:bg-[#005EC2] text-xs font-bold uppercase rounded-[6px] shadow-[0_4px_12px_rgba(0,122,255,0.2)] active:scale-[0.98] transition-all cursor-pointer flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
                   >
-                    Apply Simulator State
+                    Apply Local Preview
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 </div>

@@ -1,7 +1,7 @@
 # AnyRoller Android Driver App — Complete Master Handover Specification
 
 **Target Repository:** `https://github.com/Saanwar2002/Drivers-App-Android-.git` (audited against commit `6e706dd`)  
-**Main Platform Sync Status:** 100% Complete & Verified across Web Passenger Terminal, Web Driver Terminal, Express Backend, Firestore Security Rules, and Admin Controls (`PricingFares.tsx`).  
+**Main Platform Sync Status:** 100% Complete & Verified (Reconciled through December 10, 2026) across Web Passenger Terminal, Web Driver Terminal, Express Backend, Firestore Security Rules, and Admin Controls (`PricingFares.tsx`).  
 **Firebase Project:** `anytradercombined`  
 **Named Firestore Database:** `ai-studio-anytrader-44dab8b3-bbc9-4352-b725-2cbe7a1dfd2a`  
 **Auth Header for All Backend Routes:** `Authorization: Bearer <Firebase ID Token>`
@@ -285,3 +285,145 @@ Implement the **5 Workstreams** below in `Drivers-App-Android-`. Every file path
 - [ ] **Real-Time Pre-Journey & Mid-Journey Sync**:
   - Adding a stop or changing dropoff on the Passenger Terminal immediately triggers `ride_journey_updated` FCM + Firestore `journeyRevision` increment, redraws polyline/HUD/ETA immediately (bypassing 60s throttle), displays the fare delta banner, and fires **exactly once** per revision with zero `PERMISSION_DENIED` errors.
   - Locked transparent `#2563EB` Heads-Up Navigation HUD styling remains completely untouched.
+- [ ] **Splash Parity, Hazard Help & Cross-Portal Isolation (Dec 10, 2026)**:
+  - Branded startup splash holds for `3000ms` minimum (`4500ms` failsafe, optional tap-to-skip) before entering the driver dashboard, matching Web UX.
+  - Any `"?"` help button inside the Report Road Issue sheet/modal shows a non-blocking hint (`"Tap any road hazard icon below to share a live alert with nearby drivers."`).
+  - Standalone Android Driver App ignores AnyTrader `instant_match_attempts` / non-ride FCM payloads and only renders AnyRoller ride notifications.
+
+---
+
+## PART 4: Pre-Production Audit Reconciliation Addendum (December 9, 2026 — AnyRoller Phases 1–6)
+
+> **Purpose for Android Driver App Agent:** Reconcile your Kotlin/Compose driver app against the latest live web/backend platform contracts and upcoming AnyRoller Pre-Production Audit Phases 1–6 (tracked in `/ANYROLLER_MASTER_AUDIT_MATRIX.md`). Items are explicitly split into **(A) LIVE NOW — Reconcile Immediately** vs **(B) UPCOMING CONTRACT CHANGES (Phases 2–6)** so you never prematurely break a field before backend deployment.
+
+### A. LIVE NOW — Reconcile Immediately (Verified Live on Backend + Web)
+
+#### A.1 Canonical 6-Category Vehicle Catalog (Supersedes Older 7-Tier Table in Part 1)
+- **Authoritative Source:** `src/lib/anyrollerVehicleAndFare.ts` and `ANDROID_DRIVER_STACKED_AND_CATALOG_SYNC_SPEC.md`.
+- The older `"executive"` category from Part 1 has been **retired/merged** into the **6 canonical categories** below. Ensure `VehicleCategoryConfig` and category pickers use ONLY these 6 canonical IDs:
+  1. `"standard"` → **Standard** (4 seats, `1.0x`)
+  2. `"electric"` → **Electric (EV)** (4 seats, `1.05x`)
+  3. `"luxury"` → **Luxur** (4 seats, `1.5x` — note canonical display label is **`Luxur`**)
+  4. `"6seater"` → **6-Seater / XL** (6 seats, `1.35x`)
+  5. `"8seater"` → **8-Seater** (8 seats, `1.65x`)
+  6. `"wav"` → **Wheelchair (WAV)** (4 seats, `1.2x`)
+- Legacy compatibility: if any older profile contains `"executive"` or `"saloon"` or `"estate"`, normalize `"executive"` → `"luxury"` and `"saloon"`/`"estate"` → `"standard"` when saving to `users/{uid}` and `live_tracking/{uid}.vehicleCategories`.
+
+#### A.2 Driver Monetization & Tier Pricing Parity (LIVE NOW)
+- **Standard Driver Tier:** `12%` platform commission (or live Admin override in `platform_config/global_tiers`).
+- **Gold Driver Tier (`driver_gold`):** **`£49.00/mo`** (updated from legacy `£49.99`), **`10%` platform commission**, includes **Bookkeeping Pro FREE** (`hasBookkeepingPro` automatically granted while active).
+- **Standalone Driver Bookkeeping Pro Add-on (`driver_bookkeeping_pro`):** **`£10.00/yr`** (annual subscription via `POST /api/create-checkout-session` with `planId: "driver_bookkeeping_pro"`).
+- Always read live tier prices and commission overrides from `platform_config/global_tiers` (falling back to the defaults above only if missing).
+
+#### A.3 Phase 1 Portal Access, Driver Role Parity & Launch Gating (`LOCKED` — December 9, 2026)
+- **Driver Role Recognition Parity (`R1-01`):** Backend & web now uniformly recognize ALL of the following as valid AnyRoller driver accounts:
+  - `role` in `["driver", "fleet_driver", "taxi_driver"]`
+  - `accountType == "driver"`
+  - `isDriver == true`
+  - `capabilities` containing `"driver"`, `"fleet_driver"`, or `"taxi_driver"`
+  - **Android Action:** Ensure your Kotlin `UserProfile.isDriverAccount()` check mirrors all 4 checks above so dual-role Trader+Driver accounts and legacy `"taxi_driver"` accounts never get locked out of the Driver Terminal or Driver Earnings.
+- **Launch Mode Gate (`R1-02` — `platform_config/global`):**
+  - Read `taxiPortalMode` (`"active"` | `"coming_soon"` | `"hidden"`), plus legacy fallbacks `taxiComingSoon: Boolean` and `showBookTaxiButton`.
+  - If `taxiPortalMode == "hidden"` or `"coming_soon"` (and user is not `admin`/`super_admin`), display a clean launch-holding screen instead of allowing dispatch/booking actions.
+- **AnyRoller Launch Waitlist API (`R1-03`):**
+  - Direct client Firestore writes to `anyroller_waitlist/{id}` are now **explicitly denied** by `firestore.rules` (Admin read-only).
+  - Any waitlist submission MUST call **`POST /api/anyroller/waitlist`** (`{ email, role?, source? }`, optional `Authorization: Bearer <idToken>`). Never ignore HTTP errors or fake success locally.
+
+#### A.4 Phase 2 Live Tracking Isolation, Driver Preferences & Bounded Listeners (`LOCKED` — December 9, 2026)
+- **Passenger Live Pickup Pin Path Migration (`R2-01` — HIGHEST PRIORITY ANDROID SYNC):**
+  - Passenger live GPS pins now live at ride-scoped **`live_tracking/passenger_${rideId}`** (`{ rideId, passengerId, lat, lng, isPassenger: true, updatedAt }`), completely isolated from driver presence docs (`live_tracking/${driverUid}`).
+  - `firestore.rules` now enforces ride-participant access (`passengerId`, `riderId`, `driverId`, `assignedDriverId`) on `live_tracking/passenger_${rideId}` while strictly protecting dual-role drivers' `live_tracking/${driverUid}` docs from collision.
+  - Backend (`driverAuthorization.ts`, `rideLifecycleCommands.ts`, `anyrollerTerminalSync.ts`, `rideOfferDispatch.ts`) stamps & cleans up `live_tracking/passenger_${rideId}` on accept, stacked-ride promotion, switch-driver, cancellation, completion, and suspension (with temporary legacy mirror only when the passenger is NOT an active dual-role driver).
+  - **Android Action:** Update your driver passenger-pin listener to subscribe to **`live_tracking/passenger_${activeRide.id}`** (detaching on ride end) and NEVER write passenger coordinates to `live_tracking/${uid}`.
+- **Driver Self-Service Preference Rules (`R2-02` & `R2-03`):**
+  - `firestore.rules` (`users/{userId}` `allow update`) now explicitly allows:
+    - `isPetFriendly` (`boolean`)
+    - `requestedVehicleCategories` (`list`, size `1..6`, elements strictly in `['standard', 'electric', 'luxury', '6seater', '8seater', 'wav']`)
+  - Approved `vehicleCategories` and `vehicleCategory` remain strictly Admin-only.
+  - **Android Action:** Safe to write `isPetFriendly` & `requestedVehicleCategories` directly to `users/{uid}` and mirror `isPetFriendly` onto `live_tracking/{uid}`.
+- **Bounded Firestore Listeners (`R2-04`):**
+  - Web listeners are now strictly bounded (`reported_hazards` `limit(50)`, exclusive/broadcast `ride_requests` offers `limit(25)`, ride chat `limit(100)`, ride history `limit(100)`).
+  - **Android Action:** Apply matching `.limit(...)` caps to your Kotlin Firestore listeners to protect Firestore read quotas.
+
+#### A.5 Phase 3 Passenger Journey, Ride Chat Hardening & Receipt Parity (`LOCKED` — December 9, 2026)
+- **Ride Chat Rules, Immutability & Bidirectional Blocklist Enforcement (`R3-02`):**
+  - `firestore.rules` (`ride_requests/{rideId}/chat/{messageId}`) now splits `allow read` (participants + admin) from `allow create` (must set `senderId == request.auth.uid`, valid `text` `1..1000` chars or `imageUrl` `1..2048` chars, AND neither participant appears in the other's `users/{uid}.blockedDrivers` or `blockedPassengers`). Messages are now immutable (`allow update, delete: if isAdmin()`).
+  - Backend `POST /api/chat-push` (`authorizeNotificationRequest` in `src/server/authorization.ts`) now ALSO enforces `blockedDrivers` and `blockedPassengers` bidirectionally (returning HTTP `403` if either party has blocked the other), and WhatsApp fallback deep-links point to `/book-ride`.
+  - **Android Action:** Ensure Kotlin ride chat always sets `senderId = currentUid` on `create` (never updates/deletes messages), validates photo uploads to raster images (`jpeg/png/webp/gif/heic/heif/avif`, `<= 10MB`, no SVG), and handles `PERMISSION_DENIED` / HTTP `403` cleanly when blocked.
+- **Canonical Passenger ID Parity (`R3-01`):**
+  - `POST /api/rides/create` stamps BOTH `riderId` and `passengerId` on every ride; web `DriverTerminal` and `PassengerRideHistory` now consistently resolve `passengerId || riderId || userId` across ride chat pushes and history queries.
+  - **Android Action:** Continue reading `passengerId` with `riderId`/`userId` fallback on incoming `RideRequest` documents so legacy rides remain 100% compatible.
+
+#### A.6 Phase 4 Driver Operations, Real Inbox, Real Analytics, Documents & 12h Fatigue Default (`LOCKED` — December 9, 2026)
+- **Canonical 12-Hour Daily Fatigue Default (`R4-04`):**
+  - `DEFAULT_MAX_DAILY_DRIVER_HOURS` is now uniformly **`12` hours** across backend (`rideFareCalculator.ts`, `rideOfferDispatch.ts`, `rideLifecycleCommands.ts` `/api/driver/metrics/heartbeat`), Web `DriverTerminal.tsx`, `DriverAvailability.tsx`, and Admin `DispatchEngine.tsx` (previously drifted between `12` and `24`).
+  - `DriverTerminal.tsx` now live-hydrates `platform_config/rides.maxDailyDriverHours` on every snapshot update.
+  - **Android Action:** Set `RidePlatformConfig.maxDailyDriverHours` fallback default to **`12`** (not `24`) and ensure `platform_config/rides.maxDailyDriverHours` is applied live to daily online fatigue limits.
+- **Real Driver Inbox & Compliance Alerts (`R4-01`):**
+  - Web `DriverInbox.tsx` now subscribes to bounded `notifications` (`where("userId", "==", uid)`, `orderBy("createdAt", "desc")`, `limit(50)`) plus real derived compliance expiry/rejection alerts from `users/{uid}.verificationDocs` and profile expiry fields, persisting read state (`read`, `isRead`, `readAt`) and deletes to Firestore.
+  - **Android Action:** Ensure Android Inbox reads live `notifications` (bounded `limit(50)`) + derived compliance expiry alerts with zero mock messages.
+- **Real Driver Analytics & Authenticated Smart Pulse (`R4-02`):**
+  - Web `DriverAnalytics.tsx` now reads real `driver_metrics/{uid}` + bounded completed `ride_requests` (`limit(100)`) + `GET /api/rides/demand-zones`, sends `Authorization: Bearer <idToken>` to `POST /api/driver/analytics-pulse`, and shows honest `—` / `"No completed trips yet"` states instead of fabricated KPIs or unearned badges.
+  - **Android Action:** Ensure Android Analytics reads `driver_metrics/{uid}` directly, passes `Authorization: Bearer <idToken>` on `POST /api/driver/analytics-pulse`, and never renders hardcoded fallback KPIs (`4.92`, `94%`, `Top 15% Earner`) for new drivers.
+- **Safe Document Uploads & Insurance Marketplace (`R4-03`):**
+  - Compliance document uploads enforce allowed types (`jpeg`, `png`, `webp`, `heic`, `heif`, `pdf`, `<= 15MB`); `partners` queries are bounded with `limit(25)` and sanitized `https:` tracking URLs.
+
+#### A.7 Phase 5 Driver Earnings, Expenses, Cash-Fee Settlement & Monetization Parity (`LOCKED` — December 9, 2026)
+- **Server-Authoritative Checkout & Trusted Redirects (`R5-01`):**
+  - `POST /api/create-checkout-session` for `driver_gold` (`priceId: "price_driver_gold"`) and `driver_bookkeeping` (`priceId: "price_driver_bookkeeping"`) MUST NOT send client `unit_amount` fields; prices are resolved strictly server-side from `platform_config/rides` & `platform_config/global_tiers`.
+  - Validate returned Stripe Checkout / Connect / Express Dashboard / Fee Settlement URLs against trusted Stripe or app origins before opening a browser/Custom Tab.
+- **Gold & Bookkeeping Subscription Lifecycle Parity (`R5-01`):**
+  - `driver_gold` active/trialing (`cancel_at_period_end: true` still active through `driverCurrentPeriodEnd`) grants Gold commission + FREE Bookkeeping Pro (`driver_gold` `past_due`/`canceled`/`unpaid` revokes both immediately).
+  - Standalone `driver_bookkeeping` supports cancel-at-period-end and reactivation via `POST /api/cancel-subscription` and `POST /api/reactivate-subscription` with `{ subscriptionType: "driver_bookkeeping" }` (and `{ subscriptionType: "driver_gold" }` for Gold).
+- **Driver Expense & Receipt Validation Parity (`firestore.rules:1005-1035`):**
+  - `driver_expenses/{expenseId}` strictly enforces: `amount > 0 && amount <= 50000`, `category` in `['Fuel', 'Maintenance', 'Insurance', 'Tolls', 'Other']`, `date` `8..32` chars (`YYYY-MM-DD`), `notes <= 500`, `receiptUrl <= 200000`, `receiptStoragePath <= 512`, and safe raster image receipt uploads (`jpeg/png/webp/heic/heif`, `<= 5MB`, rejecting SVG/HTML). Stamp `updatedAt: serverTimestamp()` on edits.
+- **Bounded Earnings History & Cash-Fee Settlement Polling (`R5-01`):**
+  - Bound completed rides queries on Driver Earnings (`limit(500)`) and display real effective commission rates (never hardcoded `+12%` trend badges).
+  - On fee settlement return (`/platform-fee-success?session_id=...`), poll `GET /api/driver/fee-settlement-status?session_id=...` (never call locked-down `POST /api/driver/confirm-fee-settlement` which returns HTTP `403`), showing live refresh state & dispatch-cap status (`maxPendingPlatformFeesGbp`) during webhook lag.
+
+#### A.8 Phase 6 AnyRoller Admin ↔ Live App Sync, RBAC & Dispatch Controls (`LOCKED` — December 9, 2026)
+- **Live Admin → `live_tracking/{driverId}` Sync (`R6-01`):**
+  - When Admin approves/updates driver vehicle classes or Pet-Friendly status (`VehicleManagement.tsx`) or overrides Working Zone settings (`ZonesGeofences.tsx`), changes are immediately merged onto `live_tracking/{driverId}` **only when the driver is currently online** (`trackingSnap.exists()`), so online Android/Web drivers pick up updated eligibility immediately without ever marking offline drivers online.
+  - Admin driver lists (`ZonesGeofences`, `VehicleManagement`, `DocumentCompliance`, `DriversList`) now query `/api/admin/anyroller/users?role=driver&limit=300`, guaranteeing dual-role `isDriver: true` accounts are never omitted or crowded out by AnyTrader accounts.
+- **Live Admin Dispatch Policy Toggles (`R6-04`):**
+  - `platform_config/rides.staggeredPriorityMatching` (`boolean`, default `true`) is now enforced server-side in `runFairnessDispatchForRide`: when `true`, runs staggered Wave 1/2 exclusive offers before Wave 3 broadcast; when `false`, broadcasts directly to eligible nearby drivers.
+  - `platform_config/rides.stackedRidesEnabled` (`boolean`, default `true`) is now enforced server-side in `evaluateDriverOfferCandidate`, `getSanitizedNearbyDrivers`, `dispatchRideOffersCommand`, and `runFairnessDispatchForRide` (replaces retired `biddingFallbackEnabled`). When `false`, busy `on_ride` drivers are never offered stacked jobs.
+- **Live Driver Status & Super-Admin Account Deletion Presence Purge (`R6-02`, `R6-03`):**
+  - Admin `DriversList` reads `driver_status/{uid}.online` + `isOnline` + `status` (`"online"` / `"busy"` → `"ON RIDE / BREAK"` badge).
+  - Super-Admin account deletion flows through `POST /api/admin/anyroller/users/:userId/delete`, which revokes Firebase Auth, tombstones/deletes `users/{uid}` & `public_profiles/{uid}`, purges `live_tracking/{uid}` & `driver_status/{uid}`, and writes an `ANYROLLER_USER_DELETED` audit record.
+  - **Android Action:** No breaking Android schema change. Continue reading `live_tracking/{uid}`, `driver_status/{uid}`, and `platform_config/rides`; confirm Android immediately stops going online / accepting offers whenever `driver_status.status == "suspended"`, `isDisabled == true`, or `driverApproved == false`.
+
+#### A.9 December 10, 2026 Reconciliation Update (Full-Platform Walkthrough Sweep & 3-Second Splash Parity)
+- **Zero Breaking Changes to AnyRoller APIs, Firestore Schema, or `firestore.rules`:**
+  - Verified across all `290` mounted Express routes vs `204` client `/api/*` calls (`0` unmatched), `70` web routes, and `firestore.rules`.
+  - **No backend endpoint, payload, pricing, dispatch, or Firestore schema contract from Phases 1–6 (`A.1–A.8`) changed.** All December 10 Admin RBAC closures (`EcosystemAdmin`, `AffiliatesManager`, `AdminReviewsModerationTab`, `AdminSystemToolsTab`, `AdminAlertThresholdsModal`, `AdminFlashDealsAndAiAnalyticsTab`) and AnyTrader-only Fairness/Instant-Match config sync (`imMaxAttempts`, `imAttemptIntervalSeconds`, `fairness_*`) do **not** alter `platform_config/rides`, `live_tracking/passenger_${rideId}`, `live_tracking/${driverUid}`, or AnyRoller driver dispatch.
+- **3-Second Branded Startup Splash Screen Parity (`SplashScreen.tsx`):**
+  - Web startup splash now enforces a minimum **`3000ms`** visible hold (`SPLASH_DURATION_MS = 3000`, `MAX_SPLASH_HOLD_MS = 4500` failsafe) with a smooth 3-second linear progress bar and tap-to-skip before fading into the dashboard once Firebase Auth resolves (`minDurationElapsed && !loading && isAuthReady`).
+  - **Android Action (UX Parity):** Match the `3000ms` minimum branded splash display (`4500ms` max failsafe, tap-to-skip optional) on cold launch so Android Driver and Web feel consistent without flashing past the brand screen.
+- **Driver Terminal Report Road Issue Modal `"?"` Help Action (`DriverTerminal.tsx`):**
+  - Wired the previously inactive `"?"` help button inside the Report Road Issue modal to show an inline non-blocking toast/hint: `"Tap any road hazard icon below to share a live alert with nearby drivers."`
+  - **Android Action (UX Parity):** If the Android Driver App renders a `"?"` help icon in its road-hazard reporting sheet/modal, ensure it displays a matching non-blocking tooltip or snackbar.
+  - **Locked HUD Confirmed Untouched:** Transparent `#2563EB` Heads-Up Navigation HUD styling (`drop-shadow-[0_2px_4px_rgba(255,255,255,0.9)]`, no black box) remains strictly locked and unchanged.
+- **Cross-Portal Overlay & Notification Isolation (`GlobalInstantMatchOverlay.tsx`):**
+  - Web AnyTrader Instant Match emergency overlays are now explicitly suppressed across **all** AnyRoller routes (`/rides`, `/driver`, `/book-ride`, `/my-rides`, `/saved-journeys`) and bounded with `limit(10)`.
+  - **Android Action (Safety Check):** Ensure the standalone Android Driver App ignores any AnyTrader `instant_match_attempts` or trade-job FCM payloads (dual-role Trader+Driver accounts share the same Firebase Auth UID and FCM token pool) and only surfaces AnyRoller ride events (`ride_offer`, `stacked_ride_offer`, `ride_journey_updated`, `ride_tip_added`, `ride_stacked_delayed`, `ride_stacked_promoted`, etc.).
+
+---
+
+### B. UPCOMING CONTRACT CHANGES — 100% RECONCILED (ALL 6 PHASES + DEC 10 SWEEP SHIPPED & LOCKED)
+
+All **6 AnyRoller Pre-Production Audit Phases (`22/22` items)** in `/ANYROLLER_MASTER_AUDIT_MATRIX.md` plus the **December 10, 2026 Full-Platform Walkthrough Sweep & 3-Second Splash Parity** update are now **LIVE & LOCKED**. There are **zero pending backend breaking changes** remaining for the Android Driver App. Reconcile Sections **A.1–A.9** above against `Drivers-App-Android-` to achieve 100% cross-platform parity.
+
+---
+
+### C. Android Reconciliation Status Log
+
+- **2026-12-09 (Phase 1 `LOCKED`):** Updated this handover spec with canonical 6-category catalog (`Luxur` label, `executive` retired), Gold Driver `£49/mo` + Bookkeeping Pro `£10/yr` pricing, Phase 1 live role/portal/waitlist contracts (`R1-01`–`R1-03`), and forward notice of Phases 2–6 contract changes.
+- **2026-12-09 (Phase 2 `LOCKED`):** Promoted **`R2-01` (`live_tracking/passenger_${rideId}`)**, **`R2-02` (`isPetFriendly` rule)**, **`R2-03` (`requestedVehicleCategories` rule)**, and **`R2-04` (bounded listeners)** to **LIVE NOW** — Android agent should migrate the passenger pickup pin listener to `live_tracking/passenger_${activeRide.id}` immediately.
+- **2026-12-09 (Phase 3 `LOCKED`):** Promoted **`R3-02` (ride chat immutability, `senderId` validation, bidirectional `blockedDrivers`/`blockedPassengers` enforcement on `ride_requests/{rideId}/chat` and `/api/chat-push`, and 10MB raster-only photo upload parity)** and **`R3-01` (`passengerId`/`riderId` fallback parity)** to **LIVE NOW**.
+- **2026-12-09 (Phase 4 `LOCKED`):** Promoted **`R4-04` (unified 12h `DEFAULT_MAX_DAILY_DRIVER_HOURS` across backend/web/admin)**, **`R4-01` (live `notifications` + derived compliance alerts Inbox)**, **`R4-02` (real `driver_metrics/{uid}` Analytics + authenticated `/api/driver/analytics-pulse`)**, and **`R4-03` (bounded `partners` + safe compliance uploads)** to **LIVE NOW**.
+- **2026-12-09 (Phase 5 `LOCKED`):** Promoted **`R5-01` (server-authoritative `driver_gold`/`driver_bookkeeping` checkout & grace/`past_due`/cancel parity, `firestore.rules:1005-1035` driver expense & raster receipt validation, bounded `limit(500)` earnings history, trusted Stripe redirect guards, and live webhook-lag fee settlement polling)** to **LIVE NOW**.
+- **2026-12-09 (Phase 6 `LOCKED` — ALL 6 PHASES COMPLETE):** Promoted **`R6-01`–`R6-05` (conditional Admin → `live_tracking/{driverId}` sync for online drivers, live server-side `staggeredPriorityMatching` & `stackedRidesEnabled` dispatch controls, authoritative Super-Admin user deletion presence purge, and AnyRoller Admin RBAC)** to **LIVE NOW**. All 6 AnyRoller Phases (`22/22`) and All 6 AnyTrader Phases (`25/25`) are now **LOCKED** (`192/192` runnable test files, `2,478/2,478` tests passing).
+- **2026-12-10 (Full-Platform Walkthrough Sweep & 3-Second Splash Parity `LOCKED`):** Added Section **`A.9`** confirming **zero breaking changes** to AnyRoller APIs, Firestore schemas, `platform_config/rides`, or `firestore.rules`, and documenting UX parity notes for the **3-second branded startup splash hold** (`3000ms` min / `4500ms` failsafe, optional tap-to-skip), wired **`"?"` help hint inside the Report Road Issue modal** (locked `#2563EB` HUD untouched), and **cross-portal isolation** ignoring AnyTrader `instant_match_attempts` / non-ride FCM payloads on dual-role accounts. Verified across **`193/193` runnable test files (`2,490/2,490` tests passing)**, `compile_applet` clean, `lint_applet` (`0` errors), and `npm run audit:release` (`0` critical failures).
+
+

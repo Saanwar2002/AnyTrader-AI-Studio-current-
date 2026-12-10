@@ -10,21 +10,26 @@ import { CategoryProvider } from "./lib/CategoryProvider";
 import { useAuth } from "./components/AuthProvider";
 import { Toaster, toast } from "sonner";
 import { ReviewReminder } from "./components/ReviewReminder";
-import { PlusCircle, Briefcase, MessageSquare, User as UserIcon, Bell, ChevronRight, PoundSterling, Search, Lock, Loader2 } from "lucide-react";
-import { db, collection, query, where, onSnapshot, collectionGroup, doc, getDoc, setDoc, serverTimestamp } from "@/src/firebase";
+import { PlusCircle, Briefcase, MessageSquare, User as UserIcon, Bell, ChevronRight, PoundSterling, Search, Lock, Loader2, ShieldAlert, LogOut } from "lucide-react";
+import { db, collection, query, where, onSnapshot, collectionGroup, doc, getDoc, setDoc, serverTimestamp, logout } from "@/src/firebase";
 
 import { PortalProvider, usePortal } from "./lib/PortalContext";
 import {
+  canAccessGothamHousingPortal,
+  isAccountSuspended,
   isAdminAccount,
   isAnyRollerDriverAccount,
   isConsultancyAccount,
   isEcosystemManagerAccount,
   isPropertyBusinessAccount,
   isTradeProviderAccount,
+  resolveAnyRollerPortalMode,
+  shouldRenderDriverEarningsOnBilling,
 } from "./lib/accountRoles";
 import { resolveBookkeepingRoleGroup } from "./lib/bookkeepingCore";
 import { isIncompleteBusinessTeamStubProfile } from "./lib/invitationOnboarding";
 import PlatformSwitcher from "./components/shared/PlatformSwitcher";
+import { TaxiComingSoonModal } from "./components/shared/TaxiComingSoonModal";
 import { AppUpdateModal } from "./components/common/AppUpdateModal";
 import { ShareViewModal } from "./components/ShareViewModal";
 import { ShareType } from "./utils/shareUtils";
@@ -346,13 +351,7 @@ function hasRoleAccess(profile: any, allowed: RoleGroup): boolean {
     case "driver":
       return isAdminUser || isAnyRollerDriverAccount(profile);
     case "corporate":
-      return (
-        isEcosystemUser ||
-        isPropertyBusinessAccount(profile) ||
-        ["landlord", "property_manager", "estate_agent"].includes(role) ||
-        profile.hasLandlordPro === true ||
-        caps.some((c) => ["landlord", "property_manager", "estate_agent"].includes(c))
-      );
+      return canAccessGothamHousingPortal(profile);
     default:
       return false;
   }
@@ -363,6 +362,57 @@ function RoleRoute({ allowed, children }: { allowed: RoleGroup; children: React.
   if (!hasRoleAccess(profile, allowed)) {
     return <Navigate to="/" replace />;
   }
+  return children;
+}
+
+function BillingRoute() {
+  const { profile } = useAuth();
+  const { activePortal, activeRole } = usePortal();
+  return shouldRenderDriverEarningsOnBilling(profile, activePortal, activeRole) ? (
+    <DriverEarnings />
+  ) : (
+    <BillingManager />
+  );
+}
+
+function AnyRollerPortalRoute({
+  platformConfig,
+  children,
+}: {
+  platformConfig: any;
+  children: React.ReactElement;
+}) {
+  const { profile } = useAuth();
+  const { switchPortal } = usePortal();
+  const navigate = useNavigate();
+
+  if (isAdminAccount(profile)) {
+    return children;
+  }
+
+  const mode = resolveAnyRollerPortalMode(platformConfig);
+  if (mode === "hidden") {
+    return <Navigate to="/" replace />;
+  }
+
+  if (mode === "coming_soon") {
+    const handleReturnToAnyTrader = () => {
+      switchPortal("anytrader");
+      navigate("/", { replace: true });
+    };
+    return (
+      <div className="min-h-[70vh] flex items-center justify-center p-4">
+        <TaxiComingSoonModal
+          isOpen={true}
+          onClose={handleReturnToAnyTrader}
+          onExploreTrades={handleReturnToAnyTrader}
+          customTitle={platformConfig?.taxiComingSoonTitle || undefined}
+          customMessage={platformConfig?.taxiComingSoonMessage || undefined}
+        />
+      </div>
+    );
+  }
+
   return children;
 }
 
@@ -419,7 +469,7 @@ export default function App() {
 
   // Maintenance Mode Check
   const isMaintenanceMode = platformConfig?.maintenanceMode;
-  const isAdmin = profile?.role === "admin";
+  const isAdmin = isAdminAccount(profile);
 
   if (isMaintenanceMode && !isAdmin) {
     return (
@@ -429,17 +479,57 @@ export default function App() {
             <Lock className="w-10 h-10 text-red-600" />
           </div>
           <div className="space-y-2">
-            <h1 className="text-3xl font-black text-slate-900">System Maintenance</h1>
-            <p className="text-slate-500">
+            <h1 className="text-3xl font-black text-black">System Maintenance</h1>
+            <p className="text-black/80">
               AnyTrader is currently undergoing scheduled maintenance to improve our services. 
               We'll be back online shortly.
             </p>
           </div>
           <div className="p-4 bg-slate-50 rounded-2xl border border-black">
-            <p className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-1">Status</p>
-            <p className="text-sm font-bold text-slate-700">Offline for Improvements</p>
+            <p className="text-xs font-bold text-black/60 uppercase tracking-widest mb-1">Status</p>
+            <p className="text-sm font-bold text-black">Offline for Improvements</p>
           </div>
-          <p className="text-[10px] text-slate-400">Thank you for your patience.</p>
+          <p className="text-[10px] text-black/60">Thank you for your patience.</p>
+        </div>
+      </div>
+    );
+  }
+
+  // Suspended / Disabled Account Gate (Persona F — clear UX instead of silent API 403s)
+  if (user && profile && isAccountSuspended(profile)) {
+    const suspensionReason =
+      String(profile.suspendedReason || profile.suspensionReason || "").trim() ||
+      "Your account has been temporarily suspended by our Trust & Safety team.";
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4">
+        <div className="max-w-md w-full bg-white p-8 rounded-2xl border border-black shadow-xl text-center space-y-5">
+          <div className="w-16 h-16 bg-red-50 rounded-2xl border border-black flex items-center justify-center mx-auto">
+            <ShieldAlert className="w-8 h-8 text-red-600" />
+          </div>
+          <div className="space-y-2">
+            <h1 className="text-2xl font-black text-black">Account Suspended</h1>
+            <p className="text-sm font-medium text-black">{suspensionReason}</p>
+          </div>
+          <div className="p-4 bg-slate-50 rounded-xl border border-black text-left space-y-1">
+            <p className="text-[11px] font-black uppercase tracking-wider text-black">Need to appeal or review?</p>
+            <p className="text-xs text-black">
+              Contact AnyTrader Trust &amp; Safety at{" "}
+              <a href="mailto:support@anytrader.co.uk" className="font-bold underline text-blue-700">
+                support@anytrader.co.uk
+              </a>{" "}
+              with your registered email ({user.email || profile.email || "account email"}).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              void logout();
+            }}
+            className="w-full py-3 px-4 bg-black text-white font-bold text-sm rounded-xl border border-black hover:bg-slate-800 transition-colors flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" />
+            Sign Out
+          </button>
         </div>
       </div>
     );
@@ -522,7 +612,7 @@ export default function App() {
                 <Route path="profile/:id" element={<PublicProfile />} />
                 <Route path="availability" element={<RoleRoute allowed="trader"><Availability /></RoleRoute>} />
                 <Route path="analytics" element={<Analytics />} />
-                <Route path="billing" element={(profile?.role === "driver" || profile?.role === "fleet_driver") ? <DriverEarnings /> : <BillingManager />} />
+                <Route path="billing" element={<BillingRoute />} />
                 <Route path="site-visits" element={<SiteVisitWorkspace />} />
                 <Route path="bookkeeping" element={<RoleRoute allowed="bookkeeping"><BookkeepingWorkspace /></RoleRoute>} />
                 <Route path="consultancy/bookkeeping" element={<RoleRoute allowed="bookkeeping"><BookkeepingWorkspace /></RoleRoute>} />
@@ -538,14 +628,14 @@ export default function App() {
                 <Route path="job/:id" element={<JobDetails />} />
                 <Route path="job/:id/timeline" element={<JobTimeline />} />
                 
-                {/* AnyRoller specific routes inside Layout */}
-                <Route path="driver-terminal" element={<RoleRoute allowed="driver"><DriverTerminal /></RoleRoute>} />
+                {/* AnyRoller specific routes inside Layout (guarded by taxiPortalMode) */}
+                <Route path="driver-terminal" element={<AnyRollerPortalRoute platformConfig={platformConfig}><RoleRoute allowed="driver"><DriverTerminal /></RoleRoute></AnyRollerPortalRoute>} />
                 <Route path="driver-return" element={<Navigate to="/driver-terminal" replace />} />
                 <Route path="driver-dashboard" element={<Navigate to="/billing" replace />} />
-                <Route path="book-ride" element={<PassengerBooking />} />
-                <Route path="my-rides" element={<PassengerRideHistory />} />
-                <Route path="saved-journeys" element={<SavedJourneys />} />
-                <Route path="platform-fee-success" element={<PlatformFeeSuccess />} />
+                <Route path="book-ride" element={<AnyRollerPortalRoute platformConfig={platformConfig}><PassengerBooking /></AnyRollerPortalRoute>} />
+                <Route path="my-rides" element={<AnyRollerPortalRoute platformConfig={platformConfig}><PassengerRideHistory /></AnyRollerPortalRoute>} />
+                <Route path="saved-journeys" element={<AnyRollerPortalRoute platformConfig={platformConfig}><SavedJourneys /></AnyRollerPortalRoute>} />
+                <Route path="platform-fee-success" element={<AnyRollerPortalRoute platformConfig={platformConfig}><PlatformFeeSuccess /></AnyRollerPortalRoute>} />
 
                 <Route path="login" element={<PostLoginRedirect />} />
                 <Route path="*" element={<Navigate to="/" replace />} />

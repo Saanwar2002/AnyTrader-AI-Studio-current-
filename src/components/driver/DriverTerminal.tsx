@@ -68,11 +68,16 @@ import {
 } from "lucide-react";
 import { isUserAccountSuspended } from "@/src/lib/rideAccountGuards";
 import {
+  buildPassengerLiveTrackingDocId,
+  DEFAULT_MAX_DAILY_DRIVER_HOURS,
   getVehicleCategoryMeta,
   normalizeVehicleCategoryId,
+  resolveMaxDailyDriverHours,
   resolveUnifiedWaitPolicy,
   resolveVehicleMultipliers,
 } from "@/src/lib/anyrollerVehicleAndFare";
+import { openSafeExternalUrl } from "@/src/lib/safeExternalUrl";
+import { buildExternalNavigationUrl } from "@/src/lib/driverOperationalHelpers";
 import {
   GoogleMap,
   useJsApiLoader,
@@ -100,6 +105,7 @@ import {
   getDoc,
   addDoc,
   orderBy,
+  limit,
   arrayUnion,
 } from "@/src/firebase";
 import { playSound } from "@/src/lib/sound";
@@ -845,6 +851,7 @@ export default function DriverTerminal() {
     const q = query(
       collection(db, "reported_hazards"),
       where("expiresAt", ">", today),
+      limit(50),
     );
     const unsub = onSnapshot(
       q,
@@ -958,7 +965,7 @@ export default function DriverTerminal() {
     goldCommissionRate: 0.10,
     fixedTripFee: 0,
     goldFixedTripFee: 0,
-    maxDailyDriverHours: 24,
+    maxDailyDriverHours: DEFAULT_MAX_DAILY_DRIVER_HOURS,
   });
   const [ridesConfigDoc, setRidesConfigDoc] = useState<Record<string, any> | null>(null);
   const [globalTiersDoc, setGlobalTiersDoc] = useState<Record<string, any> | null>(null);
@@ -1011,28 +1018,33 @@ export default function DriverTerminal() {
     lng: number;
   } | null>(null);
 
-  // Listen for passenger live tracking
+  // Listen for passenger live tracking (ride-scoped doc avoids dual-role driver presence collision)
   useEffect(() => {
-    if (!activeRide?.userId) {
+    const passengerTrackDocId = activeRide?.id
+      ? buildPassengerLiveTrackingDocId(activeRide.id)
+      : "";
+    if (!passengerTrackDocId) {
       setPassengerPos(null);
       return;
     }
     const unsub = onSnapshot(
-      doc(db, "live_tracking", activeRide.userId),
+      doc(db, "live_tracking", passengerTrackDocId),
       (snapshot) => {
         if (snapshot.exists()) {
           const data = snapshot.data();
-          if (data.lat && data.lng) {
+          if (typeof data.lat === "number" && typeof data.lng === "number") {
             setPassengerPos({ lat: data.lat, lng: data.lng });
           }
+        } else {
+          setPassengerPos(null);
         }
       },
       (error) => {
-        console.error("Error in passenger live tracking listener:", error);
+        console.warn("Passenger live tracking listener notice:", error);
       }
     );
     return () => unsub();
-  }, [activeRide?.userId]);
+  }, [activeRide?.id]);
 
   const mapCenterRef = useRef(mapCenter);
   const [mapInstance, setMapInstance] = useState<google.maps.Map | null>(null);
@@ -1091,6 +1103,10 @@ export default function DriverTerminal() {
     summary: string;
     fareDeltaGbp?: number;
     newFare?: number;
+  } | null>(null);
+  const [externalNavFallback, setExternalNavFallback] = useState<{
+    navApp: string;
+    url: string;
   } | null>(null);
   const [recalcCount, setRecalcCount] = useState<number>(0);
   const recalcCountRef = useRef<number>(0);
@@ -1727,55 +1743,21 @@ export default function DriverTerminal() {
   ]);
 
   const handleStartExternalNavigation = () => {
-    if (!activeRide) return;
+    const built = buildExternalNavigationUrl({
+      navApp: profile?.defaultNavApp || "Google Maps",
+      rideState,
+      activeRide,
+      currentLegIndex,
+    });
+    if (!built) return;
 
-    const navApp = profile?.defaultNavApp || "Google Maps";
-    let url = "";
-
-    const destLat = rideState === "en_route_pickup" ? activeRide.pickupLat : activeRide.dropoffLat;
-    const destLng = rideState === "en_route_pickup" ? activeRide.pickupLng : activeRide.dropoffLng;
-    
-    if (!destLat || !destLng) return;
-
-    if (navApp === "Waze") {
-      url = `https://waze.com/ul?ll=${destLat},${destLng}&navigate=yes`;
-    } else if (navApp === "Apple Maps") {
-      url = `http://maps.apple.com/?daddr=${destLat},${destLng}&dirflg=d`;
+    const opened = openSafeExternalUrl(built.url);
+    if (!opened) {
+      setExternalNavFallback(built);
+      toast.info(`Popups blocked — tap "Open ${built.navApp}" below to launch navigation.`);
     } else {
-      url = "https://www.google.com/maps/dir/?api=1";
-      if (rideState === "en_route_pickup") {
-        url += `&destination=${activeRide.pickupLat},${activeRide.pickupLng}`;
-      } else if (rideState === "in_progress") {
-        url += `&destination=${activeRide.dropoffLat},${activeRide.dropoffLng}`;
-        // Add waypoints if there are stops and we haven't passed them
-        if (
-          activeRide.stops &&
-          activeRide.stops.length > 0 &&
-          currentLegIndex < activeRide.stops.length
-        ) {
-          const remainingStops = activeRide.stops.slice(currentLegIndex);
-          const waypoints = remainingStops
-            .map((stop: any) =>
-              stop.coords ? `${stop.coords.lat},${stop.coords.lng}` : "",
-            )
-            .filter(Boolean)
-            .join("|");
-          if (waypoints) {
-            url += `&waypoints=${waypoints}`;
-          }
-        }
-      } else {
-        return;
-      }
-      url += "&travelmode=driving";
-    }
-
-    const navWin = window.open(url, "_blank", "noopener,noreferrer");
-    externalNavWindowRef.current = navWin;
-    if (!navWin) {
-      toast.info(`Open ${navApp} to start turn-by-turn navigation.`);
-    } else {
-      toast.success(`Starting ${navApp}...`);
+      setExternalNavFallback(null);
+      toast.success(`Starting ${built.navApp}...`);
     }
   };
 
@@ -2407,6 +2389,7 @@ export default function DriverTerminal() {
             surgeMultiplierValue: data.surgeMultiplierValue
               ? Number(data.surgeMultiplierValue)
               : prev.surgeMultiplierValue,
+            maxDailyDriverHours: resolveMaxDailyDriverHours(data.maxDailyDriverHours),
           }));
         }
       },
@@ -2609,11 +2592,13 @@ export default function DriverTerminal() {
       collection(db, "ride_requests"),
       where("status", "==", "offered"),
       where("assignedDriverId", "==", user.uid),
+      limit(25),
     );
     const qBroadcast = query(
       collection(db, "ride_requests"),
       where("status", "==", "pending"),
       where("offeredDriverIds", "array-contains", user.uid),
+      limit(25),
     );
 
     const unsubExclusive = onSnapshot(
@@ -3018,7 +3003,7 @@ export default function DriverTerminal() {
       const mDoc = await getDoc(doc(db, "driver_metrics", user.uid));
       if (mDoc.exists()) {
         const secs = mDoc.data().onlineSecondsToday || 0;
-        const max = fareConfig.maxDailyDriverHours || 24;
+        const max = resolveMaxDailyDriverHours(fareConfig.maxDailyDriverHours);
         if (secs / 3600 >= max) {
           toast.error("Safety Limit Reached", {
             description: `You cannot go online. You have reached your daily maximum of ${max} hours.`,
@@ -3149,7 +3134,7 @@ export default function DriverTerminal() {
             const metricsData = await res.json().catch(() => null);
             if (metricsData?.limitReached) {
               toast.error("Safety Limit Reached", {
-                description: `You have reached the maximum allowed driving time of ${metricsData.maxDailyDriverHours || fareConfig.maxDailyDriverHours || 24} hours.`,
+                description: `You have reached the maximum allowed driving time of ${resolveMaxDailyDriverHours(metricsData.maxDailyDriverHours ?? fareConfig.maxDailyDriverHours)} hours.`,
               });
               setIsOnline(false);
               updateDoc(doc(db, "live_tracking", user.uid), {
@@ -3840,7 +3825,9 @@ export default function DriverTerminal() {
       });
       setIncomingPopupMessage(null);
       // Trigger remote FCM push notification to passenger
-      if (activeRide.userId) {
+      const recipientPassengerId =
+        activeRide.passengerId || (activeRide as any).riderId || activeRide.userId;
+      if (recipientPassengerId) {
         const token = await user.getIdToken().catch(() => null);
         if (token) {
           fetch("/api/chat-push", {
@@ -3850,18 +3837,23 @@ export default function DriverTerminal() {
               Authorization: `Bearer ${token}`,
             },
             body: JSON.stringify({
-              recipientId: activeRide.userId,
+              recipientId: recipientPassengerId,
               title: "New Message from Driver",
               body: replyText,
               rideId: activeRide.id,
               type: "chat",
               channelId: "ride_chat_updates",
             })
-          }).catch(err => console.error("FCM API error:", err));
+          })
+            .then((res) => {
+              if (!res.ok) console.warn("Driver quick-reply push failed:", res.status);
+            })
+            .catch(err => console.error("FCM API error:", err));
         }
       }
     } catch (err) {
       console.error("Failed to send quick reply", err);
+      toast.error("Could not send quick reply.");
     }
   };
 
@@ -3930,6 +3922,7 @@ export default function DriverTerminal() {
     const q = query(
       collection(db, "ride_requests", activeRide.id, "chat"),
       orderBy("createdAt", "asc"),
+      limit(100),
     );
 
     const unsub = onSnapshot(q, (snapshot) => {
@@ -4421,7 +4414,9 @@ export default function DriverTerminal() {
         console.error("Failed to sync arrival:", err);
       }
       
-      if (rideToUpdate.userId) {
+      const arrivalRecipientId =
+        rideToUpdate.passengerId || (rideToUpdate as any).riderId || rideToUpdate.userId;
+      if (arrivalRecipientId) {
         const pushToken = await user.getIdToken().catch(() => null);
         if (pushToken) {
           fetch("/api/chat-push", {
@@ -4431,14 +4426,18 @@ export default function DriverTerminal() {
               Authorization: `Bearer ${pushToken}`,
             },
             body: JSON.stringify({
-              recipientId: rideToUpdate.userId,
+              recipientId: arrivalRecipientId,
               title: "Driver Arrived",
               body: "Your driver is outside the pickup location",
               rideId: rideToUpdate.id,
               type: "ride_update",
               channelId: "ride_chat_updates"
             })
-          }).catch(err => console.error("FCM API error:", err));
+          })
+            .then((res) => {
+              if (!res.ok) console.warn("Arrival push failed:", res.status);
+            })
+            .catch(err => console.error("FCM API error:", err));
         }
       }
     }
@@ -4456,7 +4455,9 @@ export default function DriverTerminal() {
       setQuickMessageCooldown(120);
       toast.success("Sent");
 
-      if (activeRide.userId) {
+      const recipientPassengerId =
+        activeRide.passengerId || (activeRide as any).riderId || activeRide.userId;
+      if (recipientPassengerId) {
         const token = await user.getIdToken().catch(() => null);
         if (token) {
           fetch("/api/chat-push", {
@@ -4466,14 +4467,18 @@ export default function DriverTerminal() {
               Authorization: `Bearer ${token}`,
             },
             body: JSON.stringify({
-              recipientId: activeRide.userId,
+              recipientId: recipientPassengerId,
               title: "New Message from Driver",
               body: text,
               rideId: activeRide.id,
               type: "chat",
               channelId: "ride_chat_updates",
             })
-          }).catch(err => console.error("FCM API error:", err));
+          })
+            .then((res) => {
+              if (!res.ok) console.warn("Driver quick-message push failed:", res.status);
+            })
+            .catch(err => console.error("FCM API error:", err));
         }
       }
     } catch (err) {
@@ -6038,7 +6043,12 @@ export default function DriverTerminal() {
                   activeRide?.passengerName || activeRide?.name || "Passenger"
                 }
                 otherPartyPhone={activeRide?.passengerPhone || undefined}
-                passengerId={activeRide?.passengerId}
+                passengerId={
+                  activeRide?.passengerId ||
+                  (activeRide as any)?.riderId ||
+                  activeRide?.userId ||
+                  undefined
+                }
                 canSendSMS={
                   rideState === "waiting" && elapsedWaitSeconds >= freeWaitSeconds
                 }
@@ -8877,6 +8887,52 @@ export default function DriverTerminal() {
           </motion.div>
         )}
       </AnimatePresence>
+      {externalNavFallback && activeRide && rideState !== "idle" && activeTab === "home" && (
+        <div className="fixed left-4 right-4 z-[95] bottom-[calc(176px+env(safe-area-inset-bottom,0px))] flex justify-center pointer-events-none">
+          <div className="w-full max-w-md bg-[#1A1A1E] border border-white/20 rounded-2xl px-3.5 py-2.5 shadow-2xl pointer-events-auto flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-[10px] font-black uppercase tracking-wider text-amber-400">
+                External Navigation Ready
+              </p>
+              <p className="text-xs font-bold text-white truncate">
+                Popup blocked — launch {externalNavFallback.navApp} directly
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <a
+                href={externalNavFallback.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setExternalNavFallback(null)}
+                className="px-3 py-1.5 rounded-xl bg-[#00D26A] text-black border border-black text-[11px] font-black uppercase tracking-wider"
+              >
+                Open {externalNavFallback.navApp}
+              </a>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(externalNavFallback.url).then(
+                    () => toast.success("Navigation link copied"),
+                    () => toast.error("Could not copy link")
+                  );
+                }}
+                aria-label="Copy navigation link"
+                className="p-1.5 rounded-xl bg-[#252529] border border-white/20 text-white hover:bg-[#333338]"
+              >
+                <Copy className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setExternalNavFallback(null)}
+                aria-label="Dismiss navigation link"
+                className="p-1.5 rounded-xl bg-[#252529] border border-white/20 text-[#A1A1AA] hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {/* Bottom Status Widget (Sticky Floating above global nav) */}
       {rideState === "idle" && activeTab === "home" && (
         <div className="fixed left-0 right-0 px-4 z-50 pointer-events-none flex flex-col items-center gap-2" style={{ bottom: "calc(84px + env(safe-area-inset-bottom, 0px))" }}>
@@ -9005,7 +9061,14 @@ export default function DriverTerminal() {
                 <h3 className="text-[22px] font-medium text-[#1A1A1E] tracking-tight mx-auto -ml-2">
                   Report road issue
                 </h3>
-                <button className="w-6 h-6 flex items-center justify-center text-[#1A1A1E] border-[1.5px] border-[#1A1A1E] rounded-full">
+                <button
+                  type="button"
+                  onClick={() =>
+                    toast.info("Tap any road hazard icon below to share a live alert with nearby drivers.")
+                  }
+                  aria-label="Road issue reporting help"
+                  className="w-6 h-6 flex items-center justify-center text-[#1A1A1E] border-[1.5px] border-[#1A1A1E] rounded-full hover:bg-gray-100 transition-colors"
+                >
                   <span className="font-bold text-[13px]">?</span>
                 </button>
               </div>

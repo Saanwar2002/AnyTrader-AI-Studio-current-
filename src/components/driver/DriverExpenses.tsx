@@ -58,6 +58,12 @@ import {
   type DriverBookkeepingAccess,
   type LiveDriverPricingConfig,
 } from "@/src/lib/driverPricingAndBookkeeping";
+import { isTrustedStripeOrAppRedirectUrl } from "@/src/lib/billingSubscriptionHelpers";
+import {
+  ALLOWED_DRIVER_EXPENSE_CATEGORIES,
+  validateDriverExpenseInput,
+  validateDriverReceiptFile,
+} from "@/src/lib/driverExpenseValidation";
 
 const CATEGORY_COLORS: Record<string, string> = {
   Fuel: "#3B82F6",
@@ -424,8 +430,10 @@ export default function DriverExpenses({
         throw new Error(data.error || "Unable to start Stripe Checkout.");
       }
       setShowProModal(false);
-      if (data.url) {
+      if (data.url && isTrustedStripeOrAppRedirectUrl(data.url, window.location.origin)) {
         window.location.href = data.url;
+      } else if (data.url) {
+        toast.error("Blocked unexpected checkout redirect URL. Please try again.");
       } else if (data.mock) {
         toast.success(
           isGold
@@ -481,8 +489,10 @@ export default function DriverExpenses({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 5 * 1024 * 1024) {
-      toast.error("Receipt image too large. Max 5MB.");
+    const validation = validateDriverReceiptFile(file);
+    if (!validation.valid) {
+      toast.error(validation.error || "Invalid receipt photo.");
+      e.target.value = "";
       return;
     }
 
@@ -498,10 +508,27 @@ export default function DriverExpenses({
   };
 
   const handleSaveExpense = async () => {
-    const numericAmount = Number(amount);
-    if (!user || !amount || !Number.isFinite(numericAmount) || numericAmount <= 0 || numericAmount > 50000) {
-      toast.error("Please enter a valid amount between £0.01 and £50,000.");
+    if (!user) return;
+
+    const preCheck = validateDriverExpenseInput({
+      amount,
+      category,
+      date,
+      notes,
+      receiptUrl: existingReceiptUrl,
+      receiptStoragePath: existingReceiptStoragePath,
+    });
+    if (!preCheck.valid) {
+      toast.error(preCheck.error || "Please check your expense details.");
       return;
+    }
+
+    if (pendingReceiptFile) {
+      const receiptCheck = validateDriverReceiptFile(pendingReceiptFile);
+      if (!receiptCheck.valid) {
+        toast.error(receiptCheck.error || "Invalid receipt photo.");
+        return;
+      }
     }
 
     setIsSubmitting(true);
@@ -521,21 +548,28 @@ export default function DriverExpenses({
         receiptStoragePath = uploadedUrl.startsWith("https://") ? storagePath : null;
       }
 
-      const payload: Record<string, any> = {
-        amount: Math.round(numericAmount * 100) / 100,
+      const finalValidation = validateDriverExpenseInput({
+        amount,
         category,
         date,
-        notes: notes.trim().slice(0, 500),
-      };
-      if (receiptUrl) {
-        payload.receiptUrl = receiptUrl;
-      }
-      if (receiptStoragePath) {
-        payload.receiptStoragePath = receiptStoragePath;
+        notes,
+        receiptUrl,
+        receiptStoragePath,
+      });
+      if (!finalValidation.valid || !finalValidation.payload) {
+        toast.error(finalValidation.error || "Please check your expense details.");
+        return;
       }
 
+      const payload: Record<string, any> = {
+        ...finalValidation.payload,
+      };
+
       if (editingExpenseId) {
-        await updateDoc(doc(db, "driver_expenses", editingExpenseId), payload);
+        await updateDoc(doc(db, "driver_expenses", editingExpenseId), {
+          ...payload,
+          updatedAt: serverTimestamp(),
+        });
         toast.success("Expense updated");
       } else {
         await addDoc(collection(db, "driver_expenses"), {
@@ -1322,7 +1356,7 @@ export default function DriverExpenses({
               </div>
 
               <div className="flex overflow-x-auto gap-2 pb-3 pt-1 px-1 no-scrollbar">
-                {["Fuel", "Maintenance", "Insurance", "Tolls", "Other"].map((cat) => {
+                {ALLOWED_DRIVER_EXPENSE_CATEGORIES.map((cat) => {
                   const isActive = category === cat;
                   return (
                     <button
@@ -1382,7 +1416,7 @@ export default function DriverExpenses({
                     <p className="text-[#0a84ff] text-sm font-bold relative cursor-pointer active:opacity-80 mt-0.5">
                       <input
                         type="file"
-                        accept="image/*"
+                        accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
                         onChange={handleFileUpload}
                         className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
                       />

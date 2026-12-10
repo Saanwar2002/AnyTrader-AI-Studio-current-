@@ -93,18 +93,27 @@ export default defineConfig(({mode}) => {
               }
             },
             {
-              urlPattern: /^https:\/\/firebasestorage\.googleapis\.com\/.*/i,
+              // Only cache explicitly public storage.rules prefixes (avatars, portfolio, public_job_media, users/{uid}/public)
+              // with non-opaque HTTP 200 responses and no path traversal.
+              urlPattern: /^https:\/\/firebasestorage\.googleapis\.com\/v0\/b\/[^/]+\/o\/(?:public_job_media|avatars|portfolio|users%2F[^/?#%]+%2Fpublic)%2F(?:(?!%2e%2e|\.\.)[^?#])+(?:\?.*)?$/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'firebase-storage-cache-v1',
+                cacheName: 'firebase-storage-public-cache-v2',
                 expiration: {
-                  maxEntries: 100,
-                  maxAgeSeconds: 60 * 60 * 24 * 30
+                  maxEntries: 60,
+                  maxAgeSeconds: 60 * 60 * 24 * 7
                 },
                 cacheableResponse: {
-                  statuses: [0, 200]
+                  statuses: [200]
                 }
               }
+            },
+            {
+              // CRITICAL: All private Firebase Storage paths (KYC/verifications, property passports, jobs, chats,
+              // disputes, site visits, bookkeeping receipts, video verifications, intelligence) MUST be NetworkOnly
+              // so private media is never persisted across sessions or accounts in CacheStorage.
+              urlPattern: /^https:\/\/(?:firebasestorage\.googleapis\.com|[^/]+\.firebasestorage\.app)\/.*/i,
+              handler: 'NetworkOnly'
             },
             {
               // CRITICAL: All /api/ endpoints must be NetworkOnly so Service Worker never serves stale cached data
@@ -127,6 +136,9 @@ export default defineConfig(({mode}) => {
           // Consolidate tiny shared helper chunks (<35KB) to prevent HTTP request burst limits behind ingress proxies
           experimentalMinChunkSize: 35_000,
           manualChunks(id) {
+            if (id.includes('preload-helper') || id.includes('commonjsHelpers')) {
+              return 'vendor';
+            }
             if (id.includes('node_modules')) {
               if (id.includes('firebase')) return 'vendor-firebase';
               if (id.includes('recharts') || id.includes('d3')) return 'vendor-charts';

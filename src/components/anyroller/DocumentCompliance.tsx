@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from "react";
 import { db, auth, collection, query, where, limit, getDocs } from "@/src/firebase";
-import { ShieldCheck, XCircle, FileText, CheckCircle, Clock } from "lucide-react";
+import { ShieldCheck, XCircle, FileText, CheckCircle, Clock, Lock } from "lucide-react";
 import { toast } from "sonner";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 interface PendingDoc {
   userId: string;
@@ -20,46 +21,69 @@ export default function DocumentCompliance() {
   const [actionDoc, setActionDoc] = useState<PendingDoc | null>(null);
   const [submittingKey, setSubmittingKey] = useState<string | null>(null);
 
+  const { canMutate, isReadOnly } = useAdminCapabilities();
+
+  const extractPendingDocsFromUsers = (driverRows: Array<Record<string, any>>): PendingDoc[] => {
+    const docs: PendingDoc[] = [];
+    for (const data of driverRows) {
+      if (data.verificationDocs && Array.isArray(data.verificationDocs)) {
+        data.verificationDocs.forEach((d: any) => {
+          if (d?.pendingRenewal?.status === "pending") {
+            docs.push({
+              userId: data.id,
+              userName: data.name || "Unknown",
+              userEmail: data.email || "Unknown",
+              type: d.type,
+              fileUrl: d.pendingRenewal.fileUrl || d.fileUrl,
+              status: "pending",
+              isRenewal: true,
+            });
+          } else if (d?.status === "pending") {
+            docs.push({
+              userId: data.id,
+              userName: data.name || "Unknown",
+              userEmail: data.email || "Unknown",
+              type: d.type,
+              fileUrl: d.fileUrl,
+              status: d.status,
+              isRenewal: false,
+            });
+          }
+        });
+      }
+    }
+    return docs;
+  };
+
   const fetchDocs = async () => {
     setLoading(true);
     try {
-      const q = query(
-        collection(db, "users"),
-        where("role", "in", ["driver", "fleet_driver", "taxi_driver"]),
-        limit(100)
-      );
-      const snap = await getDocs(q);
-      const docs: PendingDoc[] = [];
-
-      snap.forEach((docSnap) => {
-        const data = docSnap.data();
-        if (data.verificationDocs && Array.isArray(data.verificationDocs)) {
-          data.verificationDocs.forEach((d: any) => {
-            if (d?.pendingRenewal?.status === "pending") {
-              docs.push({
-                userId: docSnap.id,
-                userName: data.name || "Unknown",
-                userEmail: data.email || "Unknown",
-                type: d.type,
-                fileUrl: d.pendingRenewal.fileUrl || d.fileUrl,
-                status: "pending",
-                isRenewal: true,
-              });
-            } else if (d?.status === "pending") {
-              docs.push({
-                userId: docSnap.id,
-                userName: data.name || "Unknown",
-                userEmail: data.email || "Unknown",
-                type: d.type,
-                fileUrl: d.fileUrl,
-                status: d.status,
-                isRenewal: false,
-              });
-            }
-          });
+      const token = await auth.currentUser?.getIdToken();
+      if (token) {
+        const res = await fetch("/api/admin/anyroller/users?role=driver&limit=300", {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          const payload = await res.json();
+          if (Array.isArray(payload.users)) {
+            setPendingDocs(extractPendingDocsFromUsers(payload.users));
+            setLoading(false);
+            return;
+          }
         }
-      });
-      setPendingDocs(docs);
+      }
+
+      const [byFlagSnap, byRoleSnap] = await Promise.all([
+        getDocs(query(collection(db, "users"), where("isDriver", "==", true), limit(250))),
+        getDocs(query(collection(db, "users"), where("role", "in", ["driver", "fleet_driver", "taxi_driver"]), limit(250))),
+      ]);
+      const merged = new Map<string, Record<string, any>>();
+      for (const snap of [byFlagSnap, byRoleSnap]) {
+        snap.forEach((docSnap) => {
+          merged.set(docSnap.id, { id: docSnap.id, ...(docSnap.data() as any) });
+        });
+      }
+      setPendingDocs(extractPendingDocsFromUsers(Array.from(merged.values())));
     } catch (err) {
       console.error(err);
       toast.error("Failed to load pending compliance documents.");
@@ -73,6 +97,10 @@ export default function DocumentCompliance() {
   }, []);
 
   const handleAction = async (docObj: PendingDoc, newStatus: "approved" | "rejected", reason?: string) => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot approve or reject compliance documents.");
+      return;
+    }
     const key = `${docObj.userId}_${docObj.type}`;
     setSubmittingKey(key);
     try {
@@ -175,7 +203,11 @@ export default function DocumentCompliance() {
                      </a>
                   </td>
                   <td className="p-4">
-                     {actionDoc === doc ? (
+                     {isReadOnly ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-bold text-[#A1A1AA] bg-[#252529] px-3 py-1.5 rounded-lg border border-white/20">
+                           <Lock className="w-3 h-3" /> Read-Only
+                        </span>
+                     ) : actionDoc === doc ? (
                         <div className="flex items-center gap-2">
                            <input 
                              type="text" 
@@ -184,15 +216,29 @@ export default function DocumentCompliance() {
                              value={rejectReason}
                              onChange={(e) => setRejectReason(e.target.value)}
                            />
-                           <button onClick={() => handleAction(doc, 'rejected', rejectReason)} className="bg-[#FF3B30] text-white px-2 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider">Submit</button>
+                           <button
+                             disabled={submittingKey === `${doc.userId}_${doc.type}`}
+                             onClick={() => handleAction(doc, 'rejected', rejectReason)}
+                             className="bg-[#FF3B30] text-white px-2 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider disabled:opacity-50"
+                           >
+                             Submit
+                           </button>
                            <button onClick={() => setActionDoc(null)} className="text-[#A1A1AA] hover:text-white"><XCircle className="w-4 h-4" /></button>
                         </div>
                      ) : (
                         <div className="flex items-center gap-2">
-                           <button onClick={() => handleAction(doc, 'approved')} className="bg-[#00D26A]/20 text-[#00D26A] hover:bg-[#00D26A] hover:text-[#0D0D0F] px-4 py-2 rounded-xl text-xs font-black uppercase tracking-widest transition-colors flex items-center gap-1">
+                           <button
+                             disabled={submittingKey === `${doc.userId}_${doc.type}`}
+                             onClick={() => handleAction(doc, 'approved')}
+                             className="bg-[#00D26A]/20 text-[#00D26A] hover:bg-[#00D26A] hover:text-[#0D0D0F] px-4 py-2 rounded-xl text-xs font-black uppercase tracking-widest transition-colors flex items-center gap-1 disabled:opacity-50"
+                           >
                               <CheckCircle className="w-3 h-3" /> Approve
                            </button>
-                           <button onClick={() => setActionDoc(doc)} className="bg-[#FF3B30]/20 text-[#FF3B30] hover:bg-[#FF3B30] hover:text-white px-4 py-2 rounded-xl text-xs font-black uppercase tracking-widest transition-colors">
+                           <button
+                             disabled={submittingKey === `${doc.userId}_${doc.type}`}
+                             onClick={() => setActionDoc(doc)}
+                             className="bg-[#FF3B30]/20 text-[#FF3B30] hover:bg-[#FF3B30] hover:text-white px-4 py-2 rounded-xl text-xs font-black uppercase tracking-widest transition-colors disabled:opacity-50"
+                           >
                               Reject
                            </button>
                         </div>

@@ -760,62 +760,39 @@ export async function updateBOMOrderStatus(
 }
 
 /**
- * Step 4B: Property Passport Digital Twin Component Sync
- * Registers installed parts, boiler valves, paint codes, and warranty items directly to the passport
+ * Step 4B: Property Passport Digital Twin Component Sync (P5-01 Server-Authoritative)
+ * Calls POST /api/bom/orders/:orderId/sync-passport so tradespeople, homeowners, and
+ * admins can idempotently register installed parts & maintenance logs on the linked
+ * Property Passport without failing Firestore owner-only client rules.
  */
 export async function syncBOMToPropertyPassport(
   propertyId: string,
-  items: BOMItem[],
+  _items: BOMItem[],
   orderId: string
 ): Promise<number> {
+  if (!orderId || !auth.currentUser) {
+    return 0;
+  }
   try {
-    const propRef = doc(db, "properties", propertyId);
-    const propSnap = await getDoc(propRef);
-
-    if (!propSnap.exists()) return 0;
-
-    const propData = propSnap.data();
-    const existingRegistry = propData.componentRegistry || {};
-    const existingLog = propData.maintenanceLog || [];
-
-    const newInstalledComponents: any[] = [];
-    let updatedPaintCodes = existingRegistry.paintCodes || "";
-
-    items.forEach(item => {
-      if (item.category === "Decorating" && item.name.toLowerCase().includes("paint")) {
-        updatedPaintCodes = updatedPaintCodes ? `${updatedPaintCodes}, ${item.name}` : item.name;
+    const token = await auth.currentUser.getIdToken();
+    const res = await fetch(
+      getApiUrl(`/api/bom/orders/${encodeURIComponent(orderId)}/sync-passport`),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          ...(propertyId ? { propertyId } : {}),
+        }),
       }
-
-      newInstalledComponents.push({
-        id: `comp_${Date.now()}_${item.id}`,
-        name: item.name,
-        category: item.category,
-        sku: item.sku,
-        installedDate: new Date().toISOString().split("T")[0],
-        supplier: item.suggestedSupplier,
-        unitCost: item.unitCost,
-        quantity: item.quantity,
-        warrantyYears: item.category === "Plumbing & Heating" || item.category === "Electrical" ? 5 : 2,
-        orderId
-      });
-    });
-
-    const newLogEntry = {
-      date: new Date().toISOString().split("T")[0],
-      title: `TradeOS AI BOM Materials Installed (${items.length} Parts)`,
-      cost: items.reduce((sum, i) => sum + i.totalCost, 0),
-      orderId,
-      items: items.map(i => `${i.quantity}x ${i.name} [${i.sku || 'N/A'}]`)
-    };
-
-    await updateDoc(propRef, {
-      "componentRegistry.installedParts": [...(existingRegistry.installedParts || []), ...newInstalledComponents],
-      "componentRegistry.paintCodes": updatedPaintCodes,
-      maintenanceLog: [newLogEntry, ...existingLog],
-      lastMaterialsUpdate: serverTimestamp()
-    });
-
-    return newInstalledComponents.length;
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      throw new Error(data?.error || `Failed to sync BOM to Property Passport (${res.status})`);
+    }
+    return Number(data.syncedCount || 0);
   } catch (err) {
     console.error("Failed to sync BOM to Property Passport:", err);
     return 0;

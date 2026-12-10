@@ -254,15 +254,6 @@ export function TraderVideoVerificationCard({
           priceId: "price_video_pro",
           tierName: "Verified Video Pro",
           mode: "subscription",
-          price_data: {
-            currency: "gbp",
-            unit_amount: Math.round(plan.monthlyPrice * 100),
-            recurring: { interval: "month" },
-            product_data: {
-              name: "Verified Video Pro Add-on",
-              description: `Verified video intro badge, priority placement, and +${plan.matchScoreBonus} AI match score boost.`,
-            },
-          },
           successUrl: `${window.location.origin}/profile?video_pro=success`,
           cancelUrl: `${window.location.origin}/profile`,
           metadata: {

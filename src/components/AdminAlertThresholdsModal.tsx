@@ -14,6 +14,7 @@ import {
   ActiveBreachAlert
 } from "../services/adminAlertThresholdService";
 import { cn } from "@/src/lib/utils";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 interface AdminAlertThresholdsModalProps {
   isOpen: boolean;
@@ -26,6 +27,7 @@ export default function AdminAlertThresholdsModal({
   onClose,
   onTestBreachTriggered
 }: AdminAlertThresholdsModalProps) {
+  const { canMutate, isReadOnly } = useAdminCapabilities();
   const [rules, setRules] = useState<ThresholdRuleConfig>(DEFAULT_THRESHOLD_RULES);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -51,6 +53,10 @@ export default function AdminAlertThresholdsModal({
   };
 
   const handleSave = async () => {
+    if (!canMutate) {
+      setStatusMessage({ text: "Read-only admins cannot save alert threshold rules.", type: "error" });
+      return;
+    }
     setSaving(true);
     setStatusMessage(null);
     try {
@@ -379,26 +385,31 @@ export default function AdminAlertThresholdsModal({
         {/* Footer */}
         <div className="p-4 bg-slate-900 border-t border-black flex items-center justify-between">
           <button
-            onClick={() => setRules(DEFAULT_THRESHOLD_RULES)}
-            className="text-xs font-bold text-slate-400 hover:text-white transition-colors"
+            type="button"
+            disabled={!canMutate}
+            onClick={() => canMutate && setRules(DEFAULT_THRESHOLD_RULES)}
+            className="text-xs font-bold text-slate-400 hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
           >
             Reset to Defaults
           </button>
 
           <div className="flex items-center gap-2">
             <button
+              type="button"
               onClick={onClose}
               className="px-4 py-2 bg-slate-800 text-slate-200 font-bold rounded-xl text-xs hover:bg-slate-700 transition-all"
             >
               Cancel
             </button>
             <button
+              type="button"
               onClick={handleSave}
-              disabled={saving}
-              className="px-5 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black rounded-xl text-xs transition-all border border-black shadow-md flex items-center gap-1.5 disabled:opacity-50"
+              disabled={saving || !canMutate}
+              title={isReadOnly ? "Read-only admin access" : "Save threshold rules"}
+              className="px-5 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black rounded-xl text-xs transition-all border border-black shadow-md flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {saving ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-              {saving ? "Saving Rules..." : "Save Threshold Rules"}
+              {saving ? "Saving Rules..." : isReadOnly ? "Read-Only Mode" : "Save Threshold Rules"}
             </button>
           </div>
         </div>

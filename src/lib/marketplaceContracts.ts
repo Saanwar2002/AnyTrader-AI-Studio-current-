@@ -98,6 +98,7 @@ export function formatJobUrgencyLabel(urgency?: string | null, urgencyLabel?: st
 export const CANONICAL_QUOTE_SCOPES = [
   "labor_only",
   "materials_included",
+  "materials_only",
   "custom",
   "full_project",
 ] as const;
@@ -117,6 +118,10 @@ export function normalizeQuoteScope(raw?: unknown): CanonicalQuoteScope {
     case "labor":
     case "labour":
       return "labor_only";
+    case "materials_only":
+    case "materials only":
+    case "supply_only":
+      return "materials_only";
     case "materials_included":
     case "materials_and_labour":
     case "materials_and_labor":
@@ -137,6 +142,10 @@ export function isLabourOnlyScope(raw?: string | null): boolean {
   return normalizeQuoteScope(raw) === "labor_only";
 }
 
+export function isMaterialsOnlyScope(raw?: string | null): boolean {
+  return normalizeQuoteScope(raw) === "materials_only";
+}
+
 export function isCompletePackageScope(raw?: string | null): boolean {
   const norm = normalizeQuoteScope(raw);
   return norm === "full_project" || norm === "materials_included";
@@ -147,6 +156,8 @@ export function formatQuoteScopeLabel(raw?: string | null): string {
   switch (norm) {
     case "labor_only":
       return "Labour Only";
+    case "materials_only":
+      return "Materials Only";
     case "materials_included":
       return "Materials Included";
     case "custom":

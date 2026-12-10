@@ -897,12 +897,38 @@ export interface BehavioralFairnessResult {
   highlights: string[];
 }
 
+export interface FairnessEngineConfig {
+  fairness_jobDistribution?: boolean;
+  fairness_newcomerBoostDays?: number;
+  nowMs?: number;
+}
+
+export function resolveFairnessEngineConfig(config?: Record<string, any> | null): {
+  jobDistributionEnabled: boolean;
+  newcomerBoostDays: number;
+  nowMs: number;
+} {
+  const jobDistributionEnabled = config?.fairness_jobDistribution !== false;
+  const rawBoostDays = Number(config?.fairness_newcomerBoostDays);
+  const newcomerBoostDays =
+    Number.isFinite(rawBoostDays) && rawBoostDays >= 0
+      ? Math.min(365, Math.floor(rawBoostDays))
+      : 30;
+  const nowMs =
+    typeof config?.nowMs === "number" && Number.isFinite(config.nowMs)
+      ? config.nowMs
+      : Date.now();
+  return { jobDistributionEnabled, newcomerBoostDays, nowMs };
+}
+
 export function computeBehavioralAndFairnessScore(
-  trader: Record<string, any> | null | undefined
+  trader: Record<string, any> | null | undefined,
+  fairnessConfig?: FairnessEngineConfig | Record<string, any> | null
 ): BehavioralFairnessResult {
   if (!trader || typeof trader !== "object") {
     return { bonusPoints: 0, responseVelocityScore: 50, highlights: [] };
   }
+  const fairness = resolveFairnessEngineConfig(fairnessConfig);
 
   let bonusPoints = 0;
   let responseVelocityScore = 55; // Honest neutral baseline when no history exists yet
@@ -961,16 +987,21 @@ export function computeBehavioralAndFairnessScore(
     }
   }
 
-  // 4. Fairness rotation dampening + Newcomer discovery boost
+  // 4. Fairness rotation dampening + Newcomer discovery boost (governed by Admin platform_config/global)
   const recentLeads24h = Number(trader.recentLeadsReceived24h ?? 0);
-  if (Number.isFinite(recentLeads24h) && recentLeads24h > 5) {
+  if (fairness.jobDistributionEnabled && Number.isFinite(recentLeads24h) && recentLeads24h > 5) {
     const dampen = Math.min(12, (recentLeads24h - 5) * 2);
     bonusPoints -= dampen;
   }
 
-  if (isTraderFullyVerified(trader) && completedJobs < 3) {
-    bonusPoints += 6;
-    highlights.push("Verified Newcomer Boost");
+  if (fairness.newcomerBoostDays > 0 && isTraderFullyVerified(trader) && completedJobs < 3) {
+    const onboardedMs = parseTimestampToMs(trader.verifiedAt ?? trader.createdAt);
+    const maxAgeMs = fairness.newcomerBoostDays * 24 * 60 * 60 * 1000;
+    const withinNewcomerWindow = onboardedMs === null || fairness.nowMs - onboardedMs <= maxAgeMs;
+    if (withinNewcomerWindow) {
+      bonusPoints += 6;
+      highlights.push("Verified Newcomer Boost");
+    }
   }
 
   return {
@@ -1243,6 +1274,7 @@ export function scoreTraderForJob(
     categoryRelatedTerms?: string[];
     extraRadiusMiles?: number;
     mode?: "strict" | "relaxed";
+    fairnessConfig?: FairnessEngineConfig | Record<string, any> | null;
   }
 ): UnifiedMatchResult {
   const factors: UnifiedMatchFactor[] = [];
@@ -1260,7 +1292,7 @@ export function scoreTraderForJob(
   });
   const jobDate = extractJobDate(job);
   const isCalendarFree = isTraderCalendarAvailableForDate(trader, jobDate);
-  const behavioral = computeBehavioralAndFairnessScore(trader);
+  const behavioral = computeBehavioralAndFairnessScore(trader, options?.fairnessConfig);
 
   // 1. Skill & Category Alignment (25%)
   let skillScore = 0;

@@ -16,9 +16,13 @@ import { calculatePayoutBreakdown, resolveClientCommissionConfig } from "@/src/s
 import { toast } from "sonner";
 import { cn, formatJobLocation } from "@/src/lib/utils";
 import { normalizeQuoteScope } from "@/src/lib/marketplaceContracts";
-import { buildQuickQuoteMilestones, isActiveTraderQuote } from "@/src/lib/jobFeedHelpers";
+import { buildQuoteMilestonesForDepositTerm, isActiveTraderQuote } from "@/src/lib/jobFeedHelpers";
 import { isTraderInvitedToJob } from "@/src/lib/directRequests";
-import { createQuoteViaCommand, updateQuoteViaCommand } from "../../services/quoteCommandService.ts";
+import {
+  createQuoteViaCommand,
+  updateQuoteViaCommand,
+  respondToRequoteViaCommand,
+} from "../../services/quoteCommandService.ts";
 
 interface QuickQuoteModalProps {
   isOpen: boolean;
@@ -52,7 +56,10 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
   const [customStartDate, setCustomStartDate] = useState<string>("");
   const [estimatedDuration, setEstimatedDuration] = useState<string>("1_day");
   const [quoteScope, setQuoteScope] = useState<string>("full_project");
+  const [depositTerm, setDepositTerm] = useState<string>("0_percent_completion");
+  const [guaranteeTerm, setGuaranteeTerm] = useState<string>("1_year_workmanship");
   const [existingQuoteId, setExistingQuoteId] = useState<string | null>(null);
+  const [existingQuoteStatus, setExistingQuoteStatus] = useState<string | null>(null);
   const [isGeneratingAiDraft, setIsGeneratingAiDraft] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [livePricingConfig, setLivePricingConfig] = useState<{ globalTiers: any; globalConfig: any }>({
@@ -86,9 +93,12 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
 
     const defaultMsg = `Hello, I'm available to assist with your ${job.title || "job"}. I have extensive experience in ${job.category || "this trade"} and can ensure high-quality workmanship.`;
     setExistingQuoteId(null);
+    setExistingQuoteStatus(null);
     setQuoteAmount(avgEstimate ? String(avgEstimate) : "");
     setPricingType("fixed");
     setQuoteScope("full_project");
+    setDepositTerm("0_percent_completion");
+    setGuaranteeTerm("1_year_workmanship");
     setStartDateType("immediate");
     setCustomStartDate("");
     setEstimatedDuration("1_day");
@@ -107,9 +117,12 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
 
         const existing = activeDoc.data();
         setExistingQuoteId(activeDoc.id);
+        setExistingQuoteStatus(String(existing.status || "pending"));
         setQuoteAmount(existing.amount != null ? String(existing.amount) : String(avgEstimate));
         if (existing.message) setQuoteMessage(existing.message);
-        if (existing.quoteScope) setQuoteScope(existing.quoteScope);
+        if (existing.quoteScope) setQuoteScope(normalizeQuoteScope(existing.quoteScope));
+        if (existing.depositTerm) setDepositTerm(existing.depositTerm);
+        if (existing.guaranteeTerm) setGuaranteeTerm(existing.guaranteeTerm);
         if (existing.paymentPreference === "hourly") setPricingType("hourly");
         else if (existing.paymentPreference === "daily") setPricingType("daily");
         else setPricingType("fixed");
@@ -130,7 +143,14 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
 
   if (!isOpen || !job) return null;
 
-  const isPendingVerification = profile?.verificationStatus === "pending";
+  const verifStatus = String(profile?.verificationStatus || "").trim().toLowerCase();
+  const isVerificationBlocked = Boolean(
+    profile?.isSuspended === true ||
+    profile?.isDisabled === true ||
+    ["rejected", "revoked", "expired", "suspended", "unverified"].includes(verifStatus) ||
+    (verifStatus === "pending" && profile?.requiresAdminVerification === true) ||
+    verifStatus === "pending"
+  );
   const isOwnJob = Boolean(
     user?.uid &&
       (job.homeownerId === user.uid || job.userId === user.uid || job.ownerId === user.uid)
@@ -198,8 +218,8 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
     e.preventDefault();
     if (!user || !job) return;
 
-    if (isPendingVerification) {
-      toast.error("Admin verification is required before you can submit quotes.");
+    if (isVerificationBlocked) {
+      toast.error("Active trade verification is required before you can submit quotes.");
       return;
     }
 
@@ -226,8 +246,29 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
 
     setIsSubmitting(true);
     try {
+      // Pre-flight check for Priority Offers exclusive window, daily quota, and monthly tier limit on new quotes
+      if (!existingQuoteId) {
+        const token = await user.getIdToken();
+        const limitResp = await fetch("/api/check-quote-limit", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ jobId: job.id }),
+        });
+        if (limitResp.ok) {
+          const limitData = await limitResp.json().catch(() => ({ allowed: true }));
+          if (limitData.allowed === false) {
+            toast.error(limitData.error || "Unable to submit quote right now due to tier or Priority Offers limits.");
+            setIsSubmitting(false);
+            return;
+          }
+        }
+      }
+
       const isQuickTrack = numAmount < 400;
-      const milestones = buildQuickQuoteMilestones(numAmount);
+      const milestones = buildQuoteMilestonesForDepositTerm(numAmount, depositTerm);
       const resolvedStartDate = calculateActualStartDate();
       const mappedStartDateType: "immediate" | "flexible" | "specific" =
         startDateType === "immediate" ? "immediate" : startDateType === "custom" ? "specific" : "flexible";
@@ -245,14 +286,21 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
         paymentPreference: mappedPaymentPreference,
         paymentTrack: isQuickTrack ? ("quick" as const) : ("project" as const),
         quoteScope: normalizeQuoteScope(quoteScope),
-        depositTerm: "0_percent_completion",
-        guaranteeTerm: "1_year_workmanship",
+        depositTerm,
+        guaranteeTerm,
         partsWarranty: "standard_parts",
         milestones,
       };
 
       let commandResult;
-      if (existingQuoteId) {
+      if (existingQuoteId && existingQuoteStatus === "requote_requested") {
+        commandResult = await respondToRequoteViaCommand({
+          user: user as any,
+          jobId: job.id,
+          quoteId: existingQuoteId,
+          payload: quotePayload,
+        });
+      } else if (existingQuoteId) {
         commandResult = await updateQuoteViaCommand({
           user: user as any,
           jobId: job.id,
@@ -268,7 +316,11 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
       }
 
       toast.success(
-        existingQuoteId ? `Quote updated to £${numAmount}!` : `Quote of £${numAmount} submitted successfully!`
+        existingQuoteStatus === "requote_requested"
+          ? `Revised quote of £${numAmount} submitted!`
+          : existingQuoteId
+          ? `Quote updated to £${numAmount}!`
+          : `Quote of £${numAmount} submitted successfully!`
       );
       if (onQuoteSubmitted) {
         onQuoteSubmitted(job.id, commandResult.quote || { id: commandResult.quoteId, status: "pending", ...quotePayload });
@@ -322,19 +374,19 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
 
           <form onSubmit={handleSubmitQuote} className="p-5 space-y-4">
             {/* Hard Blocking Readiness Warnings */}
-            {(isPendingVerification || isOwnJob) && (
+            {(isVerificationBlocked || isOwnJob) && (
               <div className="bg-red-50 border border-black rounded-2xl p-3 flex items-start gap-2 text-xs text-black">
                 <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                 <p className="font-bold">
-                  {isPendingVerification
-                    ? "Your trade documents are pending admin approval. Upload or verify your documents before submitting quotes."
+                  {isVerificationBlocked
+                    ? "Your trade account verification is pending, expired, or inactive. Please verify your credentials before submitting quotes."
                     : "You cannot submit a quote on a job you posted yourself."}
                 </p>
               </div>
             )}
 
             {/* Upfront Trader Readiness Hints */}
-            {!isPendingVerification && (profile?.verificationStatus === "provisional" || !profile?.stripeAccountId) && (
+            {!isVerificationBlocked && (profile?.verificationStatus === "provisional" || !profile?.stripeAccountId) && (
               <div className="bg-amber-50 border border-black rounded-2xl p-3 space-y-1 text-xs text-black">
                 {profile?.verificationStatus === "provisional" && (
                   <p className="font-bold">
@@ -431,9 +483,34 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
                   aria-label="Quote Scope"
                   className="px-3 py-2 rounded-xl border border-black text-xs font-bold text-black bg-white"
                 >
-                  <option value="full_project">Full Project</option>
+                  <option value="full_project">Full Project (All-Inclusive)</option>
                   <option value="materials_included">Materials Included</option>
                   <option value="labor_only">Labour Only</option>
+                  <option value="materials_only">Materials Only</option>
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={depositTerm}
+                  onChange={(e) => setDepositTerm(e.target.value)}
+                  aria-label="Deposit Structure"
+                  className="px-3 py-2 rounded-xl border border-black text-xs font-bold text-black bg-white"
+                >
+                  <option value="0_percent_completion">0% Deposit (On Completion)</option>
+                  <option value="25_percent_upfront">25% Upfront / 75% Final</option>
+                  <option value="50_percent_milestone">50% Stage / 50% Final</option>
+                </select>
+                <select
+                  value={guaranteeTerm}
+                  onChange={(e) => setGuaranteeTerm(e.target.value)}
+                  aria-label="Workmanship Guarantee"
+                  className="px-3 py-2 rounded-xl border border-black text-xs font-bold text-black bg-white"
+                >
+                  <option value="1_year_workmanship">1 Year Guarantee</option>
+                  <option value="2_years_workmanship">2 Years Guarantee</option>
+                  <option value="5_years_workmanship">5 Years Guarantee</option>
+                  <option value="no_guarantee">No Written Guarantee</option>
                 </select>
               </div>
 
@@ -550,18 +627,30 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={isSubmitting || !quoteAmount || numAmount <= 0 || isPendingVerification || isOwnJob}
+                disabled={isSubmitting || !quoteAmount || numAmount <= 0 || isVerificationBlocked || isOwnJob}
                 className="w-2/3 py-3 bg-orange-500 hover:bg-orange-600 text-white rounded-2xl font-black text-sm flex items-center justify-center gap-2 transition-all shadow-lg shadow-orange-500/20 disabled:opacity-50 active:scale-95 cursor-pointer"
               >
                 {isSubmitting ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>{existingQuoteId ? "Updating Quote..." : "Submitting Quote..."}</span>
+                    <span>
+                      {existingQuoteStatus === "requote_requested"
+                        ? "Sending Revision..."
+                        : existingQuoteId
+                        ? "Updating Quote..."
+                        : "Submitting Quote..."}
+                    </span>
                   </>
                 ) : (
                   <>
                     <Send className="w-4 h-4" />
-                    <span>{existingQuoteId ? `Update Quote (£${numAmount || 0})` : `Send Quote (£${numAmount || 0})`}</span>
+                    <span>
+                      {existingQuoteStatus === "requote_requested"
+                        ? `Submit Revision (£${numAmount || 0})`
+                        : existingQuoteId
+                        ? `Update Quote (£${numAmount || 0})`
+                        : `Send Quote (£${numAmount || 0})`}
+                    </span>
                   </>
                 )}
               </button>

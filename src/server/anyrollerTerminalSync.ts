@@ -39,6 +39,7 @@ import {
   normalizeUidList,
 } from "../lib/rideAccountGuards.ts";
 import { matchPickupToDemandZone } from "../lib/anyrollerVehicleAndFare.ts";
+import { suspendOrDeleteAccount } from "./accountLifecycle.ts";
 
 const RIDE_OFFER_CHANNEL_ID = "ride_offers_urgent";
 const RIDE_UPDATES_CHANNEL_ID = "ride_chat_updates";
@@ -267,6 +268,15 @@ export async function executeAdminSetUserSuspensionCommand(params: {
 
         if (passengerId) {
           tx.set(
+            db.collection("live_tracking").doc(`passenger_${rideId}`),
+            {
+              driverId: admin.firestore.FieldValue.delete(),
+              activeRideId: admin.firestore.FieldValue.delete(),
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+          tx.set(
             db.collection("live_tracking").doc(passengerId),
             {
               driverId: admin.firestore.FieldValue.delete(),
@@ -308,6 +318,15 @@ export async function executeAdminSetUserSuspensionCommand(params: {
           updatedAt: admin.firestore.FieldValue.serverTimestamp(),
         });
 
+        tx.set(
+          db.collection("live_tracking").doc(`passenger_${rideId}`),
+          {
+            driverId: admin.firestore.FieldValue.delete(),
+            activeRideId: admin.firestore.FieldValue.delete(),
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
         tx.set(
           db.collection("live_tracking").doc(cleanTargetUid),
           {
@@ -1273,10 +1292,23 @@ export async function executeListAnyRollerUsersCommand(params: {
       cancellationCount: Number(u.cancellationCount || 0),
       vehicle: u.vehicle || u.vehicleInfo || [u.vehicleMake, u.vehicleModel].filter(Boolean).join(" ").trim() || "",
       vehicleType: u.vehicleType || u.carCategory || "Standard",
+      vehicleCategory: u.vehicleCategory || u.carCategory || "",
       vehicleMake: u.vehicleMake || "",
       vehicleModel: u.vehicleModel || "",
+      vehicleYear: u.vehicleYear || "",
+      vehicleColor: u.vehicleColor || "",
       vehicleRegistration: u.vehicleRegistration || u.vehiclePlate || u.plateNumber || "",
+      plate: u.plate || u.vehicleRegistration || u.vehiclePlate || u.plateNumber || "",
       vehicleCategories: Array.isArray(u.vehicleCategories) ? u.vehicleCategories : [],
+      requestedVehicleCategories: Array.isArray(u.requestedVehicleCategories) ? u.requestedVehicleCategories : [],
+      isPetFriendly: u.isPetFriendly === true,
+      zoneEnabled: u.zoneEnabled === true,
+      zoneMaxDistance: Number(u.zoneMaxDistance || 0),
+      homeLat: typeof u.homeLat === "number" ? u.homeLat : null,
+      homeLng: typeof u.homeLng === "number" ? u.homeLng : null,
+      homeAddress: u.homeAddress || "",
+      verificationDocs: Array.isArray(u.verificationDocs) ? u.verificationDocs : [],
+      photoUrl: u.photoUrl || u.avatarUrl || u.photoURL || "",
       subscriptionTier: u.subscriptionTier || "standard",
       isGoldDriver: u.isGoldDriver === true,
       blockedDrivers,
@@ -1309,5 +1341,90 @@ export async function executeListAnyRollerUsersCommand(params: {
     role,
     users: rows.slice(0, maxLimit),
     total: rows.length,
+  };
+}
+
+/**
+ * 7. Server-Authoritative AnyRoller Account Deletion (Super Admin Only).
+ *
+ * Delegates to canonical `suspendOrDeleteAccount(mode: "delete")` (revoking Firebase Auth,
+ * deleting `users/{uid}` and `public_profiles/{uid}`, writing `deleted_accounts_audit`),
+ * and additionally purges AnyRoller presence collections (`live_tracking/{uid}` &
+ * `driver_status/{uid}`) so no ghost online pins remain on live maps.
+ */
+export async function executeDeleteAnyRollerUserCommand(params: {
+  db: any;
+  authClient?: any;
+  caller: SyncCallerContext;
+  targetUid: string;
+  reason?: string;
+}): Promise<{
+  success: true;
+  targetUid: string;
+  liveTrackingRemoved: boolean;
+  driverStatusRemoved: boolean;
+  authDeleted: boolean;
+}> {
+  const { db, authClient, caller, targetUid, reason } = params;
+  if (!caller?.uid) throw new UnauthorizedError("Authentication required.");
+  if (!isCallerAdmin(caller)) {
+    throw new ForbiddenError("Admin privileges are required to delete AnyRoller accounts.");
+  }
+  if (!db) throw new BadRequestError("Database backend unavailable.");
+  const cleanTargetUid = String(targetUid || "").trim();
+  if (!cleanTargetUid) {
+    throw new BadRequestError("Valid targetUid is required.");
+  }
+
+  const lifecycleRes = await suspendOrDeleteAccount({
+    db,
+    authClient,
+    adminUid: caller.uid,
+    adminEmail: caller.email,
+    targetUid: cleanTargetUid,
+    reason: reason?.trim() || "AnyRoller Admin account deletion",
+    mode: "delete",
+  });
+
+  let liveTrackingRemoved = false;
+  let driverStatusRemoved = false;
+
+  for (const colName of ["live_tracking", "driver_status"] as const) {
+    try {
+      const ref = db.collection(colName).doc(cleanTargetUid);
+      const snap = await ref.get();
+      const exists = typeof snap?.exists === "function" ? snap.exists() : Boolean(snap?.exists);
+      if (exists) {
+        await ref.delete();
+        if (colName === "live_tracking") liveTrackingRemoved = true;
+        else driverStatusRemoved = true;
+      }
+    } catch (cleanupErr) {
+      console.warn(`[AnyRollerDelete] Failed to purge ${colName}/${cleanTargetUid}:`, cleanupErr);
+    }
+  }
+
+  try {
+    await db.collection("admin_audit_logs").add({
+      action: "ANYROLLER_USER_DELETED",
+      actorUid: caller.uid,
+      actorEmail: caller.email || null,
+      targetUid: cleanTargetUid,
+      reason: reason?.trim() || "AnyRoller Admin account deletion",
+      liveTrackingRemoved,
+      driverStatusRemoved,
+      authDeleted: Boolean(lifecycleRes?.authDeleted),
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking audit log fallback
+  }
+
+  return {
+    success: true,
+    targetUid: cleanTargetUid,
+    liveTrackingRemoved,
+    driverStatusRemoved,
+    authDeleted: Boolean(lifecycleRes?.authDeleted),
   };
 }

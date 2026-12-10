@@ -50,7 +50,7 @@ describe("Pre-Production Security Audit Safeguards", () => {
     });
 
     it("openSafeExternalUrl blocks dangerous URLs and enforces noopener,noreferrer on safe URLs", () => {
-      const openSpy = vi.fn();
+      const openSpy = vi.fn().mockReturnValue({ closed: false });
       vi.stubGlobal("window", { open: openSpy });
 
       expect(openSafeExternalUrl("javascript:alert(1)")).toBe(false);
@@ -205,7 +205,7 @@ describe("Pre-Production Security Audit Safeguards", () => {
       expect(appCode).toContain('<Route path="admin" element={<RoleRoute allowed="admin"><MasterAdminLayout /></RoleRoute>} />');
       expect(appCode).toContain('<Route path="ecosystem" element={<RoleRoute allowed="ecosystem"><EcosystemAdmin /></RoleRoute>} />');
       expect(appCode).toContain('<Route path="ad-studio" element={<RoleRoute allowed="trader"><TraderAdStudio /></RoleRoute>} />');
-      expect(appCode).toContain('<Route path="driver-terminal" element={<RoleRoute allowed="driver"><DriverTerminal /></RoleRoute>} />');
+      expect(appCode).toContain('<Route path="driver-terminal" element={<AnyRollerPortalRoute platformConfig={platformConfig}><RoleRoute allowed="driver"><DriverTerminal /></RoleRoute></AnyRollerPortalRoute>} />');
       expect(appCode).toContain('<Route path="corporate" element={<RoleRoute allowed="corporate"><CorporatePortal /></RoleRoute>} />');
       expect(appCode).not.toContain('<Route path="/ad-studio" element={<TraderAdStudio />} />');
     });

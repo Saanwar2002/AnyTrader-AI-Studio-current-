@@ -213,6 +213,20 @@ export default function JobFeed() {
     }
   };
 
+  const [exclusiveNowMs, setExclusiveNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const hasPendingExclusiveJob = jobs.some((job) => {
+      const untilMs = parseTimestampToMs(job?.exclusiveUntil);
+      return untilMs !== null && untilMs > Date.now();
+    });
+    if (!hasPendingExclusiveJob) return;
+    const timer = window.setInterval(() => {
+      setExclusiveNowMs(Date.now());
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [jobs]);
+
   useEffect(() => {
     const unsubConfig = onSnapshot(doc(db, "platform_config", "global"), (docSnapshot) => {
       if (docSnapshot.exists()) {
@@ -724,8 +738,8 @@ export default function JobFeed() {
     }
 
     // Time-Gate Security Check (unified exclusiveUntil + Priority Offers access check)
-    const isCurrentlyExclusive = isExclusiveFeatureEnabled && isWithinExclusiveWindow(job);
-    if (isCurrentlyExclusive && !hasExclusiveLeadAccess(profile) && !isInvitedTrader) {
+    const isCurrentlyExclusive = isExclusiveFeatureEnabled && isWithinExclusiveWindow(job, exclusiveNowMs);
+    if (isCurrentlyExclusive && !hasExclusiveLeadAccess(profile, exclusiveNowMs) && !isInvitedTrader) {
       return false;
     }
 
@@ -2083,11 +2097,11 @@ export default function JobFeed() {
                 {(() => {
                   const exclusiveUntilMs = parseTimestampToMs(job.exclusiveUntil);
                   const isCurrentlyExclusive = Boolean(
-                    isExclusiveFeatureEnabled && exclusiveUntilMs && exclusiveUntilMs > Date.now()
+                    isExclusiveFeatureEnabled && exclusiveUntilMs && exclusiveUntilMs > exclusiveNowMs
                   );
                   
                   if (isCurrentlyExclusive && exclusiveUntilMs) {
-                    const minutesRemaining = Math.max(1, Math.ceil((exclusiveUntilMs - Date.now()) / 60000));
+                    const minutesRemaining = Math.max(1, Math.ceil((exclusiveUntilMs - exclusiveNowMs) / 60000));
                     return (
                       <div>
                         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-gradient-to-r from-amber-500 to-amber-600 text-[10px] font-black uppercase text-white shadow-sm ring-1 ring-amber-500/50">

@@ -14,9 +14,9 @@ import {
   Hammer
 } from "lucide-react";
 import { useAuth } from "../AuthProvider";
-import { db } from "@/src/firebase";
-import { doc, setDoc, serverTimestamp } from "firebase/firestore";
+import { getApiUrl } from "@/src/lib/apiUrl";
 import { triggerHaptic } from "@/src/lib/capacitor";
+import { toast } from "sonner";
 
 interface TaxiComingSoonModalProps {
   isOpen: boolean;
@@ -37,29 +37,55 @@ export const TaxiComingSoonModal: React.FC<TaxiComingSoonModalProps> = ({
   const [emailInput, setEmailInput] = useState(user?.email || profile?.email || "");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isRegistered, setIsRegistered] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const handleRegisterInterest = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!emailInput || !emailInput.includes("@")) return;
+    const cleanedEmail = emailInput.trim().toLowerCase();
+    if (!cleanedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanedEmail)) {
+      setErrorMessage("Please enter a valid email address.");
+      return;
+    }
 
     triggerHaptic();
     setIsSubmitting(true);
+    setErrorMessage(null);
     try {
-      const waitlistId = user?.uid || `guest_${Date.now()}`;
-      await setDoc(doc(db, "anyroller_waitlist", waitlistId), {
-        email: emailInput.trim().toLowerCase(),
-        uid: user?.uid || null,
-        role: profile?.role || "homeowner",
-        registeredAt: serverTimestamp(),
-        source: "book_taxi_coming_soon_modal",
-        deviceUserAgent: navigator.userAgent
-      }, { merge: true });
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (user) {
+        try {
+          const token = await user.getIdToken();
+          if (token) headers.Authorization = `Bearer ${token}`;
+        } catch {
+          // Proceed as guest waitlist submission if token refresh is unavailable
+        }
+      }
+
+      const res = await fetch(getApiUrl("/api/anyroller/waitlist"), {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          email: cleanedEmail,
+          role: profile?.role || (user ? "homeowner" : "guest"),
+          source: "book_taxi_coming_soon_modal",
+        }),
+      });
+
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok || !payload?.success) {
+        const msg = payload?.error || "We couldn't save your waitlist request right now. Please try again.";
+        setErrorMessage(msg);
+        toast.error(msg);
+        return;
+      }
 
       setIsRegistered(true);
+      toast.success("You're on the AnyRoller launch priority list!");
     } catch (err) {
       console.error("Error saving waitlist entry:", err);
-      // Fallback local acknowledgment so user experience is smooth
-      setIsRegistered(true);
+      const msg = "Network error saving your waitlist request. Please check your connection and try again.";
+      setErrorMessage(msg);
+      toast.error(msg);
     } finally {
       setIsSubmitting(false);
     }
@@ -201,23 +227,33 @@ export const TaxiComingSoonModal: React.FC<TaxiComingSoonModalProps> = ({
                   <span>🎉 You're on the launch priority list! We'll notify you as soon as rides activate.</span>
                 </div>
               ) : (
-                <form onSubmit={handleRegisterInterest} className="flex gap-2">
-                  <input
-                    type="email"
-                    required
-                    value={emailInput}
-                    onChange={(e) => setEmailInput(e.target.value)}
-                    placeholder="Enter email for launch invite..."
-                    className="flex-1 px-3 py-2 bg-white border border-black/30 rounded-xl text-xs font-bold text-black focus:outline-none focus:ring-2 focus:ring-black"
-                  />
-                  <button
-                    type="submit"
-                    disabled={isSubmitting || !emailInput}
-                    className="px-3.5 py-2 bg-black hover:bg-slate-800 text-white text-xs font-bold rounded-xl border border-black transition-colors disabled:opacity-50 cursor-pointer flex items-center gap-1 shrink-0"
-                  >
-                    {isSubmitting ? "Saving..." : "Notify Me"}
-                  </button>
-                </form>
+                <div className="space-y-2">
+                  <form onSubmit={handleRegisterInterest} className="flex gap-2">
+                    <input
+                      type="email"
+                      required
+                      value={emailInput}
+                      onChange={(e) => {
+                        setEmailInput(e.target.value);
+                        if (errorMessage) setErrorMessage(null);
+                      }}
+                      placeholder="Enter email for launch invite..."
+                      className="flex-1 px-3 py-2 bg-white border border-black/30 rounded-xl text-xs font-bold text-black focus:outline-none focus:ring-2 focus:ring-black"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isSubmitting || !emailInput}
+                      className="px-3.5 py-2 bg-black hover:bg-slate-800 text-white text-xs font-bold rounded-xl border border-black transition-colors disabled:opacity-50 cursor-pointer flex items-center gap-1 shrink-0"
+                    >
+                      {isSubmitting ? "Saving..." : "Notify Me"}
+                    </button>
+                  </form>
+                  {errorMessage && (
+                    <p className="text-[11px] font-bold text-red-700 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5">
+                      {errorMessage}
+                    </p>
+                  )}
+                </div>
               )}
             </div>
 

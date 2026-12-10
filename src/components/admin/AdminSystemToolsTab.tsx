@@ -13,6 +13,7 @@ import {
   Loader2,
   Server,
 } from "lucide-react";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 interface ProductionCheckItem {
   name: string;
@@ -46,6 +47,7 @@ interface ConfigVersionItem {
 
 export default function AdminSystemToolsTab() {
   const { user } = useAuth();
+  const { canMutate, isReadOnly } = useAdminCapabilities();
   const [auditReport, setAuditReport] = useState<ProductionAuditReport | null>(null);
   const [loadingAudit, setLoadingAudit] = useState(true);
   const [syncingKey, setSyncingKey] = useState<string | null>(null);
@@ -91,6 +93,10 @@ export default function AdminSystemToolsTab() {
   }, []);
 
   const handleProjectionSync = async (key: string, endpoint: string, label: string) => {
+    if (!canMutate) {
+      toast.error("Read-only admins cannot trigger projection resync operations.");
+      return;
+    }
     if (!user || syncingKey) return;
     setSyncingKey(key);
     try {
@@ -249,9 +255,10 @@ export default function AdminSystemToolsTab() {
               </div>
               <button
                 type="button"
-                disabled={syncingKey !== null}
+                disabled={syncingKey !== null || !canMutate}
+                title={isReadOnly ? "Read-only admin access" : `Run ${tool.title}`}
                 onClick={() => handleProjectionSync(tool.key, tool.endpoint, tool.title)}
-                className="w-full py-2 px-3 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-lg flex items-center justify-center gap-1.5 disabled:opacity-50"
+                className="w-full py-2 px-3 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-lg flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {syncingKey === tool.key ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />

@@ -465,9 +465,9 @@ describe("Slice 2 Money Flow Hardening (AnyTrader)", () => {
     );
     expect(videoProFulfillmentBlock).not.toContain('videoVerificationStatus: "verified"');
 
-    // Fix #3: QR handshake sends Idempotency-Key and surfaces toast errors
+    // Fix #3: QR/PIN handshake sends Idempotency-Key and surfaces toast errors
     const qrHandlerBlock = jobDetailsSrc.slice(
-      jobDetailsSrc.indexOf("const handleSimulateScan"),
+      jobDetailsSrc.indexOf("const handleQuickTrackPinRelease"),
       jobDetailsSrc.indexOf("const handleAcceptReschedule")
     );
     expect(qrHandlerBlock).toContain('"Idempotency-Key": idempotencyKey');

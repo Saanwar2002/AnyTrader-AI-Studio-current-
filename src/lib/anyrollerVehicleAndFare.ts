@@ -20,6 +20,36 @@ export const CANONICAL_VEHICLE_CATEGORY_IDS = [
 
 export type CanonicalVehicleCategoryId = (typeof CANONICAL_VEHICLE_CATEGORY_IDS)[number];
 
+/**
+ * Ride-scoped Firestore document ID prefix for passenger live pickup pins in `live_tracking`.
+ * Isolates passenger GPS from driver presence docs (`live_tracking/{driverUid}`) so dual-role
+ * driver+passenger accounts never collide or overwrite driver telemetry.
+ */
+export const PASSENGER_LIVE_TRACKING_PREFIX = "passenger_";
+
+/**
+ * Canonical UK driver fatigue safety default (12 hours/day) shared across
+ * DriverTerminal, DriverAvailability, Admin DispatchEngine, rideFareCalculator,
+ * rideOfferDispatch, and rideLifecycleCommands.
+ */
+export const DEFAULT_MAX_DAILY_DRIVER_HOURS = 12;
+
+export function resolveMaxDailyDriverHours(raw: unknown): number {
+  const n = Number(raw);
+  if (Number.isFinite(n) && n >= 1) {
+    return Math.min(24, Math.round(n * 100) / 100);
+  }
+  return DEFAULT_MAX_DAILY_DRIVER_HOURS;
+}
+
+export function buildPassengerLiveTrackingDocId(rideId: string): string {
+  const cleanRideId = String(rideId || "").trim();
+  if (!cleanRideId) return "";
+  return cleanRideId.startsWith(PASSENGER_LIVE_TRACKING_PREFIX)
+    ? cleanRideId
+    : `${PASSENGER_LIVE_TRACKING_PREFIX}${cleanRideId}`;
+}
+
 export interface CanonicalVehicleCategoryMeta {
   id: CanonicalVehicleCategoryId;
   name: string;

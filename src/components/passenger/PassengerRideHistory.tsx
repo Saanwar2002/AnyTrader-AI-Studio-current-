@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { db, collection, query, where, orderBy, onSnapshot, updateDoc, doc, arrayUnion, addDoc, serverTimestamp } from "@/src/firebase";
+import { db, collection, query, where, orderBy, limit, onSnapshot, updateDoc, doc, arrayUnion, addDoc, serverTimestamp } from "@/src/firebase";
 import { useAuth } from "../AuthProvider";
 import { motion, AnimatePresence } from "motion/react";
 import { Car, Clock, MapPin, ChevronRight, ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2, Edit2, Bookmark, Trash2, AlertCircle, Info, Calendar, User, FileText, X, ArrowDownToLine, HelpCircle } from "lucide-react";
@@ -39,6 +39,58 @@ export default function PassengerRideHistory() {
   const [reportingIssueRide, setReportingIssueRide] = useState<any | null>(null);
   const [issueReason, setIssueReason] = useState("");
   const [submittingIssue, setSubmittingIssue] = useState(false);
+  const [showLostFoundModal, setShowLostFoundModal] = useState(false);
+  const [lostFoundRideId, setLostFoundRideId] = useState<string>("");
+  const [lostFoundItemSummary, setLostFoundItemSummary] = useState("");
+  const [lostFoundDetails, setLostFoundDetails] = useState("");
+  const [submittingLostFound, setSubmittingLostFound] = useState(false);
+
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (params.get("report") === "lost_found") {
+      const requestedRideId = params.get("rideId");
+      if (requestedRideId) setLostFoundRideId(requestedRideId);
+      setShowLostFoundModal(true);
+    }
+  }, [location.search]);
+
+  const closeLostFoundModal = () => {
+    setShowLostFoundModal(false);
+    const params = new URLSearchParams(location.search);
+    if (params.get("report") === "lost_found") {
+      params.delete("report");
+      const nextSearch = params.toString();
+      navigate(nextSearch ? `/my-rides?${nextSearch}` : "/my-rides", { replace: true });
+    }
+  };
+
+  const handleSubmitLostFound = async () => {
+    if (!user || !lostFoundItemSummary.trim() || !lostFoundDetails.trim()) return;
+    setSubmittingLostFound(true);
+    try {
+      const matchedRide = rides.find((r) => r.id === lostFoundRideId) || null;
+      await addDoc(collection(db, "support_tickets"), {
+        userId: user.uid,
+        rideId: matchedRide?.id || null,
+        driverId: matchedRide?.driverId || matchedRide?.assignedDriverId || null,
+        category: "lost_and_found",
+        subject: `Lost & Found: ${lostFoundItemSummary.trim().slice(0, 80)}`,
+        description: lostFoundDetails.trim().slice(0, 1000),
+        status: "open",
+        createdAt: serverTimestamp(),
+      });
+      toast.success("Lost & Found report submitted. Our team will coordinate with your driver.");
+      setLostFoundRideId("");
+      setLostFoundItemSummary("");
+      setLostFoundDetails("");
+      closeLostFoundModal();
+    } catch (err) {
+      console.error("Failed to submit Lost & Found ticket:", err);
+      toast.error("Could not submit Lost & Found report. Please try again.");
+    } finally {
+      setSubmittingLostFound(false);
+    }
+  };
   const [liveRidePricing, setLiveRidePricing] = useState({
     priorityFee: 3.0,
     petFee: 3.0,
@@ -161,24 +213,81 @@ export default function PassengerRideHistory() {
   useEffect(() => {
     if (!user) return;
 
-    const q = query(
+    const byRiderMap = new Map<string, any>();
+    const byPassengerMap = new Map<string, any>();
+    let riderLoaded = false;
+    let passengerLoaded = false;
+
+    const toTimestampMs = (val: any): number => {
+      if (!val) return 0;
+      if (typeof val?.toMillis === "function") return val.toMillis();
+      if (typeof val?.toDate === "function") return val.toDate().getTime();
+      if (typeof val?.seconds === "number") return val.seconds * 1000;
+      const parsed = new Date(val).getTime();
+      return Number.isNaN(parsed) ? 0 : parsed;
+    };
+
+    const emitMerged = () => {
+      const merged = new Map<string, any>();
+      byPassengerMap.forEach((ride, id) => merged.set(id, ride));
+      byRiderMap.forEach((ride, id) => merged.set(id, ride));
+      const sorted = Array.from(merged.values())
+        .filter((ride: any) => !ride.passengerDeleted)
+        .sort((a, b) => toTimestampMs(b.createdAt) - toTimestampMs(a.createdAt));
+      setRides(sorted);
+      if (riderLoaded || passengerLoaded) {
+        setLoading(false);
+      }
+    };
+
+    const qRider = query(
       collection(db, "ride_requests"),
       where("riderId", "==", user.uid),
-      orderBy("createdAt", "desc")
+      orderBy("createdAt", "desc"),
+      limit(100)
     );
 
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const ridesData = snapshot.docs
-        .map(doc => ({ id: doc.id, ...doc.data() }))
-        .filter((ride: any) => !ride.passengerDeleted);
-      setRides(ridesData);
-      setLoading(false);
-    }, (error) => {
-      console.error("Error fetching rides:", error);
-      setLoading(false);
-    });
+    const qPassenger = query(
+      collection(db, "ride_requests"),
+      where("passengerId", "==", user.uid),
+      orderBy("createdAt", "desc"),
+      limit(100)
+    );
 
-    return () => unsubscribe();
+    const unsubRider = onSnapshot(
+      qRider,
+      (snapshot) => {
+        byRiderMap.clear();
+        snapshot.docs.forEach((d) => byRiderMap.set(d.id, { id: d.id, ...d.data() }));
+        riderLoaded = true;
+        emitMerged();
+      },
+      (error) => {
+        console.error("Error fetching rides (riderId):", error);
+        riderLoaded = true;
+        emitMerged();
+      }
+    );
+
+    const unsubPassenger = onSnapshot(
+      qPassenger,
+      (snapshot) => {
+        byPassengerMap.clear();
+        snapshot.docs.forEach((d) => byPassengerMap.set(d.id, { id: d.id, ...d.data() }));
+        passengerLoaded = true;
+        emitMerged();
+      },
+      (error) => {
+        console.warn("Secondary passengerId rides query error:", error);
+        passengerLoaded = true;
+        emitMerged();
+      }
+    );
+
+    return () => {
+      unsubRider();
+      unsubPassenger();
+    };
   }, [user]);
 
   if (loading) {
@@ -483,6 +592,14 @@ export default function PassengerRideHistory() {
                           const params = new URLSearchParams();
                           if (ride.pickup) params.set("pickup", ride.pickup);
                           if (ride.dropoff) params.set("dropoff", ride.dropoff);
+                          if (Number.isFinite(Number(ride.pickupLat)) && Number.isFinite(Number(ride.pickupLng))) {
+                            params.set("pickupLat", String(ride.pickupLat));
+                            params.set("pickupLng", String(ride.pickupLng));
+                          }
+                          if (Number.isFinite(Number(ride.dropoffLat)) && Number.isFinite(Number(ride.dropoffLng))) {
+                            params.set("dropoffLat", String(ride.dropoffLat));
+                            params.set("dropoffLng", String(ride.dropoffLng));
+                          }
                           if (ride.comments) params.set("comments", ride.comments);
                           navigate(`/book-ride?${params.toString()}`);
                         }}
@@ -770,7 +887,7 @@ export default function PassengerRideHistory() {
                 <div className="grid grid-cols-2 gap-3 mb-2">
                   <button
                     onClick={() => {
-                      const ok = downloadRideReceipt(selectedRideDetails);
+                      const ok = downloadRideReceipt(selectedRideDetails, liveRidePricing);
                       if (ok) toast.success("Receipt downloaded.");
                       else toast.error("Could not generate receipt.");
                     }}
@@ -847,6 +964,101 @@ export default function PassengerRideHistory() {
                   className="flex-1 py-2.5 rounded-xl bg-slate-900 text-white font-bold text-sm disabled:opacity-50"
                 >
                   {submittingIssue ? "Submitting..." : "Submit Ticket"}
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Lost & Found Support Modal (triggered via ?report=lost_found) */}
+      <AnimatePresence>
+        {showLostFoundModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={closeLostFoundModal}
+            className="fixed inset-0 z-[125] flex items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4"
+          >
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md bg-white rounded-3xl border border-black p-5 shadow-2xl space-y-4"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-lg font-black text-black">Report a Lost Item</h3>
+                <button
+                  type="button"
+                  onClick={closeLostFoundModal}
+                  className="p-1.5 rounded-full bg-slate-100 text-black border border-black hover:bg-slate-200 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-xs font-medium text-black">
+                Tell us what you left behind and we will contact your driver and log a priority Lost &amp; Found case.
+              </p>
+
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-black text-black mb-1">Related Trip (Optional)</label>
+                  <select
+                    value={lostFoundRideId}
+                    onChange={(e) => setLostFoundRideId(e.target.value)}
+                    className="w-full rounded-xl border border-black bg-white p-2.5 text-xs font-bold text-black focus:outline-none"
+                  >
+                    <option value="">General / Trip not listed</option>
+                    {rides.slice(0, 15).map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {(r.pickup || "Pickup").split(",")[0]} → {(r.dropoff || "Dropoff").split(",")[0]} ({r.status || "trip"})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-black text-black mb-1">Item Lost</label>
+                  <input
+                    type="text"
+                    maxLength={80}
+                    value={lostFoundItemSummary}
+                    onChange={(e) => setLostFoundItemSummary(e.target.value)}
+                    placeholder="e.g. Black wallet, iPhone 15, house keys..."
+                    className="w-full rounded-xl border border-black p-2.5 text-sm font-medium text-black focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-black text-black mb-1">Details &amp; Best Contact Info</label>
+                  <textarea
+                    rows={3}
+                    maxLength={1000}
+                    value={lostFoundDetails}
+                    onChange={(e) => setLostFoundDetails(e.target.value)}
+                    placeholder="Describe the item, where in the vehicle it may be, and how our team can best reach you..."
+                    className="w-full rounded-xl border border-black p-2.5 text-sm font-medium text-black focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+              </div>
+
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={closeLostFoundModal}
+                  className="flex-1 py-2.5 rounded-xl border border-black bg-white text-black font-bold text-sm cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!lostFoundItemSummary.trim() || !lostFoundDetails.trim() || submittingLostFound}
+                  onClick={handleSubmitLostFound}
+                  className="flex-1 py-2.5 rounded-xl bg-black text-white font-bold text-sm border border-black disabled:opacity-50 cursor-pointer"
+                >
+                  {submittingLostFound ? "Submitting..." : "Submit Report"}
                 </button>
               </div>
             </motion.div>

@@ -63,19 +63,45 @@ export default function Notifications() {
       orderBy("createdAt", "desc")
     );
 
+    let visibilityTimer: number | null = null;
+    const applyVisibleSnapshot = (allNotifs: any[]) => {
+      const nowMs = Date.now();
+      let earliestFutureMs: number | null = null;
+
+      const visibleNotifs = allNotifs.filter((n: any) => {
+        if (!n.visibleAt) return true;
+        const visibleAt = n.visibleAt.toDate ? n.visibleAt.toDate() : new Date(n.visibleAt);
+        const visibleMs = visibleAt.getTime();
+        if (Number.isNaN(visibleMs) || visibleMs <= nowMs) {
+          return true;
+        }
+        if (earliestFutureMs === null || visibleMs < earliestFutureMs) {
+          earliestFutureMs = visibleMs;
+        }
+        return false;
+      });
+
+      setNotifications(visibleNotifs);
+      setError(null);
+      setLoading(false);
+
+      if (visibilityTimer !== null) {
+        window.clearTimeout(visibilityTimer);
+        visibilityTimer = null;
+      }
+      if (earliestFutureMs !== null) {
+        const delayMs = Math.min(Math.max(500, earliestFutureMs - Date.now() + 250), 2147483000);
+        visibilityTimer = window.setTimeout(() => {
+          applyVisibleSnapshot(allNotifs);
+        }, delayMs);
+      }
+    };
+
     const unsubscribe = onSnapshot(
       q,
       (snapshot) => {
-        const now = new Date();
         const allNotifs = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-        const visibleNotifs = allNotifs.filter((n: any) => {
-          if (!n.visibleAt) return true;
-          const visibleAt = n.visibleAt.toDate ? n.visibleAt.toDate() : new Date(n.visibleAt);
-          return visibleAt <= now;
-        });
-        setNotifications(visibleNotifs);
-        setError(null);
-        setLoading(false);
+        applyVisibleSnapshot(allNotifs);
       },
       (err) => {
         console.error(err);
@@ -88,7 +114,12 @@ export default function Notifications() {
       }
     );
 
-    return () => unsubscribe();
+    return () => {
+      if (visibilityTimer !== null) {
+        window.clearTimeout(visibilityTimer);
+      }
+      unsubscribe();
+    };
   }, [user?.uid]);
 
   const markAsRead = async (id: string) => {
@@ -174,7 +205,8 @@ export default function Notifications() {
       notification.targetUrl ||
       notification.path;
     if (directPath && typeof directPath === "string" && directPath.trim().length > 0) {
-      return sanitizeNotificationTargetRoute(directPath, "/notifications");
+      const normalizedPath = directPath.trim().replace(/^\/jobs\//i, "/job/");
+      return sanitizeNotificationTargetRoute(normalizedPath, "/notifications");
     }
 
     // 2. ID based routing

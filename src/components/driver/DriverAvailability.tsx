@@ -4,6 +4,10 @@ import { useAuth } from "../AuthProvider";
 import { db, doc, onSnapshot, getDoc, updateDoc } from "@/src/firebase";
 import { toast } from "sonner";
 import { cn } from "@/src/lib/utils";
+import {
+  DEFAULT_MAX_DAILY_DRIVER_HOURS,
+  resolveMaxDailyDriverHours,
+} from "@/src/lib/anyrollerVehicleAndFare";
 
 type DaySchedule = {
   status: 'anytime' | 'unavailable' | 'specific';
@@ -30,7 +34,7 @@ for (let i = 0; i < 24; i++) {
 
 export default function DriverAvailability({ onClose }: { onClose: () => void }) {
   const { user, profile } = useAuth();
-  const [maxDailyHours, setMaxDailyHours] = useState(24);
+  const [maxDailyHours, setMaxDailyHours] = useState(DEFAULT_MAX_DAILY_DRIVER_HOURS);
   const [onlineSecondsToday, setOnlineSecondsToday] = useState(0);
   const [schedule, setSchedule] = useState<Record<string, DaySchedule>>(DEFAULT_SCHEDULE);
   
@@ -48,7 +52,7 @@ export default function DriverAvailability({ onClose }: { onClose: () => void })
       try {
         const configDoc = await getDoc(doc(db, "platform_config", "rides"));
         if (configDoc.exists() && configDoc.data().maxDailyDriverHours) {
-          setMaxDailyHours(configDoc.data().maxDailyDriverHours);
+          setMaxDailyHours(resolveMaxDailyDriverHours(configDoc.data().maxDailyDriverHours));
         }
       } catch (err) { }
     };

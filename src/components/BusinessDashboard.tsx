@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { useAuth } from "./AuthProvider";
 import { 
   collection, collectionGroup, doc, getDoc, getDocs, onSnapshot, query, where, orderBy, limit,
-  db, handleFirestoreError, OperationType
+  addDoc, serverTimestamp, db, handleFirestoreError, OperationType
 } from "@/src/firebase";
 import { motion } from "motion/react";
 import { 
@@ -10,7 +10,7 @@ import {
   Search, BarChart3, Zap, Bot,
   MapPin, ShieldCheck, Building2, LayoutGrid,
   TrendingUp, Users2, FileText, Activity,
-  CreditCard, ArrowUpCircle, Users, Calculator
+  CreditCard, ArrowUpCircle, Users, Calculator, X, Send
 } from "lucide-react";
 import { Link, useLocation } from "react-router-dom";
 import { cn } from "@/src/lib/utils";
@@ -19,8 +19,9 @@ import { PropertyManager } from "./PropertyManager";
 import { FieldServicesManager } from "./FieldServicesManager";
 import { ConsultancyManager } from "./ConsultancyManager";
 import { useBusinessTab } from "@/src/store/businessTabStore";
-import { getAllowedBusinessLayers, getDefaultBusinessTab, isTradeProviderAccount } from "@/src/lib/accountRoles";
+import { canAccessGothamHousingPortal, getAllowedBusinessLayers, getDefaultBusinessTab, isTradeProviderAccount } from "@/src/lib/accountRoles";
 import { evaluateBookkeepingAccess } from "@/src/lib/bookkeepingCore";
+import { toast } from "sonner";
 
 export default function BusinessDashboard() {
   const { user, profile, setIsTradeBotOpen } = useAuth();
@@ -28,6 +29,10 @@ export default function BusinessDashboard() {
   const [allJobs, setAllJobs] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [recentQuotes, setRecentQuotes] = useState<any[]>([]);
+  const [showContactManagerModal, setShowContactManagerModal] = useState(false);
+  const [managerSubject, setManagerSubject] = useState("Portfolio Account Support");
+  const [managerMessage, setManagerMessage] = useState("");
+  const [submittingManagerTicket, setSubmittingManagerTicket] = useState(false);
 
   const { activeTab, setActiveTab } = useBusinessTab();
   const location = useLocation();
@@ -72,11 +77,12 @@ export default function BusinessDashboard() {
       console.error("Error fetching recent quotes:", error);
     });
 
-    // Fetch all jobs for business stats
+    // Fetch all jobs for business stats (bounded for predictable client read cost)
     const allJobsQuery = query(
       collection(db, "jobs"),
       where("homeownerId", "==", user.uid),
-      orderBy("postedDate", "desc")
+      orderBy("postedDate", "desc"),
+      limit(100)
     );
 
     const unsubscribeAllJobs = onSnapshot(allJobsQuery, (snapshot) => {
@@ -96,17 +102,68 @@ export default function BusinessDashboard() {
     };
   }, [user]);
 
+  const handleSubmitManagerContact = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !managerMessage.trim() || submittingManagerTicket) return;
+    setSubmittingManagerTicket(true);
+    try {
+      await addDoc(collection(db, "support_tickets"), {
+        userId: user.uid,
+        userEmail: user.email || profile?.email || "",
+        userName: profile?.businessName || profile?.name || user.displayName || "Business Client",
+        role: profile?.role || "business",
+        subject: managerSubject.trim() || "Portfolio Account Support",
+        message: managerMessage.trim(),
+        priority: "high",
+        source: "business_priority_manager",
+        status: "open",
+        createdAt: serverTimestamp(),
+      });
+      toast.success("Priority request sent to your Dedicated Account Manager.");
+      setManagerMessage("");
+      setShowContactManagerModal(false);
+    } catch (err: any) {
+      console.error("Failed to submit priority manager ticket:", err);
+      toast.error(err?.message || "Failed to send message. Please try again.");
+    } finally {
+      setSubmittingManagerTicket(false);
+    }
+  };
+
   const stats = {
     total: allJobs.length,
     active: activeJobs.length,
     completed: allJobs.filter(j => j.status === "completed").length,
-    spend: allJobs.reduce((acc, j) => acc + (j.finalPrice || 0), 0)
+    spend: allJobs.reduce((acc, j) => {
+      const status = String(j.status || "").toLowerCase();
+      if (status === "cancelled" || status === "draft") return acc;
+      const amount = Number(
+        j.finalPrice ??
+          j.agreedAmount ??
+          j.acceptedQuote?.amount ??
+          (status === "completed" || j.paymentStatus === "paid" ? j.amount : 0) ??
+          0
+      );
+      return acc + (Number.isFinite(amount) && amount > 0 ? amount : 0);
+    }, 0)
   };
 
-  const isSubscribed = profile?.subscriptionId && profile?.subscriptionStatus === "active";
+  const subStatus = String(profile?.subscriptionStatus || "").toLowerCase();
+  const gothamStatus = String((profile as any)?.gothamSubscription?.status || "").toLowerCase();
+  const landlordProStatus = String((profile as any)?.landlordProStatus || "").toLowerCase();
+  const paidTierKey = String((profile as any)?.businessTier || profile?.tier || "").toLowerCase();
+  const isSubscribed = Boolean(
+    (profile?.subscriptionId && (subStatus === "active" || subStatus === "trialing")) ||
+      gothamStatus === "active" ||
+      gothamStatus === "trialing" ||
+      landlordProStatus === "active" ||
+      landlordProStatus === "trialing" ||
+      ["pro", "silver", "gold", "growth", "enterprise", "agency", "landlord_pro"].includes(paidTierKey)
+  );
   const jobLimit = isSubscribed ? (profile?.jobLimit || 50) : 10; // Default limits if not in profile
   const usagePercent = Math.min(100, (stats.total / jobLimit) * 100);
   const propertyBookkeepingAccess = evaluateBookkeepingAccess(profile);
+  const canOpenGothamPortal = canAccessGothamHousingPortal(profile);
   const showPropertyBookkeepingCard =
     propertyBookkeepingAccess.phaseLive &&
     (propertyBookkeepingAccess.roleGroup === "agency_property" ||
@@ -169,13 +226,20 @@ export default function BusinessDashboard() {
               <p className="text-blue-100 text-[11px] leading-tight">Add a job to your portfolio.</p>
             </Link>
 
-            <Link to="/social-housing" className="bg-gradient-to-r from-slate-900 to-indigo-950 text-white rounded-xl border border-black p-3 flex items-center gap-2 shadow-sm hover:from-slate-800 hover:to-indigo-900 transition col-span-1">
+            <Link
+              to={canOpenGothamPortal ? "/gotham-portal" : "/billing"}
+              className="bg-gradient-to-r from-slate-900 to-indigo-950 text-white rounded-xl border border-white/20 p-3 flex items-center gap-2 shadow-sm hover:from-slate-800 hover:to-indigo-900 transition col-span-1"
+            >
               <div className="w-8 h-8 rounded-lg bg-amber-400 text-slate-950 flex items-center justify-center shrink-0 font-bold">
                 <Building2 className="w-4 h-4 text-slate-950" />
               </div>
               <div>
-                <h4 className="font-extrabold text-[12px] text-white leading-tight mb-0.5">Gotham Housing B2B</h4>
-                <p className="text-[10px] text-indigo-200 leading-tight">Social housing & per-door SaaS.</p>
+                <h4 className="font-extrabold text-[12px] text-white leading-tight mb-0.5">
+                  {canOpenGothamPortal ? "Gotham Housing B2B" : "Unlock Gotham B2B"}
+                </h4>
+                <p className="text-[10px] text-indigo-200 leading-tight">
+                  {canOpenGothamPortal ? "Social housing & per-door SaaS." : "Upgrade for social housing SaaS."}
+                </p>
               </div>
             </Link>
             
@@ -310,12 +374,80 @@ export default function BusinessDashboard() {
             <p className="text-[10px] text-slate-400 leading-tight block">Dedicated Acc. Manager</p>
           </div>
         </div>
-        <button className="bg-white text-slate-900 px-3 py-1.5 rounded-lg font-bold hover:bg-slate-100 transition-all active:scale-95 text-[11px] whitespace-nowrap shadow-sm">
+        <button
+          type="button"
+          onClick={() => setShowContactManagerModal(true)}
+          className="bg-white text-slate-900 px-3 py-1.5 rounded-lg font-bold hover:bg-slate-100 transition-all active:scale-95 text-[11px] whitespace-nowrap shadow-sm"
+        >
           Contact Manager
         </button>
       </div>
      </div>
     )}
+
+      {/* Priority Account Manager Contact Modal */}
+      {showContactManagerModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl border border-black shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="bg-slate-900 text-white p-4 flex items-center justify-between border-b border-black">
+              <div className="flex items-center gap-2">
+                <Users2 className="w-5 h-5 text-blue-400" />
+                <div>
+                  <h3 className="text-sm font-black text-white">Priority Account Manager</h3>
+                  <p className="text-[11px] text-slate-300">Direct B2B support desk</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowContactManagerModal(false)}
+                className="p-1.5 rounded-lg hover:bg-white/10 text-slate-300 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSubmitManagerContact} className="p-5 space-y-4">
+              <div>
+                <label className="block text-[11px] font-black uppercase text-black mb-1">Topic</label>
+                <input
+                  type="text"
+                  required
+                  value={managerSubject}
+                  onChange={(e) => setManagerSubject(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-black bg-slate-50 text-sm font-medium text-black outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-black uppercase text-black mb-1">How can we help?</label>
+                <textarea
+                  required
+                  rows={4}
+                  value={managerMessage}
+                  onChange={(e) => setManagerMessage(e.target.value)}
+                  placeholder="Describe your portfolio, SLA, or billing enquiry..."
+                  className="w-full px-3 py-2 rounded-xl border border-black bg-slate-50 text-sm font-medium text-black outline-none"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowContactManagerModal(false)}
+                  className="px-4 py-2 rounded-xl border border-black bg-slate-100 text-black text-xs font-bold hover:bg-slate-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingManagerTicket || !managerMessage.trim()}
+                  className="px-4 py-2 rounded-xl border border-black bg-slate-900 text-white text-xs font-black hover:bg-black flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {submittingManagerTicket ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                  {submittingManagerTicket ? "Sending..." : "Send Priority Request"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Field Services Content */}
       {effectiveTab === "field_services" && (

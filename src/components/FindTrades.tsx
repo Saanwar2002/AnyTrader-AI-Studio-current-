@@ -3433,37 +3433,31 @@ export default function FindTrades() {
       </AnimatePresence>
 
         {filteredTradespeople.length === 0 && (
-          <div className="text-center py-12">
-            <div className="w-16 h-16 bg-slate-100 rounded-full flex items-center justify-center mx-auto mb-4">
-              <Search className="w-8 h-8 text-slate-300" />
+          <div className="text-center py-12 bg-white rounded-2xl border border-black p-6">
+            <div className="w-16 h-16 bg-slate-100 rounded-2xl border border-black flex items-center justify-center mx-auto mb-4">
+              <Search className="w-8 h-8 text-black/50" />
             </div>
-            <h3 className="text-lg font-bold text-slate-900 mb-2">No tradespeople found</h3>
-            <p className="text-slate-500 mb-6">Try adjusting your search or filters to find what you're looking for.</p>
+            <h3 className="text-lg font-bold text-black mb-2">No tradespeople found</h3>
+            <p className="text-black/70 text-sm mb-6">Try adjusting your search, postcode, or filters to discover local verified tradespeople.</p>
             <button 
-              onClick={async () => {
-                const sampleTrades = [
-                  { name: "Sarah Jenkins", trades: ["Electrical"], tags: ["Electrician", "Rewiring", "Smart Home", "Lighting"], postcode: "M1 3AP", rating: 4.9, totalReviews: 89, totalJobsDone: 112, completedJobsRevenue: 22400, responseRate: 97, trustScore: 98, badges: ["NICEIC", "Verified"], bio: "NICEIC-registered electrician specialising in rewires and smart home installations.", isTopTradesperson: true, verificationStatus: "verified" },
-                  { name: "Andy Parker", trades: ["Heating", "Building & Construction"], tags: ["Builder", "Bricklayer", "Heating Engineer", "Boiler Repair"], postcode: "M4 1HQ", rating: 4.9, totalReviews: 210, totalJobsDone: 255, completedJobsRevenue: 76500, responseRate: 94, trustScore: 96, badges: ["Gas Safe", "Verified"], bio: "Premium heating and building solutions for homes across Greater Manchester.", isTopTradesperson: true, verificationStatus: "verified" },
-                  { name: "Dave Collins", trades: ["Plumbing & Heating"], tags: ["Plumber", "Heating Engineer", "Leak Repair", "Bathroom Fitting"], postcode: "M3 4FH", rating: 4.8, totalReviews: 127, totalJobsDone: 143, completedJobsRevenue: 31460, responseRate: 92, trustScore: 94, badges: ["Gas Safe", "Verified"], bio: "Gas Safe registered plumber with 15 years experience.", isTopTradesperson: true, verificationStatus: "verified" },
-                  { name: "Lisa Park", trades: ["Painting & Decorating"], tags: ["Painter", "Decorator", "Wallpapering", "Exterior Painting"], postcode: "M20 3LJ", rating: 4.7, totalReviews: 63, totalJobsDone: 78, completedJobsRevenue: 15600, responseRate: 95, trustScore: 82, badges: ["Verified"], bio: "Interior and exterior decorating. Fast, clean, and quality finish.", isEstablishedTradesperson: true, verificationStatus: "verified" },
-                  { name: "Mike Walsh", trades: ["Plumbing & Heating"], tags: ["Heating Engineer", "Plumber", "Boiler Installation", "Radiator Repair"], postcode: "M2 5NA", rating: 4.6, totalReviews: 210, totalJobsDone: 240, completedJobsRevenue: 52800, responseRate: 90, trustScore: 88, badges: ["Gas Safe", "Verified"], bio: "Boiler installation specialist with 20+ years experience.", isTopTradesperson: true, verificationStatus: "verified" },
-                  { name: "Callum Evans", trades: ["General Labour, Trade Mates & Site Helpers"], tags: ["Labourer", "Trade Mate", "Garden Digging", "Heavy Lifting", "Site Helper"], postcode: "M1 4BT", rating: 4.9, totalReviews: 54, totalJobsDone: 82, completedJobsRevenue: 12300, responseRate: 98, trustScore: 95, badges: ["CSCS Card", "Verified"], bio: "Hardworking site helper & trade mate. CSCS card holder available for garden digging, material lifting & builder assistance.", isTopTradesperson: true, verificationStatus: "verified" },
-                  { name: "Dean Harrison", trades: ["Graphics & Signages"], tags: ["Sign Maker", "Shopfront Signs", "Safety Boards", "Display Boards", "Vinyl Graphics", "Illuminated Signs"], postcode: "M3 2BW", rating: 4.95, totalReviews: 78, totalJobsDone: 104, completedJobsRevenue: 36400, responseRate: 99, trustScore: 98, badges: ["IPAF Certified", "Verified", "ID Verified"], bio: "Bespoke shopfront fascias, 3D illuminated letters, Foamex display boards, site safety boards, and architectural vinyl graphics.", isTopTradesperson: true, verificationStatus: "verified" },
-                  { name: "Tom Briggs", trades: ["Plumbing & Heating"], tags: ["Plumber", "Drainage", "Tap Repair"], postcode: "SK1 3PL", rating: 4.3, totalReviews: 45, totalJobsDone: 58, completedJobsRevenue: 8700, responseRate: 85, trustScore: 72, badges: ["Gas Safe"], bio: "Family-run plumbing business with 10 years in the trade.", isEstablishedTradesperson: true, verificationStatus: "unverified" }
-                ];
-                
-                for (const tp of sampleTrades) {
-                  const docId = `sample_${tp.name.replace(/\s+/g, '_').toLowerCase()}`;
-                  await setDoc(doc(db, "users", docId), {
-                    ...tp,
-                    role: "tradesperson",
-                    createdAt: new Date().toISOString()
-                  });
-                }
+              type="button"
+              onClick={() => {
+                setSearchQuery("");
+                setSelectedCategory("All");
+                setMinRating(null);
+                setTempMinRating(null);
+                setVerifiedOnly(false);
+                setTempVerifiedOnly(false);
+                setPostcodeFilterEnabled(false);
+                setTempPostcodeFilterEnabled(false);
+                setPostcodeFilterValue("");
+                setTempPostcodeFilterValue("");
+                localStorage.setItem("postcodeFilterEnabled", "false");
+                localStorage.removeItem("postcodeFilterValue");
               }}
-              className="bg-blue-600 text-white px-6 py-2 rounded-xl font-bold hover:bg-blue-700 transition-colors"
+              className="bg-blue-600 text-white px-6 py-2.5 rounded-xl border border-black font-bold hover:bg-blue-700 transition-colors cursor-pointer"
             >
-              Seed Sample Tradespeople
+              Reset Search &amp; Filters
             </button>
           </div>
         )}

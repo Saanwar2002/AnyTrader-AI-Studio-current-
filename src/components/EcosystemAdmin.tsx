@@ -32,11 +32,13 @@ import {
 import { cn } from "@/src/lib/utils";
 import { toast } from "sonner";
 import { getMonetizationOpportunities, MonetizationOpportunity } from "@/src/services/gemini";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 type Tab = "partners" | "campaigns" | "watchdog" | "insights" | "leads";
 
 export default function EcosystemAdmin() {
   const { user, profile } = useAuth();
+  const { canMutate, isReadOnly } = useAdminCapabilities();
   const [activeTab, setActiveTab] = useState<Tab>("watchdog");
   const [partners, setPartners] = useState<any[]>([]);
   const [campaigns, setCampaigns] = useState<any[]>([]);
@@ -58,6 +60,10 @@ export default function EcosystemAdmin() {
 
   const confirmDeleteTarget = async () => {
     if (!pendingDeleteTarget) return;
+    if (!canMutate) {
+      toast.error("Read-only admins cannot delete ecosystem records.");
+      return;
+    }
     setIsDeletingTarget(true);
     try {
       const col = pendingDeleteTarget.type === "partner" ? "partners" : "campaigns";
@@ -132,6 +138,10 @@ export default function EcosystemAdmin() {
 
   const handleSavePartner = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (!canMutate) {
+      toast.error("Read-only admins cannot modify partners.");
+      return;
+    }
     const formData = new FormData(e.currentTarget);
     const benefitsStr = formData.get("benefits")?.toString() || "";
     
@@ -168,6 +178,10 @@ export default function EcosystemAdmin() {
 
   const handleSaveCampaign = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (!canMutate) {
+      toast.error("Read-only admins cannot modify campaigns.");
+      return;
+    }
     const formData = new FormData(e.currentTarget);
     const data = {
       title: formData.get("title"),
@@ -256,23 +270,31 @@ export default function EcosystemAdmin() {
           </button>
           <div className="flex items-center gap-2 sm:gap-3">
             <button 
+              type="button"
+              disabled={!canMutate}
+              title={isReadOnly ? "Read-only admin access" : "Add partner"}
               onClick={() => {
+                if (!canMutate) return;
                 setModalType("partner");
                 setEditingItem(null);
                 setIsModalOpen(true);
               }}
-              className="flex-1 sm:flex-none justify-center bg-white border-2 border-black px-3 sm:px-4 py-2 rounded-2xl text-xs sm:text-sm font-bold hover:bg-slate-50 transition-all flex items-center gap-2"
+              className="flex-1 sm:flex-none justify-center bg-white border-2 border-black px-3 sm:px-4 py-2 rounded-2xl text-xs sm:text-sm font-bold hover:bg-slate-50 transition-all flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Plus className="w-4 h-4" />
               Partner
             </button>
             <button 
+              type="button"
+              disabled={!canMutate}
+              title={isReadOnly ? "Read-only admin access" : "Add campaign"}
               onClick={() => {
+                if (!canMutate) return;
                 setModalType("campaign");
                 setEditingItem(null);
                 setIsModalOpen(true);
               }}
-              className="flex-1 sm:flex-none justify-center bg-primary text-white px-4 sm:px-6 py-2 rounded-2xl text-xs sm:text-sm font-bold hover:bg-primary-hover transition-all shadow-lg shadow-primary/20 flex items-center gap-2"
+              className="flex-1 sm:flex-none justify-center bg-primary text-white px-4 sm:px-6 py-2 rounded-2xl text-xs sm:text-sm font-bold hover:bg-primary-hover transition-all shadow-lg shadow-primary/20 flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Plus className="w-4 h-4" />
               Campaign
@@ -407,24 +429,30 @@ export default function EcosystemAdmin() {
                     </div>
                     <div className="flex items-center gap-2">
                       <button 
+                        type="button"
+                        disabled={!canMutate}
                         onClick={() => {
+                          if (!canMutate) return;
                           setModalType("partner");
                           setEditingItem(partner);
                           setIsModalOpen(true);
                         }}
-                        className="p-2 text-slate-400 hover:text-primary transition-colors"
+                        className="p-2 text-slate-400 hover:text-primary transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         <Edit2 className="w-4 h-4" />
                       </button>
                       <button 
-                        onClick={() =>
+                        type="button"
+                        disabled={!canMutate}
+                        onClick={() => {
+                          if (!canMutate) return;
                           setPendingDeleteTarget({
                             type: "partner",
                             id: partner.id,
                             label: partner.name || "this partner",
-                          })
-                        }
-                        className="p-2 text-slate-400 hover:text-red-500 transition-colors"
+                          });
+                        }}
+                        className="p-2 text-slate-400 hover:text-red-500 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -472,24 +500,30 @@ export default function EcosystemAdmin() {
                     </div>
                     <div className="flex items-center gap-2">
                       <button 
+                        type="button"
+                        disabled={!canMutate}
                         onClick={() => {
+                          if (!canMutate) return;
                           setModalType("campaign");
                           setEditingItem(campaign);
                           setIsModalOpen(true);
                         }}
-                        className="p-2 text-slate-400 hover:text-primary transition-colors"
+                        className="p-2 text-slate-400 hover:text-primary transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         <Edit2 className="w-4 h-4" />
                       </button>
                       <button 
-                        onClick={() =>
+                        type="button"
+                        disabled={!canMutate}
+                        onClick={() => {
+                          if (!canMutate) return;
                           setPendingDeleteTarget({
                             type: "campaign",
                             id: campaign.id,
                             label: campaign.title || "this campaign",
-                          })
-                        }
-                        className="p-2 text-slate-400 hover:text-red-500 transition-colors"
+                          });
+                        }}
+                        className="p-2 text-slate-400 hover:text-red-500 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -580,12 +614,17 @@ export default function EcosystemAdmin() {
                       <td className="px-6 py-4">
                         <select 
                           value={lead.status}
+                          disabled={!canMutate}
                           onChange={async (e) => {
+                            if (!canMutate) {
+                              toast.error("Read-only admins cannot change lead status.");
+                              return;
+                            }
                             await updateDoc(doc(db, "leads", lead.id), { status: e.target.value });
                             toast.success("Lead status updated");
                           }}
                           className={cn(
-                            "px-2 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest outline-none border-none",
+                            "px-2 py-1 rounded-lg text-[10px] font-black uppercase tracking-widest outline-none border-none disabled:opacity-60",
                             lead.status === "new" ? "bg-blue-100 text-blue-600" :
                             lead.status === "converted" ? "bg-green-100 text-green-600" :
                             lead.status === "contacted" ? "bg-amber-100 text-amber-600" :

@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from "react";
 import { Link2, Plus, Copy, Check, Trash2, Edit3, TrendingUp, Users, DollarSign, ExternalLink } from "lucide-react";
-import { db, doc, collection, getDocs, setDoc, deleteDoc, query, orderBy } from "@/src/firebase";
+import { db, doc, collection, getDocs, setDoc, deleteDoc, query, orderBy, limit } from "@/src/firebase";
 import { toast } from "sonner";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 export interface Affiliate {
   id: string;
@@ -16,6 +17,7 @@ export interface Affiliate {
 }
 
 export default function AffiliatesManager() {
+  const { canMutate, isReadOnly } = useAdminCapabilities();
   const [affiliates, setAffiliates] = useState<Affiliate[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isAdding, setIsAdding] = useState(false);
@@ -36,7 +38,7 @@ export default function AffiliatesManager() {
 
   const fetchAffiliates = async () => {
     try {
-      const q = query(collection(db, "affiliates"), orderBy("createdAt", "desc"));
+      const q = query(collection(db, "affiliates"), orderBy("createdAt", "desc"), limit(200));
       const snapshot = await getDocs(q);
       const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Affiliate));
       setAffiliates(data);
@@ -48,6 +50,10 @@ export default function AffiliatesManager() {
   };
 
   const handleSave = async () => {
+    if (!canMutate) {
+      toast.error("Read-only admins cannot modify affiliate partners.");
+      return;
+    }
     if (!formData.name || !formData.code) return;
 
     const newAffiliate: Affiliate = {
@@ -76,6 +82,10 @@ export default function AffiliatesManager() {
 
   const confirmDelete = async () => {
     if (!pendingDeleteId) return;
+    if (!canMutate) {
+      toast.error("Read-only admins cannot delete affiliate partners.");
+      return;
+    }
     const id = pendingDeleteId;
     setPendingDeleteId(null);
     try {
@@ -103,11 +113,15 @@ export default function AffiliatesManager() {
           <p className="text-slate-500 text-sm mt-1">Manage influencer codes, discounts, and track conversions.</p>
         </div>
         <button 
+          type="button"
+          disabled={!canMutate}
+          title={isReadOnly ? "Read-only admin access" : "Add affiliate partner"}
           onClick={() => {
+            if (!canMutate) return;
             setIsAdding(true);
             setFormData({ name: "", code: "", discountPercentage: 10, commissionPercentage: 5, status: "active" });
           }}
-          className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-xl font-bold text-sm transition-colors flex items-center gap-2"
+          className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-xl font-bold text-sm transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <Plus className="w-4 h-4" /> Add Partner
         </button>
@@ -281,19 +295,27 @@ export default function AffiliatesManager() {
                   <td className="p-4 text-right">
                     <div className="flex items-center justify-end gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
                       <button 
+                        type="button"
+                        disabled={!canMutate}
                         onClick={() => {
+                          if (!canMutate) return;
                           setFormData(aff);
                           setIsAdding(true);
                         }}
-                        className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
-                        title="Edit"
+                        className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                        title={isReadOnly ? "Read-only admin access" : "Edit"}
                       >
                         <Edit3 className="w-4 h-4" />
                       </button>
                       <button 
-                        onClick={() => setPendingDeleteId(aff.id)}
-                        className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-                        title="Delete"
+                        type="button"
+                        disabled={!canMutate}
+                        onClick={() => {
+                          if (!canMutate) return;
+                          setPendingDeleteId(aff.id);
+                        }}
+                        className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                        title={isReadOnly ? "Read-only admin access" : "Delete"}
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>

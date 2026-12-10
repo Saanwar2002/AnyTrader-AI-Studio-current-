@@ -263,7 +263,6 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
     setIsProcessingExclusive(true);
     setExclusiveCheckoutError(null);
     try {
-      const activePrice = getExclusivePrice();
       const token = await user.getIdToken();
       if (!token) throw new Error("Your sign-in session has expired. Please sign in again.");
       const response = await fetch("/api/create-checkout-session", {
@@ -277,15 +276,6 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
           userId: user.uid,
           tierName: "Exclusive Leads Add-on",
           mode: "subscription",
-          price_data: {
-            currency: 'gbp',
-            unit_amount: Math.round(activePrice * 100),
-            recurring: { interval: 'month' },
-            product_data: {
-              name: 'Exclusive Leads Add-on',
-              description: sysConfig?.paidAddons?.exclusiveLeads?.description || 'Early-access priority notifications and exclusive trade leads'
-            }
-          },
           priceId: "price_exclusive_leads",
           successUrl: `${window.location.origin}/dashboard?exclusive_success=true`,
           cancelUrl: `${window.location.origin}/dashboard`,
@@ -952,9 +942,6 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
                       await updateDoc(doc(db, "users", user!.uid), {
                         isExclusiveActive: newState
                       });
-                      await setDoc(doc(db, "public_profiles", user!.uid), {
-                        isExclusiveActive: newState
-                      }, { merge: true }).catch(() => {});
 
                       if (newState) {
                         toast.success(`Priority Offers Active: You get ${getExclusiveEarlyMinutes()}-min early access to matching jobs.`);

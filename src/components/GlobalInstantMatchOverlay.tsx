@@ -2,7 +2,7 @@ import React, { useEffect, useState, useCallback } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { AnimatePresence } from "motion/react";
 import { toast } from "sonner";
-import { db, collection, query, where, onSnapshot, doc, getDoc, handleFirestoreError, OperationType } from "@/src/firebase";
+import { db, collection, query, where, limit, onSnapshot, doc, getDoc, handleFirestoreError, OperationType } from "@/src/firebase";
 import { useAuth } from "./AuthProvider";
 import { isTradeProviderAccount } from "@/src/lib/accountRoles";
 import { InstantMatchTraderAlert } from "./InstantMatchTraderAlert";
@@ -25,7 +25,11 @@ export const GlobalInstantMatchOverlay: React.FC = () => {
   const [submittingAction, setSubmittingAction] = useState<"accept" | "decline" | null>(null);
 
   const isAnyRollerRoute =
-    location.pathname.startsWith("/rides") || location.pathname.startsWith("/driver");
+    location.pathname.startsWith("/rides") ||
+    location.pathname.startsWith("/driver") ||
+    location.pathname.startsWith("/book-ride") ||
+    location.pathname.startsWith("/my-rides") ||
+    location.pathname.startsWith("/saved-journeys");
   const canReceiveInstantMatch = Boolean(
     user?.uid && profile && isTradeProviderAccount(profile) && !isAnyRollerRoute
   );
@@ -40,7 +44,8 @@ export const GlobalInstantMatchOverlay: React.FC = () => {
     const q = query(
       collection(db, "instant_match_attempts"),
       where("traderId", "==", user.uid),
-      where("status", "in", ["pending", "notified"])
+      where("status", "in", ["pending", "notified"]),
+      limit(10)
     );
 
     const unsub = onSnapshot(

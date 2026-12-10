@@ -98,10 +98,12 @@ export const TrustVerificationCard: React.FC<TrustVerificationCardProps> = ({
       />
 
       {/* Trader Video Credential Verification */}
-      <TraderVideoVerificationCard
-        profile={profile}
-        onUpdateProfile={onUpdateProfile}
-      />
+      <div id="trader-video-verification" className="scroll-mt-24">
+        <TraderVideoVerificationCard
+          profile={profile}
+          onUpdateProfile={onUpdateProfile}
+        />
+      </div>
 
       {/* Verification Center Card */}
       <div

@@ -1,16 +1,18 @@
 import React, { useState, useEffect } from "react";
-import { collection, onSnapshot, doc, updateDoc, query, limit } from "firebase/firestore";
-import { db } from "../../firebase";
+import { collection, onSnapshot, doc, getDoc, getDocs, updateDoc, query, where, limit } from "firebase/firestore";
+import { auth, db } from "../../firebase";
 import { 
   Search, Car, Shield, AlertTriangle, CheckCircle, 
   X, UserCheck, Star, Activity, Info, Dog, Leaf
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
+import { toast } from "sonner";
 import {
   CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
   normalizeVehicleCategoriesList,
   resolveVehicleMultipliers,
 } from "../../lib/anyrollerVehicleAndFare";
+import { useAdminCapabilities } from "../../lib/adminCapabilities";
 
 const CATEGORIES = [
   { id: 'standard', name: 'Standard Car', icon: Car, desc: 'Everyday rides (4 seats)' },
@@ -33,20 +35,52 @@ export default function VehicleManagement() {
   const [selectedDriver, setSelectedDriver] = useState<any | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
+  const { canMutate, isReadOnly } = useAdminCapabilities();
+
   useEffect(() => {
-    const unsubUsers = onSnapshot(query(collection(db, "users"), limit(150)), (snapshot) => {
-      const allUsers = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() as any }));
-      // Filter for all AnyRoller driver roles (including fleet_driver / taxi_driver)
-      const drivers = allUsers.filter(u => 
-        u.role === "driver" || 
-        u.role === "fleet_driver" ||
-        u.role === "taxi_driver" ||
-        (u.memberId && u.memberId.startsWith("D-")) || 
-        u.isDriver
-      );
-      setUsers(drivers);
-      setLoading(false);
-    });
+    let cancelled = false;
+    const loadDrivers = async () => {
+      try {
+        const token = await auth.currentUser?.getIdToken();
+        if (token) {
+          const res = await fetch("/api/admin/anyroller/users?role=driver&limit=300", {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) {
+            const payload = await res.json();
+            if (!cancelled && Array.isArray(payload.users)) {
+              setUsers(payload.users);
+              setLoading(false);
+              return;
+            }
+          }
+        }
+      } catch (err) {
+        console.warn("[VehicleManagement] Driver roster API fallback:", err);
+      }
+
+      try {
+        const [byFlagSnap, byRoleSnap] = await Promise.all([
+          getDocs(query(collection(db, "users"), where("isDriver", "==", true), limit(250))),
+          getDocs(query(collection(db, "users"), where("role", "in", ["driver", "fleet_driver", "taxi_driver"]), limit(250))),
+        ]);
+        const merged = new Map<string, any>();
+        for (const snap of [byFlagSnap, byRoleSnap]) {
+          snap.docs.forEach((docSnap) => {
+            merged.set(docSnap.id, { id: docSnap.id, ...(docSnap.data() as any) });
+          });
+        }
+        if (!cancelled) {
+          setUsers(Array.from(merged.values()));
+          setLoading(false);
+        }
+      } catch (fallbackErr) {
+        console.warn("[VehicleManagement] Driver fallback error:", fallbackErr);
+        if (!cancelled) setLoading(false);
+      }
+    };
+
+    void loadDrivers();
 
     const unsubConfig = onSnapshot(doc(db, "platform_config", "rides"), (snap) => {
       if (snap.exists()) {
@@ -59,7 +93,7 @@ export default function VehicleManagement() {
     });
 
     return () => {
-      unsubUsers();
+      cancelled = true;
       unsubConfig();
     };
   }, []);
@@ -70,6 +104,10 @@ export default function VehicleManagement() {
   };
 
   const handleSaveCategories = async (driverId: string, updatedCategories: string[], clearRequested: string[], isPetFriendly: boolean) => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot modify driver vehicle classes.");
+      return;
+    }
     setIsSaving(true);
     try {
       const driver = users.find(u => u.id === driverId);
@@ -85,9 +123,40 @@ export default function VehicleManagement() {
         requestedVehicleCategories: newRequested,
         isPetFriendly: isPetFriendly
       });
+
+      // Sync approved vehicle classes to live_tracking/{driverId} ONLY if the doc already exists (never mark an offline driver online)
+      try {
+        const trackingRef = doc(db, "live_tracking", driverId);
+        const trackingSnap = await getDoc(trackingRef);
+        if (trackingSnap.exists()) {
+          await updateDoc(trackingRef, {
+            vehicleCategories: finalCats,
+            vehicleCategory: finalCats[0],
+            isPetFriendly,
+          });
+        }
+      } catch (syncErr) {
+        console.warn("[VehicleManagement] live_tracking sync skipped:", syncErr);
+      }
+
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.id === driverId
+            ? {
+                ...u,
+                vehicleCategories: finalCats,
+                vehicleCategory: finalCats[0],
+                requestedVehicleCategories: newRequested,
+                isPetFriendly,
+              }
+            : u
+        )
+      );
+      toast.success("Vehicle classes updated and synced to live dispatch.");
       setSelectedDriver(null);
     } catch (err) {
       console.error("Failed to update vehicle details", err);
+      toast.error("Failed to update vehicle details.");
     } finally {
       setIsSaving(false);
     }
@@ -373,6 +442,8 @@ export default function VehicleManagement() {
             onClose={() => setSelectedDriver(null)}
             onSave={handleSaveCategories}
             isSaving={isSaving}
+            canMutate={canMutate}
+            isReadOnly={isReadOnly}
           />
         )}
       </AnimatePresence>
@@ -380,7 +451,7 @@ export default function VehicleManagement() {
   );
 }
 
-function VehicleClassModal({ driver, liveMultipliers, livePetFee, onClose, onSave, isSaving }: { driver: any, liveMultipliers: Record<string, number>, livePetFee: number, onClose: () => void, onSave: (driverId: string, updatedCategories: string[], clearRequested: string[], isPetFriendly: boolean) => void, isSaving: boolean }) {
+function VehicleClassModal({ driver, liveMultipliers, livePetFee, onClose, onSave, isSaving, canMutate, isReadOnly }: { driver: any, liveMultipliers: Record<string, number>, livePetFee: number, onClose: () => void, onSave: (driverId: string, updatedCategories: string[], clearRequested: string[], isPetFriendly: boolean) => void, isSaving: boolean, canMutate: boolean, isReadOnly: boolean }) {
   const currentCats = normalizeVehicleCategoriesList(
     Array.isArray(driver.vehicleCategories) && driver.vehicleCategories.length > 0
       ? driver.vehicleCategories
@@ -527,11 +598,11 @@ function VehicleClassModal({ driver, liveMultipliers, livePetFee, onClose, onSav
           </button>
           <button 
             onClick={handleSave}
-            disabled={isSaving}
+            disabled={isSaving || !canMutate}
             className="px-6 py-2.5 rounded-xl font-bold text-sm bg-black text-white hover:bg-slate-800 transition-colors shadow-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
           >
             {isSaving ? <Activity className="w-4 h-4 animate-spin" /> : <Shield className="w-4 h-4" />}
-            Save & Update Details
+            {isReadOnly ? "Read-Only Mode" : "Save & Update Details"}
           </button>
         </div>
       </motion.div>

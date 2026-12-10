@@ -88,6 +88,7 @@ export function buildSanitizedPublicProfileProjection(uid: string, userData: Rec
     tierId: userData.tierId || "Free Explorer",
     acceptingNewWork: userData.acceptingNewWork !== false,
     isAvailableForEmergency: Boolean(userData.isAvailableForEmergency),
+    referralBoostUntil: typeof userData.referralBoostUntil === "string" ? userData.referralBoostUntil : undefined,
     updatedAt: nowIso,
   };
 
@@ -637,6 +638,10 @@ export async function verifyTraderAccountWithProjection(options: VerifyTraderAcc
   isVerified: boolean;
   publicProfileSynced: boolean;
   publicProfileRetracted: boolean;
+  referralRewardGranted: boolean;
+  referrerUid: string | null;
+  referralBoostUntil: string | null;
+  referralBoostDays: number | null;
 }> {
   const { db, adminUid, adminEmail, targetUid, verificationStatus, reason } = options;
   if (!db) throw new BadRequestError("Database service unavailable");
@@ -655,6 +660,11 @@ export async function verifyTraderAccountWithProjection(options: VerifyTraderAcc
 
   let publicProfileSynced = false;
   let publicProfileRetracted = false;
+  let referralRewardGranted = false;
+  let grantedReferrerUid: string | null = null;
+  let grantedBoostUntil: string | null = null;
+  let grantedBoostDays: number | null = null;
+  let verifiedTraderDisplayName = "Your referred tradesperson";
 
   await db.runTransaction(async (tx: any) => {
     const [userSnap, publicSnap] = await Promise.all([tx.get(userRef), tx.get(publicRef)]);
@@ -663,6 +673,51 @@ export async function verifyTraderAccountWithProjection(options: VerifyTraderAcc
       throw new NotFoundError(`User account '${targetUid}' was not found.`);
     }
     const userData = (typeof userSnap.data === "function" ? userSnap.data() : userSnap.data) || {};
+    verifiedTraderDisplayName = String(userData.businessName || userData.name || userData.displayName || verifiedTraderDisplayName);
+
+    const isTradeAccount = Boolean(
+      userData.role === "tradesperson" ||
+      (userData.role === "business" && (
+        userData.businessLayer === "trades" ||
+        userData.businessLayer === "field_services" ||
+        !userData.businessLayer
+      ))
+    );
+    const candidateReferrerUid =
+      isApproved &&
+      isTradeAccount &&
+      typeof userData.referredBy === "string" &&
+      userData.referredBy.trim().length > 0 &&
+      userData.referredBy.trim() !== targetUid &&
+      userData.referralRewardProcessed !== true
+        ? userData.referredBy.trim()
+        : null;
+
+    // Firestore requires all reads BEFORE any writes in a transaction.
+    let referrerRef: any = null;
+    let referrerPublicRef: any = null;
+    let referrerSnap: any = null;
+    let referrerPublicSnap: any = null;
+    let boostDays = 7;
+
+    if (candidateReferrerUid) {
+      const configRef = db.collection("platform_config").doc("global");
+      referrerRef = db.collection("users").doc(candidateReferrerUid);
+      referrerPublicRef = db.collection("public_profiles").doc(candidateReferrerUid);
+      const [configSnap, refUserSnap, refPubSnap] = await Promise.all([
+        tx.get(configRef),
+        tx.get(referrerRef),
+        tx.get(referrerPublicRef),
+      ]);
+      const cfgExists = typeof configSnap?.exists === "function" ? configSnap.exists() : Boolean(configSnap?.exists);
+      const cfgData = cfgExists ? ((typeof configSnap.data === "function" ? configSnap.data() : configSnap.data) || {}) : {};
+      const parsedDays = Number(cfgData.referralBoostDays);
+      if (Number.isFinite(parsedDays) && parsedDays > 0 && parsedDays <= 365) {
+        boostDays = Math.floor(parsedDays);
+      }
+      referrerSnap = refUserSnap;
+      referrerPublicSnap = refPubSnap;
+    }
 
     const userUpdate: Record<string, any> = {
       verificationStatus,
@@ -674,6 +729,45 @@ export async function verifyTraderAccountWithProjection(options: VerifyTraderAcc
       verificationRevokedAt: !isApproved ? nowIso : null,
       updatedAt: nowIso,
     };
+
+    const referrerExists = Boolean(
+      referrerSnap && (typeof referrerSnap.exists === "function" ? referrerSnap.exists() : referrerSnap.exists)
+    );
+    if (candidateReferrerUid && referrerExists && referrerRef) {
+      const refData = (typeof referrerSnap.data === "function" ? referrerSnap.data() : referrerSnap.data) || {};
+      const existingBoostMs = typeof refData.referralBoostUntil === "string" ? Date.parse(refData.referralBoostUntil) : 0;
+      const baseMs = Number.isFinite(existingBoostMs) && existingBoostMs > Date.now() ? existingBoostMs : Date.now();
+      const boostUntilIso = new Date(baseMs + boostDays * 24 * 60 * 60 * 1000).toISOString();
+
+      userUpdate.referralRewardProcessed = true;
+      userUpdate.referralRewardProcessedAt = nowIso;
+
+      tx.update(referrerRef, {
+        referralBoostUntil: boostUntilIso,
+        updatedAt: nowIso,
+      });
+
+      const refPubExists = Boolean(
+        referrerPublicSnap &&
+          (typeof referrerPublicSnap.exists === "function" ? referrerPublicSnap.exists() : referrerPublicSnap.exists)
+      );
+      if (refPubExists && referrerPublicRef) {
+        tx.set(
+          referrerPublicRef,
+          {
+            referralBoostUntil: boostUntilIso,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+      }
+
+      referralRewardGranted = true;
+      grantedReferrerUid = candidateReferrerUid;
+      grantedBoostUntil = boostUntilIso;
+      grantedBoostDays = boostDays;
+    }
+
     tx.update(userRef, userUpdate);
 
     const isDisabledAccount = userData.isSuspended === true || userData.isDisabled === true || userData.disabled === true;
@@ -709,12 +803,42 @@ export async function verifyTraderAccountWithProjection(options: VerifyTraderAcc
     }
   });
 
+  if (referralRewardGranted && grantedReferrerUid && grantedBoostDays) {
+    try {
+      await db.collection("notifications").add({
+        userId: grantedReferrerUid,
+        title: "Referral Reward Granted!",
+        message: `Your referral ${verifiedTraderDisplayName} has been verified. You've received a ${grantedBoostDays}-day profile boost!`,
+        type: "system",
+        link: "/profile",
+        read: false,
+        createdAt: nowIso,
+      });
+    } catch {
+      // Non-fatal
+    }
+
+    try {
+      await db.collection("admin_audit_logs").add({
+        action: "grant_referral_boost",
+        targetId: grantedReferrerUid,
+        targetType: "user",
+        details: `Granted ${grantedBoostDays}-day referral boost until ${grantedBoostUntil} (synced to users & public_profiles) upon verification of referred trader '${targetUid}'.`,
+        adminId: adminUid,
+        adminEmail: adminEmail || null,
+        timestamp: nowIso,
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+
   try {
     await db.collection("admin_audit_logs").add({
       action: isApproved ? "verify_trader" : "revoke_trader_verification",
       targetId: targetUid,
       targetType: "user",
-      details: `Updated verificationStatus to '${verificationStatus}' (isVerified=${isApproved}, publicProfileSynced=${publicProfileSynced}, publicProfileRetracted=${publicProfileRetracted}).${reason ? ` Reason: ${reason}` : ""}`,
+      details: `Updated verificationStatus to '${verificationStatus}' (isVerified=${isApproved}, publicProfileSynced=${publicProfileSynced}, publicProfileRetracted=${publicProfileRetracted}, referralRewardGranted=${referralRewardGranted}).${reason ? ` Reason: ${reason}` : ""}`,
       adminId: adminUid,
       adminEmail: adminEmail || null,
       timestamp: nowIso,
@@ -730,6 +854,10 @@ export async function verifyTraderAccountWithProjection(options: VerifyTraderAcc
     isVerified: isApproved,
     publicProfileSynced,
     publicProfileRetracted,
+    referralRewardGranted,
+    referrerUid: grantedReferrerUid,
+    referralBoostUntil: grantedBoostUntil,
+    referralBoostDays: grantedBoostDays,
   };
 }
 
@@ -947,4 +1075,118 @@ export async function reviewTraderVerificationDocument(options: ReviewTraderVeri
     verificationDocs: updatedDocs,
   };
 }
+
+export interface SaveTraderDocumentAiAnalysisOptions {
+  db: any;
+  adminUid: string;
+  adminEmail?: string;
+  targetUid: string;
+  docType: string;
+  analysisResult: Record<string, any>;
+}
+
+/**
+ * Phase 6 (P6-02):
+ * Persists AI Smart KYC document verification findings onto `/users/{uid}.verificationDocs`
+ * through an audited, transactional server endpoint rather than direct client Firestore writes.
+ */
+export async function saveTraderDocumentAiAnalysis(options: SaveTraderDocumentAiAnalysisOptions): Promise<{
+  success: true;
+  targetUid: string;
+  docType: string;
+  verificationDocs: Record<string, any>[];
+}> {
+  const { db, adminUid, adminEmail, targetUid, docType, analysisResult } = options;
+  if (!db) throw new BadRequestError("Database service unavailable");
+  if (!adminUid) throw new ForbiddenError("Admin authentication required");
+  if (!targetUid) throw new BadRequestError("Target user ID is required");
+  const cleanDocType = String(docType || "").trim();
+  if (!cleanDocType) throw new BadRequestError("Document type is required");
+  if (!analysisResult || typeof analysisResult !== "object" || Array.isArray(analysisResult)) {
+    throw new BadRequestError("Valid AI analysis result payload is required.");
+  }
+
+  const nowIso = new Date().toISOString();
+  const sanitizedAnalysis: Record<string, any> = {
+    isValid: Boolean(analysisResult.isValid),
+    confidence:
+      typeof analysisResult.confidence === "number" && Number.isFinite(analysisResult.confidence)
+        ? Math.max(0, Math.min(100, analysisResult.confidence))
+        : typeof analysisResult.confidence === "string"
+          ? analysisResult.confidence.slice(0, 60)
+          : null,
+    nameMatch: typeof analysisResult.nameMatch === "boolean" ? analysisResult.nameMatch : undefined,
+    expiryDate: typeof analysisResult.expiryDate === "string" ? analysisResult.expiryDate.slice(0, 80) : undefined,
+    extractedName: typeof analysisResult.extractedName === "string" ? analysisResult.extractedName.slice(0, 140) : undefined,
+    documentNumber: typeof analysisResult.documentNumber === "string" ? analysisResult.documentNumber.slice(0, 120) : undefined,
+    summary: typeof analysisResult.summary === "string" ? analysisResult.summary.slice(0, 1200) : undefined,
+    reasoning: typeof analysisResult.reasoning === "string" ? analysisResult.reasoning.slice(0, 1200) : undefined,
+    riskLevel: typeof analysisResult.riskLevel === "string" ? analysisResult.riskLevel.slice(0, 40) : undefined,
+    flags: Array.isArray(analysisResult.flags)
+      ? analysisResult.flags.filter((f: any) => typeof f === "string").map((f: string) => f.slice(0, 200)).slice(0, 20)
+      : undefined,
+    warnings: Array.isArray(analysisResult.warnings)
+      ? analysisResult.warnings.filter((w: any) => typeof w === "string").map((w: string) => w.slice(0, 200)).slice(0, 20)
+      : undefined,
+    timestamp: nowIso,
+    analyzedByAdminUid: adminUid,
+  };
+  for (const k of Object.keys(sanitizedAnalysis)) {
+    if (sanitizedAnalysis[k] === undefined) {
+      delete sanitizedAnalysis[k];
+    }
+  }
+
+  const userRef = db.collection("users").doc(targetUid);
+  let updatedDocs: Record<string, any>[] = [];
+
+  await db.runTransaction(async (tx: any) => {
+    const userSnap = await tx.get(userRef);
+    const userExists = typeof userSnap?.exists === "function" ? userSnap.exists() : Boolean(userSnap?.exists);
+    if (!userExists) {
+      throw new NotFoundError(`User account '${targetUid}' was not found.`);
+    }
+    const userData = (typeof userSnap.data === "function" ? userSnap.data() : userSnap.data) || {};
+    const existingDocs: Record<string, any>[] = Array.isArray(userData.verificationDocs) ? userData.verificationDocs : [];
+    const matched = existingDocs.some((d) => String(d?.type || "") === cleanDocType);
+    if (!matched) {
+      throw new NotFoundError(`Verification document '${cleanDocType}' not found for user '${targetUid}'.`);
+    }
+
+    updatedDocs = existingDocs.map((d) => {
+      if (String(d?.type || "") !== cleanDocType) return d;
+      return {
+        ...d,
+        aiVerification: sanitizedAnalysis,
+      };
+    });
+
+    tx.update(userRef, {
+      verificationDocs: updatedDocs,
+      updatedAt: nowIso,
+    });
+  });
+
+  try {
+    await db.collection("admin_audit_logs").add({
+      action: "ai_verify_doc",
+      targetId: targetUid,
+      targetType: "user",
+      details: `Saved AI Smart KYC analysis on '${cleanDocType}' (isValid=${sanitizedAnalysis.isValid}).`,
+      adminId: adminUid,
+      adminEmail: adminEmail || null,
+      timestamp: nowIso,
+    });
+  } catch {
+    // Non-fatal
+  }
+
+  return {
+    success: true,
+    targetUid,
+    docType: cleanDocType,
+    verificationDocs: updatedDocs,
+  };
+}
+
 

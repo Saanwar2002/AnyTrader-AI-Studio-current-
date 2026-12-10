@@ -261,7 +261,9 @@ export function PropertyPassportModal({ property, initialTab = "passport", onClo
           city: resolvedCity || undefined,
           area: displayLocation,
           propertyId: property.id,
+          linkedPropertyId: property.id,
           propertyPassportId: property.id,
+          tenantIssueId: jobDetails.tenantIssueId || undefined,
           address: fullAddr,
           metadata: {
             propertyName: property.name || resolvedAddressLine || "Property",
@@ -329,11 +331,9 @@ export function PropertyPassportModal({ property, initialTab = "passport", onClo
         },
         roofCondition,
         insuranceProvider,
-        componentRegistry: {
-          stopcockLocation: stopcockLocation.trim() || null,
-          fuseboardLocation: fuseboardLocation.trim() || null,
-          paintCodes: paintCodes.trim() || null,
-        },
+        "componentRegistry.stopcockLocation": stopcockLocation.trim() || null,
+        "componentRegistry.fuseboardLocation": fuseboardLocation.trim() || null,
+        "componentRegistry.paintCodes": paintCodes.trim() || null,
         updatedAt: new Date().toISOString()
       });
       if (publicConsentEnabled && user) {

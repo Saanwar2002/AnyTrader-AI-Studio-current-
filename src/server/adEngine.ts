@@ -156,6 +156,28 @@ export function isAuthoritativelyVerifiedAdvertiser(userData: Record<string, any
   return userData.isVerified === true || verificationStatus === "verified";
 }
 
+/**
+ * P5-03: Authoritative server check for Admin global banner advertising kill-switch
+ * stored at `platform_config/advertising.isBannerAdsEnabled` (defaults to true if absent).
+ */
+export async function isBannerAdsGloballyEnabled(db: any, tx?: any): Promise<boolean> {
+  if (!db || typeof db.collection !== "function") return true;
+  try {
+    const configRef = db.collection("platform_config").doc("advertising");
+    const snap =
+      tx && typeof tx.get === "function"
+        ? await tx.get(configRef)
+        : typeof configRef.get === "function"
+        ? await configRef.get()
+        : null;
+    if (!snap || !snap.exists) return true;
+    const data = typeof snap.data === "function" ? snap.data() || {} : {};
+    return data.isBannerAdsEnabled !== false;
+  } catch {
+    return true;
+  }
+}
+
 export interface CreateBannerAdInput {
   db: any;
   authUid: string;
@@ -203,6 +225,13 @@ export async function createBannerAdCommand({
   let isVerifiedBadgeApplied = false;
 
   await db.runTransaction(async (transaction: any) => {
+    const bannerAdsEnabled = await isBannerAdsGloballyEnabled(db, transaction);
+    if (!bannerAdsEnabled) {
+      throw new ForbiddenError(
+        "Banner advertisements are currently paused by platform administration. Your ad wallet was not charged."
+      );
+    }
+
     const userDoc = await transaction.get(userRef);
     if (!userDoc.exists) {
       throw new NotFoundError("User profile not found");
@@ -516,6 +545,7 @@ export async function toggleAdActiveCommand({
     }
 
     const adData = adDoc.data() || {};
+    const bannerAdsEnabled = await isBannerAdsGloballyEnabled(db, tx);
     const isOwner = adData.advertiserUid === authUid || adData.advertiserId === authUid;
     if (!isOwner && !isAdminUser) {
       throw new ForbiddenError("Unauthorized: You do not own this advertisement");
@@ -523,6 +553,13 @@ export async function toggleAdActiveCommand({
 
     nextActive = !adData.isActive;
     if (nextActive && !isAdminUser) {
+      const isBannerOnlyCampaign =
+        adData.placement === "banner_ad" || adData.billingCycle === "fixed_banner";
+      if (isBannerOnlyCampaign && !bannerAdsEnabled) {
+        throw new ForbiddenError(
+          "Banner advertisements are currently paused by platform administration."
+        );
+      }
       if (adData.approvalStatus !== "approved") {
         throw new BadRequestError("Cannot activate an unapproved campaign");
       }
@@ -1324,6 +1361,15 @@ export async function createCpcCampaignCommand({
   let createdSummary: any = null;
 
   await db.runTransaction(async (tx: any) => {
+    if (safePlacement === "banner_ad" || safePlacement === "both") {
+      const bannerAdsEnabled = await isBannerAdsGloballyEnabled(db, tx);
+      if (!bannerAdsEnabled) {
+        throw new ForbiddenError(
+          "Banner placements are currently paused by platform administration. Please select Search Feed placement instead."
+        );
+      }
+    }
+
     const userSnap = await tx.get(userRef);
     if (!userSnap.exists) throw new NotFoundError("User profile not found");
     const userData = userSnap.data() || {};

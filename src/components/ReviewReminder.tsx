@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { db, collection, query, where, getDocs, collectionGroup, doc, getDoc, sendNotification } from "@/src/firebase";
+import { db, collection, query, where, limit, getDocs, collectionGroup, doc, getDoc, sendNotification } from "@/src/firebase";
 import { useAuth } from "./AuthProvider";
 import { toast } from "sonner";
 import { useNavigate } from "react-router-dom";
@@ -18,51 +18,60 @@ export function ReviewReminder() {
     setLastChecked(now);
 
     const checkPendingReviews = async () => {
-      const fourteenDaysAgo = new Date(now - 14 * 24 * 60 * 60 * 1000);
+      try {
+        const fourteenDaysAgo = new Date(now - 14 * 24 * 60 * 60 * 1000);
+        const roleLower = String(profile.role || "").toLowerCase();
 
-      if (profile.role === "customer" || (profile.role as string) === "homeowner") {
-        // Query completed homeowner jobs and evaluate both normalized hasHomeownerReview and hasReview flags
-        const q = query(
-          collection(db, "jobs"),
-          where("homeownerId", "==", user.uid),
-          where("status", "==", "completed")
-        );
+        if (roleLower === "customer" || roleLower === "homeowner" || roleLower === "landlord") {
+          // Query completed homeowner/landlord jobs (bounded for Enterprise Firestore quota hygiene)
+          const q = query(
+            collection(db, "jobs"),
+            where("homeownerId", "==", user.uid),
+            where("status", "==", "completed"),
+            limit(50)
+          );
 
-        const snapshot = await getDocs(q);
-        snapshot.docs.forEach((jobDoc) => {
-          const jobData = jobDoc.data();
-          const hasAlreadyReviewed = jobData.hasHomeownerReview === true || jobData.hasReview === true;
-          if (hasAlreadyReviewed) return;
-          const completedAt = jobData.completedAt?.toDate?.() || (jobData.completedAt ? new Date(jobData.completedAt) : null);
+          const snapshot = await getDocs(q);
+          for (const jobDoc of snapshot.docs) {
+            const jobData = jobDoc.data();
+            const hasAlreadyReviewed = jobData.hasHomeownerReview === true || jobData.hasReview === true;
+            if (hasAlreadyReviewed) continue;
+            const completedAt = jobData.completedAt?.toDate?.() || (jobData.completedAt ? new Date(jobData.completedAt) : null);
 
-          if (completedAt && !isNaN(completedAt.getTime()) && completedAt < fourteenDaysAgo) {
-            triggerReminder(jobDoc.id, jobData.title, "homeowner");
+            if (completedAt && !isNaN(completedAt.getTime()) && completedAt < fourteenDaysAgo) {
+              await triggerReminder(jobDoc.id, jobData.title || "Completed Job", "homeowner");
+            }
           }
-        });
-      } else if (profile.role === "tradesperson" || profile.role === "business") {
-        // Check jobs where tradesperson/business hasn't reviewed homeowner
-        const quotesQ = query(
-          collectionGroup(db, "quotes"),
-          where("tradespersonId", "==", user.uid),
-          where("status", "==", "accepted")
-        );
+        } else if (roleLower === "tradesperson" || roleLower === "business") {
+          // Check jobs where tradesperson/business hasn't reviewed homeowner (bounded)
+          const quotesQ = query(
+            collectionGroup(db, "quotes"),
+            where("tradespersonId", "==", user.uid),
+            where("status", "==", "accepted"),
+            limit(50)
+          );
 
-        const quotesSnapshot = await getDocs(quotesQ);
-        for (const quoteDoc of quotesSnapshot.docs) {
-          const quoteData = quoteDoc.data();
-          const jobRef = doc(db, "jobs", quoteData.jobId);
-          const jobSnap = await getDoc(jobRef);
+          const quotesSnapshot = await getDocs(quotesQ);
+          for (const quoteDoc of quotesSnapshot.docs) {
+            const quoteData = quoteDoc.data();
+            const targetJobId = quoteData.jobId || quoteDoc.ref?.parent?.parent?.id;
+            if (!targetJobId) continue;
+            const jobRef = doc(db, "jobs", targetJobId);
+            const jobSnap = await getDoc(jobRef);
 
-          if (jobSnap.exists()) {
-            const jobData = jobSnap.data();
-            if (jobData.status === "completed" && !jobData.hasTradespersonReview) {
-              const completedAt = jobData.completedAt?.toDate?.() || (jobData.completedAt ? new Date(jobData.completedAt) : null);
-              if (completedAt && !isNaN(completedAt.getTime()) && completedAt < fourteenDaysAgo) {
-                triggerReminder(jobSnap.id, jobData.title, "tradesperson");
+            if (jobSnap.exists()) {
+              const jobData = jobSnap.data();
+              if (jobData.status === "completed" && !jobData.hasTradespersonReview) {
+                const completedAt = jobData.completedAt?.toDate?.() || (jobData.completedAt ? new Date(jobData.completedAt) : null);
+                if (completedAt && !isNaN(completedAt.getTime()) && completedAt < fourteenDaysAgo) {
+                  await triggerReminder(jobSnap.id, jobData.title || "Completed Job", "tradesperson");
+                }
               }
             }
           }
         }
+      } catch (err) {
+        console.warn("[ReviewReminder] Pending review check skipped:", err);
       }
     };
 
@@ -80,10 +89,13 @@ export function ReviewReminder() {
       // 2. Send Notification (if not sent today)
       const todayStr = new Date().toISOString().split('T')[0];
       const reminderKey = `reminder_${jobId}_${user.uid}_${todayStr}`;
-      
-      // We can use a simple check in localStorage to avoid spamming notifications in the same day
-      // but a real notification in the DB is better.
-      const hasRemindedToday = localStorage.getItem(reminderKey);
+
+      let hasRemindedToday = false;
+      try {
+        hasRemindedToday = Boolean(localStorage.getItem(reminderKey));
+      } catch {
+        // Ignore storage restrictions
+      }
       if (!hasRemindedToday) {
         await sendNotification(
           user.uid,
@@ -93,11 +105,15 @@ export function ReviewReminder() {
           `/job/${jobId}`,
           { jobId }
         );
-        localStorage.setItem(reminderKey, "true");
+        try {
+          localStorage.setItem(reminderKey, "true");
+        } catch {
+          // Ignore storage restrictions
+        }
       }
     };
 
-    checkPendingReviews();
+    void checkPendingReviews();
   }, [user, profile, lastChecked]);
 
   return null;

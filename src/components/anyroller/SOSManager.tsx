@@ -14,6 +14,7 @@ import {
   Activity,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useAdminCapabilities } from "../../lib/adminCapabilities";
 
 type SosFilter = "all" | "active" | "acknowledged" | "resolved";
 
@@ -39,6 +40,7 @@ function formatAlertTime(val: any): string {
 }
 
 export default function SOSManager() {
+  const { canMutate, isReadOnly } = useAdminCapabilities();
   const [alerts, setAlerts] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<SosFilter>("all");
@@ -73,6 +75,10 @@ export default function SOSManager() {
   }, [alerts, filter]);
 
   const handleUpdateStatus = async (alertId: string, nextStatus: "active" | "acknowledged" | "resolved") => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot update SOS alert status.");
+      return;
+    }
     setUpdatingId(alertId);
     try {
       const token = await auth.currentUser?.getIdToken();
@@ -287,19 +293,20 @@ export default function SOSManager() {
                 <div className="space-y-2 pt-2 border-t border-slate-200">
                   <textarea
                     rows={2}
+                    disabled={!canMutate}
                     value={noteVal}
                     onChange={(e) =>
                       setNotesDraft((prev) => ({ ...prev, [alert.id]: e.target.value }))
                     }
-                    placeholder="Add dispatch response / resolution notes..."
-                    className="w-full px-3 py-2 text-xs text-black bg-white border border-black rounded-lg focus:outline-none"
+                    placeholder={isReadOnly ? "Read-only admin: notes locked" : "Add dispatch response / resolution notes..."}
+                    className="w-full px-3 py-2 text-xs text-black bg-white border border-black rounded-lg focus:outline-none disabled:bg-slate-100"
                   />
                   <div className="flex items-center justify-end gap-2 flex-wrap">
                     {alert.status !== "acknowledged" && alert.status !== "resolved" && (
                       <button
                         onClick={() => handleUpdateStatus(alert.id, "acknowledged")}
-                        disabled={updatingId === alert.id}
-                        className="px-3 py-1.5 bg-amber-200 text-black border border-black rounded-lg text-xs font-bold hover:bg-amber-300"
+                        disabled={!canMutate || updatingId === alert.id}
+                        className="px-3 py-1.5 bg-amber-200 text-black border border-black rounded-lg text-xs font-bold hover:bg-amber-300 disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         {updatingId === alert.id ? "Saving..." : "Acknowledge"}
                       </button>
@@ -307,16 +314,16 @@ export default function SOSManager() {
                     {alert.status !== "resolved" ? (
                       <button
                         onClick={() => handleUpdateStatus(alert.id, "resolved")}
-                        disabled={updatingId === alert.id}
-                        className="px-3 py-1.5 bg-black text-white border border-black rounded-lg text-xs font-bold hover:bg-slate-800"
+                        disabled={!canMutate || updatingId === alert.id}
+                        className="px-3 py-1.5 bg-black text-white border border-black rounded-lg text-xs font-bold hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         {updatingId === alert.id ? "Saving..." : "Mark Resolved"}
                       </button>
                     ) : (
                       <button
                         onClick={() => handleUpdateStatus(alert.id, "active")}
-                        disabled={updatingId === alert.id}
-                        className="px-3 py-1.5 bg-white text-black border border-black rounded-lg text-xs font-bold hover:bg-slate-100"
+                        disabled={!canMutate || updatingId === alert.id}
+                        className="px-3 py-1.5 bg-white text-black border border-black rounded-lg text-xs font-bold hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         Reopen Alert
                       </button>

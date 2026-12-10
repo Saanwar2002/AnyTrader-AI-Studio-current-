@@ -4,55 +4,34 @@ import { auth, db } from "../firebase";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "motion/react";
 import { 
-  BarChart3, Map, Car, ClipboardList, DollarSign, Star, 
+  BarChart3, Car, DollarSign, Star, 
   Tag, Users, UserCircle, Settings, ShieldCheck, MapPin, 
-  Activity, Calendar, ShieldAlert, Ticket, StarHalf, 
-  Megaphone, Gift, Link, Database, Lock, Search, Bell, Award,
-  Building2
+  Activity, ShieldAlert, Ticket, Lock, Search, Bell
 } from "lucide-react";
 import RidesCommandCenter from "./RidesCommandCenter";
 import AnyRollerDashboard from "./anyroller/AnyRollerDashboard";
-import RideHistory from "./anyroller/RideHistory";
-import ScheduledRides from "./anyroller/ScheduledRides";
 import PaymentsRevenue from "./anyroller/PaymentsRevenue";
 import PricingFares from "./anyroller/PricingFares";
 import VehicleManagement from "./anyroller/VehicleManagement";
 import PrioritySettings from "./anyroller/PrioritySettings";
 import DispatchEngine from "./anyroller/DispatchEngine";
 import ZonesGeofences from "./anyroller/ZonesGeofences";
-import LiveMap from "./anyroller/LiveMap";
-import SubscriptionManager from "./anyroller/SubscriptionManager";
-import CorporatePortal from "./anyroller/CorporatePortal";
-
 import DriversList from "./anyroller/DriversList";
 import RidersList from "./anyroller/RidersList";
 import DocumentCompliance from "./anyroller/DocumentCompliance";
 import SOSManager from "./anyroller/SOSManager";
-
 import SupportTickets from "./anyroller/SupportTickets";
-import RatingsReviews from "./anyroller/RatingsReviews";
-import BroadcastMessaging from "./anyroller/BroadcastMessaging";
-import Promotions from "./anyroller/Promotions";
-import Referrals from "./anyroller/Referrals";
-
-import Analytics from "./anyroller/Analytics";
-import AnyTraderIntegration from "./anyroller/AnyTraderIntegration";
-import AdminUsers from "./anyroller/AdminUsers";
-import AuditLog from "./anyroller/AuditLog";
 import GlobalSettings from "./anyroller/GlobalSettings";
 import AdminTierManager from "./AdminTierManager";
+import { useAdminCapabilities } from "../lib/adminCapabilities";
 
-const SIDEBAR_ITEMS = [
+const VISIBLE_SIDEBAR_ITEMS = [
   { id: "dashboard", label: "Dashboard", icon: BarChart3, category: "Core" },
-  { id: "live_map", label: "Live Map", icon: Map, category: "Core" },
   { id: "active_rides", label: "Active Rides", icon: Car, category: "Core" },
-  { id: "ride_history", label: "Ride History", icon: ClipboardList, category: "Core" },
 
   { id: "payments", label: "Payments & Revenue", icon: DollarSign, category: "Financials" },
   { id: "priority", label: "Priority Settings", icon: Star, category: "Financials" },
   { id: "pricing", label: "Pricing & Fares", icon: Tag, category: "Financials" },
-  { id: "subscriptions", label: "Subscriptions", icon: StarHalf, category: "Financials" },
-  { id: "corporate", label: "Corporate (B2B)", icon: Building2, category: "Financials" },
   { id: "tiers", label: "Tiers, Perks & Privileges", icon: Star, category: "Financials" },
 
   { id: "drivers", label: "Drivers", icon: Users, category: "Users" },
@@ -62,46 +41,15 @@ const SIDEBAR_ITEMS = [
 
   { id: "zones", label: "Zones & Geofences", icon: MapPin, category: "Operations" },
   { id: "dispatch", label: "Dispatch Engine", icon: Activity, category: "Operations" },
-  { id: "scheduled", label: "Scheduled Rides", icon: Calendar, category: "Operations" },
 
   { id: "sos", label: "SOS & Safety", icon: ShieldAlert, category: "Support" },
   { id: "tickets", label: "Support Tickets", icon: Ticket, category: "Support" },
-  { id: "ratings", label: "Ratings & Reviews", icon: StarHalf, category: "Support" },
-  { id: "broadcasts", label: "Broadcasts", icon: Megaphone, category: "Support" },
 
-  { id: "promos", label: "Promotions", icon: Gift, category: "Marketing" },
-  { id: "referrals", label: "Referrals", icon: Link, category: "Marketing" },
-  { id: "analytics", label: "Analytics", icon: BarChart3, category: "Marketing" },
-
-  { id: "anytrader", label: "AnyTrader Integration", icon: Link, category: "System" },
-  { id: "admin_users", label: "Admin Users & RBAC", icon: Lock, category: "System" },
-  { id: "audit_log", label: "Audit Log", icon: Database, category: "System" },
-  { id: "settings", label: "Settings", icon: Settings, category: "System" }
+  { id: "settings", label: "Settings", icon: Settings, category: "System" },
 ];
 
-const LIVE_ADMIN_MODULE_IDS = new Set([
-  "dashboard",
-  "active_rides",
-  "payments",
-  "priority",
-  "pricing",
-  "tiers",
-  "drivers",
-  "riders",
-  "vehicles",
-  "documents",
-  "zones",
-  "dispatch",
-  "sos",
-  "tickets",
-  "settings",
-]);
-
-const VISIBLE_SIDEBAR_ITEMS = SIDEBAR_ITEMS.filter((item) =>
-  LIVE_ADMIN_MODULE_IDS.has(item.id)
-);
-
 export default function AnyRollerAdmin() {
+  const { canMutate, isReadOnly, label: capabilityLabel, tier: capabilityTier } = useAdminCapabilities();
   const [activeScreen, setActiveScreen] = useState("dashboard");
   const [pendingVehicleCount, setPendingVehicleCount] = useState(0);
   const [pendingDocCount, setPendingDocCount] = useState(0);
@@ -119,22 +67,21 @@ export default function AnyRollerAdmin() {
   const searchResults = React.useMemo(() => {
     if (!searchQuery.trim()) return [];
     
-    // We can map additional keywords for specific tools to help users discover them
     const keywordMap: Record<string, string[]> = {
       "zones": ["surge", "serge", "heatmap", "pricing", "multiplier", "dynamic", "geofence", "map", "radius"],
       "payments": ["stripe", "revenue", "commission", "fee", "payout", "balance", "money"],
-      "dispatch": ["queue", "timeout", "matching", "radius", "bidding", "bids", "algorithm"],
+      "dispatch": ["queue", "timeout", "matching", "radius", "stacked", "waves", "algorithm"],
       "priority": ["newcomer", "fairness", "penalty", "boost", "complain"],
-      "vehicles": ["approval", "car", "van", "truck", "fleet", "class"],
-      "documents": ["license", "insurance", "mot", "background check"],
+      "vehicles": ["approval", "car", "van", "fleet", "class", "pet"],
+      "documents": ["license", "insurance", "mot", "background check", "compliance"],
       "drivers": ["ban", "suspend", "block", "approve", "live", "status"],
       "riders": ["passenger", "customer", "user", "ban"],
-      "scheduled": ["booking", "future", "later", "reserved"],
       "sos": ["emergency", "police", "help", "alert", "danger", "crash"],
-      "anytrader": ["roles", "sync", "master"],
+      "tickets": ["support", "safety", "lost", "report"],
       "dashboard": ["overview", "stats", "volume", "active"],
-      "promos": ["discount", "coupon", "code", "marketing"],
-      "settings": ["global", "maintenance", "offline", "general"]
+      "pricing": ["fare", "rate", "commission", "gold", "bookkeeping", "wait"],
+      "tiers": ["gold", "standard", "perk", "limit", "subscription"],
+      "settings": ["global", "simulator", "remote", "config", "general"]
     };
 
     const q = searchQuery.toLowerCase();
@@ -276,7 +223,7 @@ export default function AnyRollerAdmin() {
         {/* Top Header */}
         <header className="h-16 bg-white border-b border-black flex items-center justify-between px-6 shrink-0 z-10 shadow-sm">
           <h2 className="text-lg font-bold text-slate-900">
-            {SIDEBAR_ITEMS.find(i => i.id === activeScreen)?.label || "Dashboard"}
+            {VISIBLE_SIDEBAR_ITEMS.find(i => i.id === activeScreen)?.label || "Dashboard"}
           </h2>
           <div className="flex items-center gap-4">
             <div className="relative z-50">
@@ -338,6 +285,18 @@ export default function AnyRollerAdmin() {
                 )}
               </AnimatePresence>
             </div>
+            <span
+              className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider border border-black ${
+                capabilityTier === "super_admin"
+                  ? "bg-emerald-50 text-black"
+                  : capabilityTier === "financial_operator"
+                    ? "bg-blue-50 text-black"
+                    : "bg-amber-50 text-black"
+              }`}
+            >
+              {isReadOnly && <Lock className="w-3 h-3" />}
+              {capabilityLabel}
+            </span>
             <button
               onClick={() => setActiveScreen(activeSosCount > 0 ? "sos" : "tickets")}
               title={
@@ -361,6 +320,16 @@ export default function AnyRollerAdmin() {
           </div>
         </header>
 
+        {/* Read-Only Admin Capability Banner */}
+        {isReadOnly && (
+          <div className="bg-amber-50 border-b border-black px-6 py-2 flex items-center justify-between gap-3 text-xs text-black shrink-0">
+            <div className="flex items-center gap-2 font-bold">
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+              <span>Read-Only Support Access: You can inspect live rides, fleet telemetry, and revenue ledgers, while write &amp; delete actions are locked.</span>
+            </div>
+          </div>
+        )}
+
         {/* Compact Toggles Bar – Under Top Header, only on Dashboard screen */}
         {activeScreen === "dashboard" && (
           <div className="bg-slate-50 border-b border-black flex flex-wrap items-center justify-between px-6 py-2 shrink-0 z-10 gap-3">
@@ -380,11 +349,14 @@ export default function AnyRollerAdmin() {
                   <p className="text-[8px] text-slate-500 font-bold uppercase mt-0.5">{globalAutoDispatch ? "Active" : "Disabled"}</p>
                 </div>
                 <button 
+                  disabled={!canMutate}
+                  title={isReadOnly ? "Read-only admin" : undefined}
                   onClick={() => {
+                    if (!canMutate) return;
                     setConfirmToggleType("dispatch");
                     setConfirmPendingValue(!globalAutoDispatch);
                   }}
-                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-all duration-300 ${
+                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-all duration-300 disabled:opacity-40 disabled:cursor-not-allowed ${
                     globalAutoDispatch ? "bg-[#00D26A]" : "bg-slate-200"
                   }`}
                 >
@@ -401,11 +373,14 @@ export default function AnyRollerAdmin() {
                   <p className="text-[8px] text-slate-500 font-bold uppercase mt-0.5">{globalAutoSurge ? "Active" : "Disabled"}</p>
                 </div>
                 <button 
+                  disabled={!canMutate}
+                  title={isReadOnly ? "Read-only admin" : undefined}
                   onClick={() => {
+                    if (!canMutate) return;
                     setConfirmToggleType("surge");
                     setConfirmPendingValue(!globalAutoSurge);
                   }}
-                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-all duration-300 ${
+                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-all duration-300 disabled:opacity-40 disabled:cursor-not-allowed ${
                     globalAutoSurge ? "bg-[#00D26A]" : "bg-slate-200"
                   }`}
                 >
@@ -490,26 +465,16 @@ export default function AnyRollerAdmin() {
           )}
         </AnimatePresence>
 
-        {/* Dynamic Screen Content */}
+        {/* Dynamic Screen Content (15 Live Authoritative Modules Only) */}
         <div className="flex-1 overflow-y-auto p-6">
            {activeScreen === "dashboard" ? (
              <AnyRollerDashboard onNavigateTab={setActiveScreen} />
-           ) : activeScreen === "live_map" ? (
-             <LiveMap />
            ) : activeScreen === "active_rides" ? (
              <RidesCommandCenter onNavigateTab={setActiveScreen} />
-           ) : activeScreen === "ride_history" ? (
-             <RideHistory />
-           ) : activeScreen === "scheduled" ? (
-             <ScheduledRides />
            ) : activeScreen === "payments" ? (
              <PaymentsRevenue />
            ) : activeScreen === "priority" ? (
              <PrioritySettings />
-           ) : activeScreen === "subscriptions" ? (
-             <SubscriptionManager />
-           ) : activeScreen === "corporate" ? (
-             <CorporatePortal />
            ) : activeScreen === "tiers" ? (
              <div className="p-8 h-full overflow-y-auto">
                <div className="mb-6 space-y-1">
@@ -536,29 +501,10 @@ export default function AnyRollerAdmin() {
              <SOSManager />
            ) : activeScreen === "tickets" ? (
              <SupportTickets />
-           ) : activeScreen === "ratings" ? (
-             <RatingsReviews />
-           ) : activeScreen === "broadcasts" ? (
-             <BroadcastMessaging />
-           ) : activeScreen === "promos" ? (
-             <Promotions />
-           ) : activeScreen === "referrals" ? (
-             <Referrals />
-           ) : activeScreen === "analytics" ? (
-             <Analytics />
-           ) : activeScreen === "anytrader" ? (
-             <AnyTraderIntegration />
-           ) : activeScreen === "admin_users" ? (
-             <AdminUsers />
-           ) : activeScreen === "audit_log" ? (
-             <AuditLog />
            ) : activeScreen === "settings" ? (
-             <GlobalSettings />
+             <GlobalSettings onNavigateTab={setActiveScreen} />
            ) : (
-             <div className="flex flex-col items-center justify-center h-full text-slate-400">
-               <Car className="w-12 h-12 mb-4 text-slate-200" />
-               <p className="text-lg font-medium">{SIDEBAR_ITEMS.find(i => i.id === activeScreen)?.label} module under construction.</p>
-             </div>
+             <AnyRollerDashboard onNavigateTab={setActiveScreen} />
            )}
         </div>
       </div>

@@ -33,6 +33,7 @@ import { useDialogA11y } from "@/src/lib/useDialogA11y";
 import { useEntitlements } from "@/src/lib/useEntitlements";
 import { formatPhantomFeesSaved } from "@/src/lib/profileUtilitiesHelpers";
 import { SiteVisitBillingCard } from "./SiteVisitBillingCard";
+import { resolveSiteVisitAdminConfig } from "@/src/lib/siteVisitEntitlements";
 import { evaluateBookkeepingAccess } from "@/src/lib/bookkeepingCore";
 import {
   evaluateDriverBookkeepingAccess,
@@ -121,6 +122,19 @@ export default function BillingManager() {
     window.location.href = String(url);
     return true;
   };
+
+  useEffect(() => {
+    if (loading || !location.hash) return;
+    const targetId = location.hash.substring(1);
+    if (!targetId) return;
+    const timer = setTimeout(() => {
+      const el = document.getElementById(targetId);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [location.hash, loading]);
 
   const fetchStripeConnectStatus = async (showFeedback?: "return" | "refresh") => {
     if (!user?.uid || !isPayoutEligible) return;
@@ -428,15 +442,6 @@ export default function BillingManager() {
           userId: user.uid,
           tierName: tier.name,
           mode: "subscription",
-          price_data: {
-            currency: 'gbp',
-            unit_amount: Math.round(tier.price * 100),
-            recurring: { interval: 'month' },
-            product_data: {
-              name: `${tier.name} Membership`,
-              description: tier.description || `Platform tier ${tier.name}`
-            }
-          },
           priceId: `price_${canonicalTier}`,
           successUrl: `${window.location.origin}/billing?subscription=success`,
           cancelUrl: `${window.location.origin}/billing`,
@@ -926,15 +931,6 @@ export default function BillingManager() {
                             userId: user.uid,
                             priceId: "price_landlord",
                             tierName: "Premium Landlord",
-                            price_data: {
-                              currency: 'gbp',
-                              unit_amount: Math.round(landlordPrice * 100),
-                              product_data: {
-                                name: 'Landlord Pro Portfolio Membership',
-                                description: 'Multi-property passport digital twins, automated CP12/EICR compliance alerts & bulk trade dispatch'
-                              },
-                              recurring: { interval: 'month' }
-                            },
                             mode: 'subscription',
                             metadata: {
                               tier: 'landlord',
@@ -1005,8 +1001,13 @@ export default function BillingManager() {
   const currentTierModel = activeTiers.find((t) => isCurrentPlan(t)) || activeTiers[0];
 
   const exclusivePrice = Number(platformConfig?.paidAddons?.exclusiveLeads?.price ?? 29.00);
+  const exclusiveEarlyMinutes = Number(platformConfig?.paidAddons?.exclusiveLeads?.earlyAccessMinutes ?? 30) || 30;
   const videoProMonthly = Number(platformConfig?.paidAddons?.verifiedVideoPro?.monthlyPrice ?? 15.00);
   const appointmentsPrice = Number(platformConfig?.paidAddons?.appointments?.price ?? 9.99);
+  const siteVisitAdminConfig = resolveSiteVisitAdminConfig(platformConfig);
+  const siteVisitTeamPriceLabel = Number.isInteger(siteVisitAdminConfig.teamPriceGbp)
+    ? `£${siteVisitAdminConfig.teamPriceGbp}/mo`
+    : `£${siteVisitAdminConfig.teamPriceGbp.toFixed(2)}/mo`;
 
   const isExclusiveActive = addonStates.isExclusiveActive;
   const isVideoProActive = addonStates.isVideoProActive;
@@ -1047,15 +1048,6 @@ export default function BillingManager() {
           priceId: "price_exclusive_leads",
           tierName: "Exclusive Leads Add-on",
           mode: "subscription",
-          price_data: {
-            currency: 'gbp',
-            unit_amount: Math.round(exclusivePrice * 100),
-            recurring: { interval: 'month' },
-            product_data: {
-              name: "Exclusive Leads Add-on",
-              description: "30-minute head start on incoming quotes with priority matching."
-            }
-          },
           successUrl: `${window.location.origin}/billing?exclusive=success`,
           cancelUrl: `${window.location.origin}/billing`,
           metadata: {
@@ -1112,15 +1104,6 @@ export default function BillingManager() {
           priceId: "price_video_pro",
           tierName: "Verified Video Pro",
           mode: "subscription",
-          price_data: {
-            currency: 'gbp',
-            unit_amount: Math.round(videoProMonthly * 100),
-            recurring: { interval: 'month' },
-            product_data: {
-              name: "Verified Video Pro Add-on",
-              description: `Verified video intro badge, priority placement, and +${VIDEO_PRO_MATCH_SCORE_POINTS} reputation match score points.`
-            }
-          },
           successUrl: `${window.location.origin}/billing?video_pro=success`,
           cancelUrl: `${window.location.origin}/billing`,
           metadata: {
@@ -1177,15 +1160,6 @@ export default function BillingManager() {
           priceId: "price_appointments",
           tierName: "Appointment System Add-on",
           mode: "subscription",
-          price_data: {
-            currency: 'gbp',
-            unit_amount: Math.round(appointmentsPrice * 100),
-            recurring: { interval: 'month' },
-            product_data: {
-              name: "Appointment System Add-on",
-              description: "Allow customers to book real-time appointments directly from your profile."
-            }
-          },
           successUrl: `${window.location.origin}/billing?appointments=success`,
           cancelUrl: `${window.location.origin}/billing`,
           metadata: {
@@ -1779,11 +1753,11 @@ export default function BillingManager() {
                   )}
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Get 30-minute advance notifications on newly posted leads before they enter the open public feed. Maximum 3 exclusive leads matched daily.
+                  Get {exclusiveEarlyMinutes}-minute advance notifications on newly posted leads before they enter the open public feed. Maximum 3 exclusive leads matched daily.
                 </p>
                 <div className="text-[11px] font-bold text-slate-700 space-y-1 pt-2">
                   <div className="flex items-center gap-1.5 text-emerald-700">
-                    <Check className="w-3.5 h-3.5" /> 30-Minute Head Start on Quotes
+                    <Check className="w-3.5 h-3.5" /> {exclusiveEarlyMinutes}-Minute Head Start on Quotes
                   </div>
                   <div className="flex items-center gap-1.5 text-emerald-700">
                     <Check className="w-3.5 h-3.5" /> 4x Higher Win Probability
@@ -2242,7 +2216,7 @@ export default function BillingManager() {
 
           {/* Site Visit to Invoice Pro Add-On (Strictly AnyTrader Tradespeople & Businesses Only) */}
           {!isHomeownerOrPropertyBilling && !isDriverAccount && (
-            <div className="mt-8 space-y-6">
+            <div id="site-visit-pro" className="mt-8 space-y-6 scroll-mt-24">
               <SiteVisitBillingCard
                 user={user}
                 profile={profile}
@@ -2278,7 +2252,7 @@ export default function BillingManager() {
                       Auto-records paid AnyTrader jobs, Site Visits, commissions, subscriptions &amp; add-ons, tracks off-platform income with notes, AI receipt scanning, HMRC mileage, and Monthly / Quarterly (MTD) / UK Tax Year PDF &amp; CSV Accountant Packs.
                     </p>
                     <p className="text-[11px] font-bold text-black">
-                      Free forever on <strong>Platinum Enterprise</strong> and <strong>Site Visit Team (£79/mo)</strong> •{" "}
+                      Free forever on <strong>Platinum Enterprise</strong> and <strong>Site Visit Team ({siteVisitTeamPriceLabel})</strong> •{" "}
                       <strong>£{bookkeepingAccess.monthlyAddonPriceGbp.toFixed(2)}/mo</strong> on Free Explorer, Silver, Gold, Site Visit Solo &amp; Site Visit Pro (1-month free trial on lower paid tiers).
                     </p>
                     {bookkeepingAccess.hasPaidAddonSubscription && bookkeepingAccess.addonCurrentPeriodEnd && (

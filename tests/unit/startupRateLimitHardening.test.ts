@@ -46,5 +46,16 @@ describe("Startup Ingress Rate-Limit & PWA Burst Hardening", () => {
     expect(categoryProvider).toContain("isAdminAccount(profile)");
     expect(bookkeepingPdf).not.toContain('import { jsPDF } from "jspdf"');
     expect(bookkeepingPdf).toContain('await import("jspdf")');
+    expect(viteConfig).toContain("preload-helper");
+  });
+
+  it("renders instant branded splash in index.html and holds SplashScreen for 3 seconds before dismissing on auth readiness", () => {
+    const indexHtml = readRepo("index.html");
+    const splashTsx = readRepo("src/components/SplashScreen.tsx");
+    expect(indexHtml).toContain("Home of local verified UK traders");
+    expect(indexHtml).toContain("bootProgress");
+    expect(splashTsx).toContain("useAuth");
+    expect(splashTsx).toContain("SPLASH_DURATION_MS = 3000");
+    expect(splashTsx).toContain("minDurationElapsed && !loading && isAuthReady");
   });
 });

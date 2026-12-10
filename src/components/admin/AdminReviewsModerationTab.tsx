@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { useAuth } from "../AuthProvider";
 import { toast } from "sonner";
 import { Star, EyeOff, RotateCcw, Trash2, Search, ShieldCheck, Loader2 } from "lucide-react";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 interface AdminReviewsModerationTabProps {
   reviews: any[];
@@ -10,6 +11,7 @@ interface AdminReviewsModerationTabProps {
 
 export default function AdminReviewsModerationTab({ reviews, users }: AdminReviewsModerationTabProps) {
   const { user } = useAuth();
+  const { canMutate, isReadOnly } = useAdminCapabilities();
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "published" | "hidden" | "low">("all");
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -40,6 +42,10 @@ export default function AdminReviewsModerationTab({ reviews, users }: AdminRevie
   }, [reviews, search, statusFilter, userNameMap]);
 
   const handleModerate = async (reviewId: string, action: "hide" | "restore" | "delete") => {
+    if (!canMutate) {
+      toast.error("Read-only admins cannot moderate reviews.");
+      return;
+    }
     if (!user || busyId) return;
     setBusyId(reviewId);
     try {
@@ -154,9 +160,10 @@ export default function AdminReviewsModerationTab({ reviews, users }: AdminRevie
                   {isHidden ? (
                     <button
                       type="button"
-                      disabled={isBusy}
+                      disabled={isBusy || !canMutate}
+                      title={isReadOnly ? "Read-only admin access" : "Restore review"}
                       onClick={() => handleModerate(r.id, "restore")}
-                      className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg flex items-center gap-1 disabled:opacity-50"
+                      className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
                       Restore
@@ -164,9 +171,10 @@ export default function AdminReviewsModerationTab({ reviews, users }: AdminRevie
                   ) : (
                     <button
                       type="button"
-                      disabled={isBusy}
+                      disabled={isBusy || !canMutate}
+                      title={isReadOnly ? "Read-only admin access" : "Hide review"}
                       onClick={() => handleModerate(r.id, "hide")}
-                      className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-black border border-black text-xs font-bold rounded-lg flex items-center gap-1 disabled:opacity-50"
+                      className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-black border border-black text-xs font-bold rounded-lg flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <EyeOff className="w-3.5 h-3.5" />}
                       Hide
@@ -174,9 +182,13 @@ export default function AdminReviewsModerationTab({ reviews, users }: AdminRevie
                   )}
                   <button
                     type="button"
-                    disabled={isBusy}
-                    onClick={() => setPendingDelete(r)}
-                    className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-lg flex items-center gap-1 disabled:opacity-50"
+                    disabled={isBusy || !canMutate}
+                    title={isReadOnly ? "Read-only admin access" : "Delete review"}
+                    onClick={() => {
+                      if (!canMutate) return;
+                      setPendingDelete(r);
+                    }}
+                    className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-lg flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     Delete

@@ -34,7 +34,7 @@ describe("Firestore Security Rules Second-Pass Comprehensive Audit & Verificatio
     });
 
     it("SCOPES /live_tracking to driver, passenger, rider, or admin (no global streaming)", () => {
-      const match = rulesContent.match(/match \/live_tracking\/\{rideId\} \{([\s\S]*?)\}/);
+      const match = rulesContent.match(/match \/live_tracking\/\{(?:docId|rideId)\} \{([\s\S]*?)\n    \}/);
       expect(match).toBeTruthy();
       const block = match![1];
       expect(block).not.toMatch(/allow\s+read\s*:\s*if\s+isSignedIn\(\)\s*;/);

@@ -761,15 +761,6 @@ export default function Portfolio() {
                           userId: user.uid,
                           priceId: "price_landlord",
                           tierName: "Premium Landlord",
-                          price_data: {
-                            currency: 'gbp',
-                            unit_amount: Math.round(landlordProPrice * 100),
-                            product_data: {
-                              name: 'Landlord Pro Portfolio Membership',
-                              description: 'Multi-property passport digital twins, automated CP12/EICR compliance alerts & bulk trade dispatch'
-                            },
-                            recurring: { interval: 'month' }
-                          },
                           mode: 'subscription',
                           metadata: {
                             tier: 'landlord',

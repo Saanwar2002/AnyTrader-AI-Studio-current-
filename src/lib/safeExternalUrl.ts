@@ -62,6 +62,10 @@ export function openSafeExternalUrl(
   if (!safeUrl || typeof window === "undefined") {
     return false;
   }
-  window.open(safeUrl, "_blank", "noopener,noreferrer");
-  return true;
+  try {
+    const win = window.open(safeUrl, "_blank", "noopener,noreferrer");
+    return Boolean(win && !win.closed);
+  } catch {
+    return false;
+  }
 }

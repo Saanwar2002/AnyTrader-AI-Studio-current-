@@ -52,6 +52,7 @@ import {
   evaluateTraderDocumentCompliance,
 } from "@/src/lib/traderCompliance";
 import { isServiceProviderProfile } from "@/src/lib/accountRoles";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 const VALID_ADMIN_TABS = [
   "users", "jobs", "disputes", "logs", "team", "broadcast", "analytics",
@@ -65,6 +66,13 @@ type AdminTabId = (typeof VALID_ADMIN_TABS)[number];
 
 export default function AnyTraderAdmin() {
   const { user, profile } = useAuth();
+  const {
+    tier: adminTier,
+    isReadOnly: isReadOnlyAdmin,
+    canMutate: canMutateAdmin,
+    canSuperAdmin,
+    label: adminTierLabel,
+  } = useAdminCapabilities();
   const { categories } = useCategories();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -779,6 +787,10 @@ export default function AnyTraderAdmin() {
   };
 
   const handleSaveSettings = async () => {
+    if (!canSuperAdmin) {
+      showToast("Super Admin Required", "Your admin tier cannot publish global platform configuration.", "error");
+      return;
+    }
     if (!user || !tempConfig) return;
     
     // Safety check for arrays
@@ -1062,6 +1074,10 @@ export default function AnyTraderAdmin() {
   };
 
   const handleVerifyTradesperson = async (userId: string, status: "verified" | "rejected" | "vetted" | "auditioned") => {
+    if (!canMutateAdmin) {
+      showToast("Read-Only Access", "Your admin tier is read-only.", "error");
+      return;
+    }
     try {
       const userRef = doc(db, "users", userId);
       const userSnap = await getDoc(userRef);
@@ -1133,42 +1149,10 @@ export default function AnyTraderAdmin() {
         }
       }
 
-      // Handle Referral Reward if verified
-      if (status !== "rejected" && userData) {
-        if (isTradeAccount && userData.referredBy && !userData.referralRewardProcessed) {
-          try {
-            // Get platform config for boost duration
-            const configRef = doc(db, "platform_config", "global");
-            const configSnap = await getDoc(configRef);
-            const boostDays = configSnap.exists() ? (configSnap.data().referralBoostDays || 7) : 7;
-            
-            const referrerRef = doc(db, "users", userData.referredBy);
-            const referrerSnap = await getDoc(referrerRef);
-            
-            if (referrerSnap.exists()) {
-              const now = new Date();
-              const boostUntil = new Date(now.getTime() + boostDays * 24 * 60 * 60 * 1000);
-              
-              await updateDoc(referrerRef, {
-                referralBoostUntil: boostUntil.toISOString()
-              });
-              
-              await updateDoc(userRef, {
-                referralRewardProcessed: true
-              });
-
-              // Notify referrer
-              await sendNotification(
-                userData.referredBy,
-                "Referral Reward Granted!",
-                `Your referral ${userData.name} has been verified. You've received a ${boostDays}-day profile boost!`,
-                "system"
-              );
-            }
-          } catch (err) {
-            console.error("Error processing referral reward:", err);
-          }
-        }
+      // Referral reward & public_profiles boost sync are now executed atomically
+      // inside POST /api/admin/traders/:uid/verify on the server (P6-02).
+      if (verifyPayload?.referralRewardGranted && verifyPayload?.referralBoostDays) {
+        console.log(`Server granted ${verifyPayload.referralBoostDays}-day referral boost cleanly.`);
       }
 
       await createAuditLog(`verify_tradesperson_${status}`, userId, "user", `Verification status set to ${status}`);
@@ -1478,31 +1462,34 @@ export default function AnyTraderAdmin() {
   };
 
   const handleAnalyzeDocument = async (userId: string, docType: string, fileUrl: string, userName: string) => {
+    if (!canMutateAdmin) {
+      showToast("Read-Only Access", "Your admin tier is read-only.", "error");
+      return;
+    }
     setIsAnalyzingDoc(prev => ({ ...prev, [`${userId}_${docType}`]: true }));
     try {
       const result = await analyzeDocument(fileUrl, docType, userName);
-      
-      // Update the user's document with the AI result
-      const userRef = doc(db, "users", userId);
-      const userDoc = await getDoc(userRef);
-      if (userDoc.exists()) {
-        const userData = userDoc.data();
-        const updatedDocs = userData.verificationDocs?.map((d: any) => {
-          if (d.type === docType) {
-            return {
-              ...d,
-              aiVerification: {
-                ...result,
-                timestamp: new Date().toISOString()
-              }
-            };
-          }
-          return d;
-        });
-        
-        await updateDoc(userRef, { verificationDocs: updatedDocs });
-        await createAuditLog("ai_verify_doc", userId, "user", `Ran AI Smart KYC on ${docType}`);
+      const idToken = await user?.getIdToken();
+      if (!idToken) {
+        throw new Error("Admin authentication required to save AI document analysis.");
       }
+
+      const saveRes = await fetch(`/api/admin/traders/${encodeURIComponent(userId)}/documents/ai-analysis`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          docType,
+          analysisResult: result,
+        }),
+      });
+      const savePayload = await saveRes.json().catch(() => ({}));
+      if (!saveRes.ok || !savePayload?.success) {
+        throw new Error(savePayload?.error || `Failed to save AI KYC analysis (${saveRes.status})`);
+      }
+      showToast("AI KYC Saved", `Saved Smart KYC analysis for ${docType}.`, "success");
     } catch (err) {
       console.error("Error analyzing document:", err);
       showToast("Error", "Failed to analyze document. " + (err instanceof Error ? err.message : ""), "error");
@@ -1853,6 +1840,10 @@ export default function AnyTraderAdmin() {
   };
 
   const dismissAiBudgetAlert = async () => {
+    if (!canMutateAdmin) {
+      showToast("Read-Only Access", "Your admin tier is read-only.", "error");
+      return;
+    }
     if (!platformConfig) return;
     try {
       await updateDoc(doc(db, "platform_config", "global"), {
@@ -2118,6 +2109,21 @@ export default function AnyTraderAdmin() {
     <div className="min-h-screen bg-slate-50/50 pb-20 sm:pb-8">
       <div className="max-w-7xl mx-auto p-3 sm:p-6 lg:p-8 space-y-6 sm:space-y-8">
         
+        {/* Read-Only Support Admin Notice */}
+        {isReadOnlyAdmin && (
+          <div className="bg-amber-50 border border-black rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <Shield className="w-5 h-5 text-black shrink-0" />
+              <p className="text-xs font-bold text-black">
+                Read-Only Support Mode ({adminTierLabel}) — You can inspect all AnyTrader dashboards, audits, and records, but mutating actions are disabled.
+              </p>
+            </div>
+            <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-1 bg-white border border-black rounded-lg text-black shrink-0 self-start sm:self-auto">
+              {adminTier}
+            </span>
+          </div>
+        )}
+
         {/* AI Budget Alert Banner */}
         {platformConfig?.aiBudgetEnabled && platformConfig?.aiCurrentSpend >= platformConfig?.aiBudgetLimit * 0.9 && !platformConfig?.aiBudgetAlertDismissedAt && (
           <motion.div 
@@ -2150,7 +2156,8 @@ export default function AnyTraderAdmin() {
               </button>
               <button 
                 onClick={dismissAiBudgetAlert}
-                className="bg-red-700 text-white px-6 py-3 rounded-2xl font-black text-xs hover:bg-red-800 transition-all shadow-md active:scale-95 text-center"
+                disabled={!canMutateAdmin}
+                className="bg-red-700 text-white px-6 py-3 rounded-2xl font-black text-xs hover:bg-red-800 transition-all shadow-md active:scale-95 text-center disabled:opacity-50"
               >
                 Dismiss Notice
               </button>
@@ -3489,14 +3496,45 @@ export default function AnyTraderAdmin() {
                           </p>
                           <div className="flex gap-2">
                             {alert.type === "user" && (
-                              <button 
-                                onClick={() => handleToggleStaffStatus(alert.targetId, false)}
-                                className="text-[10px] font-bold bg-red-50 text-red-600 px-3 py-1.5 rounded-lg hover:bg-red-100 transition-colors"
+                              <button
+                                type="button"
+                                disabled={!canMutateAdmin}
+                                title={!canMutateAdmin ? "Read-only admin cannot suspend accounts" : "Suspend user account"}
+                                onClick={() => {
+                                  if (!canMutateAdmin) {
+                                    toast.error("Read-only admins cannot suspend users.");
+                                    return;
+                                  }
+                                  handleToggleStaffStatus(alert.targetId, false);
+                                }}
+                                className="text-[10px] font-bold bg-red-50 text-red-600 px-3 py-1.5 rounded-lg hover:bg-red-100 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 Suspend User
                               </button>
                             )}
-                            <button className="text-[10px] font-bold bg-slate-100 text-slate-600 px-3 py-1.5 rounded-lg hover:bg-slate-200 transition-colors">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (alert.type === "job" && alert.targetId) {
+                                  navigate(`/job/${alert.targetId}`);
+                                  return;
+                                }
+                                if (alert.type === "user") {
+                                  const matchedUser = users.find(
+                                    (u) => u.id === alert.targetId || u.uid === alert.targetId
+                                  );
+                                  if (matchedUser) {
+                                    setSearchTerm(matchedUser.email || matchedUser.name || alert.targetId);
+                                    handleTabChange("users");
+                                    setIsUsersExpanded(true);
+                                    toast.info(`Opened user record for ${matchedUser.name || matchedUser.email || alert.targetName}`);
+                                    return;
+                                  }
+                                }
+                                toast.info(`${alert.targetName}: ${alert.reason}`);
+                              }}
+                              className="text-[10px] font-bold bg-slate-100 text-slate-600 px-3 py-1.5 rounded-lg hover:bg-slate-200 transition-colors"
+                            >
                               View Details
                             </button>
                           </div>
@@ -3568,11 +3606,16 @@ export default function AnyTraderAdmin() {
                       </div>
                       {!alert.resolved && (
                         <button 
+                          disabled={!canMutateAdmin}
                           onClick={async () => {
+                            if (!canMutateAdmin) {
+                              showToast("Read-Only Access", "Your admin tier is read-only.", "error");
+                              return;
+                            }
                             await updateDoc(doc(db, "security_alerts", alert.id), { resolved: true });
                             showToast("Success", "Alert resolved.");
                           }}
-                          className="bg-white text-slate-900 px-4 py-2 rounded-xl text-xs font-bold border border-black hover:bg-slate-50"
+                          className="bg-white text-black px-4 py-2 rounded-xl text-xs font-bold border border-black hover:bg-slate-50 disabled:opacity-50"
                         >
                           Resolve
                         </button>
@@ -4461,7 +4504,8 @@ export default function AnyTraderAdmin() {
                 </button>
                 <button 
                   onClick={handleSaveSettings}
-                  disabled={isSavingSettings}
+                  disabled={isSavingSettings || !canSuperAdmin}
+                  title={!canSuperAdmin ? "Super Admin permissions required" : undefined}
                   className="flex items-center gap-2 bg-slate-900 text-white px-6 py-2.5 rounded-xl font-bold text-sm hover:bg-slate-800 transition-all shadow-lg disabled:opacity-50"
                 >
                   {isSavingSettings ? <Loader2 className="w-4 h-4 animate-spin" /> : <Shield className="w-4 h-4" />}
@@ -6280,7 +6324,8 @@ export default function AnyTraderAdmin() {
                   </button>
                   <button 
                     onClick={handleSaveSettings}
-                    disabled={isSavingSettings}
+                    disabled={isSavingSettings || !canSuperAdmin}
+                    title={!canSuperAdmin ? "Super Admin permissions required" : undefined}
                     className="flex items-center gap-2 bg-slate-900 text-white px-6 py-2.5 rounded-xl font-bold text-sm hover:bg-slate-800 transition-all shadow-lg disabled:opacity-50"
                   >
                     {isSavingSettings ? <Loader2 className="w-4 h-4 animate-spin" /> : <Shield className="w-4 h-4" />}
@@ -7322,7 +7367,8 @@ export default function AnyTraderAdmin() {
 
                       <button
                         onClick={handleSaveSettings}
-                        disabled={isSavingSettings}
+                        disabled={isSavingSettings || !canSuperAdmin}
+                        title={!canSuperAdmin ? "Super Admin permissions required" : undefined}
                         className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-2 active:scale-95 disabled:opacity-50 ml-auto min-h-[44px]"
                       >
                         {isSavingSettings ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}

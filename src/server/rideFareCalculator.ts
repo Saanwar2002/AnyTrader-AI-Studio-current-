@@ -24,6 +24,7 @@ import {
 import {
   CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
   CANONICAL_VEHICLE_CATEGORY_IDS,
+  DEFAULT_MAX_DAILY_DRIVER_HOURS,
   normalizeVehicleCategoryId,
   resolveVehicleMultipliers,
 } from "../lib/anyrollerVehicleAndFare.ts";
@@ -96,6 +97,8 @@ export interface RidesFareConfig {
   maxTipGbp: number;
   allowMidJourneyEdits: boolean;
   autoDispatchEnabled: boolean;
+  staggeredPriorityMatching: boolean;
+  stackedRidesEnabled: boolean;
   dispatchTimeoutSeconds: number;
   dispatchRadiusMiles: number;
   surgeEnabled: boolean;
@@ -129,11 +132,13 @@ export const DEFAULT_RIDES_FARE_CONFIG: RidesFareConfig = {
   freeWaitMinutes: 3,
   driverWaitTimeLimitMins: 5,
   abandonmentFeeGbp: 5.0,
-  maxDailyDriverHours: 12,
+  maxDailyDriverHours: DEFAULT_MAX_DAILY_DRIVER_HOURS,
   maxPendingPlatformFeesGbp: 50.0,
   maxTipGbp: MAX_PASSENGER_TIP_GBP,
   allowMidJourneyEdits: true,
   autoDispatchEnabled: true,
+  staggeredPriorityMatching: true,
+  stackedRidesEnabled: true,
   dispatchTimeoutSeconds: 15,
   dispatchRadiusMiles: 15,
   surgeEnabled: true,
@@ -337,6 +342,12 @@ export async function loadRidesFareConfig(db: any, tx?: any): Promise<RidesFareC
         }
         if (typeof data.autoDispatchEnabled === "boolean") {
           config.autoDispatchEnabled = data.autoDispatchEnabled;
+        }
+        if (typeof data.staggeredPriorityMatching === "boolean") {
+          config.staggeredPriorityMatching = data.staggeredPriorityMatching;
+        }
+        if (typeof data.stackedRidesEnabled === "boolean") {
+          config.stackedRidesEnabled = data.stackedRidesEnabled;
         }
         if (Number(data.dispatchTimeoutSeconds) >= 5) {
           config.dispatchTimeoutSeconds = Math.min(60, Number(data.dispatchTimeoutSeconds));

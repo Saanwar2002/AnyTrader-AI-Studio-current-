@@ -13,12 +13,20 @@ import {
   completeRideWithHandshake, 
   cancelRide 
 } from "@/src/services/taxiIntegrationService";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 interface RidesCommandCenterProps {
   onNavigateTab?: (tabId: string) => void;
 }
 
+const isDriverOnline = (d: any): boolean =>
+  d?.status === "online" || d?.status === "busy" || d?.online === true || d?.isOnline === true;
+
+const isDriverBusy = (d: any): boolean =>
+  d?.status === "busy" || d?.onBreak === true || d?.isBusy === true;
+
 export default function RidesCommandCenter({ onNavigateTab }: RidesCommandCenterProps) {
+  const { canMutate, isReadOnly } = useAdminCapabilities();
   const [activeTab, setActiveTab] = useState<"monitor" | "drivers">("monitor");
   const [rideRequests, setRideRequests] = useState<any[]>([]);
   const [drivers, setDrivers] = useState<any[]>([]);
@@ -47,16 +55,37 @@ export default function RidesCommandCenter({ onNavigateTab }: RidesCommandCenter
     };
   }, []);
 
-  // Filtered Job Lists
+  // Filtered Job Lists (aligned to canonical src/server/stateMachine.ts statuses)
   const filters = {
-    pending: rideRequests.filter(r => r.status === "pending" && !r.scheduledAt),
-    live: rideRequests.filter(r => ["accepted", "in_transit", "awaiting_payment", "awaiting_cash_confirm"].includes(r.status)),
-    scheduled: rideRequests.filter(r => r.status === "pending" && r.scheduledAt),
-    completed: rideRequests.filter(r => r.status === "completed").slice(0, 5),
-    cancelled: rideRequests.filter(r => r.status === "cancelled").slice(0, 5)
+    pending: rideRequests.filter(
+      (r) => ["pending", "searching", "offered"].includes(r.status) && !r.scheduledAt
+    ),
+    live: rideRequests.filter((r) =>
+      [
+        "accepted",
+        "arriving",
+        "arrived",
+        "driver_arrived",
+        "in_progress",
+        "awaiting_payment",
+        "payment_pending",
+        "awaiting_cash_confirm",
+      ].includes(r.status)
+    ),
+    scheduled: rideRequests.filter(
+      (r) => ["pending", "searching"].includes(r.status) && Boolean(r.scheduledAt)
+    ),
+    completed: rideRequests
+      .filter((r) => ["completed", "rider_abandoned"].includes(r.status))
+      .slice(0, 10),
+    cancelled: rideRequests.filter((r) => r.status === "cancelled").slice(0, 10),
   };
 
   const handleDispatch = async (driverId: string) => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot dispatch rides.");
+      return;
+    }
     if (!dispatchingRide) return;
     try {
       setSaving(true);
@@ -72,6 +101,10 @@ export default function RidesCommandCenter({ onNavigateTab }: RidesCommandCenter
   };
 
   const handlePickup = async (rideId: string) => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot modify ride state.");
+      return;
+    }
     try {
       await pickupRider(rideId);
       toast.success("Rider picked up");
@@ -81,6 +114,10 @@ export default function RidesCommandCenter({ onNavigateTab }: RidesCommandCenter
   };
 
   const handleComplete = async (rideId: string, driverId: string) => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot complete rides.");
+      return;
+    }
     try {
       toast.info("Completing ride via server verification...");
       await completeRideWithHandshake(rideId, driverId);
@@ -91,10 +128,15 @@ export default function RidesCommandCenter({ onNavigateTab }: RidesCommandCenter
   };
 
   const handleCancelClick = (rideId: string, driverId?: string) => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot cancel rides.");
+      return;
+    }
     setPendingCancelRide({ rideId, driverId });
   };
 
   const confirmCancelRide = async () => {
+    if (!canMutate) return;
     if (!pendingCancelRide) return;
     const { rideId, driverId } = pendingCancelRide;
     setPendingCancelRide(null);
@@ -228,7 +270,7 @@ export default function RidesCommandCenter({ onNavigateTab }: RidesCommandCenter
                             <td className="px-6 py-4">
                               <div className="flex items-center gap-3">
                                 <div className="w-8 h-8 rounded-full bg-slate-100 flex items-center justify-center text-[10px] font-bold text-slate-500 overflow-hidden relative">
-                                  {ride.status === 'in_transit' && (
+                                  {ride.status === "in_progress" && (
                                     <div className="absolute inset-0 bg-emerald-500/20 animate-pulse" />
                                   )}
                                   {ride.riderId?.slice(0, 2).toUpperCase()}
@@ -261,12 +303,13 @@ export default function RidesCommandCenter({ onNavigateTab }: RidesCommandCenter
                             <td className="px-6 py-4">
                               <span className={cn(
                                 "px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-widest",
-                                ride.status === "in_transit" ? "bg-emerald-100 text-emerald-600" :
-                                ride.status === "accepted" ? "bg-blue-100 text-blue-600" :
-                                ride.status === "pending" ? "bg-amber-100 text-amber-600" :
-                                "bg-slate-100 text-slate-600"
+                                ride.status === "in_progress" ? "bg-emerald-100 text-emerald-700" :
+                                ["accepted", "arriving", "arrived", "driver_arrived"].includes(ride.status) ? "bg-blue-100 text-blue-700" :
+                                ["pending", "searching", "offered"].includes(ride.status) ? "bg-amber-100 text-amber-700" :
+                                ["awaiting_payment", "payment_pending", "awaiting_cash_confirm"].includes(ride.status) ? "bg-purple-100 text-purple-700" :
+                                "bg-slate-100 text-slate-700"
                               )}>
-                                {ride.status?.replace('_', ' ')}
+                                {ride.status?.replace(/_/g, " ")}
                               </span>
                             </td>
                             <td className="px-6 py-4">
@@ -289,38 +332,54 @@ export default function RidesCommandCenter({ onNavigateTab }: RidesCommandCenter
                             </td>
                             <td className="px-6 py-4 text-right">
                               <div className="flex items-center justify-end gap-2 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
-                                {ride.status === 'pending' && (
+                                {["pending", "searching", "offered"].includes(ride.status) && (
                                   <button 
+                                    disabled={!canMutate}
                                     onClick={() => { setDispatchingRide(ride); setIsDispatchModalOpen(true); }}
-                                    className="p-1.5 rounded-lg bg-emerald-50 text-emerald-600 hover:bg-emerald-100 transition-colors"
-                                    title="Dispatch Driver"
+                                    className="p-1.5 rounded-lg bg-emerald-50 text-emerald-600 hover:bg-emerald-100 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                                    title={isReadOnly ? "Read-only admin" : "Dispatch Driver"}
                                   >
                                     <Send className="w-3.5 h-3.5" />
                                   </button>
                                 )}
-                                {ride.status === 'accepted' && (
+                                {["accepted", "arriving", "arrived", "driver_arrived"].includes(ride.status) && (
                                   <button 
+                                    disabled={!canMutate}
                                     onClick={() => handlePickup(ride.id)}
-                                    className="p-1.5 rounded-lg bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors"
-                                    title="Mark Picked Up"
+                                    className="p-1.5 rounded-lg bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                                    title={isReadOnly ? "Read-only admin" : "Mark Picked Up"}
                                   >
                                     <Clock className="w-3.5 h-3.5" />
                                   </button>
                                 )}
-                                {ride.status === 'in_transit' && (
+                                {ride.status === "in_progress" && (
                                   <button 
+                                    disabled={!canMutate}
                                     onClick={() => handleComplete(ride.id, ride.driverId)}
-                                    className="p-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors shadow-lg shadow-emerald-200"
-                                    title="Verify QR Handshake"
+                                    className="p-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 transition-colors shadow-lg shadow-emerald-200 disabled:opacity-40 disabled:cursor-not-allowed"
+                                    title={isReadOnly ? "Read-only admin" : "Verify QR Handshake"}
                                   >
                                     <QrCode className="w-3.5 h-3.5" />
                                   </button>
                                 )}
-                                {['pending', 'accepted', 'in_transit', 'awaiting_payment', 'awaiting_cash_confirm'].includes(ride.status) && (
+                                {[
+                                  "pending",
+                                  "searching",
+                                  "offered",
+                                  "accepted",
+                                  "arriving",
+                                  "arrived",
+                                  "driver_arrived",
+                                  "in_progress",
+                                  "awaiting_payment",
+                                  "payment_pending",
+                                  "awaiting_cash_confirm",
+                                ].includes(ride.status) && (
                                   <button 
+                                    disabled={!canMutate}
                                     onClick={() => handleCancelClick(ride.id, ride.driverId)}
-                                    className="p-1.5 rounded-lg bg-rose-50 text-rose-600 hover:bg-rose-100 transition-colors"
-                                    title="Cancel Ride"
+                                    className="p-1.5 rounded-lg bg-rose-50 text-rose-600 hover:bg-rose-100 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                                    title={isReadOnly ? "Read-only admin" : "Cancel Ride"}
                                   >
                                     <Trash2 className="w-3.5 h-3.5" />
                                   </button>
@@ -358,55 +417,69 @@ export default function RidesCommandCenter({ onNavigateTab }: RidesCommandCenter
                 <div className="flex items-center gap-4">
                    <div className="flex items-center gap-2">
                      <div className="w-2 h-2 rounded-full bg-emerald-500" />
-                     <span className="text-xs font-bold text-slate-500">{drivers.filter(d => d.status === "online").length} Online</span>
+                     <span className="text-xs font-bold text-black">{drivers.filter((d) => isDriverOnline(d)).length} Online</span>
                    </div>
                    <div className="flex items-center gap-2">
                      <div className="w-2 h-2 rounded-full bg-slate-300" />
-                     <span className="text-xs font-bold text-slate-500">{drivers.filter(d => d.status !== "online").length} Offline</span>
+                     <span className="text-xs font-bold text-black/70">{drivers.filter((d) => !isDriverOnline(d)).length} Offline</span>
                    </div>
                 </div>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-black text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                    <tr className="bg-slate-50 border-b border-black text-[10px] font-black text-black uppercase tracking-widest">
                       <th className="px-6 py-4">Driver</th>
                       <th className="px-6 py-4">Status</th>
                       <th className="px-6 py-4">Vehicle</th>
                       <th className="px-6 py-4">Last Active</th>
-                      <th className="px-6 py-4">Efficiency</th>
+                      <th className="px-6 py-4">Dispatch State</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-50">
-                    {drivers.map((driver) => (
+                    {drivers.map((driver) => {
+                      const onlineNow = isDriverOnline(driver);
+                      const busyNow = isDriverBusy(driver);
+                      const stateLabel = onlineNow ? (busyNow ? "On Ride / Break" : "Online") : "Offline";
+                      return (
                       <tr key={driver.id} className="hover:bg-slate-50/50 transition-colors">
-                        <td className="px-6 py-4 font-bold text-slate-900 capitalize">
-                          {driver.id.slice(0, 8)}
+                        <td className="px-6 py-4 font-bold text-black capitalize">
+                          {driver.name || driver.id.slice(0, 8)}
                         </td>
                         <td className="px-6 py-4">
                           <span className={cn(
                             "px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-widest",
-                            driver.status === "online" ? "bg-emerald-100 text-emerald-600" : "bg-slate-100 text-slate-600"
+                            onlineNow
+                              ? busyNow
+                                ? "bg-amber-100 text-amber-800"
+                                : "bg-emerald-100 text-emerald-700"
+                              : "bg-slate-100 text-slate-600"
                           )}>
-                            {driver.status || "offline"}
+                            {stateLabel}
                           </span>
                         </td>
-                        <td className="px-6 py-4 text-xs font-medium text-slate-500">
-                          {driver.vehicle || "Standard Hatchback"}
+                        <td className="px-6 py-4 text-xs font-medium text-black/80">
+                          {driver.vehicle || driver.vehicleType || "Standard"}
                         </td>
-                        <td className="px-6 py-4 text-xs font-bold text-slate-400">
+                        <td className="px-6 py-4 text-xs font-bold text-black/60">
                           {driver.lastActiveAt ? new Date(driver.lastActiveAt.toDate?.() || driver.lastActiveAt).toLocaleString() : "Never"}
                         </td>
                         <td className="px-6 py-4">
-                          <div className="flex items-center gap-2">
-                             <div className="w-16 h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                                <div className="h-full bg-emerald-500" style={{ width: `${Math.floor(Math.random() * 40) + 60}%` }} />
-                             </div>
-                             <span className="text-[10px] font-black text-slate-900">High</span>
-                          </div>
+                          <span className="text-xs font-bold text-black">
+                            {driver.activeRideId
+                              ? `Ride #${String(driver.activeRideId).slice(0, 6)}`
+                              : driver.pendingRideId
+                                ? `Offer #${String(driver.pendingRideId).slice(0, 6)}`
+                                : onlineNow
+                                  ? busyNow
+                                    ? "Paused / Busy"
+                                    : "Ready for Dispatch"
+                                  : "Off Duty"}
+                          </span>
                         </td>
                       </tr>
-                    ))}
+                    );
+                    })}
                     {drivers.length === 0 && (
                       <tr>
                         <td colSpan={5} className="p-8 text-center text-slate-400 text-sm">No drivers found in the system.</td>
@@ -463,25 +536,26 @@ export default function RidesCommandCenter({ onNavigateTab }: RidesCommandCenter
                   </div>
 
                   <div className="space-y-3">
-                    <h3 className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-2">Online Drivers ({drivers.filter(d => d.status === 'online').length})</h3>
+                    <h3 className="text-[10px] font-black text-slate-400 uppercase tracking-widest px-2">Online Drivers ({drivers.filter((d) => isDriverOnline(d) && !isDriverBusy(d)).length})</h3>
                     <div className="max-h-[300px] overflow-y-auto space-y-2 pr-2 custom-scrollbar">
-                      {drivers.filter(d => d.status === 'online').map(driver => (
+                      {drivers.filter((d) => isDriverOnline(d) && !isDriverBusy(d)).map(driver => (
                         <button
                           key={driver.id}
+                          disabled={!canMutate || saving}
                           onClick={() => handleDispatch(driver.id)}
-                          className="w-full flex items-center gap-4 p-4 rounded-[24px] border border-slate-50 hover:border-emerald-200 hover:bg-emerald-50/30 transition-all group text-left"
+                          className="w-full flex items-center gap-4 p-4 rounded-[24px] border border-slate-50 hover:border-emerald-200 hover:bg-emerald-50/30 transition-all group text-left disabled:opacity-50"
                         >
                           <div className="w-10 h-10 rounded-xl bg-white border border-black flex items-center justify-center text-xs font-black text-slate-400 group-hover:text-emerald-500 shadow-sm transition-colors uppercase">
                             {driver.name?.slice(0, 2).toUpperCase() || "DR"}
                           </div>
                           <div className="flex-1">
-                            <p className="text-xs font-black text-slate-900">{driver.name}</p>
+                            <p className="text-xs font-black text-slate-900">{driver.name || driver.id.slice(0, 8)}</p>
                             <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{driver.vehicleType || "Standard"}</p>
                           </div>
                           <Send className="w-4 h-4 text-emerald-500 opacity-0 group-hover:opacity-100 transition-opacity" />
                         </button>
                       ))}
-                      {drivers.filter(d => d.status === 'online').length === 0 && (
+                      {drivers.filter((d) => isDriverOnline(d) && !isDriverBusy(d)).length === 0 && (
                         <div className="p-8 text-center text-slate-400 border border-dashed border-black rounded-[24px]">
                           <Users className="w-8 h-8 mx-auto mb-2 opacity-20" />
                           <p className="text-[10px] font-black uppercase tracking-widest">No available drivers found</p>

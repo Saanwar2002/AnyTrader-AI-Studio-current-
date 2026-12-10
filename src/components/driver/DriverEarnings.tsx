@@ -63,6 +63,7 @@ import {
   resolveEffectiveDriverRate,
   resolveLiveDriverPricingConfig,
 } from "@/src/lib/driverPricingAndBookkeeping";
+import { isTrustedStripeOrAppRedirectUrl } from "@/src/lib/billingSubscriptionHelpers";
 
 export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
   const { user, profile } = useAuth();
@@ -422,11 +423,12 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
         ); // Start of week (Monday)
         weekStart.setHours(0, 0, 0, 0);
 
-        // Fetch all completed rides for this driver
+        // Fetch bounded completed rides for this driver (quota-safe cap)
         const hq = query(
           collection(db, "ride_requests"),
           where("driverId", "==", user.uid),
           where("status", "in", ["completed", "rider_abandoned"]),
+          limit(500),
         );
         const snapshot = await getDocs(hq);
 
@@ -646,7 +648,7 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
         body: JSON.stringify({ returnTarget: "billing" }),
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data.url) {
+      if (res.ok && data.url && isTrustedStripeOrAppRedirectUrl(data.url, window.location.origin)) {
         window.location.href = data.url;
         return;
       }
@@ -672,7 +674,7 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
         body: JSON.stringify({}),
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data.url) {
+      if (res.ok && data.url && isTrustedStripeOrAppRedirectUrl(data.url, window.location.origin)) {
         window.location.href = data.url;
         return;
       }
@@ -944,9 +946,10 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
               <p className="text-[8px] font-black uppercase text-[#E4E4E7] tracking-[0.1em]">
                 {period === 'today' ? "Today's Net" : period === 'week' ? "Week's Net" : "Month's Net"}
               </p>
-              <div className="bg-[#00D26A]/10 border border-[#00D26A]/20 px-1 py-0.5 rounded flex items-center">
-                <TrendingUp className="w-2.5 h-2.5 text-[#00D26A] mr-0.5" />
-                <span className="text-[8px] font-black text-[#00D26A] tracking-tighter">+12%</span>
+              <div className="bg-[#00D26A]/10 border border-[#00D26A]/20 px-1.5 py-0.5 rounded flex items-center">
+                <span className="text-[8px] font-black text-[#00D26A] tracking-tighter uppercase">
+                  {Math.round(effectiveDriverRate.commissionRate * 100)}% fee
+                </span>
               </div>
             </div>
             <h1 className="text-2xl font-black tracking-tighter text-white">
@@ -1074,7 +1077,7 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
                   });
                   const data = await res.json();
                   toast.dismiss(toastId);
-                  if (res.ok && data.url) {
+                  if (res.ok && data.url && isTrustedStripeOrAppRedirectUrl(data.url, window.location.origin)) {
                     window.location.href = data.url;
                   } else {
                     toast.error(data.error || "Failed to initiate settlement");
@@ -1497,7 +1500,7 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
                             }),
                           });
                           const data = await response.json().catch(() => ({}));
-                          if (response.ok && data.url) {
+                          if (response.ok && data.url && isTrustedStripeOrAppRedirectUrl(data.url, window.location.origin)) {
                             window.location.href = data.url;
                           } else {
                             toast.error(data.error || "Unable to open Stripe Checkout. Subscription was not activated.");
@@ -1560,7 +1563,7 @@ export default function DriverEarnings({ onClose }: { onClose?: () => void }) {
                             }),
                           });
                           const data = await response.json().catch(() => ({}));
-                          if (response.ok && data.url) {
+                          if (response.ok && data.url && isTrustedStripeOrAppRedirectUrl(data.url, window.location.origin)) {
                             window.location.href = data.url;
                           } else {
                             toast.error(data.error || "Unable to open Stripe Checkout. Subscription was not activated.");

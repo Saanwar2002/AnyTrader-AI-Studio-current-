@@ -131,6 +131,7 @@ export const JOB_CREATE_INPUT_SCHEMA = z.object({
   jobDate: z.string().optional().nullable(),
   requiredCertifications: z.array(z.string()).optional(),
   tenancyReference: z.string().optional().nullable(),
+  tenantIssueId: z.string().max(120).optional().nullable(),
   contactPhone: z.string().optional().nullable(),
   mobileNumber: z.string().optional().nullable(),
   contactEmail: z.string().optional().nullable(),
@@ -624,6 +625,9 @@ const JOB_UPDATE_ALLOWED_FIELDS = [
   "photos",
   "videos",
   "documents",
+  "billOfMaterials",
+  "aiEstimatedMaterialsCost",
+  "hasPendingBOM",
 ] as const;
 
 export async function executeUpdateJobCommand(options: {
@@ -666,6 +670,22 @@ export async function executeUpdateJobCommand(options: {
   }
   if (typeof safeUpdate.description === "string" && safeUpdate.description.trim().length < 10) {
     throw new BadRequestError("Job description must be at least 10 characters.");
+  }
+  if (safeUpdate.billOfMaterials !== undefined) {
+    if (!Array.isArray(safeUpdate.billOfMaterials)) {
+      throw new BadRequestError("billOfMaterials must be an array.");
+    }
+    safeUpdate.billOfMaterials = safeUpdate.billOfMaterials.slice(0, 60);
+  }
+  if (safeUpdate.aiEstimatedMaterialsCost !== undefined) {
+    const est = Number(safeUpdate.aiEstimatedMaterialsCost);
+    if (!Number.isFinite(est) || est < 0 || est > 1_000_000) {
+      throw new BadRequestError("aiEstimatedMaterialsCost must be a non-negative finite number.");
+    }
+    safeUpdate.aiEstimatedMaterialsCost = Math.round(est * 100) / 100;
+  }
+  if (safeUpdate.hasPendingBOM !== undefined) {
+    safeUpdate.hasPendingBOM = Boolean(safeUpdate.hasPendingBOM);
   }
 
   // Slice 3: Safe server-authoritative emergency expiry actions

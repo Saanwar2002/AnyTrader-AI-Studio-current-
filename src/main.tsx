@@ -41,7 +41,12 @@ if ('serviceWorker' in navigator) {
         .keys()
         .then((names) => {
           names.forEach((name) => {
-            if (name.includes('workbox') || name.startsWith('anytrader-') || name.startsWith('api-cache')) {
+            if (
+              name.includes('workbox') ||
+              name.startsWith('anytrader-') ||
+              name.startsWith('api-cache') ||
+              name.startsWith('firebase-storage-')
+            ) {
               caches.delete(name).catch(() => {});
             }
           });
@@ -49,16 +54,21 @@ if ('serviceWorker' in navigator) {
         .catch(() => {});
     }
   } else {
-    // Clear legacy or outdated versioned caches and any legacy api-cache entries on startup
+    // Clear legacy or outdated versioned caches, any legacy api-cache entries,
+    // and the retired unbounded firebase-storage-cache-v1 bucket on startup.
     if ('caches' in window) {
       const activeCachePrefix = 'anytrader-v1.0.4';
+      const activeAssetCache = 'anytrader-assets-v1';
       caches.keys().then((cacheNames) => {
         cacheNames.forEach((cacheName) => {
           if (
             cacheName.startsWith('api-cache') ||
-            (cacheName.startsWith('anytrader-') && !cacheName.startsWith(activeCachePrefix))
+            cacheName === 'firebase-storage-cache-v1' ||
+            (cacheName.startsWith('anytrader-') &&
+              !cacheName.startsWith(activeCachePrefix) &&
+              cacheName !== activeAssetCache)
           ) {
-            console.log(`[SW] Purging outdated or legacy API cache: ${cacheName}`);
+            console.log(`[SW] Purging outdated or legacy cache: ${cacheName}`);
             caches.delete(cacheName);
           }
         });
@@ -96,13 +106,13 @@ console.error = (...args) => {
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary>
-      <SplashScreen />
       <HelmetProvider>
-        <AuthProvider>
-          <RemoteConfigProvider>
+        <RemoteConfigProvider>
+          <AuthProvider>
+            <SplashScreen />
             <App />
-          </RemoteConfigProvider>
-        </AuthProvider>
+          </AuthProvider>
+        </RemoteConfigProvider>
       </HelmetProvider>
     </ErrorBoundary>
   </StrictMode>,

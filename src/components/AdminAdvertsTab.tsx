@@ -6,12 +6,14 @@ import { db, auth } from "../firebase";
 import { cn } from "../lib/utils";
 import { useCategories } from "../lib/CategoryProvider";
 import { toast } from "sonner";
+import { useAdminCapabilities } from "../lib/adminCapabilities";
 
 const iconMap: Record<string, any> = {
   Zap, Briefcase, ShieldCheck, Star, Gift, ShieldAlert, Award, FileText
 };
 
 export default function AdminAdvertsTab() {
+  const { canMutate, label: adminTierLabel } = useAdminCapabilities();
   const [adverts, setAdverts] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
@@ -70,6 +72,10 @@ export default function AdminAdvertsTab() {
   }, []);
 
   const toggleMasterAdSwitch = async (enabled: boolean) => {
+    if (!canMutate) {
+      toast.error("Read-only admin accounts cannot toggle platform advertising.");
+      return;
+    }
     try {
       await setDoc(doc(db, "platform_config", "advertising"), { isBannerAdsEnabled: enabled }, { merge: true });
     } catch (e) {
@@ -78,6 +84,10 @@ export default function AdminAdvertsTab() {
   };
 
   const openNewModal = () => {
+    if (!canMutate) {
+      toast.error("Read-only admin accounts cannot create advertisements.");
+      return;
+    }
     setTitle("");
     setDescription("");
     setUrl("");
@@ -99,6 +109,10 @@ export default function AdminAdvertsTab() {
   };
 
   const openEditModal = (ad: any) => {
+    if (!canMutate) {
+      toast.error("Read-only admin accounts cannot edit advertisements.");
+      return;
+    }
     setTitle(ad.title || "");
     setDescription(ad.description || "");
     setUrl(ad.url || "");
@@ -139,6 +153,10 @@ export default function AdminAdvertsTab() {
   };
 
   const handleSave = async () => {
+    if (!canMutate) {
+      toast.error("Read-only admin accounts cannot save advertisements.");
+      return;
+    }
     if (!title || !url) return;
     setIsSaving(true);
     try {
@@ -176,11 +194,15 @@ export default function AdminAdvertsTab() {
   };
 
   const handleDelete = (id: string) => {
+    if (!canMutate) {
+      toast.error("Read-only admin accounts cannot delete advertisements.");
+      return;
+    }
     setPendingDeleteAdId(id);
   };
 
   const confirmDeleteAdvert = async () => {
-    if (!pendingDeleteAdId) return;
+    if (!canMutate || !pendingDeleteAdId) return;
     setIsDeletingAd(true);
     try {
       const token = await auth.currentUser?.getIdToken().catch(() => null);
@@ -229,17 +251,25 @@ export default function AdminAdvertsTab() {
 
   return (
     <div className="space-y-6">
+      {!canMutate && (
+        <div className="bg-amber-50 border border-black rounded-xl p-4">
+          <p className="text-xs font-bold text-black">
+            Read-Only Support Mode ({adminTierLabel}) — Advertising controls are disabled for read-only admins.
+          </p>
+        </div>
+      )}
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
         <div>
           <h2 className="text-xl font-bold text-slate-900">Traders Banner Ad Studio</h2>
           <p className="text-sm text-slate-500">Manage banner ads submitted by traders or create internal partner campaigns.</p>
         </div>
         <div className="flex items-center gap-3">
-          <label className="flex items-center gap-2 cursor-pointer bg-slate-100 hover:bg-slate-200 px-3 py-2 rounded-xl transition-colors">
+          <label className={cn("flex items-center gap-2 bg-slate-100 px-3 py-2 rounded-xl transition-colors", canMutate ? "cursor-pointer hover:bg-slate-200" : "opacity-60 cursor-not-allowed")}>
             <div className="relative">
               <input 
                 type="checkbox" 
                 className="sr-only" 
+                disabled={!canMutate}
                 checked={isBannerAdsEnabled} 
                 onChange={(e) => toggleMasterAdSwitch(e.target.checked)} 
               />
@@ -248,7 +278,7 @@ export default function AdminAdvertsTab() {
             </div>
             <span className="text-sm font-bold text-slate-700">Master Banner Toggle</span>
           </label>
-          <button onClick={openNewModal} className="bg-blue-600 text-white px-4 h-10 rounded-xl font-bold hover:bg-blue-700 transition flex items-center gap-2 shrink-0">
+          <button disabled={!canMutate} onClick={openNewModal} className="bg-blue-600 text-white px-4 h-10 rounded-xl font-bold hover:bg-blue-700 transition flex items-center gap-2 shrink-0 disabled:opacity-50">
             <Plus className="w-4 h-4" /> New Advert
           </button>
         </div>
@@ -342,7 +372,11 @@ export default function AdminAdvertsTab() {
                <div className="flex gap-2">
                  {(ad.approvalStatus === "pending" || ad.approvalStatus === "pending_review") && (
                    <>
-                     <button onClick={async () => {
+                     <button disabled={!canMutate} onClick={async () => {
+                       if (!canMutate) {
+                         toast.error("Read-only admin accounts cannot moderate advertisements.");
+                         return;
+                       }
                        try {
                          const token = await auth.currentUser?.getIdToken();
                          const res = await fetch(`/api/ads/${ad.id}/moderate`, {
@@ -361,10 +395,14 @@ export default function AdminAdvertsTab() {
                        } catch (err: any) {
                          toast.error(err.message || "Approval failed");
                        }
-                     }} className="px-3 bg-emerald-100 hover:bg-emerald-200 text-emerald-700 font-bold rounded-lg text-xs" title="Approve">
+                     }} className="px-3 bg-emerald-100 hover:bg-emerald-200 text-emerald-700 font-bold rounded-lg text-xs disabled:opacity-40" title="Approve">
                        Approve
                      </button>
-                     <button onClick={async () => {
+                     <button disabled={!canMutate} onClick={async () => {
+                       if (!canMutate) {
+                         toast.error("Read-only admin accounts cannot moderate advertisements.");
+                         return;
+                       }
                        try {
                          const token = await auth.currentUser?.getIdToken();
                          const res = await fetch(`/api/ads/${ad.id}/moderate`, {
@@ -383,7 +421,7 @@ export default function AdminAdvertsTab() {
                        } catch (err: any) {
                          toast.error(err.message || "Rejection failed");
                        }
-                     }} className="px-3 bg-red-100 hover:bg-red-200 text-red-700 font-bold rounded-lg text-xs" title="Reject">
+                     }} className="px-3 bg-red-100 hover:bg-red-200 text-red-700 font-bold rounded-lg text-xs disabled:opacity-40" title="Reject">
                        Reject
                      </button>
                    </>
@@ -394,10 +432,10 @@ export default function AdminAdvertsTab() {
                  }} className="p-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg" title="Copy Tracking Link">
                    <LayoutGrid className="w-4 h-4" />
                  </button>
-                 <button onClick={() => openEditModal(ad)} className="p-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg" title="Edit">
+                 <button disabled={!canMutate} onClick={() => openEditModal(ad)} className="p-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg disabled:opacity-40" title="Edit">
                    Edit
                  </button>
-                 <button onClick={() => handleDelete(ad.id)} className="p-2 bg-red-50 hover:bg-red-100 text-red-600 rounded-lg" title="Delete">
+                 <button disabled={!canMutate} onClick={() => handleDelete(ad.id)} className="p-2 bg-red-50 hover:bg-red-100 text-red-600 rounded-lg disabled:opacity-40" title="Delete">
                    <Trash2 className="w-4 h-4" />
                  </button>
                </div>

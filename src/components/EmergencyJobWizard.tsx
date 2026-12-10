@@ -1,7 +1,7 @@
 import { textContainsTokenMatch, tokenize, tokenMatches, categoryMatchesSearch, getMatchingCategoriesForTrader } from "@/src/lib/fuzzyMatch";
 import React, { useState, useRef } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
-import { ChevronRight, X, AlertTriangle, MapPin, Camera, Image as ImageIcon, Loader2, Zap, CreditCard, Lock, Locate, Info, Sparkles, CheckCircle2, ShieldCheck, Tag, ExternalLink, Briefcase } from "lucide-react";
+import { ChevronRight, X, AlertTriangle, MapPin, Camera, Image as ImageIcon, Loader2, Zap, CreditCard, Lock, Locate, Info, Sparkles, CheckCircle2, ShieldCheck, Tag, ExternalLink, Briefcase, Mic, StopCircle } from "lucide-react";
 import { cn, generateJobNumber } from "@/src/lib/utils";
 import { TRADE_CATEGORIES } from "@/src/constants";
 import { lookupPostcode } from "@/src/services/postcodeService";
@@ -14,6 +14,15 @@ import { useJsApiLoader } from "@react-google-maps/api";
 import { getGoogleMapsApiKey } from "@/src/lib/capacitor";
 import { getInstantMatchCopy } from "@/src/lib/boosts";
 import { toast } from "sonner";
+import VoiceJobAssistant, { type ExtractedVoiceJob } from "./voice/VoiceJobAssistant";
+import { useVoiceDictation, mergeDictatedText } from "@/src/lib/voiceDictation";
+import {
+  CANONICAL_EMERGENCY_BOOST_PRICE_ID,
+  CANONICAL_INSTANT_MATCH_PRICE_ID,
+  formatGbpPrice,
+  resolveEmergencyBoostPriceGbp,
+  resolveInstantMatchPriceGbp,
+} from "@/src/lib/paidAddonPricing";
 
 const libraries: any[] = ['places', 'geometry'];
 
@@ -89,22 +98,24 @@ export default function EmergencyJobWizard() {
   const initialSearchParams = new URLSearchParams(location.search);
   const rawParamCategory = initialSearchParams.get("category") || (location.state as any)?.category || "";
   const rawParamDescription = initialSearchParams.get("description") || (location.state as any)?.description || "";
+  const rawParamPostcode = (initialSearchParams.get("postcode") || (location.state as any)?.postcode || "").trim().toUpperCase();
+  const rawParamCity = (initialSearchParams.get("city") || (location.state as any)?.city || "").trim();
   const matchedInitialCategory = rawParamCategory
     ? (TRADE_CATEGORIES.find(c => c.name.toLowerCase() === rawParamCategory.trim().toLowerCase())?.name ||
        TRADE_CATEGORIES.find(c => categoryMatchesSearch(c, rawParamCategory))?.name ||
        "")
     : "";
   
-  const [step, setStep] = useState(1);
-  const [addressInput, setAddressInput] = useState("");
+  const [step, setStep] = useState(matchedInitialCategory && rawParamDescription ? 2 : 1);
+  const [addressInput, setAddressInput] = useState(rawParamPostcode);
   const [formData, setFormData] = useState({
     category: matchedInitialCategory,
     description: rawParamDescription,
-    postcode: "",
-    city: "",
+    postcode: rawParamPostcode,
+    city: rawParamCity,
     area: "",
     county: "",
-    fullAddress: "",
+    fullAddress: rawParamPostcode,
     mobileNumber: "",
     urgency: "emergency",
     photos: [] as string[]
@@ -173,7 +184,7 @@ export default function EmergencyJobWizard() {
       if (uDoc.exists()) {
         const data = uDoc.data();
         setUserProfile(data);
-        if (data.postcode) {
+        if (data.postcode && !rawParamPostcode) {
           setUseRegisteredAddress(true);
           setFormData(prev => ({
             ...prev,
@@ -187,7 +198,51 @@ export default function EmergencyJobWizard() {
       }
     };
     fetchUser();
-  }, [user]);
+  }, [user, rawParamPostcode]);
+
+  const emergencyDictation = useVoiceDictation({
+    onTranscript: (spokenText) => {
+      setFormData((prev) => ({
+        ...prev,
+        description: mergeDictatedText(prev.description, spokenText),
+      }));
+      setError("");
+      toast.success("Voice description added!");
+    },
+  });
+
+  const handleApplyEmergencyVoiceJob = (extracted: ExtractedVoiceJob) => {
+    const normalizedPostcode = extracted.postcode?.trim().toUpperCase() || "";
+    setFormData((prev) => ({
+      ...prev,
+      category: extracted.category || prev.category,
+      description: extracted.description || prev.description,
+      city: extracted.city || prev.city,
+      postcode: normalizedPostcode || prev.postcode,
+      fullAddress: normalizedPostcode || prev.fullAddress,
+    }));
+
+    if (normalizedPostcode) {
+      setAddressInput(normalizedPostcode);
+      setUseRegisteredAddress(false);
+      lookupPostcode(normalizedPostcode)
+        .then((pcData) => {
+          if (!pcData) return;
+          setFormData((prev) => ({
+            ...prev,
+            postcode: pcData.postcode || prev.postcode,
+            city: pcData.city || prev.city,
+            area: pcData.area || prev.area,
+            county: pcData.county || prev.county,
+          }));
+        })
+        .catch(() => {});
+    }
+
+    setError("");
+    toast.success("Emergency details filled from voice! Add a photo and confirm your location.");
+    setStep(2);
+  };
 
   const traderRelatedCategories = React.useMemo(() => {
     if (!targetTradespersonId || !targetTrades) return TRADE_CATEGORIES;
@@ -458,7 +513,9 @@ export default function EmergencyJobWizard() {
       if (!token) throw new Error("Please sign in to complete priority dispatch checkout.");
 
       const selectedTier = isInstantMatch ? "instant_match" : "emergency_boost";
-      const selectedPriceId = isInstantMatch ? "price_instant_match" : "price_emergency_boost";
+      const selectedPriceId = isInstantMatch
+        ? CANONICAL_INSTANT_MATCH_PRICE_ID
+        : CANONICAL_EMERGENCY_BOOST_PRICE_ID;
       const response = await fetch("/api/create-checkout-session", {
         method: "POST",
         headers: {
@@ -545,10 +602,27 @@ export default function EmergencyJobWizard() {
 
       {step === 1 && (
         <div className="space-y-4">
-          <h2 className="text-xl font-bold">What is the emergency?</h2>
+          <h2 className="text-xl font-bold text-black">What is the emergency?</h2>
+
+          {/* Fast Voice Fill for Emergency Dispatch */}
+          <VoiceJobAssistant
+            mode="emergency"
+            categories={traderRelatedCategories}
+            onApplyVoiceJob={handleApplyEmergencyVoiceJob}
+            targetTradespersonName={targetTradespersonName}
+          />
+
+          <div className="flex items-center gap-3 py-1">
+            <div className="h-px flex-1 bg-black/15" />
+            <span className="text-[11px] font-black uppercase tracking-wider text-black/60">
+              Or pick emergency trade manually
+            </span>
+            <div className="h-px flex-1 bg-black/15" />
+          </div>
+
           <input 
             type="text"
-            className="w-full p-4 border border-black rounded-2xl focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+            className="w-full p-4 border border-black rounded-2xl focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 bg-white text-black"
             placeholder="Search category (e.g. Plumbing)..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
@@ -561,10 +635,10 @@ export default function EmergencyJobWizard() {
                   setFormData({...formData, category: cat.name});
                   setStep(2);
                 }}
-                className="p-4 border rounded-2xl hover:bg-blue-50 hover:border-blue-600 transition-all flex flex-col items-center gap-2"
+                className="p-4 border border-black bg-white rounded-2xl hover:bg-blue-50 hover:border-blue-600 transition-all flex flex-col items-center gap-2 text-black"
               >
                 <span className="text-3xl">{cat.icon}</span>
-                <span className="font-bold text-sm">{cat.name}</span>
+                <span className="font-bold text-sm text-black">{cat.name}</span>
               </button>
             ))}
           </div>
@@ -573,28 +647,106 @@ export default function EmergencyJobWizard() {
 
       {step === 2 && (
         <div className="space-y-4">
-          <div className="bg-red-50 p-4 rounded-xl border border-red-100 flex gap-3 mb-4">
+          <div className="bg-red-50 p-4 rounded-xl border border-black flex gap-3 mb-4">
             <AlertTriangle className="w-6 h-6 text-red-600 flex-shrink-0" />
             <div>
-              <h4 className="font-bold text-red-800">Priority Emergency Service</h4>
-              <p className="text-sm text-red-700">This priority post is exempt from your monthly allowance. Verified tradespeople will respond within 1 hour.</p>
+              <h4 className="font-bold text-black">Priority Emergency Service</h4>
+              <p className="text-sm text-black/80">This priority post is exempt from your monthly allowance. Verified tradespeople will respond within 1 hour.</p>
             </div>
           </div>
           
           {error && (
-            <div className="bg-red-50 text-red-600 p-4 rounded-xl text-sm font-bold border border-red-100">
+            <div className="bg-red-50 text-red-700 p-4 rounded-xl text-sm font-bold border border-black">
               {error}
             </div>
           )}
 
-          <h2 className="text-xl font-bold flex items-center gap-1">Describe the emergency <span className="text-red-500 font-extrabold">*</span></h2>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <h2 className="text-xl font-bold text-black flex items-center gap-1">
+              Describe the emergency <span className="text-red-500 font-extrabold">*</span>
+            </h2>
+            <button
+              type="button"
+              onClick={
+                emergencyDictation.isRecording
+                  ? emergencyDictation.stopDictation
+                  : emergencyDictation.startDictation
+              }
+              disabled={emergencyDictation.isTranscribing}
+              className={cn(
+                "px-3 py-1.5 rounded-xl border text-xs font-black flex items-center gap-1.5 transition-all shadow-xs cursor-pointer",
+                emergencyDictation.isRecording
+                  ? "bg-red-600 text-white border-red-700 animate-pulse"
+                  : emergencyDictation.isTranscribing
+                    ? "bg-slate-100 text-black/60 border-black/30 cursor-wait"
+                    : "bg-white text-black border-black hover:bg-red-50 active:scale-95"
+              )}
+              title={
+                emergencyDictation.isRecording
+                  ? "Stop speaking and add to description"
+                  : "Speak to describe the emergency"
+              }
+            >
+              {emergencyDictation.isTranscribing ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Transcribing...</span>
+                </>
+              ) : emergencyDictation.isRecording ? (
+                <>
+                  <StopCircle className="w-3.5 h-3.5" />
+                  <span>Stop ({emergencyDictation.duration}s)</span>
+                </>
+              ) : (
+                <>
+                  <Mic className="w-3.5 h-3.5 text-red-600" />
+                  <span>Speak to Text</span>
+                </>
+              )}
+            </button>
+          </div>
+
           <textarea 
-            className="w-full p-4 border-2 border-black shadow-sm rounded-2xl focus:ring-4 focus:ring-red-500/20 focus:border-red-500 transition-all font-medium placeholder:font-normal h-32 resize-none"
-            placeholder="e.g. Pipe burst in kitchen..."
+            className="w-full p-4 border border-black bg-white text-black shadow-sm rounded-2xl focus:ring-4 focus:ring-red-500/20 focus:border-red-500 transition-all font-medium placeholder:font-normal h-32 resize-none"
+            placeholder="e.g. Pipe burst in kitchen — or tap Speak to Text above..."
             rows={4}
             value={formData.description}
             onChange={(e) => setFormData({...formData, description: e.target.value})}
           />
+
+          {emergencyDictation.isRecording && (
+            <div className="p-3 rounded-xl bg-slate-900 border border-white/20 text-white text-xs flex items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <span className="font-black text-red-400 uppercase tracking-wider text-[10px] mr-2">
+                  Listening Live
+                </span>
+                <span className="text-slate-100 font-medium break-words">
+                  {emergencyDictation.livePreview || "Speak clearly — tap Stop when finished..."}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={emergencyDictation.cancelDictation}
+                className="p-1 rounded-lg bg-white/10 hover:bg-white/20 text-white shrink-0"
+                title="Cancel dictation"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {emergencyDictation.error && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-black text-black text-xs font-semibold flex items-center justify-between gap-2">
+              <span>{emergencyDictation.error}</span>
+              <button
+                type="button"
+                onClick={emergencyDictation.clearError}
+                className="p-0.5 text-black/60 hover:text-black shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
           
           <div className="space-y-3">
             <h3 className="font-bold text-slate-900 flex items-center gap-1">Add photos <span className="text-red-500 font-extrabold">*</span></h3>
@@ -948,7 +1100,15 @@ export default function EmergencyJobWizard() {
           </div>
 
           {/* Premium Job Upgrades */}
-          {platformConfig?.premiumJobUpgradesEnabled !== false && !targetTradespersonId && (
+          {platformConfig?.premiumJobUpgradesEnabled !== false && !targetTradespersonId && (() => {
+            const emergencyBoostPriceGbp = resolveEmergencyBoostPriceGbp(platformConfig);
+            const instantMatchPriceGbp = resolveInstantMatchPriceGbp(platformConfig);
+            const selectedUpgradePriceGbp = isInstantMatch
+              ? instantMatchPriceGbp
+              : isEmergencyBoost
+                ? emergencyBoostPriceGbp
+                : 0;
+            return (
             <div className="space-y-3 pt-4 border-t border-red-100">
               <h3 className="text-lg font-extrabold text-black mt-2 mb-2">Premium Upgrades (Optional)</h3>
               
@@ -956,7 +1116,11 @@ export default function EmergencyJobWizard() {
                 "relative p-3 rounded-lg border-2 transition-all cursor-pointer flex items-start gap-3",
                 isEmergencyBoost ? "border-red-500 bg-red-50/50 shadow-sm shadow-red-500/10" : "border-black hover:border-slate-400 bg-white"
               )}
-            onClick={() => setIsEmergencyBoost(!isEmergencyBoost)}
+            onClick={() => {
+              const next = !isEmergencyBoost;
+              setIsEmergencyBoost(next);
+              if (next) setIsInstantMatch(false);
+            }}
             >
                <div className={cn(
                 "w-5 h-5 rounded-full border-2 flex shrink-0 mt-0.5 transition-colors items-center justify-center",
@@ -966,7 +1130,7 @@ export default function EmergencyJobWizard() {
               </div>
               <div className="flex-1 pr-6">
                 <div className="flex items-center gap-2 mb-0.5">
-                  <h4 className="text-base font-extrabold text-black">Emergency Boost <span className="text-red-600 font-black ml-1">£{platformConfig?.paidAddons?.emergencyBoost?.price ?? 5}</span></h4>
+                  <h4 className="text-base font-extrabold text-black">Emergency Boost <span className="text-red-600 font-black ml-1">{formatGbpPrice(emergencyBoostPriceGbp)}</span></h4>
                 </div>
                 <p className="text-xs text-black font-semibold line-clamp-2">Pin your job to the top of all local tradespeople's feeds and send them an instant push notification alert.</p>
               </div>
@@ -983,7 +1147,11 @@ export default function EmergencyJobWizard() {
               "relative p-3 rounded-lg border-2 transition-all cursor-pointer flex items-start gap-3",
               isInstantMatch ? "border-amber-500 bg-amber-50/50 shadow-sm shadow-amber-500/10" : "border-black hover:border-slate-400 bg-white"
             )}
-            onClick={() => setIsInstantMatch(!isInstantMatch)}
+            onClick={() => {
+              const next = !isInstantMatch;
+              setIsInstantMatch(next);
+              if (next) setIsEmergencyBoost(false);
+            }}
             >
                <div className={cn(
                 "w-5 h-5 shrink-0 rounded-full border-2 flex mt-0.5 transition-colors items-center justify-center",
@@ -993,7 +1161,7 @@ export default function EmergencyJobWizard() {
               </div>
               <div className="flex-1 pr-6">
                 <div className="flex items-center gap-2 mb-0.5">
-                  <h4 className="text-base font-extrabold text-black tracking-tight">Instant Match <span className="text-amber-600 bg-amber-100 px-1.5 py-0.5 rounded-md font-black ml-1 text-[10px] uppercase">Premium Value</span> <span className="text-amber-600 font-black ml-0.5">From £{(instantMatchCopy?.price || 2.99).toFixed(2)}</span></h4>
+                  <h4 className="text-base font-extrabold text-black tracking-tight">Instant Match <span className="text-amber-600 bg-amber-100 px-1.5 py-0.5 rounded-md font-black ml-1 text-[10px] uppercase">Premium Value</span> <span className="text-amber-600 font-black ml-0.5">{formatGbpPrice(instantMatchPriceGbp)}</span></h4>
                 </div>
                 <p className="text-xs text-black font-semibold line-clamp-2">
                   {instantMatchCopy?.bullets?.map((b: any) => b.text).join(" • ")}
@@ -1011,7 +1179,7 @@ export default function EmergencyJobWizard() {
             {(isEmergencyBoost || isInstantMatch) && (
               <div className="bg-white p-3 rounded-lg border border-black text-xs text-black flex items-start gap-2 shadow-sm font-semibold">
                  <CheckCircle2 className="w-4 h-4 text-green-600 shrink-0 mt-0.5" />
-                 <span>You have selected {(isEmergencyBoost && isInstantMatch) ? "both Premium Upgrades" : (isEmergencyBoost ? "the Emergency Boost" : "the Instant Match")}. By continuing, you agree to pay the additional charges upon job posting.</span>
+                 <span>You have selected {isInstantMatch ? `Instant Match (${formatGbpPrice(instantMatchPriceGbp)})` : `Emergency Boost (${formatGbpPrice(emergencyBoostPriceGbp)})`}. You will be redirected to secure Stripe Checkout upon posting.</span>
               </div>
             )}
             
@@ -1020,7 +1188,7 @@ export default function EmergencyJobWizard() {
                 <div className="flex items-center justify-between px-2">
                   <span className="text-xs font-extrabold text-black uppercase">Total Fee</span>
                   <span className="text-lg font-black text-red-600">
-                    {isInstantMatch ? 'From ' : ''}£{((isEmergencyBoost ? (platformConfig?.paidAddons?.emergencyBoost?.price ?? 5) : 0) + (isInstantMatch ? (instantMatchCopy?.price || 2.99) : 0)).toFixed(2)}
+                    {formatGbpPrice(selectedUpgradePriceGbp)}
                   </span>
                 </div>
               )}
@@ -1032,7 +1200,8 @@ export default function EmergencyJobWizard() {
               </button>
             </div>
           </div>
-          )}
+            );
+          })()}
 
           {!(platformConfig?.premiumJobUpgradesEnabled !== false) && (
             <div className="mt-4 p-4 bg-white border border-red-100 rounded-xl shadow-sm space-y-3">
@@ -1047,7 +1216,7 @@ export default function EmergencyJobWizard() {
         </div>
       )}
 
-      {/* Mock Checkout Modal */}
+      {/* Stripe Checkout Confirmation Modal */}
       <AnimatePresence>
         {showCheckout && (
           <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm">
@@ -1064,7 +1233,7 @@ export default function EmergencyJobWizard() {
                   </div>
                   <div>
                     <h3 className="text-lg font-black text-slate-900">Secure Checkout</h3>
-                    <p className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">Powered by Stripe (Mock)</p>
+                    <p className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">Powered by Stripe</p>
                   </div>
                 </div>
                 <button 
@@ -1081,13 +1250,17 @@ export default function EmergencyJobWizard() {
                   <div>
                     <p className="text-xs font-bold text-slate-500 uppercase">Selected Plan</p>
                     <p className="text-lg font-black text-slate-900">
-                      {(isEmergencyBoost && isInstantMatch) ? "Emergency Boost + Instant Match" : (isEmergencyBoost ? "Emergency Boost" : "Instant Match")}
+                      {isInstantMatch ? "Instant Match" : "Emergency Boost"}
                     </p>
                   </div>
                   <div className="text-right">
                     <p className="text-xs font-bold text-slate-500 uppercase">One-time</p>
                     <p className="text-xl font-black text-red-600">
-                      {isInstantMatch ? 'From ' : ''}£{((isEmergencyBoost ? (platformConfig?.paidAddons?.emergencyBoost?.price ?? 5) : 0) + (isInstantMatch ? (instantMatchCopy?.price || 2.99) : 0)).toFixed(2)}
+                      {formatGbpPrice(
+                        isInstantMatch
+                          ? resolveInstantMatchPriceGbp(platformConfig)
+                          : resolveEmergencyBoostPriceGbp(platformConfig)
+                      )}
                     </p>
                   </div>
                 </div>
@@ -1152,7 +1325,7 @@ export default function EmergencyJobWizard() {
                 </h3>
                 <p className="text-slate-600 text-sm leading-relaxed">
                   {showBoostInfo === 'emergency' ? 
-                   "Jump the queue! The Emergency Boost (£5) pins your job listing to the top of all local tradespeople's feeds and sends them an immediate push notification alert, bypassing normal delays." : 
+                   `Jump the queue! The Emergency Boost (${formatGbpPrice(resolveEmergencyBoostPriceGbp(platformConfig))}) pins your job listing to the top of all local tradespeople's feeds and sends them an immediate push notification alert, bypassing normal delays.` : 
                    instantMatchCopy?.desc
                   }
                 </p>

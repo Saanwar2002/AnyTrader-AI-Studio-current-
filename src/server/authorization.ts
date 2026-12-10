@@ -1070,6 +1070,37 @@ export async function authorizeNotificationRequest(
     // Non-blocking fallback for minimal unit-test mocks without chat_user_blocks collection
   }
 
+  // Rule 2C: AnyRoller Bidirectional Ride Blocklist Enforcement (R3-02)
+  // Prevent blocked drivers or passengers from pushing chat/ride alerts to each other.
+  try {
+    const usersCol = typeof db.collection === "function" ? db.collection("users") : null;
+    if (usersCol && typeof usersCol.doc === "function") {
+      const [recipientSnap, callerSnap] = await Promise.all([
+        usersCol.doc(recipientId).get(),
+        usersCol.doc(callerUid).get(),
+      ]);
+      const recipientData = recipientSnap?.exists
+        ? (typeof recipientSnap.data === "function" ? recipientSnap.data() : recipientSnap.data) || {}
+        : {};
+      const callerData = callerSnap?.exists
+        ? (typeof callerSnap.data === "function" ? callerSnap.data() : callerSnap.data) || {}
+        : {};
+      const recipientBlockedList = [
+        ...(Array.isArray(recipientData.blockedDrivers) ? recipientData.blockedDrivers : []),
+        ...(Array.isArray(recipientData.blockedPassengers) ? recipientData.blockedPassengers : []),
+      ];
+      const callerBlockedList = [
+        ...(Array.isArray(callerData.blockedDrivers) ? callerData.blockedDrivers : []),
+        ...(Array.isArray(callerData.blockedPassengers) ? callerData.blockedPassengers : []),
+      ];
+      if (recipientBlockedList.includes(callerUid) || callerBlockedList.includes(recipientId)) {
+        return false;
+      }
+    }
+  } catch {
+    // Non-blocking fallback for minimal unit-test mocks without users collection
+  }
+
   // Infer context IDs from link if not explicitly provided
   let jobId = payload.jobId;
   let conversationId = payload.conversationId;

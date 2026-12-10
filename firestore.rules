@@ -541,7 +541,7 @@ service cloud.firestore {
             'emergencyCallout', 'emergencyAvailable', 'isAvailableForEmergency', 'isAvailableForInstantMatch', 'isExclusiveActive',
             'emergencyContact', 'emergencyContactName', 'emergencyContactPhone', 'emergencyContacts',
             'favoriteAddresses', 'regularJourneys', 'preferredDrivers', 'blockedDrivers', 'blockedPassengers',
-            'isLastJob', 'defaultNavApp', 'isStackingEnabled', 'muteHeadsUpVolume', 'destinationModeActive', 'muteRideOfferAlerts',
+            'isLastJob', 'defaultNavApp', 'isStackingEnabled', 'isPetFriendly', 'requestedVehicleCategories', 'muteHeadsUpVolume', 'destinationModeActive', 'muteRideOfferAlerts',
             'zoneEnabled', 'zoneMaxDistance', 'earningsGoals',
             'verificationDocs', 'verificationStatus', 'videoVerificationUrl', 'videoVerificationTimestamp', 'videoVerificationStatus',
             'preferences', 'notificationPreferences', 'notificationSettings', 'matchNotificationSettings', 'activeFilter', 'savedFilters', 'settings', 'theme', 'language',
@@ -552,6 +552,19 @@ service cloud.firestore {
             'updatedAt', 'createdAt', 'lastLoginAt', 'lastActiveAt',
             'completedOnboarding', 'onboardingStep'
           ]) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPetFriendly']) ||
+            request.resource.data.isPetFriendly is bool
+          ) &&
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['requestedVehicleCategories']) ||
+            (
+              request.resource.data.requestedVehicleCategories is list &&
+              request.resource.data.requestedVehicleCategories.size() >= 1 &&
+              request.resource.data.requestedVehicleCategories.size() <= 6 &&
+              request.resource.data.requestedVehicleCategories.hasOnly(['standard', 'electric', 'luxury', '6seater', '8seater', 'wav'])
+            )
+          ) &&
           (
             !request.resource.data.diff(resource.data).affectedKeys().hasAny(['blockedDrivers']) ||
             (request.resource.data.blockedDrivers is list && request.resource.data.blockedDrivers.size() <= 200)
@@ -629,14 +642,62 @@ service cloud.firestore {
       );
       allow delete: if isAdmin();
 
+      function isUserBlockedBy(ownerUid, targetUid) {
+        return ownerUid != '' && targetUid != '' &&
+          exists(/databases/$(database)/documents/users/$(ownerUid)) && (
+            targetUid in get(/databases/$(database)/documents/users/$(ownerUid)).data.get('blockedDrivers', []) ||
+            targetUid in get(/databases/$(database)/documents/users/$(ownerUid)).data.get('blockedPassengers', [])
+          );
+      }
+
       match /chat/{messageId} {
-        allow read, write: if isSignedIn() && (
+        allow read: if isSignedIn() && (
           get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('passengerId', '') == request.auth.uid || 
           get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('riderId', '') == request.auth.uid || 
           get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('driverId', '') == request.auth.uid || 
           get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('assignedDriverId', '') == request.auth.uid || 
           isAdmin()
         );
+        allow create: if isAdmin() || (
+          isSignedIn() &&
+          exists(/databases/$(database)/documents/ride_requests/$(rideId)) &&
+          request.resource.data.get('senderId', '') == request.auth.uid &&
+          (
+            (request.resource.data.get('text', '') is string && request.resource.data.get('text', '').size() > 0 && request.resource.data.get('text', '').size() <= 1000) ||
+            (request.resource.data.get('imageUrl', '') is string && request.resource.data.get('imageUrl', '').size() > 0 && request.resource.data.get('imageUrl', '').size() <= 2048)
+          ) &&
+          (
+            (
+              (
+                get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('passengerId', '') == request.auth.uid ||
+                get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('riderId', '') == request.auth.uid
+              ) &&
+              !isUserBlockedBy(
+                request.auth.uid,
+                get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('assignedDriverId', get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('driverId', ''))
+              ) &&
+              !isUserBlockedBy(
+                get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('assignedDriverId', get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('driverId', '')),
+                request.auth.uid
+              )
+            ) ||
+            (
+              (
+                get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('driverId', '') == request.auth.uid ||
+                get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('assignedDriverId', '') == request.auth.uid
+              ) &&
+              !isUserBlockedBy(
+                request.auth.uid,
+                get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('passengerId', get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('riderId', ''))
+              ) &&
+              !isUserBlockedBy(
+                get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('passengerId', get(/databases/$(database)/documents/ride_requests/$(rideId)).data.get('riderId', '')),
+                request.auth.uid
+              )
+            )
+          )
+        );
+        allow update, delete: if isAdmin();
       }
     }
 
@@ -646,39 +707,110 @@ service cloud.firestore {
       allow update, delete: if isSignedIn() && (resource == null || resource.data.reporterId == request.auth.uid || isAdmin());
     }
     
-    match /live_tracking/{rideId} {
-      allow get, list: if isRegistered() && (
-        resource.data.get('driverId', '') == request.auth.uid || 
-        resource.data.get('passengerId', '') == request.auth.uid || 
+    function isPassengerLiveTrackingDocId(docId) {
+      return docId.matches('^passenger_[a-zA-Z0-9_\\-]{1,128}$');
+    }
+
+    function isRidePassengerForTrackingDoc(docId) {
+      let paxRideId = docId[10:docId.size()];
+      let ride = get(/databases/$(database)/documents/ride_requests/$(paxRideId)).data;
+      return ride.get('passengerId', '') == request.auth.uid ||
+        ride.get('riderId', '') == request.auth.uid;
+    }
+
+    function isRideParticipantForTrackingDoc(docId) {
+      let paxRideId = docId[10:docId.size()];
+      let ride = get(/databases/$(database)/documents/ride_requests/$(paxRideId)).data;
+      return ride.get('passengerId', '') == request.auth.uid ||
+        ride.get('riderId', '') == request.auth.uid ||
+        ride.get('driverId', '') == request.auth.uid ||
+        ride.get('assignedDriverId', '') == request.auth.uid;
+    }
+
+    match /live_tracking/{docId} {
+      allow get: if isRegistered() && (
+        isAdmin() ||
+        (
+          isPassengerLiveTrackingDocId(docId) &&
+          isRideParticipantForTrackingDoc(docId)
+        ) ||
+        (
+          !isPassengerLiveTrackingDocId(docId) &&
+          (
+            docId == request.auth.uid ||
+            (
+              resource != null && (
+                resource.data.get('driverId', '') == request.auth.uid ||
+                resource.data.get('passengerId', '') == request.auth.uid ||
+                resource.data.get('queuedPassengerId', '') == request.auth.uid ||
+                resource.data.get('riderId', '') == request.auth.uid
+              )
+            )
+          )
+        )
+      );
+      allow list: if isRegistered() && (
+        resource.data.get('driverId', '') == request.auth.uid ||
+        resource.data.get('passengerId', '') == request.auth.uid ||
         resource.data.get('queuedPassengerId', '') == request.auth.uid ||
-        resource.data.get('riderId', '') == request.auth.uid || 
-        rideId == request.auth.uid || 
+        resource.data.get('riderId', '') == request.auth.uid ||
+        docId == request.auth.uid ||
         isAdmin()
       );
       allow create: if isRegistered() && (
-        rideId == request.auth.uid ||
-        isAdmin()
+        isAdmin() ||
+        (
+          isPassengerLiveTrackingDocId(docId) &&
+          isRidePassengerForTrackingDoc(docId) &&
+          request.resource.data.get('passengerId', '') == request.auth.uid &&
+          request.resource.data.get('rideId', '') == docId[10:docId.size()] &&
+          request.resource.data.get('isPassenger', false) == true &&
+          !request.resource.data.keys().hasAny(['driverId', 'isOnline']) &&
+          request.resource.data.keys().hasOnly(['rideId', 'passengerId', 'lat', 'lng', 'isPassenger', 'updatedAt'])
+        ) ||
+        (
+          !isPassengerLiveTrackingDocId(docId) &&
+          docId == request.auth.uid
+        )
       );
       allow update: if isRegistered() && (
-        isAdmin() || 
+        isAdmin() ||
         (
-          rideId == request.auth.uid &&
-          (!request.resource.data.keys().hasAny(['driverId']) || request.resource.data.get('driverId', request.auth.uid) == request.auth.uid)
-        ) || 
+          isPassengerLiveTrackingDocId(docId) &&
+          isRidePassengerForTrackingDoc(docId) &&
+          request.resource.data.get('passengerId', '') == request.auth.uid &&
+          request.resource.data.get('rideId', '') == docId[10:docId.size()] &&
+          request.resource.data.get('isPassenger', false) == true &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rideId', 'passengerId', 'lat', 'lng', 'isPassenger', 'updatedAt'])
+        ) ||
         (
-          resource.data.get('driverId', '') == request.auth.uid &&
-          request.resource.data.get('driverId', '') == request.auth.uid
-        ) || 
-        (
-          resource.data.get('passengerId', '') == request.auth.uid &&
-          request.resource.data.get('passengerId', '') == request.auth.uid
+          !isPassengerLiveTrackingDocId(docId) &&
+          (
+            (
+              docId == request.auth.uid &&
+              (!request.resource.data.keys().hasAny(['driverId']) || request.resource.data.get('driverId', request.auth.uid) == request.auth.uid)
+            ) ||
+            (
+              resource.data.get('driverId', '') == request.auth.uid &&
+              request.resource.data.get('driverId', '') == request.auth.uid
+            )
+          )
         )
       );
       allow delete: if isRegistered() && (
-        rideId == request.auth.uid || 
-        resource.data.get('driverId', '') == request.auth.uid || 
-        resource.data.get('passengerId', '') == request.auth.uid || 
-        isAdmin()
+        isAdmin() ||
+        (
+          isPassengerLiveTrackingDocId(docId) &&
+          isRidePassengerForTrackingDoc(docId)
+        ) ||
+        (
+          !isPassengerLiveTrackingDocId(docId) &&
+          (
+            docId == request.auth.uid ||
+            resource.data.get('driverId', '') == request.auth.uid ||
+            resource.data.get('passengerId', '') == request.auth.uid
+          )
+        )
       );
     }
 
@@ -2238,6 +2370,14 @@ service cloud.firestore {
         isAdmin()
       );
       allow create, update, delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // AnyRoller Launch Waitlist (Server-Authoritative Writes via POST /api/anyroller/waitlist)
+    // =========================================================================
+    match /anyroller_waitlist/{entryId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
     }
   }
 }

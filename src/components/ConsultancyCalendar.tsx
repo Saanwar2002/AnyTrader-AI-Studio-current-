@@ -3,7 +3,8 @@ import { useAuth } from "./AuthProvider";
 import { db, collection, query, where, onSnapshot } from "@/src/firebase";
 import { Calendar as CalendarIcon, Clock, Users, Video, RefreshCw, X, CalendarCheck } from "lucide-react";
 import { format, addDays, isSameDay, startOfWeek, endOfWeek, eachDayOfInterval } from "date-fns";
-import { isGoogleCalendarConnected, requestCalendarAccessToken, disconnectGoogleCalendar, syncSiteInspectionToGoogleCalendar, openGoogleCalendarUrl } from "@/src/services/googleCalendarService";
+import { isGoogleCalendarConnected, requestCalendarAccessToken, disconnectGoogleCalendar, syncSiteInspectionToGoogleCalendar, openOrCopyGoogleCalendarUrl } from "@/src/services/googleCalendarService";
+import { toast } from "sonner";
 
 export function ConsultancyCalendar() {
   const { user } = useAuth();
@@ -50,8 +51,20 @@ export function ConsultancyCalendar() {
 
     setSyncingEventId(null);
     if (res && res.url) {
-      openGoogleCalendarUrl(res.url);
-      setSyncedEventIds(prev => [...prev, evt.id]);
+      if (res.method === "api") {
+        toast.success("Synced directly to your Google Calendar.");
+      } else {
+        const outcome = await openOrCopyGoogleCalendarUrl(res.url);
+        if (outcome.opened) {
+          toast.success("Opened Google Calendar event template.");
+        } else if (outcome.copied) {
+          toast.info("Popup blocked — Google Calendar link copied to your clipboard.");
+        } else {
+          setSyncError("Popup blocked by browser. Please allow popups to open Google Calendar.");
+          toast.info("Popup blocked by your browser. Please allow popups to open Google Calendar.");
+        }
+      }
+      setSyncedEventIds(prev => (prev.includes(evt.id) ? prev : [...prev, evt.id]));
     } else {
       setSyncError(res?.error || "Could not sync to Google Calendar.");
     }

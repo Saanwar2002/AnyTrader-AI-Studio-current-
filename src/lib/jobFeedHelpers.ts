@@ -268,7 +268,10 @@ export function sortJobFeedItems(
   });
 }
 
-export function buildQuickQuoteMilestones(amountGbp: number): Array<{
+export function buildQuoteMilestonesForDepositTerm(
+  amountGbp: number,
+  depositTerm?: string | null
+): Array<{
   id: string;
   title: string;
   amount: number;
@@ -287,6 +290,57 @@ export function buildQuickQuoteMilestones(amountGbp: number): Array<{
     ];
   }
 
+  const normalizedTerm = String(depositTerm || "").trim().toLowerCase();
+  if (normalizedTerm === "0_percent_completion") {
+    return [
+      {
+        id: "m1",
+        title: "Final Completion & Handover",
+        amount: totalGbp,
+        description: "100% payable upon completion and homeowner sign-off (0% upfront deposit)",
+      },
+    ];
+  }
+
+  if (normalizedTerm === "25_percent_upfront") {
+    const m1Pence = Math.round(totalPence * 0.25);
+    const m2Pence = totalPence - m1Pence;
+    return [
+      {
+        id: "m1",
+        title: "Upfront Deposit & Materials (25%)",
+        amount: m1Pence / 100,
+        description: "25% upfront deposit for materials and commencement",
+      },
+      {
+        id: "m2",
+        title: "Final Completion & Handover (75%)",
+        amount: m2Pence / 100,
+        description: "Remaining 75% payable upon final completion and sign-off",
+      },
+    ];
+  }
+
+  if (normalizedTerm === "50_percent_milestone") {
+    const m1Pence = Math.round(totalPence * 0.5);
+    const m2Pence = totalPence - m1Pence;
+    return [
+      {
+        id: "m1",
+        title: "Stage 1 Commencement / Mid-way (50%)",
+        amount: m1Pence / 100,
+        description: "50% stage milestone for materials and initial progress",
+      },
+      {
+        id: "m2",
+        title: "Final Completion & Handover (50%)",
+        amount: m2Pence / 100,
+        description: "Final 50% payable upon completion and homeowner sign-off",
+      },
+    ];
+  }
+
+  // Default 3-stage Project Track split (30% / 40% / 30%) when no specific deposit structure is supplied
   const m1Pence = Math.floor(totalPence * 0.3);
   const m2Pence = Math.floor(totalPence * 0.4);
   const m3Pence = totalPence - m1Pence - m2Pence;
@@ -311,4 +365,16 @@ export function buildQuickQuoteMilestones(amountGbp: number): Array<{
       description: "Final delivery and customer sign-off",
     },
   ];
+}
+
+export function buildQuickQuoteMilestones(
+  amountGbp: number,
+  depositTerm?: string | null
+): Array<{
+  id: string;
+  title: string;
+  amount: number;
+  description: string;
+}> {
+  return buildQuoteMilestonesForDepositTerm(amountGbp, depositTerm);
 }

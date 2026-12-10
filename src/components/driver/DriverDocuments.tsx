@@ -1,4 +1,5 @@
 import React, { useState, useRef } from "react";
+import { useNavigate } from "react-router-dom";
 import { ChevronLeft, ShieldCheck, AlertTriangle, XCircle, ArrowRight, Wrench, Shield, Upload, FileSignature, Car } from "lucide-react";
 import { cn } from "@/src/lib/utils";
 import InsuranceMarketplace from "./InsuranceMarketplace";
@@ -6,7 +7,18 @@ import { useAuth } from "../AuthProvider";
 import { uploadStorageFile } from "@/src/firebase";
 import { toast } from "sonner";
 
+const ALLOWED_DRIVER_DOC_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+  "image/heic",
+  "image/heif",
+  "application/pdf",
+]);
+
 export default function DriverDocuments({ onBack }: { onBack: () => void }) {
+  const navigate = useNavigate();
   const { user, profile } = useAuth();
   const [showMarketplace, setShowMarketplace] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -169,6 +181,14 @@ export default function DriverDocuments({ onBack }: { onBack: () => void }) {
       return;
     }
 
+    const normalizedMime = String(file.type || "").trim().toLowerCase();
+    if (normalizedMime && !ALLOWED_DRIVER_DOC_MIME_TYPES.has(normalizedMime)) {
+      toast.error("Unsupported file type. Please upload a PDF, JPG, PNG, WebP, or HEIC document.");
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      setUploadingDocType(null);
+      return;
+    }
+
     setIsUploading(true);
     try {
       const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
@@ -214,12 +234,21 @@ export default function DriverDocuments({ onBack }: { onBack: () => void }) {
     }
   };
 
+  const handleTriggerInsuranceUpload = () => {
+    setShowMarketplace(false);
+    setTimeout(() => {
+      setUploadingDocType("insurance");
+      fileInputRef.current?.click();
+    }, 60);
+  };
+
   if (showMarketplace) {
     return (
       <InsuranceMarketplace
         onBack={() => setShowMarketplace(false)}
-        currentProvider={profile?.insurance?.provider || profile?.insuranceProvider || "Zego"}
-        daysUntilExpiry={daysUntilExpiry ?? 25}
+        onUploadInsurance={handleTriggerInsuranceUpload}
+        currentProvider={profile?.insurance?.provider || profile?.insuranceProvider || null}
+        daysUntilExpiry={daysUntilExpiry}
       />
     );
   }
@@ -338,7 +367,14 @@ export default function DriverDocuments({ onBack }: { onBack: () => void }) {
                                 <div className="flex-1">
                                    <p className="text-[12px] font-black text-white leading-tight mb-1">Book an MOT via AnyTrader</p>
                                    <p className="text-[11px] text-[#E4E4E7] mb-2.5 leading-relaxed font-medium">Top-rated mechanics near you. We verify the certificate automatically once passed.</p>
-                                   <button className="flex items-center gap-1 text-[11px] font-black uppercase tracking-widest text-[#FF9500] hover:text-white transition-colors bg-[#FF9500]/20 px-3 py-1.5 rounded-lg w-max">
+                                   <button
+                                     type="button"
+                                     onClick={(e) => {
+                                       e.stopPropagation();
+                                       navigate("/post-job?category=Mechanics%20%26%20Vehicle%20Repair");
+                                     }}
+                                     className="flex items-center gap-1 text-[11px] font-black uppercase tracking-widest text-[#FF9500] hover:text-white transition-colors bg-[#FF9500]/20 px-3 py-1.5 rounded-lg w-max"
+                                   >
                                       Find a Mechanic <ArrowRight className="w-3 h-3 ml-1" />
                                    </button>
                                 </div>

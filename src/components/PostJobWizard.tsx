@@ -25,6 +25,7 @@ import {
   Search,
   Plus,
   Play,
+  Pause,
   Info,
   Building2,
   ChevronDown,
@@ -49,9 +50,16 @@ import { TRADE_CATEGORIES, URGENCY_LEVELS } from "@/src/constants";
 import { useCategories } from "../lib/CategoryProvider";
 import { ConfidenceGauge } from "./common/ConfidenceGauge";
 import { lookupPostcode, reverseLookupPostcode } from "@/src/services/postcodeService";
-import { getJobEstimate, analyzeJobPhoto, getClarifyingQuestions, improveJobDescription, checkSafetyAndPII, processVoiceTranscript, transcribeVoiceAudio, processVoiceAudio, type AIEstimate } from "@/src/services/gemini";
+import { getJobEstimate, analyzeJobPhoto, getClarifyingQuestions, improveJobDescription, checkSafetyAndPII, type AIEstimate } from "@/src/services/gemini";
 import { db, doc, setDoc, updateDoc, collection, serverTimestamp, handleFirestoreError, OperationType, storage, ref, uploadBytes, getDownloadURL, uploadBytesResumable, uploadString, uploadStorageFile, addDoc, sendNotification, getDoc, getDocs, query, where, onSnapshot } from "@/src/firebase";
 import { distributeJobNotifications } from "@/src/services/notificationService";
+import {
+  CANONICAL_EMERGENCY_BOOST_PRICE_ID,
+  CANONICAL_INSTANT_MATCH_PRICE_ID,
+  formatGbpPrice,
+  resolveEmergencyBoostPriceGbp,
+  resolveInstantMatchPriceGbp,
+} from "@/src/lib/paidAddonPricing";
 import { useAuth } from "./AuthProvider";
 import { useNavigate, useLocation } from "react-router-dom";
 import { createJobViaCommand, updateJobViaCommand } from "../services/jobCommandService";
@@ -59,7 +67,8 @@ import { useJsApiLoader } from "@react-google-maps/api";
 import { getGoogleMapsApiKey } from "@/src/lib/capacitor";
 import { useBusinessTab } from "@/src/store/businessTabStore";
 import { toast } from "sonner";
-import VoiceJobAssistant from "./voice/VoiceJobAssistant";
+import VoiceJobAssistant, { type ExtractedVoiceJob } from "./voice/VoiceJobAssistant";
+import { useVoiceDictation, mergeDictatedText, stripAudioMimeCodec } from "@/src/lib/voiceDictation";
 
 import { getInstantMatchCopy } from "@/src/lib/boosts";
 import { normalizeJobUrgency, normalizeQuoteScope } from "@/src/lib/marketplaceContracts";
@@ -587,10 +596,6 @@ export default function PostJobWizard() {
   };
 
   const [stream, setStream] = useState<MediaStream | null>(null);
-  const [isListening, setIsListening] = useState(false);
-  const [voiceText, setVoiceText] = useState("");
-  const [voiceError, setVoiceError] = useState<string | null>(null);
-  const [isProcessingVoice, setIsProcessingVoice] = useState(false);
   const [showPermissionModal, setShowPermissionModal] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [isHowItWorksOpen, setIsHowItWorksOpen] = useState(false);
@@ -757,20 +762,8 @@ export default function PostJobWizard() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const docInputRef = useRef<HTMLInputElement>(null);
-  const audioInputRef = useRef<HTMLInputElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
-  const recognitionRef = useRef<any>(null);
-  
-  const audioRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
-  const audioStreamRef = useRef<MediaStream | null>(null);
-
-  const isIntentionallyStoppedRef = useRef(false);
-  const voiceAccumulatorRef = useRef("");
-  const currentSessionTextRef = useRef("");
-
-  const silenceTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   const [isRecordingAudioNote, setIsRecordingAudioNote] = useState(false);
   const [audioNoteTime, setAudioNoteTime] = useState(0);
@@ -778,6 +771,63 @@ export default function PostJobWizard() {
   const audioNoteRecorderRef = useRef<MediaRecorder | null>(null);
   const audioNoteTimerRef = useRef<any>(null);
   const audioNoteStreamRef = useRef<MediaStream | null>(null);
+
+  const [playingDocIndex, setPlayingDocIndex] = useState<number | null>(null);
+  const docAudioPlayerRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (docAudioPlayerRef.current) {
+        try {
+          docAudioPlayerRef.current.pause();
+          docAudioPlayerRef.current.src = "";
+        } catch {}
+        docAudioPlayerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleToggleDocAudioPlayback = useCallback((idx: number, url: string) => {
+    if (playingDocIndex === idx && docAudioPlayerRef.current) {
+      docAudioPlayerRef.current.pause();
+      setPlayingDocIndex(null);
+      return;
+    }
+    if (docAudioPlayerRef.current) {
+      try {
+        docAudioPlayerRef.current.pause();
+        docAudioPlayerRef.current.src = "";
+      } catch {}
+    }
+    const audio = new Audio(url);
+    docAudioPlayerRef.current = audio;
+    audio.onended = () => setPlayingDocIndex(null);
+    audio.onerror = () => {
+      setPlayingDocIndex(null);
+      toast.error("Could not play this audio note.");
+    };
+    audio
+      .play()
+      .then(() => setPlayingDocIndex(idx))
+      .catch(() => {
+        setPlayingDocIndex(null);
+        openSafeExternalUrl(url, { allowBlob: true });
+      });
+  }, [playingDocIndex]);
+
+  const descriptionDictation = useVoiceDictation({
+    onTranscript: (spokenText) => {
+      setFormData((prev) => {
+        const merged = mergeDictatedText(prev.description || "", spokenText);
+        if (merged.trim().length >= 10) {
+          setDescriptionError("");
+        }
+        return { ...prev, description: merged };
+      });
+      toast.success("Speech added to your job description!");
+    },
+    onPermissionDenied: () => setShowPermissionModal(true),
+  });
 
   const stopAudioNoteRecording = useCallback(async () => {
     if (audioNoteRecorderRef.current && audioNoteRecorderRef.current.state !== 'inactive') {
@@ -871,7 +921,9 @@ export default function PostJobWizard() {
     }
   };
 
-  const handleApplyVoiceJob = async (extracted: any) => {
+  const handleApplyVoiceJob = async (extracted: ExtractedVoiceJob) => {
+    const normalizedPostcode = extracted.postcode?.trim().toUpperCase() || "";
+
     setFormData(prev => ({
       ...prev,
       category: extracted.category || prev.category,
@@ -881,175 +933,73 @@ export default function PostJobWizard() {
       urgency: extracted.urgency || prev.urgency,
       quoteScope: extracted.quoteScope || prev.quoteScope,
       city: extracted.city || prev.city,
+      postcode: normalizedPostcode || prev.postcode,
+      fullAddress: prev.fullAddress || normalizedPostcode || prev.fullAddress,
       estimatedCompletionTime: extracted.estimatedCompletionTime || prev.estimatedCompletionTime,
       estimatedCompletionTimeUnit: extracted.estimatedCompletionTimeUnit || prev.estimatedCompletionTimeUnit
     }));
 
-    if (extracted.audioBlob) {
-      try {
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          const dataUrl = reader.result as string;
-          if (dataUrl) {
-            setFormData(prev => ({
-              ...prev,
-              documents: [...prev.documents, { name: 'Voice Job Note', url: dataUrl }]
-            }));
-          }
-        };
-        reader.readAsDataURL(extracted.audioBlob);
-      } catch (e) {
-        console.warn("Could not attach audio note:", e);
-      }
+    if (normalizedPostcode) {
+      setAddressInput((prev) => prev || normalizedPostcode);
+      lookupPostcode(normalizedPostcode)
+        .then((pcData) => {
+          if (!pcData) return;
+          setFormData((prev) => ({
+            ...prev,
+            postcode: pcData.postcode || prev.postcode,
+            city: pcData.city || prev.city,
+            area: pcData.area || prev.area,
+          }));
+        })
+        .catch(() => {});
     }
 
     toast.success("Voice details structured! Review specifications and add any photos.");
     setStep(3);
-  };
 
-  const handleToggleListening = async () => {
-    if (isListening) {
-      if (audioRecorderRef.current && audioRecorderRef.current.state !== 'inactive') {
-        audioRecorderRef.current.stop();
-      }
-      setIsListening(false);
-      return;
-    }
+    // Upload voice memo to Firebase Storage instead of storing raw base64 in Firestore
+    if (extracted.audioBlob && user) {
+      setIsUploadingDoc(true);
+      try {
+        const cleanMime = stripAudioMimeCodec(extracted.audioBlob.type || "audio/webm");
+        const extension = cleanMime.includes("mp4") ? "mp4" : cleanMime.includes("mpeg") || cleanMime.includes("mp3") ? "mp3" : cleanMime.includes("wav") ? "wav" : "webm";
+        const fileName = `jobs/${user.uid}/audionotes/${Date.now()}_VoiceJobNote.${extension}`;
 
-    setVoiceText("");
-    setVoiceError(null);
-    audioChunksRef.current = [];
-    
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        audioStreamRef.current = stream;
-        
-        let mimeType = 'audio/webm';
-        if (!MediaRecorder.isTypeSupported(mimeType)) {
-          mimeType = 'audio/mp4';
-          if (!MediaRecorder.isTypeSupported(mimeType)) {
-             mimeType = ''; // Default
-          }
-        }
-        
-        const mediaRecorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
-        audioRecorderRef.current = mediaRecorder;
-        
-        mediaRecorder.ondataavailable = (event) => {
-          if (event.data.size > 0) {
-            audioChunksRef.current.push(event.data);
-          }
-        };
-
-        mediaRecorder.onstop = async () => {
-          if (audioChunksRef.current.length === 0) return;
-          
-          setIsProcessingVoice(true);
-          setVoiceText("Transcribing audio...");
-          
-          try {
-            const audioBlob = new Blob(audioChunksRef.current, { type: mediaRecorder.mimeType || 'audio/webm' });
-            
-            const reader = new FileReader();
-            const base64Promise = new Promise<string>((resolve, reject) => {
-              reader.onloadend = () => {
-                const base64data = reader.result?.toString().split(',')[1];
-                if (base64data) resolve(base64data);
-                else reject(new Error("Failed to convert audio to base64"));
-              };
-              reader.onerror = reject;
-            });
-            reader.readAsDataURL(audioBlob);
-            const base64Audio = await base64Promise;
-
-            const transcribedText = await transcribeVoiceAudio(base64Audio, audioBlob.type);
-            setVoiceText(transcribedText || "");
-          } catch (err) {
-            console.error("Transcription error:", err);
-            setVoiceError("Failed to transcribe audio. Please type your job details manually.");
-            toast.error("Failed to transcribe audio.");
-          } finally {
-            setIsProcessingVoice(false);
-            if (audioStreamRef.current) {
-              audioStreamRef.current.getTracks().forEach(track => track.stop());
-              audioStreamRef.current = null;
-            }
-          }
-        };
-
-        mediaRecorder.start(200); // 200ms chunks
-        setIsListening(true);
-        setVoiceText("Listening...");
-      } catch (err: any) {
-        console.error("Microphone permission denied or error:", err);
-        if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
-          setShowPermissionModal(true);
+        if ((window as any).isSimulateMode) {
+          const localUrl = await readFileAsDataURL(new File([extracted.audioBlob], fileName));
+          setFormData((prev) => ({
+            ...prev,
+            documents: [...prev.documents, { name: "Audio Note", url: localUrl }],
+          }));
         } else {
-          setVoiceError(`Microphone issue detected. You can continue typing manually or use the Phone Recorder bypass below.`);
-          if (audioInputRef.current) {
-            setTimeout(() => {
-              audioInputRef.current?.click();
-            }, 300);
-          }
+          const storageRef = ref(storage, fileName);
+          const arrayBuffer = await extracted.audioBlob.arrayBuffer();
+          const snapshot = await uploadBytes(storageRef, arrayBuffer, { contentType: cleanMime });
+          const downloadUrl = await getDownloadURL(snapshot.ref);
+          setFormData((prev) => ({
+            ...prev,
+            documents: [...prev.documents, { name: "Audio Note", url: downloadUrl }],
+          }));
         }
-        setIsListening(false);
-        setVoiceText("");
+      } catch (e) {
+        console.warn("Could not upload voice job audio note to storage:", e);
+        toast.info("Your transcribed text was applied, but the voice audio clip could not be attached.");
+      } finally {
+        setIsUploadingDoc(false);
       }
-  };
-
-  const handleFallbackAudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    
-    setVoiceError(null);
-    setIsProcessingVoice(true);
-    setVoiceText("Transcribing voice input...");
-    try {
-        const reader = new FileReader();
-        const base64Promise = new Promise<string>((resolve, reject) => {
-            reader.onloadend = () => {
-                 const base64data = reader.result?.toString().split(',')[1];
-                 if (base64data) resolve(base64data);
-                 else reject(new Error("Failed to convert"));
-            };
-            reader.onerror = reject;
-        });
-        reader.readAsDataURL(file);
-        const base64Audio = await base64Promise;
-        const transcribedText = await transcribeVoiceAudio(base64Audio, file.type || 'audio/mp4');
-        setVoiceText(transcribedText || "");
-    } catch (err) {
-        console.error("Transcription error fallback:", err);
-        setVoiceError("Failed to transcribe audio file. Please type details manually or try again.");
-    } finally {
-        setIsProcessingVoice(false);
     }
   };
 
-  const handleProcessVoice = async () => {
-    if (!voiceText || isListening) return;
-
-    setIsProcessingVoice(true);
-    try {
-      const parsedResult = await processVoiceTranscript(voiceText, categories.map(c => c.name));
-
-      setFormData(prev => ({
-        ...prev,
-        category: parsedResult.category,
-        title: parsedResult.title,
-        description: parsedResult.description,
-        city: parsedResult.city || prev.city,
-        urgency: parsedResult.urgency,
-        estimatedCompletionTime: parsedResult.estimatedCompletionTime || "",
-        estimatedCompletionTimeUnit: parsedResult.estimatedCompletionTimeUnit || "hours"
-      }));
-      setStep(3); // Go to job details step
-    } catch (err) {
-      console.error("Error processing voice:", err);
-      toast.error("AI could not extract the job details. Please try again or type manually.");
-    } finally {
-      setIsProcessingVoice(false);
-    }
+  const handleSwitchVoiceToEmergency = (extracted: ExtractedVoiceJob) => {
+    navigate("/post-emergency-job", {
+      state: {
+        ...(location.state as any),
+        category: extracted.category,
+        description: extracted.description,
+        postcode: extracted.postcode,
+        city: extracted.city,
+      },
+    });
   };
 
   const safeSearchQuery = searchQuery.trim();
@@ -2117,6 +2067,9 @@ export default function PostJobWizard() {
         try {
           const token = await user?.getIdToken();
           if (!token) throw new Error("Please sign in to purchase a job boost.");
+          const selectedPriceId = formData.isInstantMatch
+            ? CANONICAL_INSTANT_MATCH_PRICE_ID
+            : CANONICAL_EMERGENCY_BOOST_PRICE_ID;
           const response = await fetch("/api/create-checkout-session", {
             method: "POST",
             headers: {
@@ -2126,15 +2079,7 @@ export default function PostJobWizard() {
             },
             body: JSON.stringify({
               userId: user?.uid,
-              price_data: {
-                currency: 'gbp',
-                unit_amount: formData.isInstantMatch ? 299 : 499,
-                product_data: {
-                  name: formData.isInstantMatch ? "Instant Match Guarantee" : "Emergency Priority Boost",
-                  description: formData.isInstantMatch ? "Dedicated algorithmic trader matching & dispatch" : "Immediate top-of-feed broadcast to all local trades"
-                }
-              },
-              priceId: formData.isInstantMatch ? "price_mock_instant_match" : "price_mock_boost",
+              priceId: selectedPriceId,
               mode: "payment",
               metadata: {
                 type: "boost",
@@ -2348,8 +2293,9 @@ export default function PostJobWizard() {
 
               {/* Post by Voice */}
               <VoiceJobAssistant 
-                categories={categories} 
-                onApplyVoiceJob={handleApplyVoiceJob} 
+                categories={targetTradespersonId && traderRelatedCategories.length > 0 ? traderRelatedCategories : categories} 
+                onApplyVoiceJob={handleApplyVoiceJob}
+                onSwitchToEmergency={handleSwitchVoiceToEmergency}
                 targetTradespersonName={targetTradespersonName} 
               />
 
@@ -2751,10 +2697,47 @@ export default function PostJobWizard() {
                       }}
                     />
                     <div className="absolute bottom-2.5 right-2.5 flex items-center gap-1.5 z-10">
-                      {(formData.description?.length || 0) > 0 && (formData.description?.length || 0) < 10 && (
-                        <span className="text-[9px] text-slate-400 font-semibold hidden sm:inline">Keep typing to use AI...</span>
-                      )}
+                      <button
+                        type="button"
+                        onClick={
+                          descriptionDictation.isRecording
+                            ? descriptionDictation.stopDictation
+                            : descriptionDictation.startDictation
+                        }
+                        disabled={descriptionDictation.isTranscribing}
+                        className={cn(
+                          "px-2.5 py-1 rounded-lg text-[11px] font-extrabold flex items-center gap-1 transition-all shadow-xs border cursor-pointer",
+                          descriptionDictation.isRecording
+                            ? "bg-red-600 text-white border-red-700 animate-pulse"
+                            : descriptionDictation.isTranscribing
+                              ? "bg-slate-100 text-black/60 border-black/30 cursor-wait"
+                              : "bg-white text-black border-black hover:bg-slate-100 active:scale-95"
+                        )}
+                        title={
+                          descriptionDictation.isRecording
+                            ? "Stop dictation and insert text"
+                            : "Speak to type your job description"
+                        }
+                      >
+                        {descriptionDictation.isTranscribing ? (
+                          <>
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            <span>Transcribing...</span>
+                          </>
+                        ) : descriptionDictation.isRecording ? (
+                          <>
+                            <StopCircle className="w-3 h-3" />
+                            <span>Stop ({descriptionDictation.duration}s)</span>
+                          </>
+                        ) : (
+                          <>
+                            <Mic className="w-3 h-3 text-blue-600" />
+                            <span>Speak to Text</span>
+                          </>
+                        )}
+                      </button>
                       <button 
+                        type="button"
                         onClick={handleImproveDescription}
                         disabled={isImprovingDescription || (formData.description?.length || 0) < 10}
                         className={cn(
@@ -2773,6 +2756,38 @@ export default function PostJobWizard() {
                       </button>
                     </div>
                   </div>
+                  {descriptionDictation.isRecording && (
+                    <div className="mt-2 p-2.5 rounded-xl bg-slate-900 border border-white/20 text-white text-xs flex items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <span className="font-black text-red-400 uppercase tracking-wider text-[10px] mr-2">
+                          Listening
+                        </span>
+                        <span className="text-slate-100 font-medium break-words">
+                          {descriptionDictation.livePreview || "Speak clearly — tap Stop when finished..."}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={descriptionDictation.cancelDictation}
+                        className="p-1 rounded-lg bg-white/10 hover:bg-white/20 text-white shrink-0"
+                        title="Cancel dictation"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                  {descriptionDictation.error && (
+                    <div className="mt-2 p-2.5 rounded-xl bg-amber-50 border border-black text-black text-xs font-semibold flex items-center justify-between gap-2">
+                      <span>{descriptionDictation.error}</span>
+                      <button
+                        type="button"
+                        onClick={descriptionDictation.clearError}
+                        className="p-0.5 text-black/60 hover:text-black shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
                   {descriptionError && <p className="text-red-500 text-xs mt-1 font-medium">{descriptionError}</p>}
 
                    <div className="flex flex-wrap gap-2 mt-3">
@@ -2860,27 +2875,50 @@ export default function PostJobWizard() {
                           </button>
                         </div>
                       ))}
-                      {formData.documents.map((doc, i) => (
-                        <div key={`doc-${i}`} className="flex items-center gap-2 p-2 w-16 h-16 bg-slate-50 flex-col justify-center rounded-xl border border-black shadow-sm relative overflow-hidden group">
-                          {doc.name === 'Audio Note' ? (
-                            <Mic className="w-6 h-6 text-blue-600 shrink-0" />
-                          ) : (
-                            <FileText className="w-6 h-6 text-indigo-600 shrink-0" />
-                          )}
-                          <span className="text-[9px] text-slate-700 truncate w-full text-center font-medium">{doc.name}</span>
-                          {doc.name === 'Audio Note' && (
-                            <div className="absolute inset-0 bg-black/60 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                              <Play className="w-5 h-5 text-white cursor-pointer" onClick={() => openSafeExternalUrl(doc.url, { allowBlob: true })} />
-                            </div>
-                          )}
-                          <button 
-                            onClick={() => setFormData(prev => ({ ...prev, documents: prev.documents.filter((_, idx) => i !== idx) }))}
-                            className="absolute -top-1 -right-1 bg-red-500 text-white rounded-full p-0.5 shadow-md hover:bg-red-600 z-10"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        </div>
-                      ))}
+                      {formData.documents.map((doc, i) => {
+                        const isAudioAttachment =
+                          doc.name === "Audio Note" || doc.name === "Voice Job Note";
+                        const isPlayingThis = playingDocIndex === i;
+                        return (
+                          <div key={`doc-${i}`} className="flex items-center gap-1 p-2 w-16 h-16 bg-slate-50 flex-col justify-center rounded-xl border border-black shadow-sm relative overflow-hidden group">
+                            {isAudioAttachment ? (
+                              <button
+                                type="button"
+                                onClick={() => handleToggleDocAudioPlayback(i, doc.url)}
+                                className="flex flex-col items-center justify-center w-full h-full cursor-pointer"
+                                title={isPlayingThis ? "Pause audio note" : "Play audio note"}
+                              >
+                                {isPlayingThis ? (
+                                  <Pause className="w-5 h-5 text-red-600 shrink-0" />
+                                ) : (
+                                  <Mic className="w-5 h-5 text-blue-600 shrink-0" />
+                                )}
+                                <span className="text-[9px] text-black truncate w-full text-center font-bold mt-0.5">
+                                  {isPlayingThis ? "Playing" : "Audio"}
+                                </span>
+                              </button>
+                            ) : (
+                              <>
+                                <FileText className="w-6 h-6 text-indigo-600 shrink-0" />
+                                <span className="text-[9px] text-black truncate w-full text-center font-medium">{doc.name}</span>
+                              </>
+                            )}
+                            <button 
+                              type="button"
+                              onClick={() => {
+                                if (playingDocIndex === i && docAudioPlayerRef.current) {
+                                  docAudioPlayerRef.current.pause();
+                                  setPlayingDocIndex(null);
+                                }
+                                setFormData(prev => ({ ...prev, documents: prev.documents.filter((_, idx) => i !== idx) }));
+                              }}
+                              className="absolute -top-1 -right-1 bg-red-500 text-white rounded-full p-0.5 shadow-md hover:bg-red-600 z-10"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -2952,15 +2990,6 @@ export default function PostJobWizard() {
                      multiple
                      onChange={handleDrawingFileUploaded}
                    />
-                  
-                  <input 
-                    type="file"
-                    ref={audioInputRef}
-                    className="hidden"
-                    accept="audio/*"
-                    capture={"microphone" as any}
-                    onChange={handleFallbackAudio}
-                  />
                 </div>
                 <div className="space-y-1">
                   <label htmlFor="post-job-est-time-input" className="text-sm font-bold text-slate-700 block">Estimated Completion Time (Optional)</label>
@@ -3813,7 +3842,10 @@ export default function PostJobWizard() {
                     </div>
                   )}
 
-                  {platformConfig?.premiumJobUpgradesEnabled !== false && formData.urgency !== 'emergency' && !targetTradespersonId && !claimedDeal && (
+                  {platformConfig?.premiumJobUpgradesEnabled !== false && formData.urgency !== 'emergency' && !targetTradespersonId && !claimedDeal && (() => {
+                    const emergencyBoostPriceGbp = resolveEmergencyBoostPriceGbp(platformConfig);
+                    const instantMatchPriceGbp = resolveInstantMatchPriceGbp(platformConfig);
+                    return (
                     <div className="space-y-3 pt-6">
                       <h3 className="text-sm font-extrabold text-slate-900 mb-2">Premium Job Upgrades (Optional)</h3>
                       
@@ -3821,7 +3853,11 @@ export default function PostJobWizard() {
                         "relative p-4 rounded-xl border-2 transition-all cursor-pointer flex items-start gap-3",
                         formData.isEmergencyBoost ? "border-[#e11d48] bg-rose-50" : "border-[#e11d48]/50 hover:border-[#e11d48] bg-white"
                       )}
-                      onClick={() => setFormData({...formData, isEmergencyBoost: !formData.isEmergencyBoost})}
+                      onClick={() => setFormData({
+                        ...formData,
+                        isEmergencyBoost: !formData.isEmergencyBoost,
+                        isInstantMatch: !formData.isEmergencyBoost ? false : formData.isInstantMatch,
+                      })}
                       >
                          <div className={cn(
                           "w-5 h-5 rounded-full border-2 flex shrink-0 mt-0.5 transition-colors items-center justify-center",
@@ -3831,7 +3867,7 @@ export default function PostJobWizard() {
                         </div>
                         <div className="flex-1 pr-6">
                           <div className="flex items-center gap-2 mb-1">
-                            <h4 className="text-base font-extrabold text-slate-900">Emergency Boost <span className="font-black ml-1">£{platformConfig?.paidAddons?.emergencyBoost?.price ?? 5}</span></h4>
+                            <h4 className="text-base font-extrabold text-slate-900">Emergency Boost <span className="font-black ml-1">{formatGbpPrice(emergencyBoostPriceGbp)}</span></h4>
                           </div>
                           <p className="text-sm text-slate-600 leading-snug">Emergency boost to elevate your job, help with reliability, and match your choices.</p>
                         </div>
@@ -3848,7 +3884,11 @@ export default function PostJobWizard() {
                         "relative p-4 rounded-xl border-2 transition-all cursor-pointer flex items-start gap-3",
                         formData.isInstantMatch ? "border-[#f59e0b] bg-amber-50" : "border-[#f59e0b]/50 hover:border-[#f59e0b] bg-white"
                       )}
-                      onClick={() => setFormData({...formData, isInstantMatch: !formData.isInstantMatch})}
+                      onClick={() => setFormData({
+                        ...formData,
+                        isInstantMatch: !formData.isInstantMatch,
+                        isEmergencyBoost: !formData.isInstantMatch ? false : formData.isEmergencyBoost,
+                      })}
                       >
                          <div className={cn(
                           "w-5 h-5 shrink-0 rounded-full border-2 flex mt-0.5 transition-colors items-center justify-center",
@@ -3858,7 +3898,7 @@ export default function PostJobWizard() {
                         </div>
                         <div className="flex-1 pr-6">
                           <div className="flex items-center gap-2 mb-1">
-                            <h4 className="text-base font-extrabold text-slate-900 tracking-tight">Instant Match <span className="text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded font-black ml-1 text-[10px] uppercase">Premium Value</span> <span className="font-black ml-0.5">From £{(instantMatchCopy?.price || 2.49).toFixed(2)}</span></h4>
+                            <h4 className="text-base font-extrabold text-slate-900 tracking-tight">Instant Match <span className="text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded font-black ml-1 text-[10px] uppercase">Premium Value</span> <span className="font-black ml-0.5">{formatGbpPrice(instantMatchPriceGbp)}</span></h4>
                           </div>
                           <p className="text-sm text-slate-600 leading-snug">
                             Instant Match premium value gets you started and connects you to a record number of tradespeople.
@@ -3876,11 +3916,12 @@ export default function PostJobWizard() {
                       {(formData.isEmergencyBoost || formData.isInstantMatch) && (
                         <div className="bg-slate-50 p-3 rounded-lg border border-black text-xs text-black flex items-start gap-2 shadow-sm font-semibold">
                            <CheckCircle2 className="w-4 h-4 text-green-600 shrink-0 mt-0.5" />
-                           <span>You have selected {(formData.isEmergencyBoost && formData.isInstantMatch) ? "both Premium Upgrades" : (formData.isEmergencyBoost ? "the Emergency Boost" : "the Instant Match")}. By continuing, you agree to pay the additional charges upon job posting.</span>
+                           <span>You have selected {formData.isInstantMatch ? `Instant Match (${formatGbpPrice(instantMatchPriceGbp)})` : `Emergency Boost (${formatGbpPrice(emergencyBoostPriceGbp)})`}. You will be redirected to secure Stripe Checkout upon posting.</span>
                         </div>
                       )}
                     </div>
-                  )}
+                    );
+                  })()}
                 </>
               )}
               </motion.div>
@@ -4280,7 +4321,7 @@ export default function PostJobWizard() {
                 </h3>
                 <p className="text-slate-600 text-sm leading-relaxed">
                   {showBoostInfo === 'emergency' ? 
-                   "Jump the queue! The Emergency Boost (£5) pins your job listing to the top of all local tradespeople's feeds and sends them an immediate push notification alert, bypassing normal delays." : 
+                   `Jump the queue! The Emergency Boost (${formatGbpPrice(resolveEmergencyBoostPriceGbp(platformConfig))}) pins your job listing to the top of all local tradespeople's feeds and sends them an immediate push notification alert, bypassing normal delays.` : 
                    instantMatchCopy.desc
                   }
                 </p>

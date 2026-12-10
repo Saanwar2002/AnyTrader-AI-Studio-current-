@@ -247,6 +247,35 @@ const CANONICAL_FALLBACK_TIERS: SubscriptionPlanCardModel[] = [
   },
 ];
 
+function formatLiveCommissionPct(commissionPct: number): string {
+  return Number.isInteger(commissionPct) ? `${commissionPct}%` : `${Number(commissionPct.toFixed(2))}%`;
+}
+
+function syncDynamicTierText(
+  text: string,
+  commissionPct: number,
+  maxQuotes: number | null,
+  limitPeriod: "monthly" | "lifetime"
+): string {
+  let updated = text.replace(
+    /(\d+(?:\.\d+)?)\s*%(?=\s*(?:platform\s+)?commission)/gi,
+    formatLiveCommissionPct(commissionPct)
+  );
+  if (maxQuotes === null) {
+    updated = updated.replace(
+      /Up to \d+\s+Quotes\s*\/\s*(?:Month|Lifetime)/gi,
+      "Unlimited Quotes"
+    );
+  } else {
+    const periodLabel = limitPeriod === "lifetime" ? "Lifetime" : "Month";
+    updated = updated.replace(
+      /Up to \d+\s+Quotes\s*\/\s*(?:Month|Lifetime)/gi,
+      `Up to ${maxQuotes} Quotes / ${periodLabel}`
+    );
+  }
+  return updated;
+}
+
 export function resolveTraderSubscriptionTiers(
   globalTiers?: Record<string, any> | null,
   platformConfig?: Record<string, any> | null,
@@ -267,20 +296,27 @@ export function resolveTraderSubscriptionTiers(
           : defaultCommPct;
         const defaults = DEFAULT_QUOTAS[canonicalKey];
         const fallbackModel = CANONICAL_FALLBACK_TIERS.find((t) => t.rawKey === canonicalKey);
+        const resolvedMaxQuotes = normalizeQuotaLimit(tier?.maxQuotes, defaults.maxQuotes);
+        const resolvedLimitPeriod: "monthly" | "lifetime" =
+          tier?.limitPeriod === "lifetime" ? "lifetime" : "monthly";
+        const rawDescription = String(tier?.description || fallbackModel?.description || "");
+        const rawFeatures =
+          Array.isArray(tier?.features) && tier.features.length > 0
+            ? tier.features.map((f: unknown) => String(f))
+            : fallbackModel?.features || [];
         return {
           id: `price_${canonicalKey}`,
           name: displayName,
           rawKey: canonicalKey,
           price: Number.isFinite(Number(tier?.price)) ? Number(tier.price) : (fallbackModel?.price ?? 0),
           commission: pctComm,
-          description: String(tier?.description || fallbackModel?.description || ""),
-          features:
-            Array.isArray(tier?.features) && tier.features.length > 0
-              ? tier.features.map((f: unknown) => String(f))
-              : fallbackModel?.features || [],
-          maxQuotes: normalizeQuotaLimit(tier?.maxQuotes, defaults.maxQuotes),
+          description: syncDynamicTierText(rawDescription, pctComm, resolvedMaxQuotes, resolvedLimitPeriod),
+          features: rawFeatures.map((f) =>
+            syncDynamicTierText(f, pctComm, resolvedMaxQuotes, resolvedLimitPeriod)
+          ),
+          maxQuotes: resolvedMaxQuotes,
           maxAcceptedQuotes: normalizeQuotaLimit(tier?.maxAcceptedQuotes, defaults.maxAcceptedQuotes),
-          limitPeriod: tier?.limitPeriod === "lifetime" ? ("lifetime" as const) : ("monthly" as const),
+          limitPeriod: resolvedLimitPeriod,
           leadFee: Number.isFinite(Number(tier?.leadFee)) ? Number(tier.leadFee) : 0,
           includesRecommendation:
             typeof tier?.includesRecommendation === "boolean"
@@ -300,22 +336,29 @@ export function resolveTraderSubscriptionTiers(
         const pctComm = Number.isFinite(rawComm)
           ? Number(rawComm.toFixed(2))
           : CANONICAL_TRADER_DEFAULT_COMMISSIONS[canonicalKey] * 100;
+        const resolvedMaxQuotes = normalizeQuotaLimit(ft?.maxQuotes, defaults.maxQuotes);
+        const resolvedLimitPeriod: "monthly" | "lifetime" =
+          ft?.limitPeriod === "lifetime" ? "lifetime" : "monthly";
+        const rawDescription = String(ft?.description || fallbackModel?.description || "");
+        const rawFeatures =
+          Array.isArray(ft?.features) && ft.features.length > 0
+            ? ft.features.map((f: unknown) => String(f))
+            : ft?.description
+            ? [String(ft.description)]
+            : fallbackModel?.features || [];
         return {
           id: `price_${canonicalKey}`,
           name: String(ft?.name || CANONICAL_TRADER_TIER_LABELS[canonicalKey]),
           rawKey: canonicalKey,
           price: Number.isFinite(Number(ft?.price)) ? Number(ft.price) : (fallbackModel?.price ?? 0),
           commission: pctComm,
-          description: String(ft?.description || fallbackModel?.description || ""),
-          features:
-            Array.isArray(ft?.features) && ft.features.length > 0
-              ? ft.features.map((f: unknown) => String(f))
-              : ft?.description
-              ? [String(ft.description)]
-              : fallbackModel?.features || [],
-          maxQuotes: normalizeQuotaLimit(ft?.maxQuotes, defaults.maxQuotes),
+          description: syncDynamicTierText(rawDescription, pctComm, resolvedMaxQuotes, resolvedLimitPeriod),
+          features: rawFeatures.map((f: string) =>
+            syncDynamicTierText(f, pctComm, resolvedMaxQuotes, resolvedLimitPeriod)
+          ),
+          maxQuotes: resolvedMaxQuotes,
           maxAcceptedQuotes: normalizeQuotaLimit(ft?.maxAcceptedQuotes, defaults.maxAcceptedQuotes),
-          limitPeriod: ft?.limitPeriod === "lifetime" ? ("lifetime" as const) : ("monthly" as const),
+          limitPeriod: resolvedLimitPeriod,
           leadFee: Number.isFinite(Number(ft?.leadFee)) ? Number(ft.leadFee) : 0,
           includesRecommendation:
             typeof ft?.includesRecommendation === "boolean"

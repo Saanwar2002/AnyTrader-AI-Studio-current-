@@ -338,15 +338,37 @@ export async function getMonetizationOpportunities(
   return callServerGemini("getMonetizationOpportunities", [userId, userStats]);
 }
 
-export async function transcribeVoiceAudio(audioData: string, mimeType: string): Promise<any> {
+export interface VoiceJobExtractionResult {
+  title: string;
+  description: string;
+  category: string;
+  subcategory?: string;
+  urgency: "emergency" | "asap" | "flexible" | "specific_date";
+  quoteScope?: "supply_and_fit" | "labour_only" | "materials_only";
+  city?: string;
+  postcode?: string;
+  estimatedCompletionTime?: string;
+  estimatedCompletionTimeUnit?: "hours" | "days" | "weeks";
+  keyHighlights?: string[];
+  transcript?: string;
+}
+
+export async function transcribeVoiceAudio(audioData: string, mimeType: string): Promise<string> {
   return callServerGemini("transcribeVoiceAudio", [audioData, mimeType]);
 }
 
-export async function processVoiceAudio(audioData: string, mimeType: string, categories: string[]): Promise<any> {
+export async function processVoiceAudio(
+  audioData: string,
+  mimeType: string,
+  categories: string[]
+): Promise<VoiceJobExtractionResult> {
   return callServerGemini("processVoiceAudio", [audioData, mimeType, categories]);
 }
 
-export async function processVoiceTranscript(transcript: string, categories: string[]): Promise<any> {
+export async function processVoiceTranscript(
+  transcript: string,
+  categories: string[]
+): Promise<VoiceJobExtractionResult> {
   return callServerGemini("processVoiceTranscript", [transcript, categories]);
 }
 

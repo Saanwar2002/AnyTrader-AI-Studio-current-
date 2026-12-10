@@ -1,13 +1,14 @@
 import express from "express";
 import { buildPartnerLeadDedupeKey } from "./src/lib/monetizationPerksHelpers.ts";
 import { isTerminalSubscriptionStatus, resolveFreeTierAccountEligibility } from "./src/lib/billingSubscriptionHelpers.ts";
-import { decrementGothamPropertyUsage, evaluateGothamPropertyQuota } from "./src/server/gothamPropertyQuota.ts";
+import { registerPropertyQuotaRoutes } from "./src/server/propertyQuotaRoutes.ts";
 import { getSubscriptionIdForProduct, isExplicitMockSubscriptionAllowed, isMockSubscriptionId, resolveVerifiedSubscriptionTarget } from "./src/server/stripeSubscriptionGuards.ts";
 import { buildLandlordCheckoutFulfillmentPatch, buildSubscriptionLifecyclePatch, extractInvoiceSubscriptionId, isStripeSubscriptionLifecycleEventType, resolveSubscriptionProductMatch } from "./src/server/subscriptionLifecycle.ts";
 import { ownsStripeWebhookClaim } from "./src/server/stripeWebhookIdempotency.ts";
 import { claimStripeEventLease, markStripeEventCompleted, markStripeEventFailed } from "./src/server/stripeWebhookHandler.ts";
 import { generateFinancialReconciliationReport, executeReconciliationOperatorAction } from "./src/server/reconciliationReport.ts";
-import { suspendOrDeleteAccount, reinstateSuspendedAccount, verifyTraderAccountWithProjection, reviewTraderVerificationDocument } from "./src/server/accountLifecycle.ts";
+import { suspendOrDeleteAccount, reinstateSuspendedAccount, verifyTraderAccountWithProjection, reviewTraderVerificationDocument, saveTraderDocumentAiAnalysis } from "./src/server/accountLifecycle.ts";
+import { assertAiBudgetAvailable, recordAiSpendIncrement, invalidateAiBudgetCache } from "./src/server/aiBudgetGuard.ts";
 import { publishPlatformPricingConfigAtomic } from "./src/server/pricingConfigPublish.ts";
 import { createMediationStakePaymentIntent, confirmMediationStakePayment, recordMediationStakePaymentFailure } from "./src/server/mediationStake.ts";
 import { getRefundEventReconciliationStatus, recordConfirmedRefund, reconcilePaymentRefundAggregates } from "./src/server/refundReconciliation.ts";
@@ -63,7 +64,7 @@ import {
   RIDE_OFFER_CHANNEL_ID,
   RIDE_UPDATES_CHANNEL_ID,
 } from "./src/server/rideOfferDispatch.ts";
-import { createServer as createViteServer } from "vite";
+import type { ViteDevServer } from "vite";
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
@@ -165,10 +166,10 @@ import {
   executeCreateSosAlertCommand,
   executeUpdateSosAlertCommand,
   executeListAnyRollerUsersCommand,
+  executeDeleteAnyRollerUserCommand,
 } from "./src/server/anyrollerTerminalSync.ts";
 
 const requireAppCheck = createAppCheckMiddleware();
-import { buildClaimPropertyTransferUpdate } from "./src/server/propertyTransferCommand.ts";
 import {
   sanitizePropertyTenantContext,
   resolveTenantIssueCreationPayload,
@@ -213,7 +214,12 @@ import { validateJobTransition, validateMilestoneTransition, validateRideTransit
 import { PaymentLedgerEngine } from "./src/server/paymentLedger.ts";
 import { sanitizeRedirectUrl, getAuthoritativeAppUrl } from "./src/server/paymentVerification.ts";
 import { assertResourceOwner, assertCanManageMilestone, sanitizeClientPayload, validateNotificationPayload, authorizeNotificationRequest, isUserAdminClaim } from "./src/server/authorization.ts";
-import { assertCanReview, ReviewType, getJobParticipantIds } from "./src/server/reviewAuthorization.ts";
+import {
+  assertCanReview,
+  evaluateSerialComplainerAdjustment,
+  ReviewType,
+  getJobParticipantIds,
+} from "./src/server/reviewAuthorization.ts";
 import { executeBootstrapProfileCommand, bootstrapProfileSchema } from "./src/server/accountBootstrap.ts";
 import {
   executeAcceptTermsCommand,
@@ -258,13 +264,13 @@ import { AbuseDefenseEngine } from "./src/server/abuseDefense.ts";
 import { BusinessLogicDefense } from "./src/server/businessLogicDefense.ts";
 import { domainEvents } from "./src/server/domainEvents.ts";
 import { resolveAuthoritativeLineItem, SERVER_PRICING_CATALOG, calculateGothamSaaSPlanServer, getDynamicFirestoreConfigs } from "./src/server/pricingCatalog.ts";
-import { normalizeTraderTier } from "./src/services/stripeIntegrationService.ts";
+import { normalizeTraderTier } from "./src/lib/traderTierPricing.ts";
 import { resolveTrustedCanonicalIdentity } from "./src/server/identity.ts";
 import { executeCreateJobCommand, executeUpdateJobCommand, executeDeleteJobCommand, resolveCreateJobQuota } from "./src/server/createJobCommand.ts";
 import { executeQuoteCommand, executeAcceptQuoteCommand } from "./src/server/quoteCommands.ts";
 import { executeAcceptRideCommand } from "./src/server/driverAuthorization.ts";
 import { executeCreateTripPaymentCommand } from "./src/server/tripPaymentAuthorization.ts";
-import { executeJobLifecycleCommand, executeJobScheduleActionCommand } from "./src/server/jobLifecycleCommands.ts";
+import { executeJobLifecycleCommand, executeJobScheduleActionCommand, executeRequestCompletionSignOffCommand } from "./src/server/jobLifecycleCommands.ts";
 import {
   executeInviteTraderToJobCommand,
   executeDeclineJobInviteCommand,
@@ -276,7 +282,10 @@ import {
   proposeRecurringScheduleCommand,
   updateRecurringScheduleStatusCommand,
 } from "./src/server/recurringContractsEngine.ts";
-import { updateBomOrderStatusCommand } from "./src/server/bomOrderLifecycle.ts";
+import {
+  updateBomOrderStatusCommand,
+  syncBomOrderToPropertyPassportCommand,
+} from "./src/server/bomOrderLifecycle.ts";
 import { 
   startPublicJobCardsSync, 
   backfillPublicJobCards, 
@@ -365,6 +374,7 @@ import {
   filterEligibleLeadRecipients,
   distributeJobLeadsAuthoritative,
   expandLowQuoteJobsWave2,
+  dispatchDeferredExclusiveWindowPushes,
 } from "./src/server/leadDistribution.ts";
 import {
   createManualInvoiceCommand,
@@ -378,7 +388,11 @@ import {
   canReplaceLinkedSubscription,
   resolveSubscriptionPeriodEndIso,
 } from "./src/server/slice2MoneyFlowHelpers.ts";
-import { respondToInstantMatchAttempt, updateInstantMatchSettingsCommand } from "./src/server/instantMatchEligibility.ts";
+import {
+  resolveInstantMatchDispatchLimits,
+  respondToInstantMatchAttempt,
+  updateInstantMatchSettingsCommand,
+} from "./src/server/instantMatchEligibility.ts";
 import { hasExclusiveLeadAccess } from "./src/lib/unifiedJobMatching.ts";
 import {
   createBannerAdCommand,
@@ -1227,14 +1241,30 @@ const startBackgroundSchedulers = () => {
     );
   });
 
-  // 11. Every 15 minutes Low-Quote Lead Wave 2 Radius Expansion
+  // 11. Every 15 minutes Low-Quote Lead Wave 2 Radius Expansion + Deferred Priority Offers Push Dispatch
   cron.schedule("*/15 * * * *", async () => {
-    await runWithSchedulerLease("lead_wave_expansion", 60000, async () =>
-      expandLowQuoteJobsWave2({
+    await runWithSchedulerLease("lead_wave_expansion", 60000, async () => {
+      const pushDispatch = (payload: any) => dispatchAuthoritativeFcmPush(db!, getFirebaseMessagingClient(), payload);
+      await dispatchDeferredExclusiveWindowPushes({
+        db,
+        maxJobsPerRun: 25,
+        dispatchFcmPush: pushDispatch,
+      });
+      return expandLowQuoteJobsWave2({
         db,
         extraRadiusMiles: 10,
         maxJobsPerRun: 25,
-        dispatchFcmPush: (payload) => dispatchAuthoritativeFcmPush(db!, getFirebaseMessagingClient(), payload),
+        dispatchFcmPush: pushDispatch,
+      });
+    });
+  });
+
+  // 12. Daily 09:00 Site Visit Overdue Invoice Reminders (parity with POST /api/cron/site-visit-overdue-reminders)
+  cron.schedule("0 9 * * *", async () => {
+    await runWithSchedulerLease("site_visit_overdue_reminders", 120000, async () =>
+      runSiteVisitOverdueRemindersCron({
+        db,
+        originUrl: process.env.APP_URL || process.env.PUBLIC_APP_URL || "https://anytrader.app",
       })
     );
   });
@@ -1367,11 +1397,17 @@ async function runMatchingCycle(leaseCtx?: { isFenced: () => boolean }) {
         }
       }
 
-      // Dynamic Wave 2 Radius Expansion (throttled to once every 5 minutes inside matching cycle)
+      // Deferred Priority Offers Push Dispatch + Dynamic Wave 2 Radius Expansion (throttled to once every 5 minutes inside matching cycle)
       const nowMsForWave2 = Date.now();
       const lastWave2RunMs = (globalThis as any).__anytraderLastWave2RunMs || 0;
       if (!leaseCtx?.isFenced() && nowMsForWave2 - lastWave2RunMs >= 5 * 60 * 1000) {
         (globalThis as any).__anytraderLastWave2RunMs = nowMsForWave2;
+        await dispatchDeferredExclusiveWindowPushes({
+          db,
+          nowMs: nowMsForWave2,
+          maxJobsPerRun: 20,
+          dispatchFcmPush: dispatchFcmForCycle,
+        }).catch((err) => console.warn("Deferred Priority Offers push dispatch warning:", err));
         await expandLowQuoteJobsWave2({
           db,
           nowMs: nowMsForWave2,
@@ -2741,6 +2777,8 @@ async function startServerInternal() {
                 }
                 if (isIM && !imMarkerSnap.exists) {
                   if (!matchSnap.exists) {
+                    const globalCfgSnap = await tx.get(db.collection("platform_config").doc("global")).catch(() => null);
+                    const imLimits = resolveInstantMatchDispatchLimits(globalCfgSnap?.exists ? globalCfgSnap.data() : null);
                     const paymentIntentId = resolveInstantMatchPaymentIntentId(session as any, intent);
                     tx.create(matchRef, {
                       id: matchId, jobId: meta.jobId, customerId: userId || "",
@@ -2752,6 +2790,8 @@ async function startServerInternal() {
                       refundReviewReason: paymentIntentId ? null : "missing_or_invalid_payment_intent",
                       stripePaymentIntentId: paymentIntentId,
                       currentAttempt: 0,
+                      maxAttempts: imLimits.maxAttempts,
+                      attemptIntervalSeconds: imLimits.attemptIntervalSeconds,
                       createdAt: admin.firestore.FieldValue.serverTimestamp(),
                       searchingAt: admin.firestore.FieldValue.serverTimestamp()
                     });
@@ -3846,6 +3886,8 @@ async function startServerInternal() {
               }
 
               if (isIM) {
+                const globalCfgSnap = await db.collection("platform_config").doc("global").get().catch(() => null);
+                const imLimits = resolveInstantMatchDispatchLimits(globalCfgSnap?.exists ? globalCfgSnap.data() : null);
                 const matchRef = db.collection("instant_matches").doc();
                 await matchRef.set({
                   id: matchRef.id,
@@ -3856,6 +3898,8 @@ async function startServerInternal() {
                   feeWaived: false,
                   status: "searching",
                   currentAttempt: 0,
+                  maxAttempts: imLimits.maxAttempts,
+                  attemptIntervalSeconds: imLimits.attemptIntervalSeconds,
                   createdAt: admin.firestore.FieldValue.serverTimestamp(),
                   searchingAt: admin.firestore.FieldValue.serverTimestamp()
                 });
@@ -5586,6 +5630,7 @@ async function startServerInternal() {
     async (req, res) => {
       try {
         if (!db) return res.status(503).json({ error: "Database service unavailable" });
+        await assertAiBudgetAvailable(db, { operationName: "scanBookkeepingReceipt" });
         const { businessId, ...body } = req.body || {};
         const result = await scanBookkeepingReceiptWithAiCommand({
           db,
@@ -5593,6 +5638,7 @@ async function startServerInternal() {
           businessId: typeof businessId === "string" ? businessId : undefined,
           rawBody: body,
         });
+        void recordAiSpendIncrement(db, "scanBookkeepingReceipt");
         return res.json(result);
       } catch (err: any) {
         return sendHttpError(res, err, req);
@@ -5839,6 +5885,66 @@ async function startServerInternal() {
     demandZonesCache = null;
     configCache.delete("rides");
     res.json({ success: true });
+  });
+
+  // Server-authoritative AnyRoller Launch Waitlist registration (R1-03)
+  app.post("/api/anyroller/waitlist", generalLimiter, async (req, res) => {
+    try {
+      if (!db) {
+        return res.status(503).json({ error: "Database service unavailable" });
+      }
+      const rawEmail = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+      if (!rawEmail || rawEmail.length > 160 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(rawEmail)) {
+        return res.status(400).json({ error: "Please enter a valid email address." });
+      }
+
+      const rawSource =
+        typeof req.body?.source === "string" && req.body.source.trim().length > 0
+          ? req.body.source.trim().slice(0, 80)
+          : "book_taxi_coming_soon_modal";
+      const rawRole =
+        typeof req.body?.role === "string" && req.body.role.trim().length > 0
+          ? req.body.role.trim().slice(0, 40)
+          : "guest";
+
+      let verifiedUid: string | null = null;
+      const authHeader = req.headers.authorization;
+      if (authHeader && authHeader.startsWith("Bearer ")) {
+        try {
+          const decoded = await verifyTokenSafely(authHeader.split("Bearer ")[1]);
+          verifiedUid = decoded?.uid || null;
+        } catch {
+          verifiedUid = null;
+        }
+      }
+
+      const entryId = crypto.createHash("sha256").update(rawEmail).digest("hex").slice(0, 32);
+      const entryRef = db.collection("anyroller_waitlist").doc(entryId);
+      const existingSnap = await entryRef.get();
+
+      await entryRef.set(
+        {
+          email: rawEmail,
+          uid: verifiedUid,
+          role: rawRole,
+          source: rawSource,
+          deviceUserAgent: String(req.headers["user-agent"] || "").slice(0, 180),
+          registeredAt: existingSnap.exists
+            ? existingSnap.data()?.registeredAt || admin.firestore.FieldValue.serverTimestamp()
+            : admin.firestore.FieldValue.serverTimestamp(),
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      return res.json({
+        success: true,
+        alreadyRegistered: existingSnap.exists,
+      });
+    } catch (err: any) {
+      console.error("AnyRoller waitlist registration error:", err);
+      return sendHttpError(res, err, req);
+    }
   });
 
   // Privacy-safe nearby online drivers for passenger map (no driver UIDs, names, or PII)
@@ -6276,6 +6382,31 @@ async function startServerInternal() {
       sendHttpError(res, error, req);
     }
   });
+
+  // Server-Authoritative Super-Admin AnyRoller Account Deletion (purges users, public_profiles, live_tracking, driver_status, Auth + audit)
+  app.post(
+    "/api/admin/anyroller/users/:userId/delete",
+    requireAuth,
+    requireAdmin,
+    requireAdminTier("super_admin", "deleting AnyRoller user accounts"),
+    async (req, res) => {
+      try {
+        if (!db) return res.status(503).json({ error: "Database backend unavailable" });
+        const caller = (req as any).user;
+        const result = await executeDeleteAnyRollerUserCommand({
+          db,
+          authClient: admin.auth(),
+          caller,
+          targetUid: req.params.userId,
+          reason: typeof req.body?.reason === "string" ? req.body.reason : undefined,
+        });
+        res.json(result);
+      } catch (error: any) {
+        console.error("Delete AnyRoller User Error:", error);
+        sendHttpError(res, error, req);
+      }
+    }
+  );
 
   // Server-Authoritative Direct-to-Driver Taxi Payment (V8.3 Task 35-C Recipient Integrity)
   app.post("/api/rides/create-trip-payment", requireAppCheck, requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
@@ -7107,657 +7238,13 @@ async function startServerInternal() {
     }
   });
 
-  // All property creation is server-authoritative so Gotham door entitlements
-  // cannot be bypassed by writing directly to Firestore from a client.
-  app.post("/api/properties", requireAuth, async (req, res) => {
-    try {
-      if (!db) return res.status(503).json({ error: "Database service unavailable" });
-      const userId = String((req as any).user?.uid || "");
-      if (!userId) throw new ForbiddenError("Authenticated user is required.");
-
-      const body = req.body || {};
-      const allowedFields = [
-        "name", "address", "postcode", "city", "propertyType", "status", "association",
-        "contactName", "contactPhone", "accessInstructions", "era", "heatingType",
-        "boilerInfo", "roofCondition", "epcRating", "gasSafetyExpiry", "eicrExpiry",
-        "totalAreaSqFt", "unitCount", "photos"
-      ];
-      const protectedFields = [
-        "id", "ownerId", "userId", "homeownerId", "landlordId", "tenantId",
-        "gothamDoorsCount", "gothamSubscriptionStatus", "subscriptionStatus",
-        "usage", "propertyCount", "createdAt", "transferClaimedByUid", "verifiedByAdmin"
-      ];
-      if (Object.keys(body).some((key) => protectedFields.includes(key))) {
-        throw new BadRequestError("Property payload contains server-managed fields.");
-      }
-      if (Object.keys(body).some((key) => !allowedFields.includes(key))) {
-        throw new BadRequestError("Property payload contains unsupported fields.");
-      }
-      if (typeof body.name !== "string" || !body.name.trim() || body.name.length > 160) {
-        throw new BadRequestError("A property name of 1–160 characters is required.");
-      }
-      if (typeof body.propertyType !== "string" || body.propertyType.length > 80) {
-        throw new BadRequestError("A valid property type is required.");
-      }
-      if (!body.address || typeof body.address !== "object" || Array.isArray(body.address)) {
-        throw new BadRequestError("A structured property address is required.");
-      }
-      const address = {
-        line1: typeof body.address.line1 === "string" ? body.address.line1.slice(0, 200) : "",
-        city: typeof body.address.city === "string" ? body.address.city.slice(0, 100) : "",
-        postcode: typeof body.address.postcode === "string" ? body.address.postcode.slice(0, 20).toUpperCase() : "",
-        country: typeof body.address.country === "string" ? body.address.country.slice(0, 80) : "UK"
-      };
-      const propertyData: Record<string, any> = {
-        name: body.name.trim(),
-        address,
-        postcode: typeof body.postcode === "string" ? body.postcode.slice(0, 20).toUpperCase() : address.postcode,
-        city: typeof body.city === "string" ? body.city.slice(0, 100) : address.city,
-        propertyType: body.propertyType.trim(),
-        status: "active",
-        isPublicPassport: false,
-        publicConsent: false,
-        ownerId: userId,
-        userId,
-        homeownerId: userId,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      };
-      for (const key of ["association", "contactName", "contactPhone", "accessInstructions", "era", "heatingType", "roofCondition", "epcRating", "gasSafetyExpiry", "eicrExpiry"]) {
-        if (typeof body[key] === "string") propertyData[key] = body[key].slice(0, key === "accessInstructions" ? 2000 : 200);
-      }
-      if (body.totalAreaSqFt !== undefined && body.totalAreaSqFt !== "") {
-        const parsedArea = Number(body.totalAreaSqFt);
-        if (!Number.isFinite(parsedArea) || parsedArea <= 0 || parsedArea > 1_000_000) {
-          throw new BadRequestError("totalAreaSqFt must be a positive number.");
-        }
-        propertyData.totalAreaSqFt = Math.round(parsedArea);
-      }
-      if (body.unitCount !== undefined && body.unitCount !== "") {
-        const parsedUnits = Number(body.unitCount);
-        if (!Number.isInteger(parsedUnits) || parsedUnits < 1 || parsedUnits > 5000) {
-          throw new BadRequestError("unitCount must be an integer between 1 and 5000.");
-        }
-        propertyData.unitCount = parsedUnits;
-      }
-      if (Array.isArray(body.photos)) {
-        const safePhotos = body.photos
-          .filter((p: unknown): p is string => typeof p === "string" && (p.startsWith("https://") || p.startsWith("data:image/")) && p.length <= 200_000)
-          .slice(0, 8);
-        propertyData.photos = safePhotos;
-      }
-      if (body.boilerInfo && typeof body.boilerInfo === "object" && !Array.isArray(body.boilerInfo)) {
-        propertyData.boilerInfo = {
-          brand: typeof body.boilerInfo.brand === "string" ? body.boilerInfo.brand.slice(0, 100) : "",
-          model: typeof body.boilerInfo.model === "string" ? body.boilerInfo.model.slice(0, 100) : "",
-          age: typeof body.boilerInfo.age === "string" ? body.boilerInfo.age.slice(0, 20) : "",
-          lastServiced: typeof body.boilerInfo.lastServiced === "string" ? body.boilerInfo.lastServiced.slice(0, 40) : ""
-        };
-      }
-
-      // AT-PROP-07: Deterministic SHA-256 hash of canonical creation payload bound to Idempotency-Key
-      const canonicalForHash = {
-        name: propertyData.name,
-        address: propertyData.address,
-        postcode: propertyData.postcode,
-        city: propertyData.city,
-        propertyType: propertyData.propertyType,
-        totalAreaSqFt: propertyData.totalAreaSqFt ?? null,
-        unitCount: propertyData.unitCount ?? null,
-        photosCount: Array.isArray(propertyData.photos) ? propertyData.photos.length : 0,
-        epcRating: propertyData.epcRating ?? null,
-        roofCondition: propertyData.roofCondition ?? null,
-      };
-      const payloadHash = crypto
-        .createHash("sha256")
-        .update(JSON.stringify(canonicalForHash))
-        .digest("hex");
-
-      const rawKey = String(req.headers["idempotency-key"] || "");
-      const idempotencyKey = /^[A-Za-z0-9_-]{12,100}$/.test(rawKey) ? rawKey : "";
-      if (rawKey && !idempotencyKey) {
-        throw new BadRequestError("Invalid Idempotency-Key header format.");
-      }
-      const propertyRef = db.collection("properties").doc();
-      const userRef = db.collection("users").doc(userId);
-      const usageRef = db.collection("gotham_property_usage").doc(userId);
-      const requestRef = idempotencyKey
-        ? db.collection("property_creation_requests").doc(userId + "_" + idempotencyKey)
-        : null;
-      if (requestRef) {
-        const previousRequest = await requestRef.get();
-        if (previousRequest.exists) {
-          const previous = previousRequest.data() || {};
-          if (previous.payloadHash && previous.payloadHash !== payloadHash) {
-            throw new ConflictError("Idempotency-Key was already used with a different property payload.");
-          }
-          const previousPropertyId = String(previous.propertyId || "");
-          if (!previousPropertyId) throw new Error("Property creation idempotency record is invalid.");
-          return res.status(200).json({ success: true, id: previousPropertyId, duplicate: true });
-        }
-      }
-      const entitlementSnap = await userRef.get();
-      // An authenticated ordinary homeowner may predate profile bootstrap; absence
-      // of a server-owned Gotham subscription record means no Gotham quota applies.
-      const entitlementProfile = entitlementSnap.exists ? (entitlementSnap.data() || {}) : {};
-      const isGothamAccount = entitlementProfile.subscriptionType === "gotham_saas" || entitlementProfile.isGothamSubscriber === true;
-      let verifiedGothamSubscriptionId = "";
-      let verifiedGothamStatus = "";
-      if (isGothamAccount) {
-        verifiedGothamSubscriptionId = String(entitlementProfile.gothamSubscriptionId || "");
-        if (!verifiedGothamSubscriptionId) {
-          throw new ForbiddenError("No verified Gotham subscription is linked to this account.");
-        }
-        if (verifiedGothamSubscriptionId.startsWith("mock_")) {
-          if (process.env.NODE_ENV === "production" || process.env.ALLOW_MOCK_PAYMENTS !== "true") {
-            return res.status(503).json({ error: "Gotham subscription verification is unavailable." });
-          }
-          verifiedGothamStatus = String(entitlementProfile.gothamSubscriptionStatus || "");
-        } else {
-          let stripeClient;
-          try {
-            stripeClient = getStripe();
-          } catch (_) {
-            return res.status(503).json({ error: "Stripe is unavailable; Gotham entitlement could not be verified." });
-          }
-          let liveSubscription: Stripe.Subscription;
-          try {
-            liveSubscription = await stripeClient.subscriptions.retrieve(verifiedGothamSubscriptionId);
-          } catch (_) {
-            return res.status(503).json({ error: "Gotham subscription could not be verified with Stripe." });
-          }
-          verifiedGothamStatus = String(liveSubscription.status || "");
-          const paidThrough = Number((liveSubscription as any).current_period_end || 0);
-          const paidPeriodExpired = Boolean((liveSubscription as any).cancel_at_period_end) &&
-            (!paidThrough || Date.now() >= paidThrough * 1000);
-          if (!["active", "trialing"].includes(verifiedGothamStatus) || paidPeriodExpired) {
-            throw new ForbiddenError("Gotham subscription is not currently entitled to add properties.");
-          }
-        }
-        if (!["active", "trialing"].includes(verifiedGothamStatus)) {
-          throw new ForbiddenError("Gotham subscription is not currently entitled to add properties.");
-        }
-      }
-      const result = await db.runTransaction(async (tx: any) => {
-        const [userSnap, usageSnap, requestSnap] = await Promise.all([
-          tx.get(userRef),
-          tx.get(usageRef),
-          requestRef ? tx.get(requestRef) : Promise.resolve(null)
-        ]);
-        if (requestSnap?.exists) {
-          const prior = requestSnap.data() || {};
-          if (prior.payloadHash && prior.payloadHash !== payloadHash) {
-            throw new ConflictError("Idempotency-Key was already used with a different property payload.");
-          }
-          return { id: String(prior.propertyId || ""), duplicate: true };
-        }
-        const profile = userSnap.exists ? (userSnap.data() || {}) : {};
-        const isGothamAccount = profile.subscriptionType === "gotham_saas" || profile.isGothamSubscriber === true;
-        const isGothamEntitled = isGothamAccount &&
-          Boolean(verifiedGothamSubscriptionId) &&
-          profile.gothamSubscriptionId === verifiedGothamSubscriptionId &&
-          ["active", "trialing"].includes(verifiedGothamStatus.toLowerCase());
-        if (isGothamAccount && !isGothamEntitled) {
-          throw new ForbiddenError("Gotham subscription is not active. Property creation is unavailable until billing is restored.");
-        }
-        const doorsAllowed = isGothamEntitled ? Number(profile.gothamDoorsCount) : 0;
-        // Once a Gotham usage document exists, keep it current even while the
-        // account is on another plan so a later Gotham renewal starts accurately.
-        if (isGothamEntitled || usageSnap.exists) {
-          let currentUsage: number;
-          if (usageSnap.exists) {
-            currentUsage = Number(usageSnap.data()?.propertyCount);
-          } else {
-            // One-time legacy backfill. The usage document then becomes the
-            // serialization point for all later creates and deletes.
-            const [ownerQuery, userQuery, landlordQuery] = await Promise.all([
-              tx.get(db.collection("properties").where("ownerId", "==", userId)),
-              tx.get(db.collection("properties").where("userId", "==", userId)),
-              tx.get(db.collection("properties").where("landlordId", "==", userId))
-            ]);
-            const existingIds = new Set<string>();
-            for (const snap of [ownerQuery, userQuery, landlordQuery]) {
-              snap.docs.forEach((doc: any) => existingIds.add(doc.id));
-            }
-            currentUsage = existingIds.size;
-          }
-          const quotaDecision = evaluateGothamPropertyQuota(currentUsage, doorsAllowed, isGothamEntitled);
-          if (!quotaDecision.allowed) {
-            if ("reason" in quotaDecision && quotaDecision.reason === "invalid_usage") {
-              throw new ForbiddenError("Gotham property usage is invalid. Please contact support.");
-            }
-            if ("reason" in quotaDecision && quotaDecision.reason === "invalid_allowance") {
-              throw new ForbiddenError("Gotham door allowance is invalid. Please contact support.");
-            }
-            throw new ForbiddenError("Your Gotham subscription has reached its purchased property limit.");
-          }
-          const usagePatch: Record<string, any> = {
-            userId,
-            propertyCount: quotaDecision.nextUsage,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp()
-          };
-          if (isGothamEntitled) {
-            usagePatch.allowance = doorsAllowed;
-            usagePatch.reconciledAt = admin.firestore.FieldValue.serverTimestamp();
-          }
-          tx.set(usageRef, usagePatch, { merge: true });
-        }
-        tx.create(propertyRef, propertyData);
-        if (requestRef) {
-          tx.create(requestRef, {
-            userId,
-            propertyId: propertyRef.id,
-            payloadHash,
-            createdAt: admin.firestore.FieldValue.serverTimestamp()
-          });
-        }
-        return { id: propertyRef.id, duplicate: false };
-      });
-      if (!result.id) throw new Error("Property creation idempotency record is invalid.");
-      res.status(result.duplicate ? 200 : 201).json({ success: true, id: result.id, duplicate: result.duplicate });
-    } catch (error: any) {
-      console.error("Create Property Error:", error);
-      sendHttpError(res, error, req);
-    }
-  });
-
-  // Transfer initiation is server-authoritative; clients cannot mint or mutate transfer metadata.
-  app.post("/api/properties/:id/transfer", requireAuth, paymentLimiter, async (req, res) => {
-    try {
-      if (!db) throw new BadRequestError("Database service unavailable");
-      const userId = String((req as any).user?.uid || "");
-      if (!userId) throw new ForbiddenError("Authenticated user is required.");
-      const propertyId = String(req.params.id || "").trim();
-      if (!propertyId) throw new BadRequestError("Property ID is required.");
-      const buyerName = typeof req.body?.buyerName === "string" ? req.body.buyerName.trim().slice(0, 120) : "";
-      const buyerEmail = typeof req.body?.buyerEmail === "string" ? req.body.buyerEmail.trim().toLowerCase() : "";
-      const validityDays = Number(req.body?.validityDays);
-      if (![14, 30, 60].includes(validityDays)) throw new BadRequestError("Transfer validity must be 14, 30, or 60 days.");
-      if (buyerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(buyerEmail)) {
-        throw new BadRequestError("A valid buyer email address is required.");
-      }
-
-      const propertyRef = db.collection("properties").doc(propertyId);
-      const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-      const code = "TRF-" + Array.from({ length: 6 }, () => alphabet[crypto.randomInt(0, alphabet.length)]).join("");
-      const now = new Date();
-      const expiresAt = new Date(now.getTime() + validityDays * 24 * 60 * 60 * 1000).toISOString();
-      await db.runTransaction(async (tx: any) => {
-        const propertySnap = await tx.get(propertyRef);
-        if (!propertySnap.exists) throw new NotFoundError("Property not found.");
-        const property = propertySnap.data() || {};
-        const currentOwnerId = String(property.ownerId || property.userId || "");
-        if (currentOwnerId !== userId) throw new ForbiddenError("Only the current property owner can initiate a transfer.");
-        const duplicateCode = await tx.get(db.collection("properties")
-          .where("transferCode", "==", code)
-          .where("transferStatus", "==", "pending")
-          .limit(1));
-        if (!duplicateCode.empty) throw new ConflictError("Could not generate a unique transfer code. Please try again.");
-        tx.update(propertyRef, {
-          transferStatus: "pending",
-          transferCode: code,
-          transferExpiresAt: expiresAt,
-          transferTargetName: buyerName || null,
-          transferTargetEmail: buyerEmail || null,
-          transferInitiatedAt: now.toISOString(),
-          transferInitiatorUid: userId,
-          updatedAt: now.toISOString()
-        });
-      });
-      res.status(201).json({ success: true, code, expiresAt });
-    } catch (error: any) {
-      console.error("Initiate Property Transfer Error:", error);
-      sendHttpError(res, error, req);
-    }
-  });
-
-  // Revocation is also owner-authorized and server-only.
-  app.post("/api/properties/:id/transfer/revoke", requireAuth, paymentLimiter, async (req, res) => {
-    try {
-      if (!db) throw new BadRequestError("Database service unavailable");
-      const userId = String((req as any).user?.uid || "");
-      if (!userId) throw new ForbiddenError("Authenticated user is required.");
-      const propertyId = String(req.params.id || "").trim();
-      if (!propertyId) throw new BadRequestError("Property ID is required.");
-      const propertyRef = db.collection("properties").doc(propertyId);
-      await db.runTransaction(async (tx: any) => {
-        const propertySnap = await tx.get(propertyRef);
-        if (!propertySnap.exists) throw new NotFoundError("Property not found.");
-        const property = propertySnap.data() || {};
-        const currentOwnerId = String(property.ownerId || property.userId || "");
-        if (currentOwnerId !== userId) throw new ForbiddenError("Only the current property owner can revoke a transfer.");
-        if (property.transferStatus !== "pending") throw new ConflictError("There is no pending transfer to revoke.");
-        tx.update(propertyRef, {
-          transferStatus: "none",
-          transferCode: null,
-          transferExpiresAt: null,
-          transferTargetName: null,
-          transferTargetEmail: null,
-          transferInitiatedAt: null,
-          transferInitiatorUid: null,
-          updatedAt: new Date().toISOString()
-        });
-      });
-      res.json({ success: true });
-    } catch (error: any) {
-      console.error("Revoke Property Transfer Error:", error);
-      sendHttpError(res, error, req);
-    }
-  });
-
-  // Property deletion also flows through the server so Gotham usage counters stay exact.
-  app.delete("/api/properties/:id", requireAuth, async (req, res) => {
-    try {
-      if (!db) throw new BadRequestError("Database service unavailable");
-      const authUid = String((req as any).user?.uid || "");
-      if (!authUid) throw new ForbiddenError("Authenticated user is required.");
-      const user = (req as any).user;
-      const isAdmin = await checkIsAdmin(user);
-      const propertyRef = db.collection("properties").doc(req.params.id);
-      const result = await db.runTransaction(async (tx: any) => {
-        const propertySnap = await tx.get(propertyRef);
-        if (!propertySnap.exists) throw new NotFoundError("Property not found.");
-        const property = propertySnap.data() || {};
-        const ownerIds = [property.ownerId, property.userId, property.landlordId].filter((value: any) => typeof value === "string" && value.length > 0);
-        const isOwner = ownerIds.includes(authUid);
-        if (!isOwner && !isAdmin) throw new ForbiddenError("You are not authorized to delete this property.");
-        const quotaOwnerId = isOwner ? authUid : String(ownerIds[0] || "");
-        const quotaOwnerRef = quotaOwnerId ? db.collection("users").doc(quotaOwnerId) : null;
-        const usageRef = quotaOwnerId ? db.collection("gotham_property_usage").doc(quotaOwnerId) : null;
-        const [quotaOwnerSnap, usageSnap] = quotaOwnerRef && usageRef
-          ? await Promise.all([tx.get(quotaOwnerRef), tx.get(usageRef)])
-          : [null, null];
-        if (quotaOwnerSnap?.exists || usageSnap?.exists) {
-          const ownerProfile = quotaOwnerSnap?.exists ? (quotaOwnerSnap.data() || {}) : {};
-          const isGothamAccount = ownerProfile.subscriptionType === "gotham_saas" || ownerProfile.isGothamSubscriber === true;
-          if ((isGothamAccount || usageSnap?.exists) && usageRef) {
-            let currentUsage: number;
-            if (usageSnap?.exists) {
-              const decrement = decrementGothamPropertyUsage(Number(usageSnap.data()?.propertyCount));
-              if (!decrement.allowed) {
-                if ("reason" in decrement && decrement.reason === "invalid_usage") {
-                  throw new ForbiddenError("Gotham property usage is invalid; deletion requires reconciliation.");
-                }
-                throw new ForbiddenError("Gotham property usage is inconsistent; deletion requires reconciliation.");
-              }
-              currentUsage = decrement.nextUsage;
-            } else {
-              // If no reservation counter exists yet, backfill after excluding the
-              // property being deleted so the delete and first create serialize.
-              const [ownerQuery, userQuery, landlordQuery] = await Promise.all([
-                tx.get(db.collection("properties").where("ownerId", "==", quotaOwnerId)),
-                tx.get(db.collection("properties").where("userId", "==", quotaOwnerId)),
-                tx.get(db.collection("properties").where("landlordId", "==", quotaOwnerId))
-              ]);
-              const existingIds = new Set<string>();
-              for (const snap of [ownerQuery, userQuery, landlordQuery]) {
-                snap.docs.forEach((doc: any) => {
-                  if (doc.id !== propertyRef.id) existingIds.add(doc.id);
-                });
-              }
-              currentUsage = existingIds.size;
-            }
-            tx.set(usageRef, {
-              userId: quotaOwnerId,
-              propertyCount: currentUsage,
-              updatedAt: admin.firestore.FieldValue.serverTimestamp()
-            }, { merge: true });
-          }
-        }
-        tx.delete(propertyRef);
-        tx.delete(db.collection("public_properties").doc(propertyRef.id));
-        return { id: propertyRef.id };
-      });
-      res.json({ success: true, ...result });
-    } catch (error: any) {
-      console.error("Delete Property Error:", error);
-      sendHttpError(res, error, req);
-    }
-  });
-
-  // Public transfer-code verification returns only the preview fields shown to a buyer.
-  app.get("/api/properties/transfer/:code", paymentLimiter, async (req, res) => {
-    try {
-      const code = String(req.params.code || "").trim().toUpperCase();
-      if (!/^TRF-[A-HJ-NP-Z2-9]{6}$/.test(code)) {
-        return res.status(400).json({ error: "Invalid transfer code." });
-      }
-      if (!db) return res.status(503).json({ error: "Property transfer verification is unavailable." });
-      const matches = await db.collection("properties")
-        .where("transferCode", "==", code)
-        .where("transferStatus", "==", "pending")
-        .limit(2)
-        .get();
-      if (matches.size !== 1) return res.status(404).json({ error: "Invalid or expired transfer code." });
-      const propertyDoc = matches.docs[0];
-      const property = propertyDoc.data() || {};
-      // AT-PASS-06: Require an explicit valid future expiration timestamp on pending transfer codes
-      const rawExpiry = property.transferExpiresAt || property.expiresAt;
-      if (!rawExpiry) {
-        return res.status(410).json({ error: "This transfer code has expired or is missing an expiration timestamp." });
-      }
-      const expiry = new Date(rawExpiry).getTime();
-      if (!Number.isFinite(expiry) || expiry <= Date.now()) {
-        return res.status(410).json({ error: "This transfer code has expired or is invalid." });
-      }
-      // AT-PASS-05: Never fabricate synthetic defaults ("C", "Standard", "Good") when attributes are missing
-      res.json({
-        success: true,
-        expiresAt: new Date(expiry).toISOString(),
-        property: {
-          id: propertyDoc.id,
-          name: property.name || "Residential Property",
-          propertyType: property.propertyType || null,
-          address: {
-            line1: property.address?.line1 || "",
-            postcode: property.address?.postcode || property.postcode || "",
-            city: property.address?.city || property.city || ""
-          },
-          epcRating: property.epcRating || null,
-          boilerInfo: property.boilerInfo?.brand
-            ? { brand: property.boilerInfo.brand, model: property.boilerInfo.model || null }
-            : null,
-          roofCondition: property.roofCondition || null,
-          transferExpiresAt: new Date(expiry).toISOString()
-        }
-      });
-    } catch (error: any) {
-      console.error("Verify Property Transfer Code Error:", error);
-      sendHttpError(res, error, req);
-    }
-  });
-
-  // Ownership claim updates both owners' Gotham counters atomically with the transfer.
-  app.post("/api/properties/claim-transfer", requireAuth, paymentLimiter, async (req, res) => {
-    try {
-      if (!db) throw new BadRequestError("Database service unavailable");
-      const user = (req as any).user;
-      const userId = String(user?.uid || "");
-      const code = String(req.body?.code || "").trim().toUpperCase();
-      if (!userId) throw new ForbiddenError("Authenticated user is required.");
-      if (!/^TRF-[A-HJ-NP-Z2-9]{6}$/.test(code)) throw new BadRequestError("A valid transfer code is required.");
-
-      const claimRef = db.collection("property_transfer_claims").doc(userId + "_" + code);
-      const priorClaim = await claimRef.get();
-      if (priorClaim.exists) {
-        const prior = priorClaim.data() || {};
-        const priorPropertyId = String(prior.propertyId || "");
-        if (!priorPropertyId) throw new Error("Property transfer idempotency record is invalid.");
-        return res.json({ success: true, id: priorPropertyId, duplicate: true });
-      }
-
-      const newOwnerRef = db.collection("users").doc(userId);
-      const newOwnerSnap = await newOwnerRef.get();
-      const newOwnerProfile = newOwnerSnap.exists ? (newOwnerSnap.data() || {}) : {};
-      const newOwnerIsGotham = newOwnerProfile.subscriptionType === "gotham_saas" || newOwnerProfile.isGothamSubscriber === true;
-      let verifiedGothamSubscriptionId = "";
-      let verifiedGothamStatus = "";
-      if (newOwnerIsGotham) {
-        verifiedGothamSubscriptionId = String(newOwnerProfile.gothamSubscriptionId || "");
-        if (!verifiedGothamSubscriptionId) throw new ForbiddenError("No verified Gotham subscription is linked to this account.");
-        if (verifiedGothamSubscriptionId.startsWith("mock_")) {
-          if (process.env.NODE_ENV === "production" || process.env.ALLOW_MOCK_PAYMENTS !== "true") {
-            return res.status(503).json({ error: "Gotham subscription verification is unavailable." });
-          }
-          verifiedGothamStatus = String(newOwnerProfile.gothamSubscriptionStatus || "");
-        } else {
-          let stripeClient;
-          try { stripeClient = getStripe(); } catch (_) {
-            return res.status(503).json({ error: "Stripe is unavailable; Gotham entitlement could not be verified." });
-          }
-          let liveSubscription: Stripe.Subscription;
-          try { liveSubscription = await stripeClient.subscriptions.retrieve(verifiedGothamSubscriptionId); } catch (_) {
-            return res.status(503).json({ error: "Gotham subscription could not be verified with Stripe." });
-          }
-          verifiedGothamStatus = String(liveSubscription.status || "");
-          const paidThrough = Number((liveSubscription as any).current_period_end || 0);
-          const expiredCancellation = Boolean((liveSubscription as any).cancel_at_period_end) &&
-            (!paidThrough || Date.now() >= paidThrough * 1000);
-          if (!["active", "trialing"].includes(verifiedGothamStatus) || expiredCancellation) {
-            throw new ForbiddenError("Gotham subscription is not currently entitled to receive another property.");
-          }
-        }
-        if (!["active", "trialing"].includes(verifiedGothamStatus)) {
-          throw new ForbiddenError("Gotham subscription is not currently entitled to receive another property.");
-        }
-      }
-
-      const transferQuery = db.collection("properties")
-        .where("transferCode", "==", code)
-        .where("transferStatus", "==", "pending")
-        .limit(2);
-      const result = await db.runTransaction(async (tx: any) => {
-        const matches = await tx.get(transferQuery);
-        if (matches.size !== 1) throw new NotFoundError("Invalid, expired, or already claimed transfer code.");
-        const propertyDoc = matches.docs[0];
-        const propertyRef = propertyDoc.ref;
-        const property = propertyDoc.data() || {};
-        // AT-PASS-06: Reject missing or expired transfer expiration timestamps server-side
-        const rawExpiry = property.transferExpiresAt || property.expiresAt;
-        if (!rawExpiry) {
-          throw new ForbiddenError("This property transfer code is missing an expiration timestamp and cannot be claimed.");
-        }
-        const expiry = new Date(rawExpiry).getTime();
-        if (!Number.isFinite(expiry) || expiry <= Date.now()) {
-          throw new ForbiddenError("This property transfer code has expired or is invalid.");
-        }
-        if (property.transferTargetEmail) {
-          const expectedEmail = String(property.transferTargetEmail).trim().toLowerCase();
-          const claimantEmail = String(user.email || "").trim().toLowerCase();
-          if (!user.email_verified || !claimantEmail || claimantEmail !== expectedEmail) {
-            throw new ForbiddenError("This transfer code is restricted to the verified buyer email specified by the owner.");
-          }
-        }
-        const previousOwnerId = String(property.ownerId || property.userId || property.landlordId || "");
-        if (!previousOwnerId) throw new ForbiddenError("Property has no verifiable previous owner.");
-        if (previousOwnerId === userId) throw new BadRequestError("This property is already owned by your account.");
-
-        const previousOwnerRef = db.collection("users").doc(previousOwnerId);
-        const previousUsageRef = db.collection("gotham_property_usage").doc(previousOwnerId);
-        const newUsageRef = db.collection("gotham_property_usage").doc(userId);
-        const [previousOwnerSnap, latestNewOwnerSnap, previousUsageSnap, newUsageSnap, claimSnap] = await Promise.all([
-          tx.get(previousOwnerRef), tx.get(newOwnerRef), tx.get(previousUsageRef), tx.get(newUsageRef), tx.get(claimRef)
-        ]);
-        if (claimSnap.exists) {
-          const prior = claimSnap.data() || {};
-          const priorPropertyId = String(prior.propertyId || "");
-          if (!priorPropertyId) throw new Error("Property transfer idempotency record is invalid.");
-          return { id: priorPropertyId, duplicate: true };
-        }
-        const previousProfile = previousOwnerSnap.exists ? (previousOwnerSnap.data() || {}) : {};
-        const currentNewProfile = latestNewOwnerSnap.exists ? (latestNewOwnerSnap.data() || {}) : {};
-        const previousIsGotham = previousProfile.subscriptionType === "gotham_saas" || previousProfile.isGothamSubscriber === true || previousUsageSnap.exists;
-        const currentNewIsGotham = currentNewProfile.subscriptionType === "gotham_saas" || currentNewProfile.isGothamSubscriber === true;
-        if (currentNewIsGotham && (
-          currentNewProfile.gothamSubscriptionId !== verifiedGothamSubscriptionId ||
-          !["active", "trialing"].includes(verifiedGothamStatus.toLowerCase())
-        )) throw new ForbiddenError("Gotham subscription changed during the property transfer. Please retry.");
-
-        let previousCount: number | null = null;
-        let newCount: number | null = null;
-        if (previousIsGotham) {
-          if (previousUsageSnap.exists) {
-            const decrement = decrementGothamPropertyUsage(Number(previousUsageSnap.data()?.propertyCount));
-            if (!decrement.allowed) {
-              if ("reason" in decrement && decrement.reason === "invalid_usage") {
-                throw new ForbiddenError("Previous owner's Gotham usage requires reconciliation.");
-              }
-              throw new ForbiddenError("Previous owner's Gotham usage is inconsistent; transfer requires reconciliation.");
-            }
-            previousCount = decrement.nextUsage;
-          } else {
-            const [ownerQ, userQ, landlordQ] = await Promise.all([
-              tx.get(db.collection("properties").where("ownerId", "==", previousOwnerId)),
-              tx.get(db.collection("properties").where("userId", "==", previousOwnerId)),
-              tx.get(db.collection("properties").where("landlordId", "==", previousOwnerId))
-            ]);
-            const ids = new Set<string>();
-            for (const snap of [ownerQ, userQ, landlordQ]) snap.docs.forEach((doc: any) => {
-              if (doc.id !== propertyRef.id) ids.add(doc.id);
-            });
-            previousCount = ids.size;
-          }
-        }
-        if (currentNewIsGotham || newUsageSnap.exists) {
-          const allowance = currentNewIsGotham ? Number(currentNewProfile.gothamDoorsCount) : 0;
-          let currentNewCount: number;
-          if (newUsageSnap.exists) {
-            currentNewCount = Number(newUsageSnap.data()?.propertyCount);
-          } else {
-            const [ownerQ, userQ, landlordQ] = await Promise.all([
-              tx.get(db.collection("properties").where("ownerId", "==", userId)),
-              tx.get(db.collection("properties").where("userId", "==", userId)),
-              tx.get(db.collection("properties").where("landlordId", "==", userId))
-            ]);
-            const ids = new Set<string>();
-            for (const snap of [ownerQ, userQ, landlordQ]) snap.docs.forEach((doc: any) => ids.add(doc.id));
-            currentNewCount = ids.size;
-          }
-          const quotaDecision = evaluateGothamPropertyQuota(currentNewCount, allowance, currentNewIsGotham);
-          if (!quotaDecision.allowed) {
-            if ("reason" in quotaDecision && quotaDecision.reason === "invalid_usage") {
-              throw new ForbiddenError("New owner's Gotham usage requires reconciliation.");
-            }
-            if ("reason" in quotaDecision && quotaDecision.reason === "invalid_allowance") {
-              throw new ForbiddenError("New owner's Gotham door allowance is invalid.");
-            }
-            throw new ForbiddenError("Your Gotham subscription has reached its purchased property limit.");
-          }
-          newCount = quotaDecision.nextUsage;
-        }
-
-        tx.update(
-          propertyRef,
-          buildClaimPropertyTransferUpdate({
-            property,
-            newOwnerId: userId,
-            newOwnerEmail: user.email || null,
-            transferCode: code,
-          })
-        );
-        // Remove previous owner's public passport projection atomically upon ownership transfer
-        tx.delete(db.collection("public_properties").doc(propertyRef.id));
-        if (previousCount !== null) tx.set(previousUsageRef, {
-          userId: previousOwnerId, propertyCount: previousCount,
-          updatedAt: admin.firestore.FieldValue.serverTimestamp()
-        }, { merge: true });
-        if (newCount !== null) tx.set(newUsageRef, {
-          userId, propertyCount: newCount,
-          ...(currentNewIsGotham ? { allowance: Number(currentNewProfile.gothamDoorsCount) } : {}),
-          updatedAt: admin.firestore.FieldValue.serverTimestamp()
-        }, { merge: true });
-        tx.create(claimRef, {
-          userId, propertyId: propertyRef.id,
-          createdAt: admin.firestore.FieldValue.serverTimestamp()
-        });
-        return { id: propertyRef.id, duplicate: false };
-      });
-      if (!result.id) throw new Error("Property transfer idempotency record is invalid.");
-      res.json({ success: true, ...result });
-    } catch (error: any) {
-      console.error("Claim Property Transfer Error:", error);
-      sendHttpError(res, error, req);
-    }
+  // Server-authoritative Property CRUD & Ownership Transfer routes with Gotham door-quota enforcement
+  registerPropertyQuotaRoutes(app, {
+    getDb: () => db,
+    requireAuth,
+    paymentLimiter,
+    getStripe,
+    checkIsAdmin,
   });
 
   // AT-PASS-02 & AT-PASS-07: Canonical Public QR Passport & Buyer Pack Snapshot Endpoint
@@ -8220,6 +7707,33 @@ async function startServerInternal() {
       sendHttpError(res, error, req);
     }
   });
+
+  // Phase 6 (P6-02): Audited Server Persistence for Admin AI Smart KYC Document Analysis
+  app.post(
+    "/api/admin/traders/:uid/documents/ai-analysis",
+    requireAdmin,
+    requireAdminTier("financial_operator", "saving AI KYC document analysis"),
+    async (req, res) => {
+      try {
+        if (!db) return res.status(503).json({ error: "Database service unavailable" });
+        const targetUid = String(req.params.uid || "").trim();
+        const adminUser = (req as any).user;
+        const { docType, analysisResult } = req.body || {};
+        const result = await saveTraderDocumentAiAnalysis({
+          db,
+          adminUid: adminUser.uid,
+          adminEmail: adminUser.email || undefined,
+          targetUid,
+          docType,
+          analysisResult,
+        });
+        return res.json(result);
+      } catch (error: any) {
+        console.error("Admin Save Document AI Analysis Error:", error);
+        sendHttpError(res, error, req);
+      }
+    }
+  );
 
   // AT-ADMIN-DISPUTE-01: Authoritative Admin Dispute Resolution with Projection Sync & Participant Notifications
   app.post(
@@ -9043,7 +8557,42 @@ async function startServerInternal() {
         throw new BadRequestError("Rating must be a whole number from 1 to 5.");
       }
 
-      const isLowRating = numRating <= 2 && type === "tradesperson_review";
+      let globalFairnessConfig: Record<string, any> | null = null;
+      let priorReviewerRatings: number[] = [];
+      try {
+        const [cfgSnap, priorReviewsSnap] = await Promise.all([
+          firestoreDb.collection("platform_config").doc("global").get(),
+          type === "tradesperson_review"
+            ? firestoreDb.collection("reviews").where("reviewerId", "==", reviewerId).limit(25).get()
+            : Promise.resolve(null),
+        ]);
+        if (cfgSnap?.exists) {
+          globalFairnessConfig = cfgSnap.data() || null;
+        }
+        if (priorReviewsSnap && Array.isArray(priorReviewsSnap.docs)) {
+          priorReviewerRatings = priorReviewsSnap.docs
+            .map((d: any) => Number(d.data()?.rating))
+            .filter((r: number) => Number.isFinite(r) && r >= 1 && r <= 5);
+        }
+      } catch {
+        // Fail open to standard review handling if config or history query is unavailable
+      }
+
+      const complainerAssessment =
+        type === "tradesperson_review"
+          ? evaluateSerialComplainerAdjustment(priorReviewerRatings, numRating, globalFairnessConfig)
+          : {
+              protectionEnabled: false,
+              threshold: 2.5,
+              priorReviewCount: 0,
+              priorAverageRating: null,
+              isSerialComplainer: false,
+              effectiveWeight: 1,
+              forceCoolingOff: false,
+            };
+
+      const isLowRating =
+        (numRating <= 2 || complainerAssessment.forceCoolingOff) && type === "tradesperson_review";
       const status = isLowRating ? "cooling_off" : "published";
       const publishAt = isLowRating
         ? new Date(Date.now() + 14 * 24 * 60 * 60 * 1000) // 14-day cooling-off
@@ -9082,6 +8631,8 @@ async function startServerInternal() {
           revieweeId,
           type,
           rating: numRating,
+          reviewWeight: complainerAssessment.effectiveWeight,
+          serialComplainerProtectionApplied: complainerAssessment.isSerialComplainer,
           comment: String(comment).slice(0, 2000),
           recommended: type === "tradesperson_review" ? Boolean(recommended) : false,
           status,
@@ -9097,9 +8648,13 @@ async function startServerInternal() {
             const currentRating = Number(userData?.rating) || 0;
             const currentTotalReviews = Number(userData?.totalReviews) || 0;
             const currentTotalRecommendations = Number(userData?.totalRecommendations) || 0;
+            const weight = complainerAssessment.effectiveWeight;
 
             const newTotalReviews = currentTotalReviews + 1;
-            const newRating = Number((((currentRating * currentTotalReviews) + numRating) / newTotalReviews).toFixed(2));
+            const weightedDenominator = currentTotalReviews + weight;
+            const newRating = Number(
+              (((currentRating * currentTotalReviews) + numRating * weight) / weightedDenominator).toFixed(2)
+            );
             const newTotalRecommendations = recommended ? currentTotalRecommendations + 1 : currentTotalRecommendations;
 
             const ratingPatch = {
@@ -9686,6 +9241,32 @@ async function startServerInternal() {
     }
   });
 
+  // Two-Step Completion Sign-Off Request by Assigned Tradesperson (Phase 3)
+  app.post("/api/jobs/:jobId/request-completion", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      const { jobId } = req.params;
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+
+      const result = await executeRequestCompletionSignOffCommand({
+        db,
+        identity,
+        jobId,
+        completionNotes: req.body?.completionNotes,
+        messagingClient: getFirebaseMessagingClient(),
+      });
+
+      return res.json(result);
+    } catch (error: any) {
+      console.error("Job Completion Sign-Off Request Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
   // Server-Authoritative Canonical CreateJob Command Route (Task 2)
   app.post("/api/jobs/create", requireAuth, async (req, res) => {
     try {
@@ -9917,6 +9498,27 @@ async function startServerInternal() {
     }
   });
 
+  // Server-Authoritative BOM-to-Property-Passport Digital Twin Sync (Phase 5 / P5-01)
+  app.post("/api/bom/orders/:orderId/sync-passport", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await syncBomOrderToPropertyPassportCommand({
+        db,
+        identity,
+        orderId: req.params.orderId,
+        input: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("BOM Order Property Passport Sync Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
   // Server-Authoritative Recurring Service Contract Proposal (Phase B10)
   app.post("/api/recurring-schedules", requireAuth, async (req, res) => {
     try {
@@ -10115,6 +9717,9 @@ async function startServerInternal() {
       
       // 1. Check Exclusive Job Constraints First
       let isJobExclusive = false;
+      let exclusiveSlotsUsedToday = 0;
+      let exclusiveCooldownUntilIso: string | null = null;
+      let exclusiveUntilIso: string | null = null;
       if (
         jobId &&
         platformConfig?.paywallEnabled !== false &&
@@ -10123,13 +9728,35 @@ async function startServerInternal() {
         const jobDoc = await db.collection("jobs").doc(jobId).get();
         if (jobDoc.exists) {
           const jobData = jobDoc.data() || {};
+          const targetedTrader =
+            jobData.targetTradespersonId ||
+            jobData.targetTraderId ||
+            jobData.targetProId ||
+            jobData.directTraderId;
+          const invitedList: string[] = Array.isArray(jobData.invitedTraderIds)
+            ? jobData.invitedTraderIds.filter((id: any) => typeof id === "string")
+            : [];
+          const isExplicitlyInvitedTrader = Boolean(
+            (targetedTrader && userId === targetedTrader) || invitedList.includes(userId)
+          );
           const exclusiveUntil = jobData.exclusiveUntil?.toDate ? jobData.exclusiveUntil.toDate() : (jobData.exclusiveUntil ? new Date(jobData.exclusiveUntil) : null);
           
-          if (exclusiveUntil && !Number.isNaN(exclusiveUntil.getTime()) && exclusiveUntil > new Date()) {
+          if (
+            exclusiveUntil &&
+            !Number.isNaN(exclusiveUntil.getTime()) &&
+            exclusiveUntil > new Date() &&
+            !isExplicitlyInvitedTrader
+          ) {
             isJobExclusive = true;
+            exclusiveUntilIso = exclusiveUntil.toISOString();
             
             if (!hasExclusiveLeadAccess(userData)) {
-              return res.json({ allowed: false, error: "This job is currently exclusive to active Priority Offers members. Please wait or enable Priority Offers." });
+              return res.json({
+                allowed: false,
+                isJobExclusive: true,
+                exclusiveUntil: exclusiveUntilIso,
+                error: "This job is currently exclusive to active Priority Offers members. Please wait or enable Priority Offers.",
+              });
             }
 
             // Check if UTC midnight reset is needed (aligned with quoteCommands.ts)
@@ -10140,14 +9767,30 @@ async function startServerInternal() {
               lastQuoteDate.getUTCMonth() === today.getUTCMonth() &&
               lastQuoteDate.getUTCFullYear() === today.getUTCFullYear();
             
-            const usedToday = isSameDay ? (userData.exclusiveSlotsUsedToday || 0) : 0;
-            if (usedToday >= 3) {
-              return res.json({ allowed: false, error: "You have used your 3 daily exclusive quotes. You can quote on this job when it enters the public feed." });
+            exclusiveSlotsUsedToday = isSameDay ? (userData.exclusiveSlotsUsedToday || 0) : 0;
+            if (exclusiveSlotsUsedToday >= 3) {
+              return res.json({
+                allowed: false,
+                isJobExclusive: true,
+                exclusiveUntil: exclusiveUntilIso,
+                exclusiveSlotsUsedToday,
+                exclusiveSlotsLimit: 3,
+                error: "You have used your 3 daily exclusive quotes. You can quote on this job when it enters the public feed.",
+              });
             }
 
             const cooldownUntil = userData.exclusiveCooldownUntil?.toDate ? userData.exclusiveCooldownUntil.toDate() : (userData.exclusiveCooldownUntil ? new Date(userData.exclusiveCooldownUntil) : new Date(0));
             if (cooldownUntil > new Date()) {
-              return res.json({ allowed: false, error: "You must wait 2 hours between exclusive quotes to ensure fairness. You can quote on this job when it enters the public feed." });
+              exclusiveCooldownUntilIso = cooldownUntil.toISOString();
+              return res.json({
+                allowed: false,
+                isJobExclusive: true,
+                exclusiveUntil: exclusiveUntilIso,
+                exclusiveSlotsUsedToday,
+                exclusiveSlotsLimit: 3,
+                exclusiveCooldownUntil: exclusiveCooldownUntilIso,
+                error: "You must wait 2 hours between exclusive quotes to ensure fairness. You can quote on this job when it enters the public feed.",
+              });
             }
           }
         }
@@ -10155,7 +9798,16 @@ async function startServerInternal() {
 
       // 2. Determine Tier and Limit
       if (platformConfig?.paywallEnabled === false) {
-        return res.json({ allowed: true, count: 0, limit: Infinity, betaMode: true, isJobExclusive });
+        return res.json({
+          allowed: true,
+          count: 0,
+          limit: Infinity,
+          betaMode: true,
+          isJobExclusive,
+          exclusiveUntil: exclusiveUntilIso,
+          exclusiveSlotsUsedToday,
+          exclusiveSlotsLimit: 3,
+        });
       }
 
       const subStatus = String(userData.subscriptionStatus || "").trim().toLowerCase();
@@ -10186,7 +9838,14 @@ async function startServerInternal() {
       }
 
       if (!tier || !Number.isFinite(limitValue) || limitValue <= 0) {
-        return res.json({ allowed: true, tier: normalizedTier, isJobExclusive });
+        return res.json({
+          allowed: true,
+          tier: normalizedTier,
+          isJobExclusive,
+          exclusiveUntil: exclusiveUntilIso,
+          exclusiveSlotsUsedToday,
+          exclusiveSlotsLimit: 3,
+        });
       }
 
       const isLifetime = tier.limitPeriod === "lifetime";
@@ -10643,17 +10302,25 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         return res.status(403).json({ error: `Function '${functionName}' requires administrator privileges` });
       }
 
+      // Phase 6 (P6-01): Enforce Admin Monthly AI Budget Cap before executing Gemini calls
+      await assertAiBudgetAvailable(db, { operationName: functionName });
+
       if (functionName === "callTradeBot") {
         const [userMessage, history, userContext] = Array.isArray(args) ? args : [];
         const authUser = (req as any).user;
         const authoritativeRole = authUser?.isAdmin ? "admin" : (authUser?.role || "homeowner");
         const result = await geminiServer.callTradeBot(userMessage, history, userContext, { authoritativeRole });
+        void recordAiSpendIncrement(db, "callTradeBot");
         return res.json(result);
       }
 
       const result = await targetFunc(...(args || []));
+      void recordAiSpendIncrement(db, functionName);
       res.json(result);
     } catch (error: any) {
+      if (error instanceof ServiceUnavailableError) {
+        return sendHttpError(res, error, req);
+      }
       const upstreamStatus = geminiServer.extractUpstreamApiStatus(error);
       const cleanMessage = geminiServer.extractCleanGeminiErrorMessage(error);
       console.error(`Gemini Server Execution Error for ${req.body?.functionName}:`, cleanMessage);
@@ -10685,12 +10352,19 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       }
     }
 
+    try {
+      await assertAiBudgetAvailable(db, { operationName: task });
+    } catch (budgetErr: any) {
+      return sendHttpError(res, budgetErr, req);
+    }
+
     // Configure SSE Headers after validation succeeds
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
     res.setHeader("X-Accel-Buffering", "no");
     if (res.flushHeaders) res.flushHeaders();
+    void recordAiSpendIncrement(db, task);
 
     const abortController = new AbortController();
     const handleClientClose = () => {
@@ -11517,7 +11191,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
           contextType: hasRide ? "anyroller_ride" : "anytrader_chat",
           contextSummary: body.body || body.message || "You have a new message.",
           deepLinkPath: hasRide
-            ? `/rides`
+            ? `/book-ride`
             : body.conversationId
               ? `/chat/${body.conversationId}`
               : body.jobId
@@ -11808,14 +11482,22 @@ Limit your response to just the text of the tip. Do not use quotes.`;
           break;
         case "lead-wave-expansion":
           canonicalJob = "lead_wave_expansion";
-          outcome = await runWithSchedulerLease("lead_wave_expansion", 60000, async () =>
-            expandLowQuoteJobsWave2({
+          outcome = await runWithSchedulerLease("lead_wave_expansion", 60000, async () => {
+            const pushDispatch = (payload: any) =>
+              dispatchAuthoritativeFcmPush(db!, getFirebaseMessagingClient(), payload);
+            const deferredPushes = await dispatchDeferredExclusiveWindowPushes({
+              db,
+              maxJobsPerRun: 25,
+              dispatchFcmPush: pushDispatch,
+            });
+            const wave2 = await expandLowQuoteJobsWave2({
               db,
               extraRadiusMiles: 10,
               maxJobsPerRun: 25,
-              dispatchFcmPush: (payload) => dispatchAuthoritativeFcmPush(db!, getFirebaseMessagingClient(), payload),
-            })
-          );
+              dispatchFcmPush: pushDispatch,
+            });
+            return { deferredPushes, wave2 };
+          });
           break;
         case "refund-reconciliation":
           canonicalJob = "refund_reconciliation";
@@ -11868,10 +11550,38 @@ Limit your response to just the text of the tip. Do not use quotes.`;
 
   app.get("/api/cron/status", requireCronOrAdmin, async (req, res) => {
     try {
-      if (!db) return res.json({ status: "disabled_no_db", locks: [] });
+      const registeredJobs = [
+        "sms-queue",
+        "whatsapp-fallback-queue",
+        "daily-aggregation",
+        "driver-payouts",
+        "recurring-sessions",
+        "match-scores",
+        "compliance-audit",
+        "sentinel-scan",
+        "matching-system",
+        "lead-wave-expansion",
+        "refund-reconciliation",
+        "sweep-payment-intents",
+        "publish-cooling-off-reviews",
+        "site-visit-overdue-reminders",
+      ];
+      if (!db) {
+        return res.json({
+          status: "disabled_no_db",
+          locks: [],
+          registeredJobs,
+          inProcessCronDisabled: process.env.DISABLE_IN_PROCESS_CRON === "true",
+        });
+      }
       const snap = await db.collection("cron_locks").get();
       const locks = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      res.json({ success: true, locks, inProcessCronDisabled: process.env.DISABLE_IN_PROCESS_CRON === "true" });
+      res.json({
+        success: true,
+        locks,
+        registeredJobs,
+        inProcessCronDisabled: process.env.DISABLE_IN_PROCESS_CRON === "true",
+      });
     } catch (err: any) {
       sendHttpError(res, err, req);
     }
@@ -12163,11 +11873,12 @@ Limit your response to just the text of the tip. Do not use quotes.`;
             : req.body?.tempConfig?.commissionCapGbp,
         globalTiersProviderModels: req.body?.globalTiersProviderModels,
       });
-      // Immediately clear server-side cached config & surge zones so live routes see the new pricing/commission without delay
+      // Immediately clear server-side cached config, AI budget cache, & surge zones so live routes see updates without delay
       configCache.delete("global");
       configCache.delete("global_tiers");
       configCache.delete("rides");
       demandZonesCache = null;
+      invalidateAiBudgetCache();
       res.json(result);
     } catch (err: any) {
       sendHttpError(res, err, req);
@@ -13629,18 +13340,21 @@ Limit your response to just the text of the tip. Do not use quotes.`;
     process.env.NODE_ENV === "production" ||
     ((isAiStudioContainer || isAiStudioPreviewHostReq(req)) && hasPrebuiltDist());
 
-  let viteServerInstance: Awaited<ReturnType<typeof createViteServer>> | null = null;
-  let vitePromise: Promise<Awaited<ReturnType<typeof createViteServer>>> | null = null;
+  let viteServerInstance: ViteDevServer | null = null;
+  let vitePromise: Promise<ViteDevServer> | null = null;
   const getOrInitViteServer = () => {
     if (!vitePromise) {
       const hmrDisabled = process.env.DISABLE_HMR === "true" || isAiStudioContainer;
-      vitePromise = createViteServer({
-        server: {
-          middlewareMode: true,
-          ...(hmrDisabled ? { hmr: false } : {}),
-        },
-        appType: "spa",
-      })
+      vitePromise = import("vite")
+        .then(({ createServer: createViteServer }) =>
+          createViteServer({
+            server: {
+              middlewareMode: true,
+              ...(hmrDisabled ? { hmr: false } : {}),
+            },
+            appType: "spa",
+          })
+        )
         .then((v) => {
           viteServerInstance = v;
           return v;
@@ -13842,6 +13556,21 @@ export async function bootstrap() {
     throw err;
   }
 }
+
+// Defensive process-level guard so late/orphaned background gRPC or credential
+// rejections (e.g., Firestore Admin probe without IAM in preview) cannot crash the HTTP server.
+process.on("unhandledRejection", (reason: any) => {
+  const msg = reason?.message || String(reason);
+  const isExpectedCredentialBoundary =
+    msg.includes("PERMISSION_DENIED") ||
+    msg.includes("UNAUTHENTICATED") ||
+    msg.includes("Could not load the default credentials");
+  if (isExpectedCredentialBoundary) {
+    console.warn("[Process] Suppressed expected background Firebase credential rejection:", msg);
+    return;
+  }
+  console.error("[Process] Unhandled promise rejection:", reason);
+});
 
 // Authoritative bootstrap startup
 bootstrap().catch((err) => {

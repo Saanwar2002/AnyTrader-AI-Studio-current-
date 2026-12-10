@@ -460,17 +460,28 @@ export default function QuoteComparisonModal({
                                     </span>
                                   </div>
                                 )}
-                                {quote.lineItems && quote.lineItems.length > 0 && (
-                                  <div className="pt-2 border-t border-slate-200 space-y-1">
-                                    <p className="text-[10px] font-black text-slate-500 uppercase">Itemized Line Items:</p>
-                                    {quote.lineItems.map((item: any, idx: number) => (
-                                      <div key={idx} className="flex justify-between text-[10px]">
-                                        <span className="text-slate-700 font-medium">{item.description}</span>
-                                        <span className="font-black text-slate-900">£{item.amount}</span>
-                                      </div>
-                                    ))}
-                                  </div>
-                                )}
+                                {(() => {
+                                  const displayLineItems =
+                                    Array.isArray(quote.lineItems) && quote.lineItems.length > 0
+                                      ? quote.lineItems
+                                      : Array.isArray(quote.materialsBreakdown) && quote.materialsBreakdown.length > 0
+                                      ? quote.materialsBreakdown
+                                      : Array.isArray(quote.metadata?.lineItems)
+                                      ? quote.metadata.lineItems
+                                      : [];
+                                  if (displayLineItems.length === 0) return null;
+                                  return (
+                                    <div className="pt-2 border-t border-slate-200 space-y-1">
+                                      <p className="text-[10px] font-black text-slate-500 uppercase">Itemized Line Items:</p>
+                                      {displayLineItems.map((item: any, idx: number) => (
+                                        <div key={idx} className="flex justify-between text-[10px]">
+                                          <span className="text-slate-700 font-medium">{item.description}</span>
+                                          <span className="font-black text-slate-900">£{Number(item.amount || 0).toFixed(2)}</span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  );
+                                })()}
                               </motion.div>
                             )}
 
@@ -516,7 +527,7 @@ export default function QuoteComparisonModal({
                               <div className="min-w-0">
                                 <p className="text-[9px] font-black text-slate-600 uppercase tracking-wider leading-none">Timeline</p>
                                 <p className="text-xs font-black text-indigo-900 truncate mt-0.5">
-                                  {quote.estimatedTimeline || "1-2 days"}
+                                  {quote.estimatedTimeline || quote.estimatedDuration || "Flexible"}
                                 </p>
                               </div>
                             </div>
@@ -598,6 +609,11 @@ export default function QuoteComparisonModal({
                                   <CheckCircle2 className="w-4 h-4 text-emerald-600" />
                                   QUOTE ACCEPTED
                                 </div>
+                              ) : quote.status === "requote_requested" ? (
+                                <div className="w-full bg-amber-50 text-amber-900 border border-black p-3 rounded-2xl font-black text-center flex items-center justify-center gap-2 text-xs">
+                                  <RefreshCw className="w-3.5 h-3.5 text-amber-600" />
+                                  AWAITING TRADER REVISION
+                                </div>
                               ) : (
                                 <div className="flex flex-col gap-2">
                                   <button 
@@ -625,8 +641,9 @@ export default function QuoteComparisonModal({
                                       ? `CONFIRM ACCEPT £${quote.amount}`
                                       : "ACCEPT QUOTE"}
                                   </button>
-                                  {quote.status === "pending" && (
+                                  {(quote.status === "pending" || quote.status === "requoted") && Number(quote.revisionCount || 1) < 5 && (
                                     <button 
+                                      type="button"
                                       onClick={() => setRequestingRevisionId(quote.id)}
                                       className="w-full bg-white text-amber-700 border border-amber-300 p-2.5 rounded-2xl font-black text-[11px] hover:bg-amber-50 transition-all flex items-center justify-center gap-1.5"
                                     >
@@ -777,7 +794,7 @@ export default function QuoteComparisonModal({
                                 {quote.isImmediateStart ? "⚡ Immediately" : quote.startDate ? new Date(quote.startDate).toLocaleDateString('en-GB') : "Flexible"}
                               </span>
                               <span className="text-slate-500 text-[10px] font-bold">
-                                {quote.estimatedTimeline || "1-2 days"}
+                                {quote.estimatedTimeline || quote.estimatedDuration || "Flexible"}
                               </span>
                             </div>
                           </td>
@@ -823,22 +840,40 @@ export default function QuoteComparisonModal({
                                 <span className="bg-emerald-100 text-emerald-800 font-black px-3 py-1 rounded-xl text-xs">
                                   ACCEPTED
                                 </span>
+                              ) : quote.status === "requote_requested" ? (
+                                <span className="bg-amber-50 text-amber-900 border border-black font-black px-2.5 py-1 rounded-xl text-[10px] inline-block">
+                                  AWAITING REVISION
+                                </span>
                               ) : (
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    if (confirmAcceptId !== quote.id) {
-                                      setConfirmAcceptId(quote.id);
-                                      return;
-                                    }
-                                    setConfirmAcceptId(null);
-                                    await onAccept(quote);
-                                    onClose();
-                                  }}
-                                  className="bg-[#1e3a5f] hover:bg-blue-900 text-white font-black px-4 py-2 rounded-xl text-xs shadow-2xs"
-                                >
-                                  {confirmAcceptId === quote.id ? `CONFIRM £${quote.amount}` : "ACCEPT"}
-                                </button>
+                                <div className="flex flex-col items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      if (confirmAcceptId !== quote.id) {
+                                        setConfirmAcceptId(quote.id);
+                                        return;
+                                      }
+                                      setConfirmAcceptId(null);
+                                      await onAccept(quote);
+                                      onClose();
+                                    }}
+                                    className="bg-[#1e3a5f] hover:bg-blue-900 text-white font-black px-4 py-2 rounded-xl text-xs shadow-2xs w-full"
+                                  >
+                                    {confirmAcceptId === quote.id ? `CONFIRM £${quote.amount}` : "ACCEPT"}
+                                  </button>
+                                  {(quote.status === "pending" || quote.status === "requoted") && Number(quote.revisionCount || 1) < 5 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setViewMode("cards");
+                                        setRequestingRevisionId(quote.id);
+                                      }}
+                                      className="bg-white hover:bg-amber-50 text-amber-800 border border-amber-300 font-black px-3 py-1.5 rounded-xl text-[10px] w-full"
+                                    >
+                                      REQUEST REVISION
+                                    </button>
+                                  )}
+                                </div>
                               )}
                             </td>
                           );

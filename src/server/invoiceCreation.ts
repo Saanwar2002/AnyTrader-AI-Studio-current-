@@ -550,6 +550,34 @@ export async function createOrGetJobInvoiceCommand(options: {
       patch.isPaid = true;
       patch.paidAt = existing.paidAt || nowIso;
     }
+
+    // Re-sync unpaid official job invoice if an approved mid-job quote variation changed the contract total
+    const latestQuoteAmount = Math.round(Number(acceptedQuote.amount || 0) * 100) / 100;
+    const existingIsUnpaid = existing.status !== "paid" && existing.isPaid !== true && existing.paid !== true;
+    const approvedVariationsList = Array.isArray(acceptedQuote.variations)
+      ? acceptedQuote.variations.filter((v: any) => v?.status === "approved")
+      : [];
+    if (
+      existingIsUnpaid &&
+      latestQuoteAmount > 0 &&
+      Math.abs(Number(existing.laborAmount || 0) - latestQuoteAmount) > 0.01
+    ) {
+      const existingMaterials = Math.round(Number(existing.materialsAmount || 0) * 100) / 100;
+      const syncedSubtotal = Math.round((latestQuoteAmount + existingMaterials) * 100) / 100;
+      const existingVatRate = Number(existing.vatRate || 0);
+      const syncedVat = existingVatRate > 0 ? Math.round(syncedSubtotal * (existingVatRate / 100) * 100) / 100 : 0;
+      const syncedTotal = Math.round((syncedSubtotal + syncedVat) * 100) / 100;
+      patch.laborAmount = latestQuoteAmount;
+      if (Number.isFinite(Number(acceptedQuote.platformFee))) {
+        patch.platformFee = Math.round(Number(acceptedQuote.platformFee) * 100) / 100;
+      }
+      patch.subtotal = syncedSubtotal;
+      patch.vatAmount = syncedVat;
+      patch.totalAmount = syncedTotal;
+      patch.amount = syncedTotal;
+      patch.approvedVariations = approvedVariationsList;
+    }
+
     if (Object.keys(patch).length > 0) {
       patch.updatedAt = nowIso;
       await invoiceRef.set(patch, { merge: true });
@@ -572,7 +600,29 @@ export async function createOrGetJobInvoiceCommand(options: {
 
   const isPro = isProInvoiceTrader(traderProfile);
   const laborAmount = Math.round(Number(acceptedQuote.amount || 0) * 100) / 100;
-  const materialsAmount = Math.round(Number(jobData.materialsCost || acceptedQuote.materialsCost || 0) * 100) / 100;
+
+  // Prevent double-charging: All-inclusive / materials-included quotes already include materials in acceptedQuote.amount.
+  // Only add separate materialsAmount when explicitly billed separately (e.g., paid/confirmed BOM order on a labour-only job,
+  // or explicit acceptedQuote.extraMaterialsAmount / acceptedQuote.materialsCost when quoteScope is labor_only).
+  const rawScope = String(acceptedQuote.quoteScope || "full_project").trim().toLowerCase();
+  const isAllInclusiveScope =
+    ["full_project", "materials_included", "complete_package", "full_package", "all_inclusive"].includes(rawScope) ||
+    acceptedQuote.materialsIncluded === true;
+  const hasConfirmedSeparateMaterialsOrder = Boolean(
+    jobData.bomOrderPaid === true ||
+    jobData.hasBOMOrder === true ||
+    Number(acceptedQuote.extraMaterialsAmount || 0) > 0 ||
+    (!isAllInclusiveScope && Number(acceptedQuote.materialsCost || 0) > 0)
+  );
+  const rawSeparateMaterials = Number(acceptedQuote.extraMaterialsAmount || 0) > 0
+    ? Number(acceptedQuote.extraMaterialsAmount)
+    : hasConfirmedSeparateMaterialsOrder
+    ? Number(jobData.bomOrderTotal || jobData.materialsCost || acceptedQuote.materialsCost || 0)
+    : 0;
+  const materialsAmount = isAllInclusiveScope && Number(acceptedQuote.extraMaterialsAmount || 0) <= 0 && jobData.bomOrderPaid !== true
+    ? 0
+    : Math.max(0, Math.round(rawSeparateMaterials * 100) / 100);
+
   const explicitQuoteFee = Number(acceptedQuote.platformFee);
   let platformFee = 0;
   if (
@@ -602,6 +652,10 @@ export async function createOrGetJobInvoiceCommand(options: {
   const vatRate = vatEvaluation.eligible ? 20 : 0;
   const vatAmount = vatEvaluation.eligible ? Math.round(subtotal * 0.2 * 100) / 100 : 0;
   const totalAmount = Math.round((subtotal + vatAmount) * 100) / 100;
+
+  const approvedVariations = Array.isArray(acceptedQuote.variations)
+    ? acceptedQuote.variations.filter((v: any) => v?.status === "approved")
+    : [];
 
   const invoiceNumber = `INV-${new Date().getFullYear()}-${cleanJobId.slice(-6).toUpperCase()}`;
   const dueDate = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
@@ -644,6 +698,8 @@ export async function createOrGetJobInvoiceCommand(options: {
     vatAmount,
     totalAmount,
     amount: totalAmount,
+    quoteScope: rawScope,
+    ...(approvedVariations.length > 0 ? { approvedVariations } : {}),
     isBrandedPro: isPro,
     notes: isPro
       ? (traderProfile.customInvoiceNotes || "Thank you for choosing a Verified AnyTrader Pro! Payment due within 14 days.")

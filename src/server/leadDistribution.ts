@@ -23,6 +23,7 @@ import {
   extractJobPostcode,
   extractJobSubCategory,
   extractJobDate,
+  type FairnessEngineConfig,
 } from "../lib/unifiedJobMatching.ts";
 import { isOpenJobStatus } from "../lib/marketplaceContracts.ts";
 
@@ -49,12 +50,14 @@ export interface LeadJobCriteria {
   isEmergency?: boolean;
   urgency?: string;
   exclusiveUntil?: any;
+  exclusiveGatingEnabled?: boolean;
   preferredDate?: string | null;
   jobDate?: string | null;
   requiredCertifications?: string[];
   extraRadiusMiles?: number;
   excludeTraderIds?: string[];
   nowMs?: number;
+  fairnessConfig?: FairnessEngineConfig;
 }
 
 export interface LeadMatchEvaluation {
@@ -246,9 +249,10 @@ export function evaluateLeadRecipient(
     return { eligible: false, reason: geo.reason || "geo_mismatch" };
   }
 
-  // Priority Offers (`exclusiveUntil`) early-access window
-  const inExclusiveWindow = isWithinExclusiveWindow(job, nowMs);
-  const isExclusivePriority = hasExclusiveLeadAccess(trader);
+  // Priority Offers (`exclusiveUntil`) early-access window (honors admin paywall/addon toggle)
+  const inExclusiveWindow =
+    job.exclusiveGatingEnabled !== false && isWithinExclusiveWindow(job, nowMs);
+  const isExclusivePriority = hasExclusiveLeadAccess(trader, nowMs);
   const exclusiveUntilMs = inExclusiveWindow ? parseTimestampToMs(job.exclusiveUntil) : null;
   const delayedVisibleAtMs = inExclusiveWindow && !isExclusivePriority ? exclusiveUntilMs : null;
 
@@ -275,6 +279,7 @@ export function evaluateLeadRecipient(
   const matchScore = scoreTraderForJob(trader, job, {
     extraRadiusMiles: job.extraRadiusMiles || 0,
     mode: "strict",
+    fairnessConfig: job.fairnessConfig,
   });
 
   return {
@@ -538,22 +543,53 @@ export async function distributeJobLeadsAuthoritative(
     const targetSnap = await db.collection("users").doc(targetDirectTraderId).get();
     if (targetSnap.exists && targetDirectTraderId !== ownerId) {
       const targetData = targetSnap.data() || {};
-      const inQuietHours = isTraderInQuietHours(targetData);
-      eligibleRecipients = [
-        {
-          id: targetSnap.id,
-          data: targetData,
-          distanceMiles: null,
-          score: 100,
-          isExclusivePriority: true,
-          delayedVisibleAtMs: null,
-          inQuietHours,
-          allowImmediatePush: !inQuietHours || isEmergency,
-          allowEmergencySms: isEmergency && targetData.isAvailableForEmergency !== false,
-        },
-      ];
+      const targetStatus = String(targetData.status || targetData.accountStatus || "").trim().toLowerCase();
+      const isTargetInactive =
+        targetData.isSuspended === true ||
+        targetData.isDisabled === true ||
+        targetData.disabled === true ||
+        targetData.isBanned === true ||
+        targetData.banned === true ||
+        ["suspended", "frozen", "banned", "deleted", "disabled"].includes(targetStatus);
+      if (!isTargetInactive) {
+        const inQuietHours = isTraderInQuietHours(targetData);
+        eligibleRecipients = [
+          {
+            id: targetSnap.id,
+            data: targetData,
+            distanceMiles: null,
+            score: 100,
+            isExclusivePriority: true,
+            delayedVisibleAtMs: null,
+            inQuietHours,
+            allowImmediatePush: !inQuietHours || isEmergency,
+            allowEmergencySms: isEmergency && targetData.isAvailableForEmergency !== false,
+          },
+        ];
+      }
     }
   } else {
+    let exclusiveGatingEnabled = true;
+    let fairnessConfig: FairnessEngineConfig | undefined;
+    try {
+      const cfgSnap = await db.collection("platform_config").doc("global").get();
+      if (cfgSnap?.exists) {
+        const cfg = cfgSnap.data() || {};
+        if (cfg.paywallEnabled === false || cfg.paidAddons?.exclusiveLeads?.enabled === false) {
+          exclusiveGatingEnabled = false;
+        }
+        fairnessConfig = {
+          fairness_jobDistribution: cfg.fairness_jobDistribution !== false,
+          fairness_newcomerBoostDays:
+            typeof cfg.fairness_newcomerBoostDays === "number"
+              ? cfg.fairness_newcomerBoostDays
+              : undefined,
+        };
+      }
+    } catch {
+      // Fail open to default Priority Offers window behavior if config read is unavailable in unit tests
+    }
+
     const candidateDocs = await fetchIndexedLeadCandidates(db, category, 300);
     const jobLat = Number(jobData.lat ?? jobData.latitude ?? jobData.coordinates?.lat ?? jobData.location?.lat);
     const jobLng = Number(jobData.lng ?? jobData.longitude ?? jobData.coordinates?.lng ?? jobData.location?.lng);
@@ -577,12 +613,14 @@ export async function distributeJobLeadsAuthoritative(
         isEmergency,
         urgency,
         exclusiveUntil: jobData.exclusiveUntil,
+        exclusiveGatingEnabled,
         preferredDate: extractJobDate(jobData),
         requiredCertifications: Array.isArray(jobData.requiredCertifications)
           ? jobData.requiredCertifications
           : undefined,
         extraRadiusMiles,
         excludeTraderIds: previouslyNotified,
+        fairnessConfig,
       },
       maxRecipients
     );
@@ -591,8 +629,11 @@ export async function distributeJobLeadsAuthoritative(
   let notifiedCount = 0;
   const recipientIds: string[] = [];
   const pushTargets: Array<{ id: string; isExclusive: boolean; distanceMiles?: number | null }> = [];
+  const deferredPushTraderIds: string[] = [];
   const batch = db.batch();
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const twentyFourHoursAgoMs = nowMs - 24 * 60 * 60 * 1000;
 
   for (const recipient of eligibleRecipients) {
     const trader = recipient.data;
@@ -656,6 +697,27 @@ export async function distributeJobLeadsAuthoritative(
         isExclusive: Boolean(recipient.isExclusivePriority),
         distanceMiles: recipient.distanceMiles,
       });
+    } else if (recipient.delayedVisibleAtMs !== null && recipient.delayedVisibleAtMs !== undefined) {
+      deferredPushTraderIds.push(recipient.id);
+    }
+
+    // Update rolling 24h lead saturation counters on trader doc for live Fairness Engine dampening
+    if (!targetDirectTraderId && typeof batch.set === "function") {
+      const prevTimestamps = Array.isArray(trader.recentLeadsTimestamps)
+        ? trader.recentLeadsTimestamps
+            .map((t: any) => parseTimestampToMs(t))
+            .filter((ms: number | null): ms is number => ms !== null && ms >= twentyFourHoursAgoMs)
+        : [];
+      const nextTimestamps = [...prevTimestamps, nowMs].slice(-50);
+      batch.set(
+        db.collection("users").doc(recipient.id),
+        {
+          recentLeadsTimestamps: nextTimestamps,
+          recentLeadsReceived24h: nextTimestamps.length,
+          lastLeadReceivedAt: nowIso,
+        },
+        { merge: true }
+      );
     }
 
     recipientIds.push(recipient.id);
@@ -693,6 +755,10 @@ export async function distributeJobLeadsAuthoritative(
   }
 
   const mergedNotifiedIds = Array.from(new Set([...previouslyNotified, ...recipientIds])).slice(0, 100);
+  const existingDeferred = Array.isArray(jobData.deferredPushTraderIds)
+    ? jobData.deferredPushTraderIds.filter((id: any) => typeof id === "string")
+    : [];
+  const mergedDeferredIds = Array.from(new Set([...existingDeferred, ...deferredPushTraderIds])).slice(0, 100);
   const updatePayload: Record<string, any> =
     wave === 2
       ? {
@@ -704,6 +770,9 @@ export async function distributeJobLeadsAuthoritative(
           leadsDistributedAt: nowIso,
           leadsDistributedCount: Number(jobData.leadsDistributedCount || 0) + notifiedCount,
           notifiedTraderIds: mergedNotifiedIds,
+          ...(mergedDeferredIds.length > 0
+            ? { deferredPushTraderIds: mergedDeferredIds, deferredPushDispatchedAt: null }
+            : {}),
         };
 
   await jobRef.set(updatePayload, { merge: true }).catch(() => {});
@@ -714,6 +783,92 @@ export async function distributeJobLeadsAuthoritative(
     recipientIds,
     wave,
   };
+}
+
+/**
+ * Dispatches deferred FCM push notifications to standard (non-Priority Offers) matched traders
+ * once a job's Priority Offers `exclusiveUntil` window expires and the job still has open quote slots (< 5).
+ */
+export async function dispatchDeferredExclusiveWindowPushes(options: {
+  db: any;
+  nowMs?: number;
+  maxJobsPerRun?: number;
+  dispatchFcmPush?: DistributeJobLeadsOptions["dispatchFcmPush"];
+}): Promise<{ jobsScanned: number; jobsUnlocked: number; pushesDispatched: number }> {
+  const { db, nowMs = Date.now(), maxJobsPerRun = 25, dispatchFcmPush } = options;
+  if (!db || !dispatchFcmPush) return { jobsScanned: 0, jobsUnlocked: 0, pushesDispatched: 0 };
+
+  let openSnap: any;
+  try {
+    openSnap = await db
+      .collection("jobs")
+      .where("status", "in", ["open", "posted", "quoted", "quoting"])
+      .limit(100)
+      .get();
+  } catch {
+    return { jobsScanned: 0, jobsUnlocked: 0, pushesDispatched: 0 };
+  }
+
+  let jobsScanned = 0;
+  let jobsUnlocked = 0;
+  let pushesDispatched = 0;
+  const nowIso = new Date(nowMs).toISOString();
+
+  for (const docSnap of openSnap.docs || []) {
+    if (jobsUnlocked >= maxJobsPerRun) break;
+    jobsScanned++;
+    const job = docSnap.data() || {};
+    const deferredIds: string[] = Array.isArray(job.deferredPushTraderIds)
+      ? job.deferredPushTraderIds.filter((id: any) => typeof id === "string" && id.trim() !== "")
+      : [];
+    if (deferredIds.length === 0 || job.deferredPushDispatchedAt) continue;
+    if (!isOpenJobStatus(job.status)) continue;
+    if (job.clientDeleted === true) continue;
+
+    // Wait until exclusive window has actually ended
+    if (isWithinExclusiveWindow(job, nowMs)) continue;
+
+    // If all 5 quote slots were already taken during the exclusive window, mark handled without spamming
+    if (Number(job.quoteCount || 0) >= 5) {
+      await db
+        .collection("jobs")
+        .doc(docSnap.id)
+        .set({ deferredPushDispatchedAt: nowIso, deferredPushSkippedFull: true }, { merge: true })
+        .catch(() => {});
+      continue;
+    }
+
+    const category = job.category || "Trade";
+    const postcode = job.postcode || job.postcodeArea || "your area";
+    await Promise.allSettled(
+      deferredIds.slice(0, 25).map((traderId) =>
+        dispatchFcmPush({
+          recipientId: traderId,
+          title: `New ${category} Job Open for Quotes`,
+          body: `A matched ${category} job in ${postcode} is now open to quote on AnyTrader.`,
+          channelId: "job_leads",
+          eventType: "job_lead",
+          data: {
+            jobId: docSnap.id,
+            category: String(category),
+            type: "job_lead",
+            exclusiveWindowUnlocked: "true",
+          },
+        })
+      )
+    );
+
+    await db
+      .collection("jobs")
+      .doc(docSnap.id)
+      .set({ deferredPushDispatchedAt: nowIso }, { merge: true })
+      .catch(() => {});
+
+    jobsUnlocked++;
+    pushesDispatched += Math.min(deferredIds.length, 25);
+  }
+
+  return { jobsScanned, jobsUnlocked, pushesDispatched };
 }
 
 /**

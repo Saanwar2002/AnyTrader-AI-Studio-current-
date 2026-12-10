@@ -43,6 +43,7 @@ import {
 } from "../lib/rideAccountGuards.ts";
 import { computeLiveDemandZonesAndSurge } from "./anyrollerTerminalSync.ts";
 import {
+  DEFAULT_MAX_DAILY_DRIVER_HOURS as SHARED_DEFAULT_MAX_DAILY_DRIVER_HOURS,
   estimateRealisticDurationFloorMinutes,
   estimateRoadAdjustedPickupEtaMins,
   normalizeVehicleCategoryId,
@@ -64,7 +65,7 @@ export const DRIVER_HEARTBEAT_STALE_MS = 10 * 60 * 1000;
 export const STACKING_DROPOFF_MAX_MILES = 3.5;
 export const STACKING_MAX_REMAINING_ACTIVE_MILES = 5.0;
 export const SCHEDULED_DISPATCH_WINDOW_MS = 25 * 60 * 1000;
-export const DEFAULT_MAX_DAILY_DRIVER_HOURS = 12;
+export const DEFAULT_MAX_DAILY_DRIVER_HOURS = SHARED_DEFAULT_MAX_DAILY_DRIVER_HOURS;
 export const BROADCAST_FALLBACK_MAX_DRIVERS = 5;
 export const BROADCAST_EXPANDED_RADIUS_MILES = 20;
 
@@ -474,6 +475,7 @@ export function evaluateDriverOfferCandidate(params: {
   maxPendingPlatformFeesGbp?: number;
   maxRemainingActiveMiles?: number;
   ignoreWaitTolerance?: boolean;
+  stackedRidesEnabled?: boolean;
 }): { eligible: boolean; distanceMiles: number; remainingActiveLegMiles?: number; reason?: string } {
   const {
     driverUid,
@@ -488,6 +490,7 @@ export function evaluateDriverOfferCandidate(params: {
     maxDailyDriverHours = DEFAULT_MAX_DAILY_DRIVER_HOURS,
     maxPendingPlatformFeesGbp = 50,
     ignoreWaitTolerance = false,
+    stackedRidesEnabled = true,
   } = params;
 
   if (!driverUid || trackingData.isOnline !== true) {
@@ -601,6 +604,9 @@ export function evaluateDriverOfferCandidate(params: {
   let remainingActiveLegMiles = 0;
 
   if (isBusyOnRide) {
+    if (stackedRidesEnabled === false) {
+      return { eligible: false, distanceMiles, remainingActiveLegMiles: 0, reason: "stacking_disabled_globally" };
+    }
     // Prevent double-stacking: never offer a second stacked job if the driver already has a queued ride.
     if (typeof trackingData.queuedRideId === "string" && trackingData.queuedRideId.trim().length > 0) {
       return { eligible: false, distanceMiles, remainingActiveLegMiles: 0, reason: "already_has_queued_ride" };
@@ -956,6 +962,7 @@ export async function getSanitizedNearbyDrivers(
     const categories = extractDriverCategories(data, driverUserData);
 
     if (status === "on_ride") {
+      if (ridesConfig?.stackedRidesEnabled === false) continue;
       if (data.queuedRideId) continue;
       const canStack =
         data.isStackingEnabled === true ||
@@ -1199,6 +1206,7 @@ export async function dispatchRideOffersCommand(
       userData,
       maxPendingPlatformFeesGbp: ridesConfig.maxPendingPlatformFeesGbp,
       ignoreWaitTolerance: true,
+      stackedRidesEnabled: ridesConfig.stackedRidesEnabled,
     });
     if (!fullEval.eligible) continue;
 
@@ -1408,21 +1416,24 @@ export async function runFairnessDispatchForRide(params: {
 
   const passengerId = rideData.passengerId || rideData.riderId || rideData.userId || null;
   const attempts = Math.max(0, Math.floor(Number(rideData.dispatchAttempts || 0)));
-  const isWave3Broadcast = attempts >= 2;
+  const staggeredEnabled = ridesConfig.staggeredPriorityMatching !== false;
+  const isBroadcastDispatch = attempts >= 2 || !staggeredEnabled;
 
-  if (isWave3Broadcast) {
+  if (isBroadcastDispatch) {
     const lastDispatchMs =
       parseTimestampMs(rideData.lastOfferDispatchAtMs) ??
       parseTimestampMs(rideData.lastOfferDispatchAt);
     if (!force && lastDispatchMs !== null && nowMs - lastDispatchMs < OFFER_DISPATCH_COOLDOWN_MS) {
       return { success: true, rideId: cleanRideId, mode: "skipped", reason: "cooldown", matchedDrivers: 0, dispatchedCount: 0, deliveredCount: 0 };
     }
+    const broadcastRadius =
+      attempts >= 2 ? Math.max(radiusMiles, BROADCAST_EXPANDED_RADIUS_MILES) : radiusMiles;
     const broadcastRes = await dispatchRideOffersCommand({
       db,
       caller: { uid: passengerId || "system_dispatcher", isAdmin: true },
       rideId: cleanRideId,
       messagingClient,
-      radiusMiles: Math.max(radiusMiles, BROADCAST_EXPANDED_RADIUS_MILES),
+      radiusMiles: broadcastRadius,
       maxDrivers: BROADCAST_FALLBACK_MAX_DRIVERS,
       force: true,
       nowMs,
@@ -1518,6 +1529,7 @@ export async function runFairnessDispatchForRide(params: {
       maxDailyDriverHours,
       maxPendingPlatformFeesGbp: ridesConfig.maxPendingPlatformFeesGbp,
       ignoreWaitTolerance: attempts >= 1, // Strict waitTolerance on Wave 1, relaxed on Wave 2
+      stackedRidesEnabled: ridesConfig.stackedRidesEnabled,
     });
     if (!evaluation.eligible) continue;
 
@@ -3120,6 +3132,16 @@ export async function executeReassignDelayedRideCommand(params: {
         { merge: true }
       );
     }
+
+    tx.set(
+      db.collection("live_tracking").doc(`passenger_${cleanRideId}`),
+      {
+        driverId: admin.firestore.FieldValue.delete(),
+        activeRideId: admin.firestore.FieldValue.delete(),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
 
     if (passengerTrackingRef) {
       tx.set(

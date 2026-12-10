@@ -28,7 +28,10 @@ import {
 } from "./rideFareCalculator.ts";
 import { capPaidWaitSecondsAuthoritative } from "./driverComplianceGuards.ts";
 import { isUserAccountSuspended } from "../lib/rideAccountGuards.ts";
-import { resolveUnifiedWaitPolicy } from "../lib/anyrollerVehicleAndFare.ts";
+import {
+  resolveMaxDailyDriverHours,
+  resolveUnifiedWaitPolicy,
+} from "../lib/anyrollerVehicleAndFare.ts";
 import { sanitizeRedirectUrl } from "./paymentVerification.ts";
 import { ownsStripeWebhookClaim } from "./stripeWebhookIdempotency.ts";
 import {
@@ -260,6 +263,18 @@ function releaseOrPromoteTrackingInTx(params: {
       ? driverUserData.isStackingEnabled !== false
       : true;
 
+  if (rideId && typeof rideId === "string" && rideId.trim()) {
+    tx.set(
+      db.collection("live_tracking").doc(`passenger_${rideId.trim()}`),
+      {
+        driverId: admin.firestore.FieldValue.delete(),
+        activeRideId: admin.firestore.FieldValue.delete(),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  }
+
   if (passengerId && typeof passengerId === "string" && passengerId.trim()) {
     tx.set(
       db.collection("live_tracking").doc(passengerId.trim()),
@@ -396,6 +411,18 @@ function releaseOrPromoteTrackingInTx(params: {
       });
     }
     if (nextPassengerId) {
+      tx.set(
+        db.collection("live_tracking").doc(`passenger_${nextRideId}`),
+        {
+          rideId: nextRideId,
+          passengerId: nextPassengerId,
+          driverId: driverUid,
+          activeRideId: nextRideId,
+          isPassenger: true,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
       tx.set(
         db.collection("live_tracking").doc(nextPassengerId),
         {
@@ -2187,7 +2214,7 @@ export async function recordDriverOnlineHeartbeat(params: {
     typeof params.nowMs === "number" && Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
   const today = new Date(nowMs).toISOString().split("T")[0];
   const ridesConfig = await loadRidesFareConfig(db);
-  const maxDailyDriverHours = Math.max(1, Number(ridesConfig.maxDailyDriverHours || 24));
+  const maxDailyDriverHours = resolveMaxDailyDriverHours(ridesConfig.maxDailyDriverHours);
   const maxDailySeconds = maxDailyDriverHours * 3600;
 
   const userRef = db.collection("users").doc(caller.uid);

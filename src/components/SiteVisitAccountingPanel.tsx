@@ -5,6 +5,7 @@ import { sanitizeExternalUrl } from "@/src/lib/safeExternalUrl";
 import { toast } from "sonner";
 import {
   CheckCircle2,
+  Copy,
   Download,
   ExternalLink,
   FileSpreadsheet,
@@ -59,6 +60,8 @@ export const SiteVisitAccountingPanel: React.FC<SiteVisitAccountingPanelProps> =
   const [loadingXero, setLoadingXero] = useState(true);
   const [connectingXero, setConnectingXero] = useState(false);
   const [syncingInvoiceId, setSyncingInvoiceId] = useState<string | null>(null);
+  const [blockedXeroAuthUrl, setBlockedXeroAuthUrl] = useState<string | null>(null);
+  const [copiedXeroLink, setCopiedXeroLink] = useState(false);
 
   const authedFetch = useCallback(async (path: string, init?: RequestInit) => {
     const token = await auth.currentUser?.getIdToken();
@@ -82,6 +85,9 @@ export const SiteVisitAccountingPanel: React.FC<SiteVisitAccountingPanelProps> =
       const qs = businessId ? `?businessId=${encodeURIComponent(businessId)}` : "";
       const data = await authedFetch(`/api/site-visit/integrations/xero/status${qs}`);
       setXeroStatus(data);
+      if (data?.connected) {
+        setBlockedXeroAuthUrl(null);
+      }
     } catch (err: any) {
       toast.error(err?.message || "Could not load Xero integration status.");
     } finally {
@@ -108,6 +114,7 @@ export const SiteVisitAccountingPanel: React.FC<SiteVisitAccountingPanelProps> =
         (configuredApiOrigin !== "" && origin === configuredApiOrigin);
       if (!trusted) return;
       if (event.data?.type === "XERO_OAUTH_SUCCESS") {
+        setBlockedXeroAuthUrl(null);
         toast.success(`Connected Xero organisation: ${event.data.tenantName || "Xero"}`);
         loadXeroStatus();
       } else if (event.data?.type === "XERO_OAUTH_ERROR") {
@@ -147,6 +154,8 @@ export const SiteVisitAccountingPanel: React.FC<SiteVisitAccountingPanelProps> =
 
   const handleConnectXero = async () => {
     setConnectingXero(true);
+    setBlockedXeroAuthUrl(null);
+    setCopiedXeroLink(false);
     try {
       const qs = businessId ? `?businessId=${encodeURIComponent(businessId)}` : "";
       const { url } = await authedFetch(`/api/site-visit/integrations/xero/auth-url${qs}`);
@@ -157,13 +166,26 @@ export const SiteVisitAccountingPanel: React.FC<SiteVisitAccountingPanelProps> =
         return;
       }
       const popup = window.open(safeUrl, "xero_oauth_popup", "width=620,height=720");
-      if (!popup) {
-        toast.error("Please allow popups for this site to connect Xero.");
+      if (!popup || popup.closed) {
+        setBlockedXeroAuthUrl(safeUrl);
+        toast.info("Popup blocked — use the direct Xero sign-in link below to finish connecting.");
       }
     } catch (err: any) {
       toast.error(err?.message || "Could not start Xero OAuth flow.");
     } finally {
       setConnectingXero(false);
+    }
+  };
+
+  const handleCopyBlockedXeroUrl = async () => {
+    if (!blockedXeroAuthUrl) return;
+    try {
+      await navigator.clipboard.writeText(blockedXeroAuthUrl);
+      setCopiedXeroLink(true);
+      toast.success("Xero authorization link copied! Open it in a new browser tab to connect.");
+      setTimeout(() => setCopiedXeroLink(false), 3000);
+    } catch {
+      toast.error("Could not copy link automatically. Please click Open Xero Sign-In instead.");
     }
   };
 
@@ -358,6 +380,49 @@ export const SiteVisitAccountingPanel: React.FC<SiteVisitAccountingPanelProps> =
                 </span>
               )}
             </div>
+
+            {blockedXeroAuthUrl && !xeroStatus?.connected && (
+              <div className="p-4 rounded-xl border border-black bg-amber-50 space-y-2.5">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-800 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <p className="text-xs font-black text-black">
+                      Browser Blocked the Xero Sign-In Popup
+                    </p>
+                    <p className="text-[11px] font-medium text-black/80">
+                      Open the secure Xero login directly in a new tab or copy the link, then click Refresh once authorised.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <a
+                    href={blockedXeroAuthUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-black inline-flex items-center gap-1.5 border border-black"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Open Xero Sign-In
+                  </a>
+                  <button
+                    type="button"
+                    onClick={handleCopyBlockedXeroUrl}
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white hover:bg-slate-100 text-black text-xs font-black inline-flex items-center gap-1.5 border border-black cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    {copiedXeroLink ? "Link Copied" : "Copy Xero Link"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={loadXeroStatus}
+                    className="min-h-[40px] px-3 py-2 rounded-xl bg-white hover:bg-slate-100 text-black text-xs font-bold inline-flex items-center gap-1.5 border border-black cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    I&apos;ve Connected — Check Status
+                  </button>
+                </div>
+              </div>
+            )}
 
             {xeroStatus?.connected && (
               <div className="space-y-2">

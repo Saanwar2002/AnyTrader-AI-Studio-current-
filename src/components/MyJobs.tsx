@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { db, collection, query, where, orderBy, onSnapshot, updateDoc, doc, serverTimestamp, handleFirestoreError, OperationType, deleteDoc, addDoc } from "@/src/firebase";
+import { db, collection, query, where, orderBy, limit, onSnapshot, updateDoc, doc, serverTimestamp, handleFirestoreError, OperationType, deleteDoc, addDoc } from "@/src/firebase";
 import { useAuth } from "./AuthProvider";
 import { usePortal } from "@/src/lib/PortalContext";
 import { motion, AnimatePresence } from "motion/react";
@@ -122,8 +122,10 @@ export default function MyJobs() {
         jobId,
       });
       setActionId(null);
-    } catch (error) {
+      toast.success("Job cancelled successfully.");
+    } catch (error: any) {
       console.error("Error cancelling job:", error);
+      toast.error(error?.message || "Failed to cancel job. Please try again.");
     } finally {
       setIsProcessing(null);
     }
@@ -216,24 +218,31 @@ export default function MyJobs() {
   };
 
   const [quoteCounts, setQuoteCounts] = useState<Record<string, number>>({});
+  const jobIdsKey = jobs
+    .map((j) => j.id)
+    .filter(Boolean)
+    .sort()
+    .join(",");
 
   useEffect(() => {
-    if (jobs.length === 0) return;
+    if (!jobIdsKey) return;
+    const jobIds = jobIdsKey.split(",");
 
-    const unsubscribes = jobs.map(job => {
-      return onSnapshot(collection(db, "jobs", job.id, "quotes"), (snapshot) => {
-        setQuoteCounts(prev => ({
-          ...prev,
-          [job.id]: snapshot.size
-        }));
+    const unsubscribes = jobIds.map((jobId) => {
+      return onSnapshot(query(collection(db, "jobs", jobId, "quotes"), limit(50)), (snapshot) => {
+        const activeCount = snapshot.docs.filter((d) => {
+          const st = String(d.data()?.status || "pending").toLowerCase();
+          return !["withdrawn", "rejected", "cancelled"].includes(st);
+        }).length;
+        setQuoteCounts((prev) => (prev[jobId] === activeCount ? prev : { ...prev, [jobId]: activeCount }));
       }, (error) => {
-        console.error(`Error fetching quotes for job ${job.id}:`, error);
-        handleFirestoreError(error, OperationType.LIST, `jobs/${job.id}/quotes`);
+        console.error(`Error fetching quotes for job ${jobId}:`, error);
+        handleFirestoreError(error, OperationType.LIST, `jobs/${jobId}/quotes`);
       });
     });
 
-    return () => unsubscribes.forEach(unsub => unsub());
-  }, [jobs]);
+    return () => unsubscribes.forEach((unsub) => unsub());
+  }, [jobIdsKey]);
 
   if (loading) {
     return (
@@ -713,7 +722,7 @@ export default function MyJobs() {
                         )}
                       </div>
 
-                      {job.status === "accepted" && job.acceptedTradespersonId && (
+                      {(job.status === "accepted" || job.status === "in_progress") && job.acceptedTradespersonId && (
                         <Link
                           to={`/chat/${job.id}_${job.acceptedTradespersonId}`}
                           state={{ jobTitle: job.title }}

@@ -53,6 +53,22 @@ function isDateExpired(value: unknown, nowMs: number): boolean {
   return parsed !== null && parsed < nowMs;
 }
 
+/**
+ * Resolves live Admin Instant Match dispatch limits from `platform_config/global`
+ * (`imMaxAttempts`, `imAttemptIntervalSeconds`) with safe production clamps.
+ */
+export function resolveInstantMatchDispatchLimits(config?: Record<string, any> | null): {
+  maxAttempts: number;
+  attemptIntervalSeconds: number;
+} {
+  const rawMax = Number(config?.imMaxAttempts);
+  const rawInterval = Number(config?.imAttemptIntervalSeconds);
+  const maxAttempts = Number.isFinite(rawMax) && rawMax >= 1 ? Math.min(50, Math.floor(rawMax)) : 10;
+  const attemptIntervalSeconds =
+    Number.isFinite(rawInterval) && rawInterval >= 15 ? Math.min(300, Math.floor(rawInterval)) : 60;
+  return { maxAttempts, attemptIntervalSeconds };
+}
+
 export function evaluateInstantMatchCandidate(
   traderId: string,
   userData: Record<string, any>,
@@ -286,8 +302,8 @@ export function evaluateInstantMatchCandidate(
     score += 15;
   }
 
-  // Real behavioral velocity & capacity balance (bounded -12..+18)
-  const behavioral = computeBehavioralAndFairnessScore(mergedTrader);
+  // Real behavioral velocity & capacity balance (bounded -12..+18), honoring Admin Fairness Engine config
+  const behavioral = computeBehavioralAndFairnessScore(mergedTrader, config);
   score += Math.max(-12, Math.min(18, behavioral.bonusPoints));
 
   return {

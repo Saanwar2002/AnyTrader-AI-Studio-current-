@@ -20,7 +20,7 @@ import { cn } from "@/src/lib/utils";
 import PropertyRiskAnalyticsWidget from "./PropertyRiskAnalyticsWidget";
 import BnplFinancingModal from "./BnplFinancingModal";
 import { PropertyPassportModal } from "./PropertyPassportModal";
-import { syncJobToGoogleCalendar, openGoogleCalendarUrl } from "../services/googleCalendarService";
+import { syncJobToGoogleCalendar, openOrCopyGoogleCalendarUrl } from "../services/googleCalendarService";
 import { lookupPostcode } from "../services/postcodeService";
 import { createPropertyViaCommand } from "../services/propertyCommandService";
 import { FlexiPayMode, resolveFlexiPayMode } from "../lib/marketplaceContracts";
@@ -765,8 +765,18 @@ export default function HomeHealthWidget({ completedJobs = [], userPostcode }: H
       });
 
       if (res && res.url) {
-        openGoogleCalendarUrl(res.url);
-        toast.success("Google Calendar opened! Tap 'Save' to add to your calendar.");
+        if (res.method === "api") {
+          toast.success("Synced directly to your Google Calendar.");
+        } else {
+          const outcome = await openOrCopyGoogleCalendarUrl(res.url);
+          if (outcome.opened) {
+            toast.success("Google Calendar opened! Tap 'Save' to add to your calendar.");
+          } else if (outcome.copied) {
+            toast.info("Popup blocked — Google Calendar link copied to your clipboard. Paste it into a browser tab to save.");
+          } else {
+            toast.info("Popup blocked by your browser. Please allow popups to open Google Calendar.");
+          }
+        }
       } else {
         toast.error("Unable to generate Google Calendar link.");
       }

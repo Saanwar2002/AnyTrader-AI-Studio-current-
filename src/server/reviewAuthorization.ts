@@ -55,3 +55,59 @@ export function assertCanReview(
     }
   }
 }
+
+export interface SerialComplainerAdjustmentResult {
+  protectionEnabled: boolean;
+  threshold: number;
+  priorReviewCount: number;
+  priorAverageRating: number | null;
+  isSerialComplainer: boolean;
+  effectiveWeight: number;
+  forceCoolingOff: boolean;
+}
+
+/**
+ * Evaluates Admin Trust & Fairness Engine Serial Complainer Protection settings
+ * (`fairness_serialComplainerProtection`, `fairness_complainerThreshold`) against a
+ * reviewer's historical ratings. When a reviewer has >= 3 prior reviews averaging
+ * at or below the configured threshold, low ratings receive reduced weight (0.5x)
+ * and trigger mandatory cooling-off moderation.
+ */
+export function evaluateSerialComplainerAdjustment(
+  priorRatings: number[],
+  incomingRating: number,
+  config?: Record<string, any> | null
+): SerialComplainerAdjustmentResult {
+  const protectionEnabled = config?.fairness_serialComplainerProtection !== false;
+  const rawThreshold = Number(config?.fairness_complainerThreshold);
+  const threshold =
+    Number.isFinite(rawThreshold) && rawThreshold >= 1 && rawThreshold <= 5
+      ? rawThreshold
+      : 2.5;
+
+  const validRatings = priorRatings.filter((r) => Number.isFinite(r) && r >= 1 && r <= 5);
+  const priorReviewCount = validRatings.length;
+  const priorAverageRating =
+    priorReviewCount > 0
+      ? Number((validRatings.reduce((sum, r) => sum + r, 0) / priorReviewCount).toFixed(2))
+      : null;
+
+  const isSerialComplainer =
+    protectionEnabled &&
+    priorReviewCount >= 3 &&
+    priorAverageRating !== null &&
+    priorAverageRating <= threshold;
+
+  const effectiveWeight = isSerialComplainer && incomingRating <= threshold ? 0.5 : 1;
+  const forceCoolingOff = isSerialComplainer && incomingRating <= threshold;
+
+  return {
+    protectionEnabled,
+    threshold,
+    priorReviewCount,
+    priorAverageRating,
+    isSerialComplainer,
+    effectiveWeight,
+    forceCoolingOff,
+  };
+}

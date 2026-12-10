@@ -322,9 +322,10 @@ export default function Chat() {
           await sendNotification(
             recipientId,
             "New Message",
-            `You have a new message regarding "${conversation.jobTitle}"`,
+            `You have a new message regarding "${conversation.jobTitle || "Chat"}"`,
             "message",
-            `/chat/${conversationId}`
+            `/chat/${conversationId}`,
+            { conversationId, jobId: conversation.jobId || undefined }
           );
         }
       }
@@ -386,6 +387,16 @@ export default function Chat() {
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0 || !user || !conversationId) return;
+    if (isOtherParticipantBlocked) {
+      toast.error("Unblock this participant before sending attachments.");
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
+    if (isBlockedByOtherParticipant) {
+      toast.error("You cannot send attachments in this conversation.");
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
 
     setIsUploading(true);
     setError(null);
@@ -447,7 +458,8 @@ export default function Chat() {
               isImg ? "New Photo" : "New Attachment",
               `You received a ${isImg ? "photo" : "file"} regarding "${conversation.jobTitle || 'Chat'}"`,
               "message",
-              `/chat/${conversationId}`
+              `/chat/${conversationId}`,
+              { conversationId, jobId: conversation.jobId || undefined }
             );
           }
         }
@@ -468,6 +480,14 @@ export default function Chat() {
   };
 
   const startRecording = async () => {
+    if (isOtherParticipantBlocked) {
+      toast.error("Unblock this participant before sending voice messages.");
+      return;
+    }
+    if (isBlockedByOtherParticipant) {
+      toast.error("You cannot send voice messages in this conversation.");
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mediaRecorder = new MediaRecorder(stream);
@@ -508,6 +528,10 @@ export default function Chat() {
 
   const uploadAudio = async (blob: Blob) => {
     if (!user || !conversationId) return;
+    if (isChatBlocked) {
+      toast.error("You cannot send voice messages in this conversation.");
+      return;
+    }
 
     setIsUploading(true);
     try {
@@ -540,9 +564,10 @@ export default function Chat() {
           await sendNotification(
             recipientId,
             "New Voice Message",
-            `You received a voice message regarding "${conversation.jobTitle}"`,
+            `You received a voice message regarding "${conversation.jobTitle || "Chat"}"`,
             "message",
-            `/chat/${conversationId}`
+            `/chat/${conversationId}`,
+            { conversationId, jobId: conversation.jobId || undefined }
           );
         }
       }

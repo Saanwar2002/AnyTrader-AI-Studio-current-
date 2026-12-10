@@ -12,6 +12,12 @@ import { cn } from "@/src/lib/utils";
 import { openSafeExternalUrl } from "@/src/lib/safeExternalUrl";
 import { downloadRideReceipt } from "@/src/lib/rideReceiptExport";
 import { isUserAccountSuspended } from "@/src/lib/rideAccountGuards";
+import {
+  clearPassengerBookingDraft,
+  parseLatLngParam,
+  PASSENGER_TEMP_KEYS,
+  resolveInitialBookingDraft,
+} from "@/src/lib/passengerDraftStorage";
 import { db, addDoc, collection, serverTimestamp, doc, updateDoc, arrayUnion, arrayRemove, onSnapshot, setDoc, increment, query, where, getDocs, orderBy, limit, deleteField, getDoc, runTransaction } from "@/src/firebase";
 import { playSound } from "@/src/lib/sound";
 import { useAuth } from "../AuthProvider";
@@ -27,6 +33,7 @@ import { GoogleMap, useJsApiLoader, MarkerF, PolylineF, OverlayViewF, OverlayVie
 import { MapZoomControls } from "../shared/MapZoomControls";
 import { fetchLiveDemandZones } from "@/src/services/surgeHeatmapService";
 import {
+  buildPassengerLiveTrackingDocId,
   CANONICAL_DEFAULT_VEHICLE_MULTIPLIERS,
   CANONICAL_VEHICLE_CATEGORIES,
   computeUnifiedFarePreview,
@@ -424,17 +431,22 @@ export default function PassengerBooking() {
   const [isBlockingDriver, setIsBlockingDriver] = useState(false);
   const [hasBlockedCompletedDriver, setHasBlockedCompletedDriver] = useState(false);
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialBookingDraftRef = useRef<ReturnType<typeof resolveInitialBookingDraft> | null>(null);
+  if (!initialBookingDraftRef.current) {
+    initialBookingDraftRef.current = resolveInitialBookingDraft(searchParams);
+  }
+  const initialDraft = initialBookingDraftRef.current;
   const [currentRideId, setCurrentRideId] = useState<string | null>(null);
   const [step, setStep] = useState<BookingStep>("details");
   const [isMapFullScreen, setIsMapFullScreen] = useState(false);
   const [completedRideData, setCompletedRideData] = useState<any>(null);
   const [houseNumber, setHouseNumber] = useState("");
-  const [pickup, setPickup] = useState(searchParams.get("pickup") || localStorage.getItem("passenger_temp_pickup") || "");
-  const [dropoff, setDropoff] = useState(searchParams.get("dropoff") || localStorage.getItem("passenger_temp_dropoff") || "");
+  const [pickup, setPickup] = useState(initialDraft.pickup);
+  const [dropoff, setDropoff] = useState(initialDraft.dropoff);
   const pickupInputRef = useRef<HTMLInputElement>(null);
   const dropoffInputRef = useRef<HTMLInputElement>(null);
-  const [comments, setComments] = useState(searchParams.get("comments") || localStorage.getItem("passenger_temp_comments") || "");
+  const [comments, setComments] = useState(initialDraft.comments);
   const [waitTolerance, setWaitTolerance] = useState<10 | 20 | 30>(20);
   const [selectedCategory, setSelectedCategory] = useState("standard");
   const [isPetFriendly, setIsPetFriendly] = useState(false);
@@ -442,6 +454,8 @@ export default function PassengerBooking() {
   const [showPriorityPrompt, setShowPriorityPrompt] = useState(false);
   const [priorityInlineToast, setPriorityInlineToast] = useState<{message: string, type: 'success' | 'info'} | null>(null);
   const [editId, setEditId] = useState<string | null>(searchParams.get("edit"));
+  const loadedEditIdRef = useRef<string | null>(null);
+  const lastResolvedUrlRouteRef = useRef<string>("");
   const [showTipModal, setShowTipModal] = useState(false);
   const [showCustomTipKeypad, setShowCustomTipKeypad] = useState(false);
   const [disabledQuickMessages, setDisabledQuickMessages] = useState<string[]>([]);
@@ -461,14 +475,25 @@ export default function PassengerBooking() {
     if (!user || currentRideId || editId || step === "receipt") return;
     const checkActiveRide = async () => {
       try {
-        const q = query(
+        const activeStatuses = ["pending", "offered", "accepted", "arrived", "in_progress", "awaiting_payment", "payment_pending", "awaiting_cash_confirm"];
+        const qByRider = query(
           collection(db, "ride_requests"),
           where("riderId", "==", user.uid),
-          where("status", "in", ["pending", "offered", "accepted", "arrived", "in_progress", "awaiting_payment", "payment_pending", "awaiting_cash_confirm"]),
+          where("status", "in", activeStatuses),
           orderBy("createdAt", "desc"),
           limit(1)
         );
-        const snapshot = await getDocs(q);
+        let snapshot = await getDocs(qByRider);
+        if (snapshot.empty) {
+          const qByPassenger = query(
+            collection(db, "ride_requests"),
+            where("passengerId", "==", user.uid),
+            where("status", "in", activeStatuses),
+            orderBy("createdAt", "desc"),
+            limit(1)
+          );
+          snapshot = await getDocs(qByPassenger).catch(() => snapshot);
+        }
         if (!snapshot.empty) {
           const activeRide = snapshot.docs[0];
           const data = activeRide.data();
@@ -568,33 +593,67 @@ export default function PassengerBooking() {
 
   const [map, setMap] = useState<google.maps.Map | null>(null);
 
-  // Load existing ride
+  // Sync editId when URL query changes
   useEffect(() => {
-    if (editId) {
-      const unsub = onSnapshot(doc(db, "ride_requests", editId), (doc) => {
-        if (doc.exists()) {
-          const data = doc.data();
-          if (data.status === "pending" || data.status === "draft" || data.status === "offered") {
-            setPickup(data.pickup || "");
-            setDropoff(data.dropoff || "");
-            setComments(data.comments || "");
-            setSelectedCategory(data.carCategory || "standard");
-            setIsPetFriendly(data.isPetFriendly || false);
-            if (data.waitTolerance) setWaitTolerance(data.waitTolerance as any);
-            if (data.baseCalc) setFareEstimate(data.baseCalc);
-            
-            if (data.surgeModel !== undefined) {
-               setActiveSurge({
-                 multiplier: data.surgeMultiplier || 1.0,
-                 fee: data.surgeFixedAmount || 0,
-                 isFixed: data.surgeModel === 'fixed'
-               });
-            }
-          }
-        }
-      }, (err) => console.error("onSnapshot ERROR ride_requests:", err));
-      return () => unsub();
+    const paramEdit = searchParams.get("edit");
+    if (paramEdit !== editId) {
+      loadedEditIdRef.current = null;
+      setEditId(paramEdit);
     }
+  }, [searchParams]);
+
+  // Load existing ride once for ?edit=<rideId> (without clobbering user edits on subsequent snapshots)
+  useEffect(() => {
+    if (!editId) return;
+    const unsub = onSnapshot(doc(db, "ride_requests", editId), (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data();
+      const status = String(data.status || "");
+
+      // If a driver accepted while user was editing, hand off cleanly to live tracking
+      if (["accepted", "arrived", "in_progress", "awaiting_payment", "payment_pending", "awaiting_cash_confirm"].includes(status)) {
+        setCurrentRideId(editId);
+        setEditId(null);
+        loadedEditIdRef.current = null;
+        setStep("confirmed");
+        return;
+      }
+
+      if ((status === "pending" || status === "draft" || status === "offered") && loadedEditIdRef.current !== editId) {
+        loadedEditIdRef.current = editId;
+        setPickup(data.pickup || data.pickupAddress || "");
+        setDropoff(data.dropoff || data.dropoffAddress || "");
+        if (Number.isFinite(Number(data.pickupLat)) && Number.isFinite(Number(data.pickupLng))) {
+          setPickupCoords({ lat: Number(data.pickupLat), lng: Number(data.pickupLng) });
+        } else {
+          setPickupCoords(null);
+        }
+        if (Number.isFinite(Number(data.dropoffLat)) && Number.isFinite(Number(data.dropoffLng))) {
+          setDropoffCoords({ lat: Number(data.dropoffLat), lng: Number(data.dropoffLng) });
+        } else {
+          setDropoffCoords(null);
+        }
+        setStops(Array.isArray(data.stops) ? data.stops : []);
+        setComments(data.comments || "");
+        setSelectedCategory(normalizeVehicleCategoryId(data.carCategory || data.vehicleCategory || "standard"));
+        setIsPetFriendly(Boolean(data.isPetFriendly));
+        setIsPriority(Boolean(data.isPriority));
+        if (data.rideContext === "business" || data.rideContext === "personal") {
+          setRideContext(data.rideContext);
+        }
+        if (data.waitTolerance) setWaitTolerance(data.waitTolerance as any);
+        if (data.baseCalc) setFareEstimate(data.baseCalc);
+
+        if (data.surgeModel !== undefined) {
+          setActiveSurge({
+            multiplier: data.surgeMultiplier || 1.0,
+            fee: data.surgeFixedAmount || 0,
+            isFixed: data.surgeModel === 'fixed'
+          });
+        }
+      }
+    }, (err) => console.error("onSnapshot ERROR ride_requests:", err));
+    return () => unsub();
   }, [editId]);
 
   const [isDetecting, setIsDetecting] = useState(false);
@@ -780,11 +839,16 @@ export default function PassengerBooking() {
               type: "chat",
               channelId: "ride_chat_updates",
             })
-          }).catch(err => console.error("FCM API error:", err));
+          })
+            .then((res) => {
+              if (!res.ok) console.warn("Ride chat push returned status:", res.status);
+            })
+            .catch(err => console.error("FCM API error:", err));
         }
       }
     } catch (err) {
       console.error("Failed to send quick reply", err);
+      toast.error("Could not send reply. Please check your connection or block settings.");
     }
   };
 
@@ -845,30 +909,9 @@ export default function PassengerBooking() {
   // Map States
   const [mapCenter, setMapCenter] = useState(defaultCenter);
   const [mapZoom, setMapZoom] = useState(16);
-  const [pickupCoords, setPickupCoords] = useState<{lat: number, lng: number} | null>(() => {
-    try {
-      const saved = localStorage.getItem("passenger_temp_pickup_coords");
-      return saved ? JSON.parse(saved) : null;
-    } catch {
-      return null;
-    }
-  });
-  const [dropoffCoords, setDropoffCoords] = useState<{lat: number, lng: number} | null>(() => {
-    try {
-      const saved = localStorage.getItem("passenger_temp_dropoff_coords");
-      return saved ? JSON.parse(saved) : null;
-    } catch {
-      return null;
-    }
-  });
-  const [stops, setStops] = useState<{address: string, coords: {lat: number, lng: number} | null}[]>(() => {
-    try {
-      const saved = localStorage.getItem("passenger_temp_stops");
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [pickupCoords, setPickupCoords] = useState<{lat: number, lng: number} | null>(initialDraft.pickupCoords);
+  const [dropoffCoords, setDropoffCoords] = useState<{lat: number, lng: number} | null>(initialDraft.dropoffCoords);
+  const [stops, setStops] = useState<{address: string, coords: {lat: number, lng: number} | null}[]>(initialDraft.stops);
   const [routeLine, setRouteLine] = useState<{lat: number, lng: number}[]>([]);
 
   const clearBookingInputsAndState = () => {
@@ -879,18 +922,15 @@ export default function PassengerBooking() {
     setDropoffCoords(null);
     setStops([]);
     setCurrentRideId(null);
+    setEditId(null);
+    loadedEditIdRef.current = null;
     setAssignedDriverInfo(null);
     setDriverPos(null);
     setLiveEtaSeconds(null);
     setLiveEtaMins(null);
     setStep("details");
 
-    localStorage.removeItem("passenger_temp_pickup");
-    localStorage.removeItem("passenger_temp_dropoff");
-    localStorage.removeItem("passenger_temp_comments");
-    localStorage.removeItem("passenger_temp_pickup_coords");
-    localStorage.removeItem("passenger_temp_dropoff_coords");
-    localStorage.removeItem("passenger_temp_stops");
+    clearPassengerBookingDraft();
   };
 
   // Adjust map zooming dynamically on ride status change
@@ -905,54 +945,62 @@ export default function PassengerBooking() {
     }
   }, [assignedDriverInfo?.status, pickupCoords]);
 
-  // Synchronize passenger input states to localStorage to preserve state across tab switches
+  // Synchronize passenger draft inputs to localStorage ONLY while composing a fresh booking (never during active/edit/receipt rides)
+  const canPersistDraft = step === "details" && !currentRideId && !editId;
+
   useEffect(() => {
+    if (!canPersistDraft) return;
     if (pickup) {
-      localStorage.setItem("passenger_temp_pickup", pickup);
+      localStorage.setItem(PASSENGER_TEMP_KEYS.pickup, pickup);
     } else {
-      localStorage.removeItem("passenger_temp_pickup");
+      localStorage.removeItem(PASSENGER_TEMP_KEYS.pickup);
     }
-  }, [pickup]);
+  }, [pickup, canPersistDraft]);
 
   useEffect(() => {
+    if (!canPersistDraft) return;
     if (dropoff) {
-      localStorage.setItem("passenger_temp_dropoff", dropoff);
+      localStorage.setItem(PASSENGER_TEMP_KEYS.dropoff, dropoff);
     } else {
-      localStorage.removeItem("passenger_temp_dropoff");
+      localStorage.removeItem(PASSENGER_TEMP_KEYS.dropoff);
     }
-  }, [dropoff]);
+  }, [dropoff, canPersistDraft]);
 
   useEffect(() => {
+    if (!canPersistDraft) return;
     if (comments) {
-      localStorage.setItem("passenger_temp_comments", comments);
+      localStorage.setItem(PASSENGER_TEMP_KEYS.comments, comments);
     } else {
-      localStorage.removeItem("passenger_temp_comments");
+      localStorage.removeItem(PASSENGER_TEMP_KEYS.comments);
     }
-  }, [comments]);
+  }, [comments, canPersistDraft]);
 
   useEffect(() => {
+    if (!canPersistDraft) return;
     if (pickupCoords) {
-      localStorage.setItem("passenger_temp_pickup_coords", JSON.stringify(pickupCoords));
+      localStorage.setItem(PASSENGER_TEMP_KEYS.pickupCoords, JSON.stringify(pickupCoords));
     } else {
-      localStorage.removeItem("passenger_temp_pickup_coords");
+      localStorage.removeItem(PASSENGER_TEMP_KEYS.pickupCoords);
     }
-  }, [pickupCoords]);
+  }, [pickupCoords, canPersistDraft]);
 
   useEffect(() => {
+    if (!canPersistDraft) return;
     if (dropoffCoords) {
-      localStorage.setItem("passenger_temp_dropoff_coords", JSON.stringify(dropoffCoords));
+      localStorage.setItem(PASSENGER_TEMP_KEYS.dropoffCoords, JSON.stringify(dropoffCoords));
     } else {
-      localStorage.removeItem("passenger_temp_dropoff_coords");
+      localStorage.removeItem(PASSENGER_TEMP_KEYS.dropoffCoords);
     }
-  }, [dropoffCoords]);
+  }, [dropoffCoords, canPersistDraft]);
 
   useEffect(() => {
+    if (!canPersistDraft) return;
     if (stops && stops.length > 0) {
-      localStorage.setItem("passenger_temp_stops", JSON.stringify(stops));
+      localStorage.setItem(PASSENGER_TEMP_KEYS.stops, JSON.stringify(stops));
     } else {
-      localStorage.removeItem("passenger_temp_stops");
+      localStorage.removeItem(PASSENGER_TEMP_KEYS.stops);
     }
-  }, [stops]);
+  }, [stops, canPersistDraft]);
 
   // Long press to drag markers
   const [draggablePin, setDraggablePin] = useState<string | null>(null);
@@ -975,51 +1023,98 @@ export default function PassengerBooking() {
     }
   };
 
-  // Resolve URL parameters
+  // Resolve URL parameters (?pickup, ?dropoff, optional coords) with strict precedence over localStorage
   useEffect(() => {
-    if (isLoaded && window.google && window.google.maps) {
-      let resolvedPickup = false;
-      let resolvedDropoff = false;
+    if (editId || currentRideId) return;
+    const initialPickup = searchParams.get("pickup")?.trim() || "";
+    const initialDropoff = searchParams.get("dropoff")?.trim() || "";
+    const initialComments = searchParams.get("comments")?.trim() || "";
+    const paramPickupCoords = parseLatLngParam(searchParams.get("pickupLat"), searchParams.get("pickupLng"));
+    const paramDropoffCoords = parseLatLngParam(searchParams.get("dropoffLat"), searchParams.get("dropoffLng"));
 
-      const resolveAddresses = async () => {
-        const geocoder = new window.google.maps.Geocoder();
-        const initialPickup = searchParams.get("pickup");
-        const initialDropoff = searchParams.get("dropoff");
+    if (!initialPickup && !initialDropoff) return;
 
-        if (initialPickup && !pickupCoords) {
-           try {
-             const res = await geocoder.geocode({ address: initialPickup, componentRestrictions: { country: "GB" } });
-             if (res.results && res.results.length > 0) {
-               const loc = res.results[0].geometry.location;
-               setPickupCoords({ lat: loc.lat(), lng: loc.lng() });
-               resolvedPickup = true;
-             }
-           } catch(e) { console.error(e); }
-        } else if (pickupCoords) {
-           resolvedPickup = true;
-        }
+    const routeKey = [
+      initialPickup,
+      initialDropoff,
+      initialComments,
+      paramPickupCoords ? `${paramPickupCoords.lat},${paramPickupCoords.lng}` : "",
+      paramDropoffCoords ? `${paramDropoffCoords.lat},${paramDropoffCoords.lng}` : "",
+    ].join("|");
 
-        if (initialDropoff && !dropoffCoords) {
-           try {
-             const res = await geocoder.geocode({ address: initialDropoff, componentRestrictions: { country: "GB" } });
-             if (res.results && res.results.length > 0) {
-               const loc = res.results[0].geometry.location;
-               setDropoffCoords({ lat: loc.lat(), lng: loc.lng() });
-               resolvedDropoff = true;
-             }
-           } catch(e) { console.error(e); }
-        } else if (dropoffCoords) {
-           resolvedDropoff = true;
-        }
-        
-        if (resolvedPickup && resolvedDropoff && initialPickup && initialDropoff && detailsView === "address") {
-           setDetailsView("vehicle");
-        }
-      };
+    const needsGeocode =
+      (Boolean(initialPickup) && !paramPickupCoords) ||
+      (Boolean(initialDropoff) && !paramDropoffCoords);
 
-      resolveAddresses();
+    if (needsGeocode && (!isLoaded || !window.google || !window.google.maps)) {
+      // Apply text fields right away while Maps loads; geocoding will run once isLoaded turns true
+      setPickup(initialPickup);
+      setDropoff(initialDropoff);
+      setComments(initialComments);
+      setStops([]);
+      if (paramPickupCoords) setPickupCoords(paramPickupCoords);
+      else setPickupCoords(null);
+      if (paramDropoffCoords) setDropoffCoords(paramDropoffCoords);
+      else setDropoffCoords(null);
+      return;
     }
-  }, [isLoaded, searchParams]);
+
+    if (lastResolvedUrlRouteRef.current === routeKey) return;
+    lastResolvedUrlRouteRef.current = routeKey;
+
+    let cancelled = false;
+    const resolveAddresses = async () => {
+      let resolvedPickup: { lat: number; lng: number } | null = paramPickupCoords;
+      let resolvedDropoff: { lat: number; lng: number } | null = paramDropoffCoords;
+
+      setPickup(initialPickup);
+      setDropoff(initialDropoff);
+      setComments(initialComments);
+      setStops([]);
+
+      const geocoder =
+        isLoaded && window.google && window.google.maps
+          ? new window.google.maps.Geocoder()
+          : null;
+
+      if (initialPickup && !resolvedPickup && geocoder) {
+        try {
+          const res = await geocoder.geocode({ address: initialPickup, componentRestrictions: { country: "GB" } });
+          if (res.results && res.results.length > 0) {
+            const loc = res.results[0].geometry.location;
+            resolvedPickup = { lat: loc.lat(), lng: loc.lng() };
+          }
+        } catch (e) {
+          console.error("Failed to geocode URL pickup:", e);
+        }
+      }
+
+      if (initialDropoff && !resolvedDropoff && geocoder) {
+        try {
+          const res = await geocoder.geocode({ address: initialDropoff, componentRestrictions: { country: "GB" } });
+          if (res.results && res.results.length > 0) {
+            const loc = res.results[0].geometry.location;
+            resolvedDropoff = { lat: loc.lat(), lng: loc.lng() };
+          }
+        } catch (e) {
+          console.error("Failed to geocode URL dropoff:", e);
+        }
+      }
+
+      if (cancelled) return;
+      setPickupCoords(initialPickup ? resolvedPickup : null);
+      setDropoffCoords(initialDropoff ? resolvedDropoff : null);
+
+      if (resolvedPickup && resolvedDropoff && initialPickup && initialDropoff && detailsView === "address") {
+        setDetailsView("vehicle");
+      }
+    };
+
+    resolveAddresses();
+    return () => {
+      cancelled = true;
+    };
+  }, [isLoaded, searchParams, editId, currentRideId]);
 
   useEffect(() => {
     if (mapCenter && map && step === "details") {
@@ -2174,7 +2269,8 @@ export default function PassengerBooking() {
     
     const q = query(
       collection(db, "ride_requests", currentRideId, "chat"),
-      orderBy("createdAt", "asc")
+      orderBy("createdAt", "asc"),
+      limit(100)
     );
     
     const unsub = onSnapshot(q, (snapshot) => {
@@ -2328,6 +2424,14 @@ export default function PassengerBooking() {
          }
          setHasModifiedRouteByUser(false);
          setCurrentRideId(activeId);
+         clearPassengerBookingDraft();
+         if (editId) {
+           setEditId(null);
+           loadedEditIdRef.current = null;
+           const nextParams = new URLSearchParams(searchParams);
+           nextParams.delete("edit");
+           setSearchParams(nextParams, { replace: true });
+         }
          if (isUpdatingActiveRide) {
            const summaryMsg =
              updatedData.editSummary || "Your driver has been notified of the updated route and fare.";
@@ -2375,6 +2479,7 @@ export default function PassengerBooking() {
          if (typeof createdData.fareEstimate === "number" && createdData.fareEstimate > 0) {
            setServerLockedFareEstimate(createdData.fareEstimate);
          }
+         clearPassengerBookingDraft();
          setCurrentRideId(createdData.rideId);
       }
     } catch (err: any) {
@@ -2661,12 +2766,16 @@ export default function PassengerBooking() {
               type: "chat",
               channelId: "ride_chat_updates",
             })
-          }).catch(err => console.error("FCM API error:", err));
+          })
+            .then((res) => {
+              if (!res.ok) console.warn("Ride chat push returned status:", res.status);
+            })
+            .catch(err => console.error("FCM API error:", err));
         }
       }
     } catch (err) {
       console.error(err);
-      toast.error("Failed to send");
+      toast.error("Failed to send message");
     }
   };
 
@@ -2996,12 +3105,7 @@ export default function PassengerBooking() {
           hasTriggeredTipModalRef.current = false;
           setShowTipModal(false);
           // Clear cached search variables
-          localStorage.removeItem("passenger_temp_pickup");
-          localStorage.removeItem("passenger_temp_dropoff");
-          localStorage.removeItem("passenger_temp_comments");
-          localStorage.removeItem("passenger_temp_pickup_coords");
-          localStorage.removeItem("passenger_temp_dropoff_coords");
-          localStorage.removeItem("passenger_temp_stops");
+          clearPassengerBookingDraft();
         }
         if (data.status === 'cancelled') {
           clearBookingInputsAndState();
@@ -3016,12 +3120,7 @@ export default function PassengerBooking() {
           lastSoundStatusRef.current = null;
           hasTriggeredTipModalRef.current = false;
           setShowTipModal(false);
-          localStorage.removeItem("passenger_temp_pickup");
-          localStorage.removeItem("passenger_temp_dropoff");
-          localStorage.removeItem("passenger_temp_comments");
-          localStorage.removeItem("passenger_temp_pickup_coords");
-          localStorage.removeItem("passenger_temp_dropoff_coords");
-          localStorage.removeItem("passenger_temp_stops");
+          clearPassengerBookingDraft();
           toast.warning("This ride was ended as abandoned. Any applicable fee is shown on your receipt.");
         }
       }
@@ -3095,13 +3194,17 @@ export default function PassengerBooking() {
             lastLocationSyncRef.current = now;
             lastSyncCoordsRef.current = { lat: latitude, lng: longitude };
             try {
-              await setDoc(doc(db, "live_tracking", user.uid), {
-                passengerId: user.uid,
-                lat: latitude,
-                lng: longitude,
-                updatedAt: serverTimestamp(),
-                isPassenger: true
-              }, { merge: true });
+              const passengerTrackingDocId = buildPassengerLiveTrackingDocId(currentRideId);
+              if (passengerTrackingDocId) {
+                await setDoc(doc(db, "live_tracking", passengerTrackingDocId), {
+                  rideId: currentRideId,
+                  passengerId: user.uid,
+                  lat: latitude,
+                  lng: longitude,
+                  updatedAt: serverTimestamp(),
+                  isPassenger: true
+                }, { merge: true });
+              }
             } catch (err) {
               console.error("Failed to sync passenger location:", err);
             }
@@ -5920,12 +6023,14 @@ export default function PassengerBooking() {
                       setIsSubmittingReview(false);
                       setPickup("");
                       setDropoff("");
+                      setComments("");
                       setPickupCoords(null);
                       setDropoffCoords(null);
                       setDistanceMiles(0);
                       setStops([]);
                       setRouteLine([]);
                       setLiveRouteLine([]);
+                      clearPassengerBookingDraft();
                       navigate("/my-rides", { replace: true, state: { tab: "completed" } });
                     }}
                     disabled={isSubmittingReview}

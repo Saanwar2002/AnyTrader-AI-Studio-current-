@@ -12,6 +12,7 @@ import {
   Car,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useAdminCapabilities } from "../../lib/adminCapabilities";
 
 type TicketFilter = "all" | "open" | "investigating" | "resolved";
 
@@ -37,6 +38,7 @@ function formatTicketTime(val: any): string {
 }
 
 export default function SupportTickets() {
+  const { canMutate, isReadOnly } = useAdminCapabilities();
   const [tickets, setTickets] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<TicketFilter>("all");
@@ -78,6 +80,10 @@ export default function SupportTickets() {
   }, [tickets, filter, searchTerm]);
 
   const handleUpdateTicket = async (ticketId: string, nextStatus: "open" | "investigating" | "resolved") => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot modify support tickets.");
+      return;
+    }
     setUpdatingId(ticketId);
     try {
       const patch: Record<string, any> = {
@@ -232,19 +238,20 @@ export default function SupportTickets() {
                 <div className="pt-2 border-t border-slate-200 space-y-2">
                   <textarea
                     rows={2}
+                    disabled={!canMutate}
                     value={noteVal}
                     onChange={(e) =>
                       setNotesDraft((prev) => ({ ...prev, [ticket.id]: e.target.value }))
                     }
-                    placeholder="Add internal resolution note..."
-                    className="w-full px-3 py-2 text-xs text-black bg-white border border-black rounded-lg focus:outline-none"
+                    placeholder={isReadOnly ? "Read-only admin: notes locked" : "Add internal resolution note..."}
+                    className="w-full px-3 py-2 text-xs text-black bg-white border border-black rounded-lg focus:outline-none disabled:bg-slate-100"
                   />
                   <div className="flex items-center justify-end gap-2 flex-wrap">
                     {status !== "investigating" && status !== "resolved" && (
                       <button
                         onClick={() => handleUpdateTicket(ticket.id, "investigating")}
-                        disabled={updatingId === ticket.id}
-                        className="px-3 py-1.5 bg-blue-100 text-black border border-black rounded-lg text-xs font-bold hover:bg-blue-200"
+                        disabled={!canMutate || updatingId === ticket.id}
+                        className="px-3 py-1.5 bg-blue-100 text-black border border-black rounded-lg text-xs font-bold hover:bg-blue-200 disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         {updatingId === ticket.id ? "Saving..." : "Mark Investigating"}
                       </button>
@@ -252,16 +259,16 @@ export default function SupportTickets() {
                     {status !== "resolved" ? (
                       <button
                         onClick={() => handleUpdateTicket(ticket.id, "resolved")}
-                        disabled={updatingId === ticket.id}
-                        className="px-3 py-1.5 bg-black text-white border border-black rounded-lg text-xs font-bold hover:bg-slate-800"
+                        disabled={!canMutate || updatingId === ticket.id}
+                        className="px-3 py-1.5 bg-black text-white border border-black rounded-lg text-xs font-bold hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         {updatingId === ticket.id ? "Saving..." : "Mark Resolved"}
                       </button>
                     ) : (
                       <button
                         onClick={() => handleUpdateTicket(ticket.id, "open")}
-                        disabled={updatingId === ticket.id}
-                        className="px-3 py-1.5 bg-white text-black border border-black rounded-lg text-xs font-bold hover:bg-slate-100"
+                        disabled={!canMutate || updatingId === ticket.id}
+                        className="px-3 py-1.5 bg-white text-black border border-black rounded-lg text-xs font-bold hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed"
                       >
                         Reopen Ticket
                       </button>

@@ -408,15 +408,6 @@ export default function GothamHousingPortal() {
           priceId: "price_gotham_saas",
           tierName: plan.tierName,
           mode: "subscription",
-          price_data: {
-            currency: "gbp",
-            unit_amount: Math.round(plan.monthlyFee * 100),
-            recurring: { interval: "month" },
-            product_data: {
-              name: `Gotham B2B SaaS (${plan.tierName})`,
-              description: `Metered licensing for ${targetDoors.toLocaleString()} housing doors. Regulatory & Awaab's Law SLA compliance.`,
-            },
-          },
           successUrl: `${window.location.origin}/gotham-portal?gotham_saas=success`,
           cancelUrl: `${window.location.origin}/gotham-portal`,
           metadata: {
@@ -581,7 +572,18 @@ export default function GothamHousingPortal() {
     const linkedEstate = estates.find((e) => e.id === ticket.propertyId);
     setDispatchingTicketId(ticket.id);
     try {
-      const postcode = linkedEstate?.postcode || ticket.postcode || "";
+      const postcode = String(
+        linkedEstate?.postcode || ticket.postcode || (profile as any)?.postcode || ""
+      )
+        .trim()
+        .toUpperCase();
+      if (postcode.length < 2) {
+        toast.error(
+          `Please add a valid UK postcode to ${ticket.estateName} before dispatching a repair job.`
+        );
+        return;
+      }
+
       let lat = linkedEstate?.lat;
       let lng = linkedEstate?.lng;
       let city = linkedEstate?.city || "";
@@ -608,6 +610,7 @@ export default function GothamHousingPortal() {
             .join(" | ")
         : "";
 
+      const resolvedPropertyId = linkedEstate?.id || ticket.propertyId || undefined;
       const created = await createJobViaCommand({
         user,
         payload: {
@@ -620,19 +623,28 @@ export default function GothamHousingPortal() {
           ]
             .filter(Boolean)
             .join("\n\n"),
-          location: linkedEstate?.addressLine1 || ticket.estateName,
-          postcode: postcode || undefined,
-          city: city || undefined,
-          lat,
-          lng,
+          address: linkedEstate?.addressLine1 || ticket.estateName,
+          postcode,
+          ...(city ? { city } : {}),
+          ...(typeof lat === "number" && typeof lng === "number"
+            ? { location: { lat, lng } }
+            : {}),
           urgency: ticket.urgency === "emergency" ? "emergency" : ticket.urgency === "urgent" ? "urgent" : "standard",
           isEmergency: ticket.urgency === "emergency",
           budget: 0,
-          propertyId: linkedEstate?.id || ticket.propertyId,
-          propertyPassportId: linkedEstate?.id || ticket.propertyId,
-          propertyName: ticket.estateName,
-          fromPropertyPassport: Boolean(linkedEstate),
+          ...(resolvedPropertyId
+            ? {
+                propertyId: resolvedPropertyId,
+                linkedPropertyId: resolvedPropertyId,
+                propertyPassportId: resolvedPropertyId,
+              }
+            : {}),
           tenantIssueId: ticket.id,
+          metadata: {
+            propertyName: ticket.estateName,
+            fromPropertyPassport: Boolean(linkedEstate),
+            tenantIssueId: ticket.id,
+          },
         },
       });
 

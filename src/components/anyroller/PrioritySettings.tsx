@@ -7,6 +7,7 @@ import {
   ShieldCheck, ArrowRight, UserPlus, Zap, ToggleRight, 
   Settings2, Activity, Save, AlertTriangle, ArrowUpCircle
 } from "lucide-react";
+import { useAdminCapabilities } from "../../lib/adminCapabilities";
 
 // Fallback configuration state
 const initialConfig = {
@@ -21,6 +22,7 @@ const initialConfig = {
 };
 
 const PrioritySettings = () => {
+  const { canMutate, isReadOnly } = useAdminCapabilities();
   const [config, setConfig] = useState(initialConfig);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
@@ -55,6 +57,10 @@ const PrioritySettings = () => {
   }, []);
 
   const handleSave = async () => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot modify trust & fairness rules.");
+      return;
+    }
     setIsSaving(true);
     try {
       await setDoc(
@@ -103,11 +109,11 @@ const PrioritySettings = () => {
         
         <button 
           onClick={handleSave}
-          disabled={isSaving}
-          className="flex items-center justify-center gap-2 bg-black text-white px-6 py-2.5 rounded-lg text-sm font-bold shadow-[0_4px_0_rgb(100,100,100)] active:translate-y-[4px] active:shadow-none transition-all disabled:opacity-50"
+          disabled={isSaving || !canMutate}
+          className="flex items-center justify-center gap-2 bg-black text-white px-6 py-2.5 rounded-lg text-sm font-bold shadow-[0_4px_0_rgb(100,100,100)] active:translate-y-[4px] active:shadow-none transition-all disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {isSaving ? <Activity className="animate-spin" size={18} /> : <Save size={18} />}
-          {isSaving ? "Saving..." : "Save Configuration"}
+          {isReadOnly ? "Read-Only Mode" : isSaving ? "Saving..." : "Save Configuration"}
         </button>
       </div>
 

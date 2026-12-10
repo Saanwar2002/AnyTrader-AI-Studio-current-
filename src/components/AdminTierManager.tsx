@@ -4,6 +4,7 @@ import { Loader2, Plus, Trash2, Save, AlertCircle, Edit2, X, Check } from "lucid
 import { motion, AnimatePresence } from "motion/react";
 import { toast } from "sonner";
 import { cn } from "@/src/lib/utils";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 const formatCommissionPercent = (decimalRate: unknown): number => {
   const num = Number(decimalRate) || 0;
@@ -40,6 +41,7 @@ interface AdminTierManagerProps {
 }
 
 export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps) {
+  const { canSuperAdmin, label: adminTierLabel } = useAdminCapabilities();
   const [config, setConfig] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -61,6 +63,10 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
   }, []);
 
   const handleTierUpdate = () => {
+    if (!canSuperAdmin) {
+      toast.error("Super Admin permissions required to modify pricing tiers.");
+      return;
+    }
     if (!editing) return;
     
     setConfig((prev: any) => {
@@ -73,10 +79,18 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
   };
 
   const handleDeleteTier = (model: string, tierKey: string) => {
+    if (!canSuperAdmin) {
+      toast.error("Super Admin permissions required to modify pricing tiers.");
+      return;
+    }
     setPendingDeleteTier({ model, tierKey });
   };
 
   const confirmDeleteTier = () => {
+    if (!canSuperAdmin) {
+      toast.error("Super Admin permissions required to modify pricing tiers.");
+      return;
+    }
     if (!pendingDeleteTier) return;
     const { model, tierKey } = pendingDeleteTier;
     setPendingDeleteTier(null);
@@ -90,6 +104,10 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
   };
 
   const handleAddTier = (model: string) => {
+    if (!canSuperAdmin) {
+      toast.error("Super Admin permissions required to modify pricing tiers.");
+      return;
+    }
     setNewTierKeyInput("");
     setPendingAddTierModel(model);
   };
@@ -145,6 +163,10 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
   };
 
   const handleSave = async () => {
+    if (!canSuperAdmin) {
+      toast.error("Super Admin permissions required to deploy pricing tiers.");
+      return;
+    }
     setSaving(true);
     try {
       const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : "";
@@ -257,7 +279,12 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
           The global tier configuration has not been initialized yet. Click the button below to create the initial configuration with canonical platform tiers.
         </p>
         <button 
+          disabled={!canSuperAdmin}
           onClick={async () => {
+            if (!canSuperAdmin) {
+              toast.error("Super Admin permissions required to initialize canonical tiers.");
+              return;
+            }
             const initialConfig = {
               commissionCapGbp: 250,
               providerModels: {
@@ -324,7 +351,7 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
             setConfig(initialConfig);
             await setDoc(doc(db, "platform_config", "global_tiers"), initialConfig);
           }}
-          className="bg-blue-600 text-white px-8 py-3 rounded-xl font-bold hover:bg-blue-700"
+          className="bg-blue-600 text-white px-8 py-3 rounded-xl font-bold hover:bg-blue-700 disabled:opacity-50"
         >
           Initialize Canonical Tiers
         </button>
@@ -334,6 +361,13 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
 
   return (
     <div className="space-y-8">
+      {!canSuperAdmin && (
+        <div className="bg-amber-50 border border-black rounded-xl p-4 flex items-center justify-between gap-3">
+          <p className="text-xs font-bold text-black">
+            View-Only Pricing Mode ({adminTierLabel}) — Super Admin privileges are required to edit or deploy global pricing tiers.
+          </p>
+        </div>
+      )}
       {Object.entries(config.providerModels || {})
         .filter(([model]) => !modelsToShow || modelsToShow.includes(model))
         .map(([model, modelData]: [string, any]) => (
@@ -350,12 +384,14 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
                   type="number"
                   min={0}
                   step={10}
+                  disabled={!canSuperAdmin}
                   value={
                     modelData?.commissionCapGbp ??
                     config?.commissionCapGbp ??
                     250
                   }
                   onChange={(e) => {
+                    if (!canSuperAdmin) return;
                     const val = parseFloat(e.target.value);
                     const nextCap = Number.isFinite(val) && val >= 0 ? val : 0;
                     setConfig((prev: any) => ({
@@ -371,7 +407,7 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
                     }));
                     setHasUnsavedChanges(true);
                   }}
-                  className="w-24 px-2.5 py-1.5 rounded-lg border border-black bg-slate-50 text-sm font-bold text-black text-right"
+                  className="w-24 px-2.5 py-1.5 rounded-lg border border-black bg-slate-50 text-sm font-bold text-black text-right disabled:opacity-50"
                 />
               </div>
             )}
@@ -558,16 +594,24 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
                     </div>
                     <div className="flex gap-2 transition-opacity">
                       <button 
-                        onClick={() => setEditing({ model, tierKey, data: { ...tier } })}
-                        className="p-1.5 bg-white text-blue-600 hover:bg-blue-50 rounded-lg transition-colors border border-black shadow-sm"
-                        title="Edit Tier"
+                        disabled={!canSuperAdmin}
+                        onClick={() => {
+                          if (!canSuperAdmin) {
+                            toast.error("Super Admin permissions required to modify pricing tiers.");
+                            return;
+                          }
+                          setEditing({ model, tierKey, data: { ...tier } });
+                        }}
+                        className="p-1.5 bg-white text-blue-600 hover:bg-blue-50 rounded-lg transition-colors border border-black shadow-sm disabled:opacity-40"
+                        title={canSuperAdmin ? "Edit Tier" : "Super Admin required"}
                       >
                         <Edit2 className="w-4 h-4" />
                       </button>
                       <button 
+                        disabled={!canSuperAdmin}
                         onClick={() => handleDeleteTier(model, tierKey)}
-                        className="p-1.5 bg-white text-red-600 hover:bg-red-50 rounded-lg transition-colors border border-black shadow-sm"
-                        title="Delete Tier"
+                        className="p-1.5 bg-white text-red-600 hover:bg-red-50 rounded-lg transition-colors border border-black shadow-sm disabled:opacity-40"
+                        title={canSuperAdmin ? "Delete Tier" : "Super Admin required"}
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -639,8 +683,9 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
               );
             })}
             <button 
+              disabled={!canSuperAdmin}
               onClick={() => handleAddTier(model)}
-              className="flex flex-col items-center justify-center border-2 border-dashed border-black bg-slate-50/50 rounded-[24px] hover:bg-slate-50 hover:border-black hover:shadow-inner text-slate-400 hover:text-slate-600 p-6 min-h-[420px] transition-all group"
+              className="flex flex-col items-center justify-center border-2 border-dashed border-black bg-slate-50/50 rounded-[24px] hover:bg-slate-50 hover:border-black hover:shadow-inner text-slate-400 hover:text-slate-600 p-6 min-h-[420px] transition-all group disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <div className="w-12 h-12 bg-white rounded-full shadow-sm border border-black flex items-center justify-center mb-4 group-hover:scale-110 transition-transform">
                 <Plus className="w-5 h-5" />
@@ -668,7 +713,7 @@ export default function AdminTierManager({ modelsToShow }: AdminTierManagerProps
               </div>
               <button 
                 onClick={handleSave}
-                disabled={saving || editing !== null}
+                disabled={saving || editing !== null || !canSuperAdmin}
                 className="ml-4 flex items-center gap-2 bg-white text-orange-600 px-5 py-2 rounded-full font-bold shadow-sm hover:bg-orange-50 disabled:opacity-50 transition-all active:scale-95 whitespace-nowrap"
               >
                 {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}

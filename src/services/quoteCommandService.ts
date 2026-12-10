@@ -25,6 +25,13 @@ export interface BaseQuoteCommandOptions {
   idempotencyKey?: string;
 }
 
+export type QuoteScopeInput =
+  | "labor_only"
+  | "materials_included"
+  | "materials_only"
+  | "custom"
+  | "full_project";
+
 export interface CreateQuoteOptions extends BaseQuoteCommandOptions {
   payload: {
     amount: number;
@@ -39,13 +46,14 @@ export interface CreateQuoteOptions extends BaseQuoteCommandOptions {
     isEmergency?: boolean;
     paymentPreference?: "fixed_price" | "hourly" | "daily" | "milestone" | "negotiable";
     paymentTrack?: "quick" | "project";
-    quoteScope?: "labor_only" | "materials_included" | "custom" | "full_project";
+    quoteScope?: QuoteScopeInput;
     depositTerm?: string;
     guaranteeTerm?: string;
     partsWarranty?: string;
     milestones?: Array<{ id?: string; title: string; amount: number; description?: string }>;
     materialsIncluded?: boolean;
     materialsBreakdown?: Array<Record<string, any>>;
+    lineItems?: Array<Record<string, any>>;
     attachments?: string[];
     metadata?: Record<string, any>;
   };
@@ -61,13 +69,20 @@ export interface UpdateQuoteOptions extends BaseQuoteCommandOptions {
     estimatedDays?: number | null;
     startDate?: string | null;
     startDateType?: "immediate" | "flexible" | "specific";
+    isImmediateStart?: boolean;
     expiryDate?: string | null;
     paymentPreference?: "fixed_price" | "hourly" | "daily" | "milestone" | "negotiable";
     paymentTrack?: "quick" | "project";
-    quoteScope?: "labor_only" | "materials_included" | "custom" | "full_project";
+    quoteScope?: QuoteScopeInput;
+    depositTerm?: string;
+    guaranteeTerm?: string;
+    partsWarranty?: string;
     milestones?: Array<{ id?: string; title: string; amount: number; description?: string }>;
     materialsIncluded?: boolean;
     materialsBreakdown?: Array<Record<string, any>>;
+    lineItems?: Array<Record<string, any>>;
+    materialsFinalized?: boolean;
+    materialList?: Array<any>;
     attachments?: string[];
     metadata?: Record<string, any>;
   };
@@ -98,12 +113,45 @@ export interface RespondToRequoteOptions extends BaseQuoteCommandOptions {
     estimatedDuration?: string;
     estimatedDays?: number | null;
     startDate?: string | null;
+    startDateType?: "immediate" | "flexible" | "specific";
+    isImmediateStart?: boolean;
+    expiryDate?: string | null;
+    paymentPreference?: "fixed_price" | "hourly" | "daily" | "milestone" | "negotiable";
+    paymentTrack?: "quick" | "project";
+    quoteScope?: QuoteScopeInput;
+    depositTerm?: string;
+    guaranteeTerm?: string;
+    partsWarranty?: string;
     milestones?: Array<{ id?: string; title: string; amount: number; description?: string }>;
     materialsIncluded?: boolean;
     materialsBreakdown?: Array<Record<string, any>>;
+    lineItems?: Array<Record<string, any>>;
     attachments?: string[];
     metadata?: Record<string, any>;
   };
+}
+
+export interface ProposeVariationOptions extends BaseQuoteCommandOptions {
+  quoteId: string;
+  payload: {
+    newAmount: number;
+    reason: string;
+    quoteScope?: QuoteScopeInput;
+    paymentPreference?: "fixed_price" | "hourly" | "daily" | "milestone" | "negotiable";
+    estimatedDuration?: string;
+    lineItems?: Array<Record<string, any>>;
+  };
+}
+
+export interface ApproveVariationOptions extends BaseQuoteCommandOptions {
+  quoteId: string;
+  variationId: string;
+}
+
+export interface RejectVariationOptions extends BaseQuoteCommandOptions {
+  quoteId: string;
+  variationId: string;
+  reason?: string;
 }
 
 /**
@@ -274,6 +322,58 @@ export async function respondToRequoteViaCommand(options: RespondToRequoteOption
       jobId,
       quoteId,
       ...payload,
+    },
+    idempotencyKey
+  );
+}
+
+/**
+ * 7. ProposeVariation (Mid-Job Price / Scope Change Order)
+ */
+export async function proposeVariationViaCommand(options: ProposeVariationOptions): Promise<QuoteCommandResult> {
+  const { user, jobId, quoteId, payload, idempotencyKey } = options;
+  return dispatchQuoteCommand(
+    user,
+    "ProposeVariation",
+    {
+      jobId,
+      quoteId,
+      ...payload,
+    },
+    idempotencyKey
+  );
+}
+
+/**
+ * 8. ApproveVariation (Homeowner approves pending mid-job variation & reconciles milestones)
+ */
+export async function approveVariationViaCommand(options: ApproveVariationOptions): Promise<QuoteCommandResult> {
+  const { user, jobId, quoteId, variationId, idempotencyKey } = options;
+  return dispatchQuoteCommand(
+    user,
+    "ApproveVariation",
+    {
+      jobId,
+      quoteId,
+      variationId,
+    },
+    idempotencyKey
+  );
+}
+
+/**
+ * 9. RejectVariation (Homeowner declines or Trader withdraws pending mid-job variation)
+ */
+export async function rejectVariationViaCommand(options: RejectVariationOptions): Promise<QuoteCommandResult> {
+  const { user, jobId, quoteId, variationId, reason, idempotencyKey } = options;
+  return dispatchQuoteCommand(
+    user,
+    "RejectVariation",
+    {
+      jobId,
+      quoteId,
+      variationId,
+      ...(reason ? { reason } : {}),
     },
     idempotencyKey
   );

@@ -22,8 +22,10 @@ import {
   computeUnifiedFarePreview,
   resolveVehicleMultipliers,
 } from "../../lib/anyrollerVehicleAndFare";
+import { useAdminCapabilities } from "../../lib/adminCapabilities";
 
 const PricingFares = () => {
+  const { canMutate, isReadOnly } = useAdminCapabilities();
   const [globalConfig, setGlobalConfig] = useState({
     baseFare: 3.50,
     distanceRate: 1.30,
@@ -157,6 +159,10 @@ const PricingFares = () => {
   }, []);
 
   const handleSave = async () => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot publish pricing changes.");
+      return;
+    }
     setIsSaving(true);
     try {
       const clampedMaxTip = Math.min(50, Math.max(0, Number(globalConfig.maxTipGbp) || 0));
@@ -316,15 +322,15 @@ const PricingFares = () => {
 
         <button
           onClick={handleSave}
-          disabled={isSaving || !hasChanges}
+          disabled={isSaving || !hasChanges || !canMutate}
           className={`flex items-center justify-center gap-2 px-6 py-2.5 rounded-lg text-sm font-bold transition-all ${
-            (!hasChanges || isSaving)
+            (!hasChanges || isSaving || !canMutate)
               ? 'bg-gray-200 text-gray-500 border border-black/30 shadow-none cursor-not-allowed'
               : 'bg-black text-white border border-black shadow-[0_4px_0_rgb(100,100,100)] active:translate-y-[4px] active:shadow-none'
           }`}
         >
           {isSaving ? <Activity className="animate-spin" size={18} /> : <Save size={18} />}
-          {isSaving ? "Syncing to Firebase..." : "Publish Rates"}
+          {isReadOnly ? "Read-Only Mode" : isSaving ? "Syncing to Firebase..." : "Publish Rates"}
         </button>
       </div>
 

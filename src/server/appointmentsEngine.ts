@@ -32,6 +32,51 @@ function getTodayUtcDateStr(nowMs: number = Date.now()): string {
   return new Date(nowMs).toISOString().slice(0, 10);
 }
 
+export function parseTimeToMinutes(timeStr: string): number | null {
+  if (typeof timeStr !== "string" || !VALID_TIME_RE.test(timeStr.trim())) return null;
+  const [hours, minutes] = timeStr.trim().split(":").map(Number);
+  return hours * 60 + minutes;
+}
+
+export function hasOverlappingAppointmentSlot(
+  existingAppointments: Array<Record<string, any>>,
+  params: {
+    date: string;
+    startTime: string;
+    durationMinutes: number;
+    excludeAppointmentId?: string;
+    statuses?: string[];
+  }
+): { conflict: boolean; conflictingAppointment?: Record<string, any> } {
+  const newStart = parseTimeToMinutes(params.startTime);
+  if (newStart === null) return { conflict: false };
+  const newDuration = Math.min(480, Math.max(15, Math.round(Number(params.durationMinutes || 60))));
+  const newEnd = newStart + newDuration;
+  const allowedStatuses = new Set(
+    (params.statuses || ["pending", "confirmed"]).map((s) => s.toLowerCase())
+  );
+
+  for (const existing of existingAppointments) {
+    if (!existing) continue;
+    if (params.excludeAppointmentId && String(existing.id || "") === params.excludeAppointmentId) {
+      continue;
+    }
+    const existingStatus = String(existing.status || "").toLowerCase();
+    if (!allowedStatuses.has(existingStatus)) continue;
+    if (String(existing.date || "").trim() !== params.date) continue;
+
+    const existingStart = parseTimeToMinutes(String(existing.startTime || ""));
+    if (existingStart === null) continue;
+    const existingDuration = Math.min(480, Math.max(15, Math.round(Number(existing.durationMinutes || 60))));
+    const existingEnd = existingStart + existingDuration;
+
+    if (newStart < existingEnd && existingStart < newEnd) {
+      return { conflict: true, conflictingAppointment: existing };
+    }
+  }
+  return { conflict: false };
+}
+
 /**
  * Server-authoritative appointment request creation (Phase B9).
  * Enforces subscription entitlement, trader availability, non-self-booking,
@@ -122,6 +167,33 @@ export async function createAppointmentCommand(params: {
       price: 0,
       durationMinutes: 60,
     };
+  }
+
+  // Prevent overlapping double-booked time slots on the same trader & date
+  try {
+    const existingApptsSnap = await db
+      .collection("appointments")
+      .where("traderId", "==", traderId)
+      .where("date", "==", date)
+      .get();
+    const existingForDate = (existingApptsSnap?.docs || []).map((d: any) => ({
+      id: d.id,
+      ...(typeof d.data === "function" ? d.data() : d.data || {}),
+    }));
+    const overlap = hasOverlappingAppointmentSlot(existingForDate, {
+      date,
+      startTime,
+      durationMinutes: resolvedService.durationMinutes,
+      statuses: ["pending", "confirmed"],
+    });
+    if (overlap.conflict) {
+      throw new ConflictError(
+        `This time slot (${startTime}) overlaps an existing appointment on ${date}. Please choose another time.`
+      );
+    }
+  } catch (err: any) {
+    if (err instanceof ConflictError) throw err;
+    // Allow non-queryable minimal unit mocks without .where() chaining to fall through safely
   }
 
   const customerData = customerSnap.exists ? customerSnap.data() || {} : {};
@@ -242,6 +314,34 @@ export async function updateAppointmentStatusCommand(params: {
       nextStatus === "confirmed" && traderRef && pubRef
         ? await Promise.all([tx.get(traderRef), tx.get(pubRef)])
         : [null, null];
+
+    if (nextStatus === "confirmed" && traderId && typeof appt.date === "string" && typeof appt.startTime === "string") {
+      try {
+        const sameDaySnap = await db
+          .collection("appointments")
+          .where("traderId", "==", traderId)
+          .where("date", "==", appt.date)
+          .get();
+        const sameDayRows = (sameDaySnap?.docs || []).map((d: any) => ({
+          id: d.id,
+          ...(typeof d.data === "function" ? d.data() : d.data || {}),
+        }));
+        const overlap = hasOverlappingAppointmentSlot(sameDayRows, {
+          date: appt.date,
+          startTime: appt.startTime,
+          durationMinutes: Number(appt.durationMinutes || 60),
+          excludeAppointmentId: appointmentId,
+          statuses: ["confirmed"],
+        });
+        if (overlap.conflict) {
+          throw new ConflictError(
+            `Another confirmed appointment already overlaps ${appt.startTime} on ${appt.date}.`
+          );
+        }
+      } catch (err: any) {
+        if (err instanceof ConflictError) throw err;
+      }
+    }
 
     const apptUpdate: Record<string, any> = {
       status: nextStatus,

@@ -76,6 +76,25 @@ export default function TraderAdStudio() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
   const [openModalInfo, setOpenModalInfo] = useState<string | null>("autotopup");
+  const [isBannerAdsEnabled, setIsBannerAdsEnabled] = useState<boolean>(true);
+
+  // Subscribe to global Admin banner advertising kill-switch
+  useEffect(() => {
+    const unsubConfig = onSnapshot(
+      doc(db, "platform_config", "advertising"),
+      (snap) => {
+        if (snap.exists()) {
+          setIsBannerAdsEnabled(snap.data()?.isBannerAdsEnabled !== false);
+        } else {
+          setIsBannerAdsEnabled(true);
+        }
+      },
+      () => {
+        setIsBannerAdsEnabled(true);
+      }
+    );
+    return () => unsubConfig();
+  }, []);
 
   // Authoritative CPC rate for display (server recalculates authoritatively on creation & click)
   const tierCost = resolveCpcRateForTier(profile?.subscriptionType);
@@ -169,14 +188,6 @@ export default function TraderAdStudio() {
           priceId: "price_ad_wallet_topup",
           tierName: `Ad Wallet Topup (£${val.toFixed(2)})`,
           mode: "payment",
-          price_data: {
-            currency: "gbp",
-            unit_amount: Math.round(val * 100),
-            product_data: {
-              name: `Ad Wallet Topup (£${val.toFixed(2)})`,
-              description: "Credits balance for AnyTrader Search Feed Promotions & Dashboard Banners.",
-            },
-          },
           successUrl: `${window.location.origin}/ad-studio?topup=success`,
           cancelUrl: `${window.location.origin}/ad-studio`,
           metadata: {
@@ -210,6 +221,11 @@ export default function TraderAdStudio() {
     const promotionRadius = String(formData.get("promotionRadius") || "20");
     const wantsAutoTopUp = formData.get("autoTopUpEnabled") === "on";
     const shouldFundNow = fundFromWallet && liveWalletBalance >= totalBudget;
+
+    if (!isBannerAdsEnabled && (placement === "banner_ad" || placement === "both")) {
+      toast.error("Banner placements are currently paused by Admin. Please select Search Feed placement.");
+      return;
+    }
 
     if (wantsAutoTopUp && !hasSavedOffSessionCard) {
       toast.error("Smart Auto Top-Up requires a saved off-session payment method in Billing settings.");
@@ -335,9 +351,23 @@ export default function TraderAdStudio() {
           className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-white border border-black text-black text-xs font-black hover:bg-slate-100 transition shrink-0"
         >
           <Sparkles className="w-4 h-4 text-amber-500" />
-          £2/day Banner Studio →
+          {isBannerAdsEnabled ? "£2/day Banner Studio →" : "Banner Studio (Paused)"}
         </Link>
       </div>
+
+      {!isBannerAdsEnabled && (
+        <div className="bg-amber-50 border border-black rounded-2xl p-4 flex items-start gap-2.5">
+          <AlertCircle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+          <div>
+            <p className="text-xs font-black text-black">
+              Dashboard Banner Placements Currently Paused by Admin
+            </p>
+            <p className="text-xs text-black/80 mt-0.5">
+              Top-3 Search Feed CPC campaigns remain active as normal, while carousel banner placements are temporarily disabled.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Live Ad Wallet Bar */}
       <div className="bg-white border border-black rounded-2xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-sm">
@@ -879,8 +909,16 @@ export default function TraderAdStudio() {
                   className="w-full bg-slate-50 border border-black rounded-xl px-4 h-11 outline-none font-bold text-black"
                 >
                   <option value="search_feed">🔍 Search Feed Promoted Profile (Top 3 Category Slots)</option>
-                  <option value="both">⚡ Dual Promotion (Search Feed + Dashboard Carousel)</option>
-                  <option value="banner_ad">🖼️ Dashboard Carousel Banner Only</option>
+                  <option value="both" disabled={!isBannerAdsEnabled}>
+                    {isBannerAdsEnabled
+                      ? "⚡ Dual Promotion (Search Feed + Dashboard Carousel)"
+                      : "⚡ Dual Promotion (Banner Carousel Paused by Admin)"}
+                  </option>
+                  <option value="banner_ad" disabled={!isBannerAdsEnabled}>
+                    {isBannerAdsEnabled
+                      ? "🖼️ Dashboard Carousel Banner Only"
+                      : "🖼️ Dashboard Carousel Banner (Paused by Admin)"}
+                  </option>
                 </select>
               </div>
 

@@ -1,12 +1,14 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { doc, setDoc, collection, addDoc, query, orderBy, onSnapshot, serverTimestamp } from 'firebase/firestore';
+import { doc, setDoc, collection, addDoc, query, orderBy, limit, onSnapshot, serverTimestamp } from 'firebase/firestore';
 import { db, uploadStorageFile, sendNotification } from '@/src/firebase';
 import { useAuth } from '@/src/components/AuthProvider';
 import { X, Send, MessageSquare, Phone, BellRing, Image as ImageIcon, Loader2, Maximize2, Download } from 'lucide-react';
 import { cn } from '@/src/lib/utils';
 import { toast } from 'sonner';
 import { playSound } from '@/src/lib/sound';
+import { validateRideChatImageFile } from '@/src/lib/rideChatValidation';
+import { isUserBlockedInRideProfile } from '@/src/lib/passengerDraftStorage';
 
 interface RideChatProps {
   rideId: string;
@@ -20,7 +22,8 @@ interface RideChatProps {
 }
 
 export default function RideChat({ rideId, isOpen, onClose, otherPartyName, otherPartyPhone, passengerId, canSendSMS = false, quickReplies }: RideChatProps) {
-  const { user } = useAuth();
+  const { user, profile } = useAuth();
+  const isBlockedParty = isUserBlockedInRideProfile(profile, passengerId);
   const [messages, setMessages] = useState<any[]>([]);
   const [newMessage, setNewMessage] = useState("");
   const [isUploading, setIsUploading] = useState(false);
@@ -44,7 +47,8 @@ export default function RideChat({ rideId, isOpen, onClose, otherPartyName, othe
 
     const q = query(
       collection(db, "ride_requests", rideId, "chat"),
-      orderBy("createdAt", "asc")
+      orderBy("createdAt", "asc"),
+      limit(100)
     );
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
@@ -65,6 +69,8 @@ export default function RideChat({ rideId, isOpen, onClose, otherPartyName, othe
         ...doc.data()
       }));
       setMessages(msgs);
+    }, (err) => {
+      console.warn("RideChat listener error:", err);
     });
 
     return () => unsubscribe();
@@ -74,11 +80,48 @@ export default function RideChat({ rideId, isOpen, onClose, otherPartyName, othe
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, isOpen]);
 
+  const dispatchRideChatPush = async (title: string, body: string) => {
+    if (!passengerId || !user) return;
+    try {
+      const token = await user.getIdToken().catch(() => null);
+      if (!token) return;
+      const res = await fetch("/api/chat-push", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          recipientId: passengerId,
+          title,
+          body,
+          rideId,
+          type: "chat",
+          channelId: "ride_chat_updates",
+        }),
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        if (res.status === 403) {
+          toast.error(errBody?.error || "Push alert blocked for this user.");
+        } else {
+          console.warn("Ride chat push failed:", res.status, errBody?.error);
+        }
+      }
+    } catch (err) {
+      console.error("FCM API error:", err);
+    }
+  };
+
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newMessage.trim() || !user || !rideId) return;
+    if (isBlockedParty) {
+      toast.error("Messaging is disabled because this user is blocked.");
+      return;
+    }
 
-    const messageText = newMessage.trim();
+    const messageText = newMessage.trim().slice(0, 1000);
     setNewMessage("");
 
     try {
@@ -87,34 +130,33 @@ export default function RideChat({ rideId, isOpen, onClose, otherPartyName, othe
         senderId: user.uid,
         createdAt: serverTimestamp()
       });
-      if (passengerId) {
-        const token = await user.getIdToken().catch(() => null);
-        if (token) {
-          fetch("/api/chat-push", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({
-              recipientId: passengerId,
-              title: "New Message",
-              body: messageText,
-              rideId: rideId,
-              type: "chat",
-              channelId: "ride_chat_updates",
-            })
-          }).catch(err => console.error("FCM API error:", err));
-        }
-      }
-    } catch (error) {
+      void dispatchRideChatPush("New Message", messageText);
+    } catch (error: any) {
       console.error("Error sending message:", error);
+      setNewMessage(messageText);
+      toast.error(
+        error?.code === "permission-denied"
+          ? "Cannot send message on this ride (messaging may be blocked)."
+          : "Could not send message. Please try again."
+      );
     }
   };
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !user || !rideId) return;
+    if (isBlockedParty) {
+      toast.error("Messaging is disabled because this user is blocked.");
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
+
+    const validation = validateRideChatImageFile(file);
+    if (!validation.ok) {
+      toast.error(validation.error || "Invalid photo file.");
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
 
     setIsUploading(true);
     try {
@@ -122,7 +164,7 @@ export default function RideChat({ rideId, isOpen, onClose, otherPartyName, othe
       const storagePath = `rides/${rideId}/chat_${Date.now()}_${safeName}`;
       
       const url = await uploadStorageFile(file, storagePath, {
-        contentType: file.type || "image/jpeg",
+        contentType: validation.contentType || "image/jpeg",
         maxImageWidth: 1200,
         quality: 0.75
       });
@@ -133,30 +175,15 @@ export default function RideChat({ rideId, isOpen, onClose, otherPartyName, othe
         createdAt: serverTimestamp()
       });
 
-      if (passengerId) {
-        const token = await user.getIdToken().catch(() => null);
-        if (token) {
-          fetch("/api/chat-push", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({
-              recipientId: passengerId,
-              title: "New Photo",
-              body: "📷 Sent a photo",
-              rideId: rideId,
-              type: "chat",
-              channelId: "ride_chat_updates",
-            })
-          }).catch(err => console.error("FCM API error:", err));
-        }
-      }
+      void dispatchRideChatPush("New Photo", "📷 Sent a photo");
       toast.success("Photo sent");
     } catch (err: any) {
       console.error("Error uploading ride chat image:", err);
-      toast.error(err?.message || "Failed to upload photo");
+      toast.error(
+        err?.code === "permission-denied" || err?.code === "storage/unauthorized"
+          ? "Photo upload not permitted for this ride."
+          : err?.message || "Failed to upload photo"
+      );
     } finally {
       setIsUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -165,34 +192,24 @@ export default function RideChat({ rideId, isOpen, onClose, otherPartyName, othe
 
   const sendQuickReply = async (text: string) => {
     if (!user || !rideId) return;
+    if (isBlockedParty) {
+      toast.error("Messaging is disabled because this user is blocked.");
+      return;
+    }
     try {
       await addDoc(collection(db, "ride_requests", rideId, "chat"), {
         text,
         senderId: user.uid,
         createdAt: serverTimestamp()
       });
-      if (passengerId) {
-        const token = await user.getIdToken().catch(() => null);
-        if (token) {
-          fetch("/api/chat-push", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({
-              recipientId: passengerId,
-              title: "New Message",
-              body: text,
-              rideId: rideId,
-              type: "chat",
-              channelId: "ride_chat_updates",
-            })
-          }).catch(err => console.error("FCM API error:", err));
-        }
-      }
-    } catch (error) {
+      void dispatchRideChatPush("New Message", text);
+    } catch (error: any) {
       console.error("Error sending quick reply:", error);
+      toast.error(
+        error?.code === "permission-denied"
+          ? "Cannot send message on this ride (messaging may be blocked)."
+          : "Could not send quick reply. Please try again."
+      );
     }
   };
 
@@ -357,14 +374,21 @@ export default function RideChat({ rideId, isOpen, onClose, otherPartyName, othe
             )}
           </AnimatePresence>
 
+          {isBlockedParty && (
+            <div className="px-4 py-2 bg-red-950/80 border-t border-red-500/40 text-red-200 text-xs font-bold text-center">
+              Messaging is disabled because this user is blocked.
+            </div>
+          )}
+
           {/* Quick Replies */}
           <div className="px-3 pb-2 pt-2 border-t border-[#333338] bg-[#1A1A1E] flex overflow-x-auto no-scrollbar gap-2 w-full">
             {activeReplies.map((msg, i) => (
               <button
                 key={i}
                 type="button"
+                disabled={isBlockedParty}
                 onClick={() => sendQuickReply(msg)}
-                className="whitespace-nowrap px-4 py-1.5 bg-[#252529] border border-[#333338] text-[#E4E4E7] hover:text-white text-[12px] font-bold rounded-lg active:scale-95 transition-transform shrink-0 shadow-sm cursor-pointer"
+                className="whitespace-nowrap px-4 py-1.5 bg-[#252529] border border-[#333338] text-[#E4E4E7] hover:text-white text-[12px] font-bold rounded-lg active:scale-95 transition-transform shrink-0 shadow-sm cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 {msg}
               </button>
@@ -375,7 +399,7 @@ export default function RideChat({ rideId, isOpen, onClose, otherPartyName, othe
           <form onSubmit={handleSendMessage} className="p-3 bg-[#1A1A1E] rounded-b-3xl shrink-0 flex gap-2 items-center">
             <input 
               type="file" 
-              accept="image/*" 
+              accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,image/avif" 
               ref={fileInputRef} 
               onChange={handleImageUpload} 
               className="hidden" 
@@ -383,9 +407,9 @@ export default function RideChat({ rideId, isOpen, onClose, otherPartyName, othe
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              disabled={isUploading}
+              disabled={isUploading || isBlockedParty}
               className="w-11 h-11 rounded-2xl bg-[#252529] border border-[#333338] text-[#A1A1AA] hover:text-white flex items-center justify-center shrink-0 transition-colors disabled:opacity-50 cursor-pointer"
-              title="Send photo"
+              title="Send photo (max 10MB)"
             >
               {isUploading ? <Loader2 className="w-5 h-5 animate-spin text-[#00D26A]" /> : <ImageIcon className="w-5 h-5" />}
             </button>
@@ -393,14 +417,16 @@ export default function RideChat({ rideId, isOpen, onClose, otherPartyName, othe
               <input 
                 type="text"
                 value={newMessage}
+                disabled={isBlockedParty}
+                maxLength={1000}
                 onChange={(e) => setNewMessage(e.target.value)}
-                placeholder="Type a message..."
-                className="w-full bg-transparent border-none text-white text-sm placeholder:text-[#6B6B73] focus:outline-none focus:ring-0 py-2.5"
+                placeholder={isBlockedParty ? "User blocked" : "Type a message..."}
+                className="w-full bg-transparent border-none text-white text-sm placeholder:text-[#6B6B73] focus:outline-none focus:ring-0 py-2.5 disabled:opacity-50"
               />
             </div>
             <button 
               type="submit"
-              disabled={!newMessage.trim() || isUploading}
+              disabled={!newMessage.trim() || isUploading || isBlockedParty}
               className="w-11 h-11 rounded-full bg-[#00D26A] text-[#1A1A1E] flex items-center justify-center shrink-0 disabled:opacity-50 disabled:bg-[#252529] disabled:text-[#6B6B73] transition-colors cursor-pointer"
             >
               <Send className="w-5 h-5 -ml-0.5" />

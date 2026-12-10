@@ -16,9 +16,11 @@ import {
   dispatchAdminLoginAlert,
   AdminLoginAudit
 } from "../services/adminAuthSecurityService";
+import { useAdminCapabilities } from "../lib/adminCapabilities";
 
 export default function MasterAdminLayout() {
   const { user, profile } = useAuth();
+  const { canSuperAdmin, isReadOnly: isReadOnlyAdmin, label: adminTierLabel } = useAdminCapabilities();
   
   // Admin auth config state (loaded strictly from Firestore system_settings/master_admin_auth — never localStorage)
   const [adminConfig, setAdminConfig] = useState<MasterAdminAuthConfig>(DEFAULT_MASTER_ADMIN_CONFIG);
@@ -175,6 +177,10 @@ export default function MasterAdminLayout() {
   }, []);
 
   const handleSavePlatformLaunchConfig = async (newConfig: any) => {
+    if (!canSuperAdmin) {
+      setConfigSaveError("Super Admin permissions required to update platform launch controls.");
+      return;
+    }
     setIsSavingPlatformConfig(true);
     setConfigSaveError(null);
     try {
@@ -357,6 +363,10 @@ export default function MasterAdminLayout() {
 
   const handleSaveAdminEmails = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canSuperAdmin) {
+      setConfigSaveError("Super Admin permissions required to update admin security settings.");
+      return;
+    }
     setConfigSaveError(null);
     setConfigSaveSuccess(null);
 
@@ -602,6 +612,14 @@ export default function MasterAdminLayout() {
         </div>
 
         <div className="flex items-center gap-2 sm:gap-3">
+          <span
+            className={cn(
+              "hidden md:inline-flex items-center px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider border border-black text-black",
+              isReadOnlyAdmin ? "bg-amber-50" : "bg-white"
+            )}
+          >
+            {adminTierLabel}
+          </span>
           <div className="text-right hidden xl:block">
             <p className="text-xs font-bold text-slate-900">{profile?.name || "Master Admin"}</p>
             <p className="text-[10px] font-black uppercase tracking-wider text-slate-400">{adminConfig.primaryAdminEmail}</p>
@@ -985,7 +1003,8 @@ export default function MasterAdminLayout() {
                       </button>
                       <button
                         type="submit"
-                        disabled={isSavingConfig}
+                        disabled={isSavingConfig || !canSuperAdmin}
+                        title={!canSuperAdmin ? "Super Admin permissions required" : undefined}
                         className="flex items-center gap-2 px-5 py-2.5 bg-slate-900 text-white font-bold rounded-xl text-xs hover:bg-black transition-colors border border-black disabled:opacity-50 cursor-pointer"
                       >
                         <Save className="w-3.5 h-3.5" />
@@ -1308,8 +1327,9 @@ export default function MasterAdminLayout() {
                         <button
                           type="button"
                           onClick={() => handleSavePlatformLaunchConfig(platformConfig)}
-                          disabled={isSavingPlatformConfig}
-                          className="px-3 py-1 bg-black text-white text-xs font-bold rounded-xl flex items-center gap-1.5 hover:bg-slate-800 cursor-pointer transition-all"
+                          disabled={isSavingPlatformConfig || !canSuperAdmin}
+                          title={!canSuperAdmin ? "Super Admin permissions required" : undefined}
+                          className="px-3 py-1 bg-black text-white text-xs font-bold rounded-xl flex items-center gap-1.5 hover:bg-slate-800 cursor-pointer transition-all disabled:opacity-50"
                         >
                           <Save className="w-3.5 h-3.5" />
                           Save Message

@@ -15,7 +15,17 @@ export interface AccountRoleLike {
   capabilities?: unknown;
   isTradesperson?: boolean | null;
   isDriver?: boolean | null;
+  hasLandlordPro?: boolean | null;
   stripeAccountId?: string | null;
+  isSuspended?: boolean | null;
+  isDisabled?: boolean | null;
+  isBanned?: boolean | null;
+  banned?: boolean | null;
+  isFrozen?: boolean | null;
+  status?: string | null;
+  accountStatus?: string | null;
+  suspendedReason?: string | null;
+  suspensionReason?: string | null;
 }
 
 function normalizeStr(val: unknown): string {
@@ -51,16 +61,92 @@ export function isEcosystemManagerAccount(profile?: AccountRoleLike | null): boo
 }
 
 /**
+ * Returns true when an account has been administratively suspended, disabled,
+ * banned, or frozen (matching canonical server flags across accountLifecycle,
+ * leadDistribution, and adEngine). Admin accounts are never locked out by this guard.
+ */
+export function isAccountSuspended(profile?: AccountRoleLike | null): boolean {
+  if (!profile || isAdminAccount(profile)) return false;
+  if (
+    profile.isSuspended === true ||
+    profile.isDisabled === true ||
+    profile.isBanned === true ||
+    profile.banned === true ||
+    profile.isFrozen === true
+  ) {
+    return true;
+  }
+  const status = normalizeStr(profile.status);
+  const accountStatus = normalizeStr(profile.accountStatus);
+  return (
+    ["suspended", "banned", "disabled"].includes(status) ||
+    ["suspended", "banned", "disabled"].includes(accountStatus)
+  );
+}
+
+/**
  * Returns true if the account is a driver (AnyRoller driver capability or role).
  */
 export function isAnyRollerDriverAccount(profile?: AccountRoleLike | null): boolean {
   if (!profile) return false;
   const role = normalizeStr(profile.role);
-  if (role === "fleet_driver" || role === "driver" || profile.isDriver === true) {
+  const accountType = normalizeStr(profile.accountType);
+  if (
+    role === "fleet_driver" ||
+    role === "driver" ||
+    role === "taxi_driver" ||
+    accountType === "driver" ||
+    profile.isDriver === true
+  ) {
     return true;
   }
   const caps = getNormalizedCapabilities(profile);
-  return caps.includes("fleet_driver") || caps.includes("driver");
+  return caps.includes("fleet_driver") || caps.includes("driver") || caps.includes("taxi_driver");
+}
+
+/**
+ * Determines whether `/billing` should render `<DriverEarnings />` vs `<BillingManager />`.
+ * Pure drivers (`driver`, `fleet_driver`, `taxi_driver`, `accountType === "driver"`) always
+ * see DriverEarnings. Dual-role accounts (tradesperson/consultant + driver) see DriverEarnings
+ * when in AnyRoller portal or Driver mode, and BillingManager in AnyTrader mode.
+ */
+export function shouldRenderDriverEarningsOnBilling(
+  profile?: AccountRoleLike | null,
+  activePortal: string = "anytrader",
+  activeRole: string = "homeowner"
+): boolean {
+  if (!isAnyRollerDriverAccount(profile)) return false;
+  if (!isServiceProviderProfile(profile)) return true;
+  return normalizeStr(activePortal) === "anyroller" || normalizeStr(activeRole) === "driver";
+}
+
+export type AnyRollerPortalMode = "active" | "coming_soon" | "hidden";
+
+export interface AnyRollerPortalConfigLike {
+  taxiPortalMode?: string | null;
+  taxiComingSoon?: boolean | null;
+  showBookTaxiButton?: boolean | string | null;
+}
+
+/**
+ * Canonical launch-gating mode resolver for AnyRoller routes and navigation.
+ */
+export function resolveAnyRollerPortalMode(
+  platformConfig?: AnyRollerPortalConfigLike | null
+): AnyRollerPortalMode {
+  if (!platformConfig) return "active";
+  const explicitMode = normalizeStr(platformConfig.taxiPortalMode);
+  if (explicitMode === "hidden" || platformConfig.showBookTaxiButton === false) {
+    return "hidden";
+  }
+  if (
+    explicitMode === "coming_soon" ||
+    platformConfig.taxiComingSoon === true ||
+    platformConfig.showBookTaxiButton === "coming_soon"
+  ) {
+    return "coming_soon";
+  }
+  return "active";
 }
 
 /**
@@ -123,6 +209,22 @@ export function isPropertyBusinessAccount(profile?: AccountRoleLike | null): boo
     return true;
   }
   return false;
+}
+
+/**
+ * Single source of truth for AnyTrader Gotham Housing & Portfolio Portal access
+ * (`/gotham-portal`, `/social-housing`). Shared by `App.tsx` (`RoleRoute`) and
+ * `BusinessDashboard.tsx` so dashboard links never silently bounce users back to `/`.
+ */
+export function canAccessGothamHousingPortal(profile?: AccountRoleLike | null): boolean {
+  if (!profile) return false;
+  if (isAdminAccount(profile) || isEcosystemManagerAccount(profile)) return true;
+  if (isPropertyBusinessAccount(profile)) return true;
+  const role = normalizeStr(profile.role);
+  if (["landlord", "property_manager", "estate_agent"].includes(role)) return true;
+  if (profile.hasLandlordPro === true) return true;
+  const caps = getNormalizedCapabilities(profile);
+  return caps.some((c) => ["landlord", "property_manager", "estate_agent"].includes(c));
 }
 
 /**

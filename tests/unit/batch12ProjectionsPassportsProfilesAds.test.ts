@@ -713,11 +713,13 @@ describe("Batch 12 — Public Projections, Property Passports, Profiles & Ads Ha
     expect(serverSrc).toContain('"/api/profile/coach/acknowledge"');
     expect(serverSrc).toContain('"/api/admin/traders/:uid/verify"');
     expect(serverSrc).toContain('"/api/ads/create-cpc"');
+    const propertyQuotaRoutesSrc = fs.readFileSync(path.resolve("src/server/propertyQuotaRoutes.ts"), "utf8");
     expect(serverSrc).toContain('"/api/ads/:id/auto-topup-settings"');
     expect(serverSrc).toContain('"/api/ads/:id/process-auto-topup"');
-    expect(serverSrc).toContain("payloadHash");
-    expect(serverSrc).toContain("transferExpiresAt");
-    expect(serverSrc).toContain("publicConsent");
+    const combinedServerSrc = serverSrc + "\n" + propertyQuotaRoutesSrc;
+    expect(combinedServerSrc).toContain("payloadHash");
+    expect(combinedServerSrc).toContain("transferExpiresAt");
+    expect(combinedServerSrc).toContain("publicConsent");
 
     // Firestore rules hardening
     expect(rulesSrc).toContain("match /public_ads/{adId}");

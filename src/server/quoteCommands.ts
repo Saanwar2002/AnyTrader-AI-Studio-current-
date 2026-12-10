@@ -168,11 +168,95 @@ export function reconcileMilestonesToAmount(existingMilestones: any[], targetAmo
   return updated;
 }
 
+export function reconcileMilestonesForApprovedVariation(
+  existingMilestones: any[],
+  proposedAmount: number,
+  variationMeta: { id: string; reason: string }
+): any[] {
+  const proposedPence = Math.round(Number(proposedAmount) * 100);
+  const currentList = Array.isArray(existingMilestones) ? existingMilestones : [];
+  if (currentList.length === 0) {
+    return [
+      {
+        id: `m_1_${Date.now()}`,
+        title: "Complete Job Deliverables",
+        amount: proposedPence / 100,
+        description: "Updated contract total after approved variation.",
+        status: "pending",
+      },
+    ];
+  }
+
+  const lockedStatuses = new Set(["funded", "in_progress", "submitted", "approved", "released", "funds_released"]);
+  let currentTotalPence = 0;
+  let lockedPence = 0;
+  const editableIndices: number[] = [];
+
+  currentList.forEach((m, idx) => {
+    const amtPence = Math.round(Number(m.amount || 0) * 100);
+    currentTotalPence += amtPence;
+    if (lockedStatuses.has(String(m.status || "pending"))) {
+      lockedPence += amtPence;
+    } else {
+      editableIndices.push(idx);
+    }
+  });
+
+  if (proposedPence < lockedPence) {
+    throw new ConflictError(
+      `Approved variation total (£${(proposedPence / 100).toFixed(2)}) cannot be lower than already funded or released milestones (£${(lockedPence / 100).toFixed(2)}).`
+    );
+  }
+
+  const deltaPence = proposedPence - currentTotalPence;
+  if (Math.abs(deltaPence) <= 1) {
+    return currentList;
+  }
+
+  // Price increase: if no milestone is funded yet and only 1 pending stage exists, adjust it cleanly;
+  // otherwise append a dedicated pending variation milestone so the homeowner can fund the exact extra amount via Stripe.
+  if (deltaPence > 0) {
+    if (lockedPence === 0 && currentList.length === 1 && editableIndices.length === 1) {
+      return [
+        {
+          ...currentList[0],
+          amount: proposedPence / 100,
+        },
+      ];
+    }
+
+    const cleanReason = String(variationMeta.reason || "Scope change").trim();
+    const shortReason = cleanReason.length > 56 ? `${cleanReason.slice(0, 53)}...` : cleanReason;
+    return [
+      ...currentList.map((m) => ({ ...m })),
+      {
+        id: `var_${variationMeta.id}`,
+        title: `Approved Variation: ${shortReason}`,
+        amount: deltaPence / 100,
+        description: cleanReason,
+        status: "pending",
+        isVariation: true,
+        variationId: variationMeta.id,
+      },
+    ];
+  }
+
+  // Price decrease: proportionally reduce only unfunded pending milestones while preserving all locked milestones
+  if (editableIndices.length === 0) {
+    throw new ConflictError(
+      "Cannot reduce contract total because all milestones are already funded or released."
+    );
+  }
+
+  return reconcileMilestonesToAmount(currentList, proposedPence / 100);
+}
+
 const ACCEPTED_QUOTE_SCOPE_SCHEMA = z
   .enum([
     "labor_only",
     "labour_only",
     "materials_included",
+    "materials_only",
     "custom",
     "full_project",
     "complete_package",
@@ -204,6 +288,7 @@ export const CREATE_QUOTE_SCHEMA = z.object({
   milestones: z.array(QUOTE_MILESTONE_SCHEMA).optional(),
   materialsIncluded: z.boolean().optional(),
   materialsBreakdown: z.array(z.record(z.string(), z.any())).optional(),
+  lineItems: z.array(z.record(z.string(), z.any())).optional(),
   attachments: z.array(z.string()).optional(),
   metadata: z.record(z.string(), z.any()).optional(),
 }).strict();
@@ -221,13 +306,20 @@ export const UPDATE_QUOTE_SCHEMA = z.object({
   estimatedDays: z.number().int().positive().optional().nullable(),
   startDate: z.string().max(100).optional().nullable(),
   startDateType: z.enum(["immediate", "flexible", "specific"]).optional(),
+  isImmediateStart: z.boolean().optional(),
   expiryDate: z.string().max(100).optional().nullable(),
   paymentPreference: z.enum(["fixed_price", "hourly", "daily", "milestone", "negotiable"]).optional(),
   paymentTrack: z.enum(["quick", "project"]).optional(),
   quoteScope: ACCEPTED_QUOTE_SCOPE_SCHEMA.optional(),
+  depositTerm: z.string().optional(),
+  guaranteeTerm: z.string().optional(),
+  partsWarranty: z.string().optional(),
   milestones: z.array(QUOTE_MILESTONE_SCHEMA).optional(),
   materialsIncluded: z.boolean().optional(),
   materialsBreakdown: z.array(z.record(z.string(), z.any())).optional(),
+  lineItems: z.array(z.record(z.string(), z.any())).optional(),
+  materialsFinalized: z.boolean().optional(),
+  materialList: z.array(z.any()).optional(),
   attachments: z.array(z.string()).optional(),
   metadata: z.record(z.string(), z.any()).optional(),
 }).strict();
@@ -281,12 +373,48 @@ export const RESPOND_TO_REQUOTE_SCHEMA = z.object({
   estimatedDuration: z.string().max(100).optional(),
   estimatedDays: z.number().int().positive().optional().nullable(),
   startDate: z.string().max(100).optional().nullable(),
+  startDateType: z.enum(["immediate", "flexible", "specific"]).optional(),
+  isImmediateStart: z.boolean().optional(),
+  expiryDate: z.string().max(100).optional().nullable(),
+  paymentPreference: z.enum(["fixed_price", "hourly", "daily", "milestone", "negotiable"]).optional(),
+  paymentTrack: z.enum(["quick", "project"]).optional(),
   quoteScope: ACCEPTED_QUOTE_SCOPE_SCHEMA.optional(),
+  depositTerm: z.string().optional(),
+  guaranteeTerm: z.string().optional(),
+  partsWarranty: z.string().optional(),
   milestones: z.array(QUOTE_MILESTONE_SCHEMA).optional(),
   materialsIncluded: z.boolean().optional(),
   materialsBreakdown: z.array(z.record(z.string(), z.any())).optional(),
+  lineItems: z.array(z.record(z.string(), z.any())).optional(),
   attachments: z.array(z.string()).optional(),
   metadata: z.record(z.string(), z.any()).optional(),
+}).strict();
+
+/**
+ * 8. Mid-Job Change Order / Variation Schemas (Phase 2)
+ */
+export const PROPOSE_VARIATION_SCHEMA = z.object({
+  jobId: z.string().min(1, "Job ID is required"),
+  quoteId: z.string().min(1, "Quote ID is required"),
+  newAmount: z.number().positive("Proposed variation total must be positive").max(1000000),
+  reason: z.string().min(3, "Please provide a clear reason for the price or scope change").max(2000),
+  quoteScope: ACCEPTED_QUOTE_SCOPE_SCHEMA.optional(),
+  paymentPreference: z.enum(["fixed_price", "hourly", "daily", "milestone", "negotiable"]).optional(),
+  estimatedDuration: z.string().max(100).optional(),
+  lineItems: z.array(z.record(z.string(), z.any())).optional(),
+}).strict();
+
+export const APPROVE_VARIATION_SCHEMA = z.object({
+  jobId: z.string().min(1, "Job ID is required"),
+  quoteId: z.string().min(1, "Quote ID is required"),
+  variationId: z.string().min(1, "Variation ID is required"),
+}).strict();
+
+export const REJECT_VARIATION_SCHEMA = z.object({
+  jobId: z.string().min(1, "Job ID is required"),
+  quoteId: z.string().min(1, "Quote ID is required"),
+  variationId: z.string().min(1, "Variation ID is required"),
+  reason: z.string().max(1000).optional(),
 }).strict();
 
 export type CreateQuoteInput = z.input<typeof CREATE_QUOTE_SCHEMA>;
@@ -306,6 +434,9 @@ export const ACCEPT_QUOTE_SCHEMA = z.object({
 }).strict();
 
 export type AcceptQuoteInput = z.infer<typeof ACCEPT_QUOTE_SCHEMA>;
+export type ProposeVariationInput = z.infer<typeof PROPOSE_VARIATION_SCHEMA>;
+export type ApproveVariationInput = z.infer<typeof APPROVE_VARIATION_SCHEMA>;
+export type RejectVariationInput = z.infer<typeof REJECT_VARIATION_SCHEMA>;
 
 export type QuoteCommandType =
   | "CreateQuote"
@@ -315,7 +446,10 @@ export type QuoteCommandType =
   | "RejectQuote"
   | "RequestRequote"
   | "RespondToRequote"
-  | "AcceptQuote";
+  | "AcceptQuote"
+  | "ProposeVariation"
+  | "ApproveVariation"
+  | "RejectVariation";
 
 export type QuoteCommandPayload =
   | { type: "CreateQuote"; payload: CreateQuoteInput }
@@ -325,7 +459,10 @@ export type QuoteCommandPayload =
   | { type: "RejectQuote"; payload: RejectQuoteInput }
   | { type: "RequestRequote"; payload: RequestRequoteInput }
   | { type: "RespondToRequote"; payload: RespondToRequoteInput }
-  | { type: "AcceptQuote"; payload: AcceptQuoteInput };
+  | { type: "AcceptQuote"; payload: AcceptQuoteInput }
+  | { type: "ProposeVariation"; payload: ProposeVariationInput }
+  | { type: "ApproveVariation"; payload: ApproveVariationInput }
+  | { type: "RejectVariation"; payload: RejectVariationInput };
 
 /**
  * Validates raw payload against command schemas and enforces OWASP mass-assignment rejection.
@@ -369,6 +506,15 @@ export function validateQuoteCommandPayload(commandType: QuoteCommandType, rawPa
       break;
     case "AcceptQuote":
       result = ACCEPT_QUOTE_SCHEMA.safeParse(raw);
+      break;
+    case "ProposeVariation":
+      result = PROPOSE_VARIATION_SCHEMA.safeParse(raw);
+      break;
+    case "ApproveVariation":
+      result = APPROVE_VARIATION_SCHEMA.safeParse(raw);
+      break;
+    case "RejectVariation":
+      result = REJECT_VARIATION_SCHEMA.safeParse(raw);
       break;
     default:
       throw new BadRequestError(`Unsupported quote command type: ${commandType}`);
@@ -440,7 +586,7 @@ export async function executeQuoteCommand(
   const jobRef = db.collection("jobs").doc(jobId);
 
   // Preload dynamic Admin pricing/commission configs before entering the Firestore transaction
-  const { globalTiers, globalConfig } = ["CreateQuote", "UpdateQuote", "RespondToRequote"].includes(commandType)
+  const { globalTiers, globalConfig } = ["CreateQuote", "UpdateQuote", "RespondToRequote", "ApproveVariation"].includes(commandType)
     ? await getDynamicFirestoreConfigs(db)
     : { globalTiers: null, globalConfig: null };
 
@@ -580,18 +726,20 @@ export async function executeQuoteCommand(
       existingQuoteData = quoteSnap.data() || {};
     }
 
-    // Resolve quoting trader profile data before any writes so fee calculations reflect the trader's true tier
+    // Resolve quoting trader profile data before any writes so fee calculations & fairness counters reflect true state
     let quotingTraderData: Record<string, any> = {};
+    let quotingTraderSnap: any = traderProfileSnap || null;
     if (traderProfileSnap?.exists) {
       quotingTraderData =
         (typeof traderProfileSnap.data === "function" ? traderProfileSnap.data() : traderProfileSnap.data) || {};
-    } else if (["CreateQuote", "UpdateQuote", "RespondToRequote"].includes(commandType)) {
+    } else if (["CreateQuote", "UpdateQuote", "RespondToRequote", "AcceptQuote", "ApproveVariation"].includes(commandType)) {
       const targetTraderUid =
         commandType === "CreateQuote"
           ? identity.uid
           : existingQuoteData?.tradespersonId || existingQuoteData?.traderId || existingQuoteData?.proId;
       if (targetTraderUid) {
         const snap = await transaction.get(db.collection("users").doc(targetTraderUid));
+        quotingTraderSnap = snap;
         if (snap?.exists) {
           quotingTraderData = (typeof snap.data === "function" ? snap.data() : snap.data) || {};
         }
@@ -783,6 +931,15 @@ export async function executeQuoteCommand(
           ];
         }
 
+        const canonicalLineItems =
+          Array.isArray(validatedInput.lineItems) && validatedInput.lineItems.length > 0
+            ? validatedInput.lineItems
+            : Array.isArray(validatedInput.materialsBreakdown) && validatedInput.materialsBreakdown.length > 0
+            ? validatedInput.materialsBreakdown
+            : Array.isArray(validatedInput.metadata?.lineItems)
+            ? validatedInput.metadata.lineItems
+            : [];
+
         resultingQuoteDoc = {
           id: resultingQuoteId,
           jobId,
@@ -819,7 +976,8 @@ export async function executeQuoteCommand(
           partsWarranty: validatedInput.partsWarranty || "standard_parts",
           milestones,
           materialsIncluded: !!validatedInput.materialsIncluded,
-          materialsBreakdown: validatedInput.materialsBreakdown || [],
+          materialsBreakdown: canonicalLineItems,
+          lineItems: canonicalLineItems,
           attachments: validatedInput.attachments || [],
           metadata: validatedInput.metadata || {},
           status: resultingStatus,
@@ -847,7 +1005,7 @@ export async function executeQuoteCommand(
           updatedAt: nowIso,
         });
 
-        // Atomic Trader User Updates (Provisional quote counter + Exclusive Lead counter + Real Behavioral Velocity)
+        // Atomic Trader User Updates (Provisional quote counter + Exclusive Lead counter + Real Behavioral Velocity + Fairness Engine signals)
         const traderUserUpdates: Record<string, any> = {};
         if (String(quotingTraderData?.verificationStatus || "").toLowerCase() === "provisional") {
           traderUserUpdates.provisionalQuotesUsed =
@@ -858,9 +1016,16 @@ export async function executeQuoteCommand(
           traderUserUpdates.exclusiveCooldownUntil = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
           traderUserUpdates.lastExclusiveQuoteDate = nowIso;
         }
-        // Record real behavioral response velocity (EMA of minutes between job post and quote)
-        const prevQuotesSubmitted = Math.max(0, Math.floor(Number(quotingTraderData?.quotesSubmitted || 0)));
-        traderUserUpdates.quotesSubmitted = prevQuotesSubmitted + 1;
+        // Record real behavioral response velocity + fairness engine quote win-rate denominator
+        const prevQuotesSubmitted = Math.max(
+          0,
+          Math.floor(Number(quotingTraderData?.totalQuotesSubmitted ?? quotingTraderData?.quotesSubmitted ?? 0))
+        );
+        const nextQuotesSubmitted = prevQuotesSubmitted + 1;
+        const prevQuotesWon = Math.max(0, Math.floor(Number(quotingTraderData?.totalQuotesWon ?? 0)));
+        traderUserUpdates.quotesSubmitted = nextQuotesSubmitted;
+        traderUserUpdates.totalQuotesSubmitted = nextQuotesSubmitted;
+        traderUserUpdates.quoteWinRate = Math.round(Math.min(1, prevQuotesWon / nextQuotesSubmitted) * 1000) / 1000;
         const jobPostedRaw = jobData.postedDate || jobData.createdAt;
         const jobPostedMs =
           typeof jobPostedRaw?.toMillis === "function"
@@ -971,6 +1136,13 @@ export async function executeQuoteCommand(
           },
         ];
 
+        const updatedLineItems =
+          validatedInput.lineItems ??
+          validatedInput.materialsBreakdown ??
+          (Array.isArray(validatedInput.metadata?.lineItems) ? validatedInput.metadata.lineItems : undefined) ??
+          existingQuoteData?.lineItems ??
+          existingQuoteData?.materialsBreakdown;
+
         resultingQuoteDoc = {
           ...existingQuoteData,
           amount: updatedAmount,
@@ -987,13 +1159,25 @@ export async function executeQuoteCommand(
           estimatedDays: validatedInput.estimatedDays !== undefined ? validatedInput.estimatedDays : existingQuoteData?.estimatedDays,
           startDate: validatedInput.startDate !== undefined ? validatedInput.startDate : existingQuoteData?.startDate,
           startDateType: validatedInput.startDateType ?? existingQuoteData?.startDateType,
+          isImmediateStart:
+            validatedInput.isImmediateStart !== undefined
+              ? !!validatedInput.isImmediateStart
+              : validatedInput.startDateType !== undefined
+              ? validatedInput.startDateType === "immediate"
+              : existingQuoteData?.isImmediateStart,
           expiryDate: validatedInput.expiryDate !== undefined ? validatedInput.expiryDate : existingQuoteData?.expiryDate,
           paymentPreference: validatedInput.paymentPreference ?? existingQuoteData?.paymentPreference,
           paymentTrack: validatedInput.paymentTrack ?? existingQuoteData?.paymentTrack,
           quoteScope: validatedInput.quoteScope ?? existingQuoteData?.quoteScope,
+          depositTerm: validatedInput.depositTerm ?? existingQuoteData?.depositTerm,
+          guaranteeTerm: validatedInput.guaranteeTerm ?? existingQuoteData?.guaranteeTerm,
+          partsWarranty: validatedInput.partsWarranty ?? existingQuoteData?.partsWarranty,
           milestones,
           materialsIncluded: validatedInput.materialsIncluded !== undefined ? !!validatedInput.materialsIncluded : existingQuoteData?.materialsIncluded,
-          materialsBreakdown: validatedInput.materialsBreakdown ?? existingQuoteData?.materialsBreakdown,
+          materialsBreakdown: updatedLineItems ?? [],
+          lineItems: updatedLineItems ?? [],
+          ...(validatedInput.materialsFinalized !== undefined ? { materialsFinalized: !!validatedInput.materialsFinalized } : {}),
+          ...(validatedInput.materialList !== undefined ? { materialList: validatedInput.materialList } : {}),
           attachments: validatedInput.attachments ?? existingQuoteData?.attachments,
           metadata: { ...(existingQuoteData?.metadata || {}), ...(validatedInput.metadata || {}) },
           history: newHistory,
@@ -1019,6 +1203,10 @@ export async function executeQuoteCommand(
         resultingQuoteId = (validatedInput as any).quoteId;
         resultingStatus = "withdrawn";
 
+        const wasActiveQuote = ["pending", "submitted", "requoted", "requote_requested"].includes(
+          String(existingQuoteData?.status || "pending").toLowerCase()
+        );
+
         const existingHistory = Array.isArray(existingQuoteData?.history) ? existingQuoteData?.history : [];
         const newHistory = [
           ...existingHistory,
@@ -1041,7 +1229,7 @@ export async function executeQuoteCommand(
 
         // Read public card before writes so quoteCount and status stay synchronized in Job Feed
         const withdrawPublicCardRef = db.collection("public_job_cards").doc(jobId);
-        const withdrawPublicCardSnap = await transaction.get(withdrawPublicCardRef);
+        const withdrawPublicCardSnap = wasActiveQuote ? await transaction.get(withdrawPublicCardRef) : null;
 
         transaction.set(targetQuoteRef, resultingQuoteDoc, { merge: true });
 
@@ -1053,28 +1241,30 @@ export async function executeQuoteCommand(
           { merge: true }
         );
 
-        // Decrement parent job quote count if previously active and reopen quoted -> open when count reaches 0
-        const currentQuoteCount = Number(jobData.quoteCount ?? jobData.quotesCount ?? 1);
-        const decrementedCount = Math.max(0, currentQuoteCount - 1);
-        const nextJobStatusOnWithdraw =
-          jobData.status === "quoted" && decrementedCount === 0 ? "open" : jobData.status;
-        const withdrawJobUpdate: Record<string, any> = {
-          quoteCount: decrementedCount,
-          quotesCount: decrementedCount,
-          hasQuotes: decrementedCount > 0,
-          updatedAt: nowIso,
-        };
-        if (nextJobStatusOnWithdraw !== jobData.status) {
-          withdrawJobUpdate.status = nextJobStatusOnWithdraw;
-        }
-        transaction.update(jobRef, withdrawJobUpdate);
-
-        if (withdrawPublicCardSnap?.exists) {
-          transaction.update(withdrawPublicCardRef, {
+        // Decrement parent job quote count only if this quote was still counted as active
+        if (wasActiveQuote) {
+          const currentQuoteCount = Number(jobData.quoteCount ?? jobData.quotesCount ?? 1);
+          const decrementedCount = Math.max(0, currentQuoteCount - 1);
+          const nextJobStatusOnWithdraw =
+            jobData.status === "quoted" && decrementedCount === 0 ? "open" : jobData.status;
+          const withdrawJobUpdate: Record<string, any> = {
             quoteCount: decrementedCount,
-            status: nextJobStatusOnWithdraw,
+            quotesCount: decrementedCount,
+            hasQuotes: decrementedCount > 0,
             updatedAt: nowIso,
-          });
+          };
+          if (nextJobStatusOnWithdraw !== jobData.status) {
+            withdrawJobUpdate.status = nextJobStatusOnWithdraw;
+          }
+          transaction.update(jobRef, withdrawJobUpdate);
+
+          if (withdrawPublicCardSnap?.exists) {
+            transaction.update(withdrawPublicCardRef, {
+              quoteCount: decrementedCount,
+              status: nextJobStatusOnWithdraw,
+              updatedAt: nowIso,
+            });
+          }
         }
 
         break;
@@ -1329,6 +1519,13 @@ export async function executeQuoteCommand(
           },
         ];
 
+        const requotedLineItems =
+          validatedInput.lineItems ??
+          validatedInput.materialsBreakdown ??
+          (Array.isArray(validatedInput.metadata?.lineItems) ? validatedInput.metadata.lineItems : undefined) ??
+          existingQuoteData?.lineItems ??
+          existingQuoteData?.materialsBreakdown;
+
         resultingQuoteDoc = {
           ...existingQuoteData,
           amount: numAmount,
@@ -1344,10 +1541,24 @@ export async function executeQuoteCommand(
           estimatedTimeline: validatedInput.estimatedDuration ? validatedInput.estimatedDuration.replace(/_/g, " ") : existingQuoteData?.estimatedTimeline,
           estimatedDays: validatedInput.estimatedDays !== undefined ? validatedInput.estimatedDays : existingQuoteData?.estimatedDays,
           startDate: validatedInput.startDate !== undefined ? validatedInput.startDate : existingQuoteData?.startDate,
+          startDateType: validatedInput.startDateType ?? existingQuoteData?.startDateType,
+          isImmediateStart:
+            validatedInput.isImmediateStart !== undefined
+              ? !!validatedInput.isImmediateStart
+              : validatedInput.startDateType !== undefined
+              ? validatedInput.startDateType === "immediate"
+              : existingQuoteData?.isImmediateStart,
+          expiryDate: validatedInput.expiryDate !== undefined ? validatedInput.expiryDate : existingQuoteData?.expiryDate,
+          paymentPreference: validatedInput.paymentPreference ?? existingQuoteData?.paymentPreference,
+          paymentTrack: validatedInput.paymentTrack ?? existingQuoteData?.paymentTrack,
           quoteScope: validatedInput.quoteScope ?? existingQuoteData?.quoteScope,
+          depositTerm: validatedInput.depositTerm ?? existingQuoteData?.depositTerm,
+          guaranteeTerm: validatedInput.guaranteeTerm ?? existingQuoteData?.guaranteeTerm,
+          partsWarranty: validatedInput.partsWarranty ?? existingQuoteData?.partsWarranty,
           milestones,
           materialsIncluded: validatedInput.materialsIncluded !== undefined ? !!validatedInput.materialsIncluded : existingQuoteData?.materialsIncluded,
-          materialsBreakdown: validatedInput.materialsBreakdown ?? existingQuoteData?.materialsBreakdown,
+          materialsBreakdown: requotedLineItems ?? [],
+          lineItems: requotedLineItems ?? [],
           attachments: validatedInput.attachments ?? existingQuoteData?.attachments,
           metadata: { ...(existingQuoteData?.metadata || {}), ...(validatedInput.metadata || {}) },
           status: resultingStatus,
@@ -1470,6 +1681,8 @@ export async function executeQuoteCommand(
           acceptedTradespersonId: quotingTrader,
           acceptedTraderId: quotingTrader,
           tradespersonId: quotingTrader,
+          agreedAmount: numAmount,
+          originalAgreedAmount: numAmount,
           scheduledDate,
           isConfirmedByTradesperson,
           hasVerificationPin: true,
@@ -1487,6 +1700,28 @@ export async function executeQuoteCommand(
           updatedAt: nowIso,
         });
 
+        // 10c. Atomic Fairness Engine counter update on winning trader (totalQuotesWon, activeJobsCount, quoteWinRate)
+        if (quotingTraderSnap?.exists) {
+          const prevWon = Math.max(0, Math.floor(Number(quotingTraderData?.totalQuotesWon ?? 0)));
+          const nextWon = prevWon + 1;
+          const prevSubmitted = Math.max(
+            nextWon,
+            Math.floor(Number(quotingTraderData?.totalQuotesSubmitted ?? quotingTraderData?.quotesSubmitted ?? nextWon))
+          );
+          const prevActive = Math.max(0, Math.floor(Number(quotingTraderData?.activeJobsCount ?? 0)));
+          transaction.set(
+            db.collection("users").doc(quotingTrader),
+            {
+              totalQuotesWon: nextWon,
+              totalQuotesSubmitted: prevSubmitted,
+              quoteWinRate: Math.round(Math.min(1, nextWon / Math.max(1, prevSubmitted)) * 1000) / 1000,
+              activeJobsCount: prevActive + 1,
+              updatedAt: nowIso,
+            },
+            { merge: true }
+          );
+        }
+
         // 11. Atomic Write: Update Public Job Card (if exists)
         if (publicCardSnap.exists) {
           transaction.update(publicCardRef, { status: "accepted", updatedAt: nowIso });
@@ -1500,6 +1735,266 @@ export async function executeQuoteCommand(
         resultingQuoteDoc.scheduledDate = scheduledDate;
         resultingQuoteDoc.verificationPin = pin;
         resultingQuoteDoc.isConfirmedByTradesperson = isConfirmedByTradesperson;
+        break;
+      }
+
+      case "ProposeVariation": {
+        const quoteId = (validatedInput as any).quoteId;
+        const quotingTrader =
+          existingQuoteData?.tradespersonId ||
+          existingQuoteData?.traderId ||
+          existingQuoteData?.proId;
+        const assignedTraderId =
+          jobData.acceptedTradespersonId || jobData.acceptedTraderId || jobData.tradespersonId || quotingTrader;
+
+        if (identity.uid !== quotingTrader && identity.uid !== assignedTraderId && !isAdmin) {
+          throw new ForbiddenError("Only the assigned tradesperson can propose a mid-job variation.");
+        }
+
+        if (!["accepted", "in_progress"].includes(String(jobData.status || ""))) {
+          throw new ConflictError(
+            `Variations can only be proposed while the job is accepted or in progress (current status: '${jobData.status}').`
+          );
+        }
+
+        if (jobData.progressionFrozen === true || jobData.assignedTraderSuspended === true) {
+          throw new ForbiddenError("Job progression is frozen pending safety review.");
+        }
+
+        if (String(existingQuoteData?.status || "") !== "accepted" || (jobData.acceptedQuoteId && jobData.acceptedQuoteId !== quoteId)) {
+          throw new ConflictError("Variations can only be proposed on the accepted quote for this job.");
+        }
+
+        if (existingQuoteData?.pendingVariation && existingQuoteData.pendingVariation.status === "pending") {
+          throw new ConflictError(
+            "There is already a pending price/scope variation awaiting homeowner approval. Withdraw or wait for a response before proposing another."
+          );
+        }
+
+        const existingVariations: any[] = Array.isArray(existingQuoteData?.variations)
+          ? existingQuoteData.variations
+          : [];
+        if (existingVariations.length >= 5) {
+          throw new ForbiddenError("Maximum variation limit (5) reached for this job.");
+        }
+
+        const previousAmount = Math.round(Number(existingQuoteData?.amount || 0) * 100) / 100;
+        const proposedAmount = Math.round(Number(validatedInput.newAmount) * 100) / 100;
+        const deltaAmount = Math.round((proposedAmount - previousAmount) * 100) / 100;
+
+        // Enforce locked milestone floor so a variation can never drop below already funded/released funds
+        const lockedStatuses = new Set(["funded", "in_progress", "submitted", "approved", "released", "funds_released"]);
+        const existingMilestones: any[] = Array.isArray(existingQuoteData?.milestones) ? existingQuoteData.milestones : [];
+        const lockedPence = existingMilestones.reduce((sum, m) => {
+          return lockedStatuses.has(String(m?.status || "pending"))
+            ? sum + Math.round(Number(m?.amount || 0) * 100)
+            : sum;
+        }, 0);
+        if (Math.round(proposedAmount * 100) < lockedPence) {
+          throw new BadRequestError(
+            `Proposed total (£${proposedAmount.toFixed(2)}) cannot be lower than already funded or released milestones (£${(lockedPence / 100).toFixed(2)}).`
+          );
+        }
+
+        const nextScope = validatedInput.quoteScope ?? existingQuoteData?.quoteScope ?? "full_project";
+        const nextPref = validatedInput.paymentPreference ?? existingQuoteData?.paymentPreference ?? "fixed_price";
+        if (
+          Math.abs(deltaAmount) < 0.01 &&
+          nextScope === existingQuoteData?.quoteScope &&
+          nextPref === existingQuoteData?.paymentPreference &&
+          !validatedInput.lineItems
+        ) {
+          throw new BadRequestError("Proposed variation must change the agreed amount, scope, or payment terms.");
+        }
+
+        const variationId = `var_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+        const variationRecord = {
+          id: variationId,
+          proposedByUid: identity.uid,
+          previousAmount,
+          proposedAmount,
+          deltaAmount,
+          quoteScope: nextScope,
+          paymentPreference: nextPref,
+          estimatedDuration: validatedInput.estimatedDuration ?? existingQuoteData?.estimatedDuration ?? "",
+          ...(validatedInput.lineItems ? { lineItems: validatedInput.lineItems } : {}),
+          reason: validatedInput.reason.trim(),
+          status: "pending",
+          createdAt: nowIso,
+        };
+
+        resultingQuoteId = quoteId;
+        resultingStatus = "accepted";
+        resultingQuoteDoc = {
+          ...existingQuoteData,
+          pendingVariation: variationRecord,
+          variations: [...existingVariations, variationRecord],
+          updatedAt: nowIso,
+        };
+
+        transaction.set(targetQuoteRef, resultingQuoteDoc, { merge: true });
+        break;
+      }
+
+      case "ApproveVariation": {
+        const quoteId = (validatedInput as any).quoteId;
+        if (identity.uid !== homeownerId && !isAdmin) {
+          throw new ForbiddenError("Only the job homeowner or an administrator can approve a mid-job variation.");
+        }
+
+        if (!["accepted", "in_progress"].includes(String(jobData.status || ""))) {
+          throw new ConflictError(
+            `Variations can only be approved while the job is accepted or in progress (current status: '${jobData.status}').`
+          );
+        }
+
+        if (String(existingQuoteData?.status || "") !== "accepted") {
+          throw new ConflictError("Cannot approve a variation on a quote that is not accepted.");
+        }
+
+        const pendingVar = existingQuoteData?.pendingVariation;
+        if (!pendingVar || pendingVar.status !== "pending" || pendingVar.id !== validatedInput.variationId) {
+          throw new ConflictError("Target variation is no longer pending or does not match the active proposal.");
+        }
+
+        const proposedAmount = Math.round(Number(pendingVar.proposedAmount) * 100) / 100;
+        const deltaAmount = Math.round(Number(pendingVar.deltaAmount) * 100) / 100;
+        const {
+          platformFee,
+          netPayout,
+          appliedCommissionRate,
+          commissionCapGbp,
+        } = await computeQuoteFeeBreakdown(proposedAmount);
+
+        const reconciledMilestones = reconcileMilestonesForApprovedVariation(
+          existingQuoteData?.milestones || [],
+          proposedAmount,
+          { id: pendingVar.id, reason: pendingVar.reason || "Approved variation" }
+        );
+
+        const approvedVariation = {
+          ...pendingVar,
+          status: "approved",
+          approvedByUid: identity.uid,
+          approvedAt: nowIso,
+        };
+
+        const existingVariations: any[] = Array.isArray(existingQuoteData?.variations)
+          ? existingQuoteData.variations
+          : [];
+        const updatedVariations = existingVariations.map((v) =>
+          v?.id === pendingVar.id ? approvedVariation : v
+        );
+        if (!updatedVariations.some((v) => v?.id === pendingVar.id)) {
+          updatedVariations.push(approvedVariation);
+        }
+
+        const existingHistory = Array.isArray(existingQuoteData?.history) ? existingQuoteData.history : [];
+        const deltaLabel = deltaAmount >= 0 ? `+£${deltaAmount.toFixed(2)}` : `-£${Math.abs(deltaAmount).toFixed(2)}`;
+        const newHistory = [
+          ...existingHistory,
+          {
+            amount: proposedAmount,
+            message: pendingVar.reason || "Approved mid-job variation",
+            timestamp: nowIso,
+            reason: `Approved Mid-Job Variation (${deltaLabel})`,
+          },
+        ];
+
+        const updatedLineItems =
+          Array.isArray(pendingVar.lineItems) && pendingVar.lineItems.length > 0
+            ? pendingVar.lineItems
+            : existingQuoteData?.lineItems ?? existingQuoteData?.materialsBreakdown ?? [];
+
+        resultingQuoteId = quoteId;
+        resultingStatus = "accepted";
+        resultingQuoteDoc = {
+          ...existingQuoteData,
+          amount: proposedAmount,
+          totalAmount: proposedAmount,
+          platformFee,
+          commission: platformFee,
+          netPayout,
+          appliedCommissionRate,
+          commissionCapGbp,
+          quoteScope: pendingVar.quoteScope ?? existingQuoteData?.quoteScope,
+          paymentPreference: pendingVar.paymentPreference ?? existingQuoteData?.paymentPreference,
+          paymentTrack: proposedAmount >= 400 ? "project" : (existingQuoteData?.paymentTrack || "quick"),
+          estimatedDuration: pendingVar.estimatedDuration || existingQuoteData?.estimatedDuration,
+          estimatedTimeline: pendingVar.estimatedDuration
+            ? String(pendingVar.estimatedDuration).replace(/_/g, " ")
+            : existingQuoteData?.estimatedTimeline,
+          milestones: reconciledMilestones,
+          lineItems: updatedLineItems,
+          materialsBreakdown: updatedLineItems,
+          pendingVariation: null,
+          variations: updatedVariations,
+          lastApprovedVariation: approvedVariation,
+          history: newHistory,
+          updatedAt: nowIso,
+        };
+
+        transaction.set(targetQuoteRef, resultingQuoteDoc, { merge: true });
+
+        const approvedCount = updatedVariations.filter((v) => v?.status === "approved").length;
+        const originalBase = Number(jobData.originalAgreedAmount ?? pendingVar.previousAmount ?? proposedAmount);
+        transaction.update(jobRef, {
+          agreedAmount: proposedAmount,
+          originalAgreedAmount: originalBase,
+          approvedVariationCount: approvedCount,
+          approvedVariationTotal: Math.round((proposedAmount - originalBase) * 100) / 100,
+          updatedAt: nowIso,
+        });
+        break;
+      }
+
+      case "RejectVariation": {
+        const quoteId = (validatedInput as any).quoteId;
+        const quotingTrader =
+          existingQuoteData?.tradespersonId ||
+          existingQuoteData?.traderId ||
+          existingQuoteData?.proId;
+        const isHomeownerActor = identity.uid === homeownerId;
+        const isTraderActor = identity.uid === quotingTrader;
+
+        if (!isHomeownerActor && !isTraderActor && !isAdmin) {
+          throw new ForbiddenError("You are not authorized to respond to this variation.");
+        }
+
+        const pendingVar = existingQuoteData?.pendingVariation;
+        if (!pendingVar || pendingVar.status !== "pending" || pendingVar.id !== validatedInput.variationId) {
+          throw new ConflictError("Target variation is no longer pending or does not match the active proposal.");
+        }
+
+        const resolutionStatus = isTraderActor && !isHomeownerActor && !isAdmin ? "withdrawn" : "rejected";
+        const resolvedVariation = {
+          ...pendingVar,
+          status: resolutionStatus,
+          resolvedByUid: identity.uid,
+          resolutionReason:
+            validatedInput.reason?.trim() ||
+            (resolutionStatus === "withdrawn" ? "Withdrawn by tradesperson" : "Declined by homeowner"),
+          resolvedAt: nowIso,
+        };
+
+        const existingVariations: any[] = Array.isArray(existingQuoteData?.variations)
+          ? existingQuoteData.variations
+          : [];
+        const updatedVariations = existingVariations.map((v) =>
+          v?.id === pendingVar.id ? resolvedVariation : v
+        );
+
+        resultingQuoteId = quoteId;
+        resultingStatus = "accepted";
+        resultingQuoteDoc = {
+          ...existingQuoteData,
+          pendingVariation: null,
+          variations: updatedVariations,
+          lastResolvedVariation: resolvedVariation,
+          updatedAt: nowIso,
+        };
+
+        transaction.set(targetQuoteRef, resultingQuoteDoc, { merge: true });
         break;
       }
     }
@@ -1547,6 +2042,9 @@ export async function executeQuoteCommand(
       RequestRequote: "REQUOTE_REQUESTED",
       RespondToRequote: "REQUOTE_RESPONDED",
       AcceptQuote: "QUOTE_ACCEPTED",
+      ProposeVariation: "QUOTE_VARIATION_PROPOSED",
+      ApproveVariation: "QUOTE_VARIATION_APPROVED",
+      RejectVariation: "QUOTE_VARIATION_REJECTED",
     };
 
     await domainEvents.dispatch(
@@ -1677,6 +2175,47 @@ export async function executeQuoteCommand(
               enableWhatsApp: false,
             });
           }
+        }
+      } else if (commandType === "ProposeVariation" && targetHomeownerUid && targetHomeownerUid !== identity.uid) {
+        const pendingVar = transactionResult.quote?.pendingVariation;
+        const proposedAmt = Number(pendingVar?.proposedAmount || quoteAmt || 0);
+        const delta = Number(pendingVar?.deltaAmount || 0);
+        const deltaStr = delta >= 0 ? `+£${delta.toFixed(2)}` : `-£${Math.abs(delta).toFixed(2)}`;
+        notificationsToSend.push({
+          recipientUid: targetHomeownerUid,
+          title: "Price / Scope Variation Proposed",
+          message: `Your tradesperson proposed a variation (${deltaStr}, new total £${proposedAmt.toFixed(2)})${jobTitleLabel}. Review and approve or decline.`,
+          type: "quote",
+          link: `/job/${jobId}`,
+          quoteId: transactionResult.quoteId,
+          enableWhatsApp: true,
+        });
+      } else if (commandType === "ApproveVariation" && targetTraderUid && targetTraderUid !== identity.uid) {
+        notificationsToSend.push({
+          recipientUid: targetTraderUid,
+          title: "Variation Approved! ✅",
+          message: `The homeowner approved your price/scope variation${formattedAmt}${jobTitleLabel}. Milestones have been updated.`,
+          type: "quote",
+          link: `/job/${jobId}`,
+          quoteId: transactionResult.quoteId,
+          enableWhatsApp: true,
+        });
+      } else if (commandType === "RejectVariation") {
+        const resolvedVar = transactionResult.quote?.lastResolvedVariation;
+        const wasWithdrawn = resolvedVar?.status === "withdrawn";
+        const recipientUid = wasWithdrawn ? targetHomeownerUid : targetTraderUid;
+        if (recipientUid && recipientUid !== identity.uid) {
+          notificationsToSend.push({
+            recipientUid,
+            title: wasWithdrawn ? "Variation Proposal Withdrawn" : "Variation Proposal Declined",
+            message: wasWithdrawn
+              ? `The tradesperson withdrew their pending variation proposal${jobTitleLabel}. Original agreed price remains active.`
+              : `The homeowner declined your price/scope variation${jobTitleLabel}. Original agreed price remains active.`,
+            type: "quote",
+            link: `/job/${jobId}`,
+            quoteId: transactionResult.quoteId,
+            enableWhatsApp: false,
+          });
         }
       }
 

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
-import { db, doc, onSnapshot, collection, query, handleFirestoreError, OperationType } from "@/src/firebase";
+import { db, doc, onSnapshot, collection, query, limit, handleFirestoreError, OperationType } from "@/src/firebase";
 import { motion } from "motion/react";
 import { 
   ChevronLeft, Rocket, Wrench, FileText, CheckCircle2, 
@@ -41,7 +41,7 @@ export default function JobTimeline() {
       }
     });
 
-    const unsubscribeQuotes = onSnapshot(query(collection(db, "jobs", id, "quotes")), (snapshot) => {
+    const unsubscribeQuotes = onSnapshot(query(collection(db, "jobs", id, "quotes"), limit(50)), (snapshot) => {
       setQuotes(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
     }, (err) => {
       console.error("Error fetching quotes for timeline:", err);
@@ -59,7 +59,19 @@ export default function JobTimeline() {
 
   const status = String(job.status || "open").toLowerCase();
   const isBiddingOpen = ["open", "posted", "quoted", "quoting", "in_bidding"].includes(status);
-  const quoteCount = Math.max(quotes.length, Number(job.quoteCount || job.quotesCount || 0));
+  const activeQuotesCount = quotes.filter((q) => {
+    const st = String(q?.status || "pending").toLowerCase();
+    return !["withdrawn", "rejected", "cancelled"].includes(st);
+  }).length;
+  const quoteCount = Math.max(activeQuotesCount, Number(job.quoteCount || job.quotesCount || 0));
+  const trackingStatus = String(job.trackingStatus || "").toLowerCase();
+  const hasCompletionSignOffRequest = Boolean(job.completionRequestedAt) && status === "in_progress";
+  const beforePhotosCount = Array.isArray(job.beforePhotos)
+    ? job.beforePhotos.length
+    : Array.isArray(job.photosBefore)
+    ? job.photosBefore.length
+    : 0;
+  const afterPhotosCount = Array.isArray(job.photosAfter) ? job.photosAfter.length : 0;
   const paymentStatus = String(job.paymentStatus || "").toLowerCase();
   const isPaid = job.isPaid === true || paymentStatus === "paid" || paymentStatus === "handshake_complete";
   const isEscrowFunded = paymentStatus === "funded" || paymentStatus === "escrowed";
@@ -99,8 +111,18 @@ export default function JobTimeline() {
     },
     {
       id: "accepted",
-      title: "Quote Accepted",
-      description: "You have accepted a quote. Escrow funding & scheduling are next.",
+      title:
+        status === "accepted" && trackingStatus === "arrived"
+          ? "Tradesperson Arrived"
+          : status === "accepted" && trackingStatus === "on_route"
+          ? "Tradesperson On Route"
+          : "Quote Accepted",
+      description:
+        status === "accepted" && trackingStatus === "arrived"
+          ? "Your tradesperson has arrived on site. Share your 4-digit Arrival PIN to begin work."
+          : status === "accepted" && trackingStatus === "on_route"
+          ? "Your tradesperson is on the way to your location."
+          : "You have accepted a quote. Escrow funding & scheduling are next.",
       icon: CheckCircle2,
       status:
         status === "accepted"
@@ -111,8 +133,12 @@ export default function JobTimeline() {
     },
     {
       id: "in_progress",
-      title: "Work In Progress",
-      description: "The tradesperson is working on your job. Milestone/final payment unlocks on approval.",
+      title: hasCompletionSignOffRequest ? "Awaiting Completion Sign-Off" : "Work In Progress",
+      description: hasCompletionSignOffRequest
+        ? "Your tradesperson requested completion sign-off. Review finished work and confirm to release payment."
+        : beforePhotosCount > 0 || afterPhotosCount > 0
+        ? `Work is underway (${beforePhotosCount} before / ${afterPhotosCount} progress photo${beforePhotosCount + afterPhotosCount === 1 ? "" : "s"} logged).`
+        : "The tradesperson is working on your job. Milestone/final payment unlocks on approval.",
       icon: Wrench,
       status:
         status === "in_progress"
@@ -175,9 +201,15 @@ export default function JobTimeline() {
       : status === "quoted" || status === "quoting" || status === "in_bidding"
       ? "Quotes Received"
       : status === "accepted"
-      ? "Quote Accepted"
+      ? trackingStatus === "arrived"
+        ? "Tradesperson Arrived"
+        : trackingStatus === "on_route"
+        ? "Tradesperson On Route"
+        : "Quote Accepted"
       : status === "in_progress"
-      ? "Work In Progress"
+      ? hasCompletionSignOffRequest
+        ? "Awaiting Sign-Off"
+        : "Work In Progress"
       : status === "completed"
       ? "Job Completed"
       : status === "cancelled"
@@ -271,7 +303,7 @@ export default function JobTimeline() {
             </div>
             <div className="flex items-center gap-1.5 text-slate-600">
               <List className="w-4 h-4 text-purple-500" />
-              <span className="text-xs font-bold">{quotes.length} quotes</span>
+              <span className="text-xs font-bold">{quoteCount} {quoteCount === 1 ? "quote" : "quotes"}</span>
             </div>
           </div>
         </div>

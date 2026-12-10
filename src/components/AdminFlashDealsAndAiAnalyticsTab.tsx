@@ -66,9 +66,11 @@ import {
 } from "@/src/services/gemini";
 import { useAuth } from "./AuthProvider";
 import AdminAlertThresholdsModal from "./AdminAlertThresholdsModal";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 export default function AdminFlashDealsAndAiAnalyticsTab() {
   const { profile } = useAuth();
+  const { canMutate, isReadOnly } = useAdminCapabilities();
   const [activeSubTab, setActiveSubTab] = useState<"sentinel" | "deals" | "agents" | "forensics">("sentinel");
 
   // Raw Data States
@@ -210,6 +212,10 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
     anomaly: PlatformAnomalyIncident,
     actionType: "freeze_account" | "revoke_deal" | "throttle_ai" | "flag_kyc" | "dismiss" | "whitelist"
   ) => {
+    if (!canMutate) {
+      toast.error("Read-only admins cannot execute anomaly mitigation actions.");
+      return;
+    }
     setMitigationInProgress(anomaly.id);
     try {
       const res = await executeAnomalyMitigation(anomaly.id, actionType, {
@@ -720,9 +726,11 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
                           <>
                             {incident.targetUserId && (
                               <button
-                                disabled={mitigationInProgress === incident.id}
+                                type="button"
+                                disabled={mitigationInProgress === incident.id || !canMutate}
+                                title={isReadOnly ? "Read-only admin access" : "Freeze account"}
                                 onClick={() => handleMitigateAction(incident, "freeze_account")}
-                                className="flex items-center justify-center gap-1.5 px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm disabled:opacity-50"
+                                className="flex items-center justify-center gap-1.5 px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 <UserX className="w-3.5 h-3.5" />
                                 <span>Freeze Account</span>
@@ -731,9 +739,11 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
 
                             {incident.targetDealId && (
                               <button
-                                disabled={mitigationInProgress === incident.id}
+                                type="button"
+                                disabled={mitigationInProgress === incident.id || !canMutate}
+                                title={isReadOnly ? "Read-only admin access" : "Revoke deal"}
                                 onClick={() => handleMitigateAction(incident, "revoke_deal")}
-                                className="flex items-center justify-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm disabled:opacity-50"
+                                className="flex items-center justify-center gap-1.5 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 <XCircle className="w-3.5 h-3.5" />
                                 <span>Revoke Deal</span>
@@ -742,18 +752,22 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
 
                             <div className="flex items-center gap-1.5">
                               <button
-                                disabled={mitigationInProgress === incident.id}
+                                type="button"
+                                disabled={mitigationInProgress === incident.id || !canMutate}
+                                title={isReadOnly ? "Read-only admin access" : "Whitelist"}
                                 onClick={() => handleMitigateAction(incident, "whitelist")}
-                                className="flex-1 flex items-center justify-center gap-1 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[11px] font-bold transition-all"
+                                className="flex-1 flex items-center justify-center gap-1 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[11px] font-bold transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 <Check className="w-3 h-3" />
                                 <span>Whitelist</span>
                               </button>
 
                               <button
-                                disabled={mitigationInProgress === incident.id}
+                                type="button"
+                                disabled={mitigationInProgress === incident.id || !canMutate}
+                                title={isReadOnly ? "Read-only admin access" : "Dismiss"}
                                 onClick={() => handleMitigateAction(incident, "dismiss")}
-                                className="flex-1 flex items-center justify-center gap-1 px-2.5 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-xl text-[11px] font-bold transition-all"
+                                className="flex-1 flex items-center justify-center gap-1 px-2.5 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-xl text-[11px] font-bold transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 <span>Dismiss</span>
                               </button>

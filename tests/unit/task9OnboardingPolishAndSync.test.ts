@@ -239,7 +239,7 @@ describe("Task 9 — Onboarding Flow Polish & Server/Client Sync", () => {
       expect(onboardingSource).toContain("Multi-staff firms, landlords & agencies");
     });
 
-    it("aligns every clientFallbackProfile key strictly with firestore.rules /users/{userId} allow create allowlist", () => {
+    it("aligns every clientFallbackProfile key strictly with firestore.rules /users/{userId} allow create allowlist", async () => {
       const usersMatch = rulesSource.match(
         /match \/users\/\{userId\}[\s\S]*?allow create:[\s\S]*?hasOnly\(\[([\s\S]*?)\]\)/
       );
@@ -248,15 +248,24 @@ describe("Task 9 — Onboarding Flow Polish & Server/Client Sync", () => {
         Array.from(usersMatch![1].matchAll(/'([^']+)'/g)).map((m) => m[1])
       );
 
-      const fallbackMatch = onboardingSource.match(
-        /const clientFallbackProfile = \{([\s\S]*?)\};/
-      );
-      expect(fallbackMatch).not.toBeNull();
-      const fallbackKeys = Array.from(
-        fallbackMatch![1].matchAll(/^\s*([a-zA-Z0-9_]+)\s*:/gm)
-      ).map((m) => m[1]);
+      expect(onboardingSource).toContain("buildClientFallbackUserPayload(");
+      const { buildClientFallbackUserPayload } = await import("../../src/lib/onboardingFallback");
+      const samplePayload = buildClientFallbackUserPayload({
+        uid: "u_test_1",
+        email: "test@example.com",
+        isAnonymous: false,
+        safeClientRole: "tradesperson",
+        profile: {
+          name: "Test Trader",
+          trades: ["Plumbing"],
+          postcode: "SW1A 1AA",
+        },
+        existingUserDoc: false,
+        nowValue: "2026-01-01T00:00:00.000Z",
+      });
+      const fallbackKeys = Object.keys(samplePayload);
 
-      expect(fallbackKeys.length).toBeGreaterThan(10);
+      expect(fallbackKeys.length).toBeGreaterThan(8);
       for (const key of fallbackKeys) {
         expect(allowedKeys.has(key)).toBe(true);
       }

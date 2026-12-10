@@ -175,9 +175,36 @@ export default function SavedJourneys() {
     if (reverse) {
       if (journey.to) params.set("pickup", journey.to);
       if (journey.from) params.set("dropoff", journey.from);
+      if (Number.isFinite(Number(journey.toLat)) && Number.isFinite(Number(journey.toLng))) {
+        params.set("pickupLat", String(journey.toLat));
+        params.set("pickupLng", String(journey.toLng));
+      }
+      if (Number.isFinite(Number(journey.fromLat)) && Number.isFinite(Number(journey.fromLng))) {
+        params.set("dropoffLat", String(journey.fromLat));
+        params.set("dropoffLng", String(journey.fromLng));
+      }
     } else {
       if (journey.from) params.set("pickup", journey.from);
       if (journey.to) params.set("dropoff", journey.to);
+      if (Number.isFinite(Number(journey.fromLat)) && Number.isFinite(Number(journey.fromLng))) {
+        params.set("pickupLat", String(journey.fromLat));
+        params.set("pickupLng", String(journey.fromLng));
+      }
+      if (Number.isFinite(Number(journey.toLat)) && Number.isFinite(Number(journey.toLng))) {
+        params.set("dropoffLat", String(journey.toLat));
+        params.set("dropoffLng", String(journey.toLng));
+      }
+    }
+    navigate(`/book-ride?${params.toString()}`);
+  };
+
+  const handleBookFavorite = (fav: any) => {
+    if (!fav?.address) return;
+    const params = new URLSearchParams();
+    params.set("dropoff", fav.address);
+    if (Number.isFinite(Number(fav.lat)) && Number.isFinite(Number(fav.lng))) {
+      params.set("dropoffLat", String(fav.lat));
+      params.set("dropoffLng", String(fav.lng));
     }
     navigate(`/book-ride?${params.toString()}`);
   };
@@ -352,23 +379,32 @@ export default function SavedJourneys() {
                       <p className={cn("truncate", fav.name ? "text-xs font-bold text-black" : "text-sm font-black text-black")}>{fav.address}</p>
                     </div>
                   </div>
-                  <div className="relative flex items-center justify-center">
-                    {confirmRemoveFavIndex === idx && (
-                      <div className="absolute bottom-full mb-2 right-0 md:right-1/2 md:translate-x-1/2 whitespace-nowrap bg-amber-400 text-slate-900 text-[11px] font-black tracking-tight py-1.5 px-3 rounded-xl shadow-lg z-10 pointer-events-none origin-bottom flex items-center gap-1.5 border border-amber-500/30">
-                        <span className="text-[10px]">⚠️</span> Double tap to delete
-                        <div className="absolute -bottom-1 right-4 md:right-1/2 md:translate-x-1/2 w-2 h-2 bg-amber-400 rotate-45 border-r border-b border-amber-500/30" />
-                      </div>
-                    )}
+                  <div className="flex items-center gap-2 shrink-0">
                     <button
-                      onClick={() => handleRemoveFavorite(fav, idx)}
-                      disabled={loading}
-                      className={cn(
-                        "w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 transition-colors",
-                        confirmRemoveFavIndex === idx ? "bg-danger/20 text-danger shadow-sm" : "bg-surface text-text-muted hover:bg-danger/10 hover:text-danger"
-                      )}
+                      type="button"
+                      onClick={() => handleBookFavorite(fav)}
+                      className="px-3 py-2 rounded-xl bg-emerald-50 border border-black text-black font-black text-xs hover:bg-emerald-100 active:scale-95 transition-all cursor-pointer"
                     >
-                      <Trash2 className="w-5 h-5" />
+                      Book
                     </button>
+                    <div className="relative flex items-center justify-center">
+                      {confirmRemoveFavIndex === idx && (
+                        <div className="absolute bottom-full mb-2 right-0 md:right-1/2 md:translate-x-1/2 whitespace-nowrap bg-amber-400 text-slate-900 text-[11px] font-black tracking-tight py-1.5 px-3 rounded-xl shadow-lg z-10 pointer-events-none origin-bottom flex items-center gap-1.5 border border-amber-500/30">
+                          <span className="text-[10px]">⚠️</span> Double tap to delete
+                          <div className="absolute -bottom-1 right-4 md:right-1/2 md:translate-x-1/2 w-2 h-2 bg-amber-400 rotate-45 border-r border-b border-amber-500/30" />
+                        </div>
+                      )}
+                      <button
+                        onClick={() => handleRemoveFavorite(fav, idx)}
+                        disabled={loading}
+                        className={cn(
+                          "w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 transition-colors",
+                          confirmRemoveFavIndex === idx ? "bg-danger/20 text-danger shadow-sm" : "bg-surface text-text-muted hover:bg-danger/10 hover:text-danger"
+                        )}
+                      >
+                        <Trash2 className="w-5 h-5" />
+                      </button>
+                    </div>
                   </div>
                 </motion.div>
               ))

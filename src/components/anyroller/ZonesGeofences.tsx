@@ -5,12 +5,13 @@ import {
   Map as MapIcon, Compass, AlertCircle, Save, Check,
   Target, ShieldCheck, HelpCircle, Edit2, CheckCircle, Search
 } from "lucide-react";
-import { auth, db, collection, doc, onSnapshot, getDoc, setDoc, updateDoc, query, where, limit } from "@/src/firebase";
+import { auth, db, collection, doc, onSnapshot, getDoc, getDocs, setDoc, updateDoc, query, where, limit } from "@/src/firebase";
 import { GoogleMap, useJsApiLoader, MarkerF, CircleF, InfoWindowF, OverlayViewF, OverlayView } from "@react-google-maps/api";
 import { getGoogleMapsApiKey } from "@/src/lib/capacitor";
 import { toast } from "sonner";
 import { cn } from "@/src/lib/utils";
 import { fetchLiveDemandZones } from "@/src/services/surgeHeatmapService";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 // Premium Anti-Glare Golden Map Options (exactly as requested)
 const premiumMapOptions = {
@@ -174,30 +175,74 @@ export default function ZonesGeofences() {
     return () => unsub();
   }, []);
 
-  // 2. Fetch driver profiles (bounded AT-ADMIN-CTRL-05)
+  const { canMutate, isReadOnly } = useAdminCapabilities();
+
+  // 2. Fetch role-filtered driver profiles via server API (eliminates 100-user truncation & includes dual-role isDriver)
   useEffect(() => {
-    const unsub = onSnapshot(query(collection(db, "users"), limit(100)), (snapshot) => {
-      const profiles: DriverProfile[] = [];
-      snapshot.forEach(doc => {
-        const d = doc.data();
-        const isDriver = d.role === "driver" || (d.memberId && d.memberId.startsWith("D-")) || d.isDriver;
-        if (isDriver) {
-          profiles.push({
-            id: doc.id,
-            name: d.name || "Unnamed Driver",
-            email: d.email || "",
-            memberId: d.memberId || "",
-            zoneEnabled: d.zoneEnabled || false,
-            zoneMaxDistance: d.zoneMaxDistance || 0,
-            homeLat: d.homeLat || null,
-            homeLng: d.homeLng || null,
-            homeAddress: d.homeAddress || ""
-          } as DriverProfile);
+    let cancelled = false;
+    const loadDriverProfiles = async () => {
+      try {
+        const token = await auth.currentUser?.getIdToken();
+        if (token) {
+          const res = await fetch("/api/admin/anyroller/users?role=driver&limit=300", {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) {
+            const payload = await res.json();
+            if (!cancelled && Array.isArray(payload.users)) {
+              setDriverProfiles(
+                payload.users.map((d: any) => ({
+                  id: d.id,
+                  name: d.name || "Unnamed Driver",
+                  email: d.email || "",
+                  memberId: d.memberId || "",
+                  zoneEnabled: Boolean(d.zoneEnabled),
+                  zoneMaxDistance: Number(d.zoneMaxDistance || 0),
+                  homeLat: typeof d.homeLat === "number" ? d.homeLat : null,
+                  homeLng: typeof d.homeLng === "number" ? d.homeLng : null,
+                  homeAddress: d.homeAddress || "",
+                }))
+              );
+              return;
+            }
+          }
         }
-      });
-      setDriverProfiles(profiles);
-    });
-    return () => unsub();
+      } catch (err) {
+        console.warn("[ZonesGeofences] Driver roster API fallback:", err);
+      }
+
+      try {
+        const [byFlagSnap, byRoleSnap] = await Promise.all([
+          getDocs(query(collection(db, "users"), where("isDriver", "==", true), limit(250))),
+          getDocs(query(collection(db, "users"), where("role", "in", ["driver", "fleet_driver", "taxi_driver"]), limit(250))),
+        ]);
+        const merged = new Map<string, DriverProfile>();
+        for (const snap of [byFlagSnap, byRoleSnap]) {
+          snap.forEach((docSnap) => {
+            const d = docSnap.data() as any;
+            merged.set(docSnap.id, {
+              id: docSnap.id,
+              name: d.name || "Unnamed Driver",
+              email: d.email || "",
+              memberId: d.memberId || "",
+              zoneEnabled: Boolean(d.zoneEnabled),
+              zoneMaxDistance: Number(d.zoneMaxDistance || 0),
+              homeLat: typeof d.homeLat === "number" ? d.homeLat : null,
+              homeLng: typeof d.homeLng === "number" ? d.homeLng : null,
+              homeAddress: d.homeAddress || "",
+            } as DriverProfile);
+          });
+        }
+        if (!cancelled) setDriverProfiles(Array.from(merged.values()));
+      } catch (fallbackErr) {
+        console.warn("[ZonesGeofences] Driver fallback query error:", fallbackErr);
+      }
+    };
+
+    void loadDriverProfiles();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // 2b. Fetch ride requests for dynamic supply/demand checking
@@ -319,8 +364,12 @@ export default function ZonesGeofences() {
     }
   };
 
-  // Override / Save specific driver zone preference (writes to /users)
+  // Override / Save specific driver zone preference (writes to /users + syncs /live_tracking ONLY if doc exists)
   const saveDriverZoneOverride = async (driverId: string, enabled: boolean) => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot modify driver working zones.");
+      return;
+    }
     try {
       const updates: any = {
         zoneEnabled: enabled,
@@ -332,7 +381,30 @@ export default function ZonesGeofences() {
         updates.homeAddress = overrideAddress;
       }
       await updateDoc(doc(db, "users", driverId), updates);
-      toast.success("Driver working zone updated successfully");
+
+      // Sync to live_tracking/{driverId} ONLY when the document already exists (never mark an offline driver online)
+      try {
+        const trackingRef = doc(db, "live_tracking", driverId);
+        const trackingSnap = await getDoc(trackingRef);
+        if (trackingSnap.exists()) {
+          const liveUpdates: Record<string, any> = {
+            zoneEnabled: enabled,
+            zoneMaxDistance: overrideRadius,
+          };
+          if (overrideLat && overrideLng) {
+            liveUpdates.homeLat = overrideLat;
+            liveUpdates.homeLng = overrideLng;
+          }
+          await updateDoc(trackingRef, liveUpdates);
+        }
+      } catch (syncErr) {
+        console.warn("[ZonesGeofences] live_tracking sync skipped:", syncErr);
+      }
+
+      setDriverProfiles((prev) =>
+        prev.map((p) => (p.id === driverId ? { ...p, ...updates } : p))
+      );
+      toast.success("Driver working zone updated and synced to dispatch.");
       setIsOverriding(false);
     } catch (error) {
       console.error(error);
@@ -342,6 +414,10 @@ export default function ZonesGeofences() {
 
   // Save Surge thresholds (writes to /platform_config/rides)
   const handleSaveRules = async () => {
+    if (!canMutate) {
+      toast.error("Read-only admin cannot modify platform surge rules.");
+      return;
+    }
     setIsSavingRules(true);
     try {
       await setDoc(doc(db, "platform_config", "rides"), {
@@ -767,14 +843,15 @@ export default function ZonesGeofences() {
                         <div className="col-span-2 pt-2">
                           <button
                             type="button"
+                            disabled={!canMutate}
                             onClick={() => saveDriverZoneOverride(selectedDriverDetail.id, !selectedDriverDetail.zoneEnabled)}
-                            className={`w-full py-2 px-4 rounded-xl text-xs font-black uppercase text-center border-2 transition-all ${
+                            className={`w-full py-2 px-4 rounded-xl text-xs font-black uppercase text-center border-2 transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
                               selectedDriverDetail.zoneEnabled
                                 ? "bg-red-50 border-red-500 text-red-700 hover:bg-red-100"
                                 : "bg-emerald-50 border-emerald-500 text-emerald-700 hover:bg-emerald-100"
                             }`}
                           >
-                            {selectedDriverDetail.zoneEnabled ? "Force Disable Zone Preference" : "Force Enable Zone Preference"}
+                            {isReadOnly ? "Read-Only Mode" : selectedDriverDetail.zoneEnabled ? "Force Disable Zone Preference" : "Force Enable Zone Preference"}
                           </button>
                         </div>
                       </div>
@@ -842,10 +919,11 @@ export default function ZonesGeofences() {
                           </button>
                           <button
                             type="button"
+                            disabled={!canMutate}
                             onClick={() => saveDriverZoneOverride(selectedDriverDetail.id, true)}
-                            className="flex-1 bg-black text-white py-2 rounded-xl text-xs font-black uppercase tracking-wider"
+                            className="flex-1 bg-black text-white py-2 rounded-xl text-xs font-black uppercase tracking-wider disabled:opacity-50 disabled:cursor-not-allowed"
                           >
-                            Save Override
+                            {isReadOnly ? "Read-Only" : "Save Override"}
                           </button>
                         </div>
                       </div>
@@ -1237,16 +1315,16 @@ export default function ZonesGeofences() {
 
                 <button
                   type="button"
-                  disabled={isSavingRules}
+                  disabled={isSavingRules || !canMutate}
                   onClick={handleSaveRules}
-                  className="w-full bg-black text-white hover:bg-slate-900 transition-colors py-3 rounded-xl font-bold text-xs uppercase flex items-center justify-center gap-2"
+                  className="w-full bg-black text-white hover:bg-slate-900 transition-colors py-3 rounded-xl font-bold text-xs uppercase flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isSavingRules ? (
                     <RefreshCw className="animate-spin w-4 h-4" />
                   ) : (
                     <Save className="w-4 h-4" />
                   )}
-                  {isSavingRules ? "Syncing configs..." : "Save Pricing Dials"}
+                  {isReadOnly ? "Read-Only Admin (Save Locked)" : isSavingRules ? "Syncing configs..." : "Save Pricing Dials"}
                 </button>
               </div>
             )}

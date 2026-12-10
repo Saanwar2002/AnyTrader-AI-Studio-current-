@@ -422,7 +422,9 @@ describe("AnyRoller Pre-Production Audit Remediation Suite", () => {
     expect(driverDocsSrc).not.toContain("fake-url.com");
     expect(driverDocsSrc).not.toContain("YT68 XYZ");
     expect(driverTermSrc).not.toContain("nearby Huddersfield of the map");
-    expect(driverTermSrc).toContain('window.open(url, "_blank", "noopener,noreferrer")');
+    expect(driverTermSrc).toContain("openSafeExternalUrl(built.url)");
+    const safeUrlSrc = fs.readFileSync(path.resolve("src/lib/safeExternalUrl.ts"), "utf8");
+    expect(safeUrlSrc).toContain("noopener,noreferrer");
     // Verify locked HUD styling was NOT modified
     expect(driverTermSrc).toContain("text-[#2563EB]");
     expect(driverTermSrc).toContain("drop-shadow-[0_2px_4px_rgba(255,255,255,0.9)]");

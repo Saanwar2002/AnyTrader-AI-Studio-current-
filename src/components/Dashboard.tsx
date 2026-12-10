@@ -102,10 +102,11 @@ export default function Dashboard() {
       // Don't show error to user as it might be a rules issue for collectionGroup
     });
 
-    // Fetch all jobs for stats
+    // Fetch all jobs for stats (bounded for predictable client read cost)
     const allJobsQuery = query(
       collection(db, "jobs"),
-      where("homeownerId", "==", user.uid)
+      where("homeownerId", "==", user.uid),
+      limit(100)
     );
 
     const unsubscribeAllJobs = onSnapshot(allJobsQuery, (snapshot) => {
@@ -158,10 +159,14 @@ export default function Dashboard() {
     if (activeJobs.length === 0) return;
 
     const unsubscribes = activeJobs.map(job => {
-      return onSnapshot(collection(db, "jobs", job.id, "quotes"), (snapshot) => {
+      return onSnapshot(query(collection(db, "jobs", job.id, "quotes"), limit(50)), (snapshot) => {
+        const activeCount = snapshot.docs.filter((d) => {
+          const st = String(d.data()?.status || "pending").toLowerCase();
+          return !["withdrawn", "rejected", "cancelled"].includes(st);
+        }).length;
         setQuoteCounts(prev => ({
           ...prev,
-          [job.id]: snapshot.size
+          [job.id]: activeCount
         }));
       }, (error) => {
         console.error(`Error fetching quotes for job ${job.id}:`, error);
