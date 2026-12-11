@@ -134,6 +134,15 @@ export function BomOneClickOrderingModal({
       if (cancelled) return;
       setCompletedOrder(null);
       setCurrentStep(1);
+      if (Array.isArray(job?.billOfMaterials) && job.billOfMaterials.length > 0) {
+        const preExtracted: BOMItem[] = job.billOfMaterials;
+        setItems(preExtracted);
+        const postcodeArea = job?.estimatePostcodeArea || job?.postcode || "SW1";
+        const comparisons = compareMerchantsForBOM(preExtracted, postcodeArea);
+        setMerchantComparisons(comparisons);
+        setSelectedMerchant(comparisons.find(c => c.isBestPrice) || comparisons[0]);
+        return;
+      }
       await loadAI_BOM();
     };
 
@@ -146,12 +155,25 @@ export function BomOneClickOrderingModal({
   const loadAI_BOM = async () => {
     setLoading(true);
     try {
+      const mergedQuoteMaterials: string[] = [
+        ...(Array.isArray(quote?.materialList) ? quote.materialList : []),
+        ...(Array.isArray(quote?.lineItems || quote?.materialsBreakdown)
+          ? (quote?.lineItems || quote?.materialsBreakdown)
+              .map((li: any) => {
+                const desc = String(li?.description || li?.name || "").trim();
+                const amt = Number(li?.amount || 0);
+                return desc ? (amt > 0 ? `${desc} (£${amt})` : desc) : "";
+              })
+              .filter(Boolean)
+          : []),
+      ];
+
       const extracted = await extractBillOfMaterials({
         jobTitle: job?.title,
         category: job?.category,
         description: job?.description,
         quoteMessage: quote?.message,
-        quoteMaterialList: quote?.materialList,
+        quoteMaterialList: mergedQuoteMaterials,
         propertyPassportSpecs: propertyPassportSpecs || job?.propertyPassportSpecs
       });
       setItems(extracted);

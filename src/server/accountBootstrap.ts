@@ -56,6 +56,8 @@ export const bootstrapProfileSchema = z.object({
   postcode: z.string().trim().max(10).optional(),
   city: z.string().trim().max(80).optional(),
   county: z.string().trim().max(80).optional(),
+  lat: z.number().finite().min(-90).max(90).nullish(),
+  lng: z.number().finite().min(-180).max(180).nullish(),
   trades: z.array(z.string().max(80)).max(20).default([]),
   subcategories: z.array(z.string().max(80)).max(50).default([]),
   businessLayer: z.enum(["trades", "field_services", "properties", "consultancy"]).nullish(),
@@ -242,6 +244,9 @@ export async function executeBootstrapProfileCommand(
   }
   const sanitizedVerificationDocs = Array.from(dedupedDocsMap.values());
   const isTradeProviderBootstrap = canonicalCapabilities.includes("tradesperson");
+  const isConsultancyBootstrap =
+    input.role === "business" && input.businessLayer === "consultancy";
+  const isServiceProviderBootstrap = isTradeProviderBootstrap || isConsultancyBootstrap;
   const hasComplianceDeclaration = input.acceptedComplianceDeclaration === true;
   const certInfo = isTradeProviderBootstrap
     ? getRequiredCertificationsForTrades(effectiveTrades, effectiveSubcategories)
@@ -253,14 +258,26 @@ export async function executeBootstrapProfileCommand(
       : null;
 
   const outwardPostcode = extractOutwardPostcode(cleanPostcode);
+  const validCoords =
+    typeof input.lat === "number" &&
+    Number.isFinite(input.lat) &&
+    typeof input.lng === "number" &&
+    Number.isFinite(input.lng)
+      ? { lat: input.lat, lng: input.lng }
+      : {};
 
   const resolvedCategory = isPropertyOnlyBusiness
     ? (input.businessCategory || "Property & Asset Management")
-    : (input.businessCategory || effectiveTrades[0] || (isHomeowner ? "" : "General Trades"));
+    : (effectiveTrades[0] || input.businessCategory || (isHomeowner ? "" : "General Trades"));
 
   const resolvedPrimaryTrade = isPropertyOnlyBusiness
     ? ""
     : (effectiveTrades[0] || input.businessCategory || (isHomeowner ? "" : "General Trades"));
+
+  const effectiveBusinessCategory =
+    input.role === "business"
+      ? (isPropertyOnlyBusiness ? (input.businessCategory ?? null) : (effectiveTrades[0] || input.businessCategory || null))
+      : null;
 
   const baseVerificationStatus = sanitizedVerificationDocs.length > 0 ? "pending" : "unverified";
 
@@ -276,6 +293,7 @@ export async function executeBootstrapProfileCommand(
     postcodeArea: outwardPostcode,
     city: input.city ?? "",
     county: input.county ?? "",
+    ...validCoords,
     role: input.role,
     accountType: canonicalAccountType,
     capabilities: canonicalCapabilities,
@@ -288,9 +306,11 @@ export async function executeBootstrapProfileCommand(
       role: input.role,
     },
     trades: effectiveTrades,
+    categories: effectiveTrades,
     subcategories: effectiveSubcategories,
+    services: effectiveSubcategories,
     businessLayer: input.role === "business" ? (input.businessLayer ?? null) : null,
-    businessCategory: input.role === "business" ? (input.businessCategory ?? null) : null,
+    businessCategory: effectiveBusinessCategory,
     category: resolvedCategory,
     primaryTrade: resolvedPrimaryTrade,
     tierId: defaultTier,
@@ -305,7 +325,7 @@ export async function executeBootstrapProfileCommand(
     affiliateId: verifiedAffiliateId,
     vehicleCategories: isDriver ? (input.vehicleCategories ?? null) : null,
     isPetFriendly: isDriver ? (input.isPetFriendly ?? false) : false,
-    ...(isTradeProviderBootstrap
+    ...(isServiceProviderBootstrap
       ? {
           serviceRadius: 20,
           acceptingNewWork: true,
@@ -469,8 +489,8 @@ export async function executeBootstrapProfileCommand(
         );
       }
 
-      // Sync sanitized non-PII public profile projection only for verified-eligible trade execution roles
-      if (isTradeProviderBootstrap) {
+      // Sync sanitized non-PII public profile projection for all service providers (Tradespeople, Field Services, Consultancy)
+      if (isServiceProviderBootstrap) {
         transaction.set(
           publicProfileRef,
           {
@@ -483,9 +503,11 @@ export async function executeBootstrapProfileCommand(
             trades: effectiveTrades,
             categories: effectiveTrades,
             subcategories: effectiveSubcategories,
+            services: effectiveSubcategories,
             city: input.city ?? "",
             county: input.county ?? "",
             ...(outwardPostcode ? { postcodeArea: outwardPostcode, postcode: outwardPostcode } : {}),
+            ...validCoords,
             serviceRadius: 20,
             acceptingNewWork: true,
             isAcceptingRequests: true,

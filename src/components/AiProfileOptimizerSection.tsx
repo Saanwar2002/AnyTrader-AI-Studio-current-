@@ -26,15 +26,17 @@ import {
 } from "@/src/services/aiProfileOptimizationService";
 import { auth, updateDoc, setDoc, doc, db } from "@/src/firebase";
 import { getApiUrl } from "@/src/lib/apiUrl";
-import { isTradeProviderAccount } from "@/src/lib/accountRoles";
+import { isServiceProviderProfile } from "@/src/lib/accountRoles";
 import { sanitizePublicProfilePayload } from "@/src/lib/publicProfileProjection";
 import {
   getCoachPayoutStatus,
   getCoachVideoStatus,
   normalizeCoachSkillsToSave,
+  normalizeCoachTagsToSave,
   normalizeCoachStateResponse,
   type CoachActionType,
 } from "@/src/lib/profileCoachHelpers";
+import { extractTraderServices, extractTraderTags } from "@/src/lib/unifiedJobMatching";
 
 interface AiProfileOptimizerSectionProps {
   profile: any;
@@ -89,6 +91,7 @@ export function AiProfileOptimizerSection({
     suggestionId?: string;
     healthScore?: number;
     auditSummary?: string;
+    notified?: boolean;
   }): Promise<ProfileCoachState | null> => {
     try {
       const token = await auth.currentUser?.getIdToken().catch(() => null);
@@ -104,7 +107,10 @@ export function AiProfileOptimizerSection({
       if (res.ok) {
         const raw = await res.json().catch(() => ({}));
         const normalized = normalizeCoachStateResponse(raw);
-        setCoachState(normalized);
+        setCoachState((prev) => ({
+          ...normalized,
+          coachEnabled: prev.coachEnabled ?? normalized.coachEnabled,
+        }));
         setAppliedSuggestionIds(normalized.acknowledgedSuggestionIds || []);
         setDismissedSuggestionIds(normalized.dismissedSuggestionIds || []);
         return normalized;
@@ -115,7 +121,7 @@ export function AiProfileOptimizerSection({
     return null;
   };
 
-  // Load persisted server-authoritative coach state & run initial readiness audit
+  // Load persisted server-authoritative coach state & run initial / periodic readiness audit
   useEffect(() => {
     let isMounted = true;
     async function initAudit() {
@@ -141,18 +147,32 @@ export function AiProfileOptimizerSection({
         // Fallback to empty coach state
       }
 
-      if (!profile?.aiProfileAudit) {
+      if (loadedState.coachEnabled === false) {
+        return;
+      }
+
+      const lastAuditIso = loadedState.lastAuditedAt || profile?.aiProfileAudit?.lastAuditedAt || null;
+      const lastAuditMs = lastAuditIso ? new Date(lastAuditIso).getTime() : 0;
+      const isStaleAudit =
+        !lastAuditMs ||
+        !Number.isFinite(lastAuditMs) ||
+        Date.now() - lastAuditMs >= 14 * 24 * 60 * 60 * 1000;
+
+      if (!profile?.aiProfileAudit || isStaleAudit) {
         if (isMounted) setIsAuditing(true);
         try {
           const res = await auditProfileAndAccountReadiness(profile, false, loadedState);
           if (isMounted) {
             setAuditResult(res);
           }
-          await persistCoachAction({
-            action: "record_audit",
-            healthScore: res.healthScore,
-            auditSummary: res.summary,
-          });
+          if (!res.coachDisabled) {
+            await persistCoachAction({
+              action: "record_audit",
+              healthScore: res.healthScore,
+              auditSummary: res.summary,
+              notified: Boolean(res.notificationDispatched),
+            });
+          }
         } catch (e) {
           console.warn("Auto-audit failed:", e);
         } finally {
@@ -232,20 +252,35 @@ export function AiProfileOptimizerSection({
     }
     setIsSavingAction(true);
     try {
-      const existingServices = profile.services || profile.skills || [];
-      const mergedServices = normalizeCoachSkillsToSave(
-        existingServices,
-        selectedSkillsToConfirm
-      );
-      const updates: any = {
-        services: mergedServices,
-        skills: mergedServices,
-      };
+      const isTagsAction = pendingSkillConfirmSug.actionType === "add_tags";
+      let updates: Record<string, any> = {};
+
+      if (isTagsAction) {
+        const existingTags = extractTraderTags(profile);
+        const mergedTags = normalizeCoachTagsToSave(existingTags, selectedSkillsToConfirm);
+        updates = {
+          tags: mergedTags,
+          specialistTags: mergedTags,
+          specialisms: mergedTags,
+        };
+      } else {
+        const existingServices = extractTraderServices(profile);
+        const mergedServices = normalizeCoachSkillsToSave(
+          existingServices,
+          selectedSkillsToConfirm
+        );
+        updates = {
+          services: mergedServices,
+          skills: mergedServices,
+          subcategories: mergedServices,
+          productsAndServices: mergedServices,
+        };
+      }
 
       // Persist to Firestore FIRST before updating local state
       await updateDoc(doc(db, "users", profile.uid), updates);
 
-      if (isTradeProviderAccount(profile) || profile?.isBusinessProfile) {
+      if (isServiceProviderProfile(profile) || profile?.isBusinessProfile) {
         const sanitizedPublic = sanitizePublicProfilePayload(updates);
         if (Object.keys(sanitizedPublic).length > 0) {
           await setDoc(doc(db, "public_profiles", profile.uid), sanitizedPublic, {
@@ -260,7 +295,11 @@ export function AiProfileOptimizerSection({
       setAppliedSuggestionIds(nextAck);
       await persistCoachAction({ action: "acknowledge", suggestionId: sugId });
 
-      showBanner(`Added ${selectedSkillsToConfirm.length} confirmed service(s) to your profile.`);
+      showBanner(
+        isTagsAction
+          ? `Added ${selectedSkillsToConfirm.length} high-match search tag(s) to your profile.`
+          : `Added ${selectedSkillsToConfirm.length} confirmed service(s) to your profile.`
+      );
       setPendingSkillConfirmSug(null);
       setSelectedSkillsToConfirm([]);
       setCapabilityConfirmed(false);
@@ -272,8 +311,8 @@ export function AiProfileOptimizerSection({
       );
       setAuditResult(updatedAudit);
     } catch (err) {
-      console.error("Failed to save confirmed skills:", err);
-      toast.error("Could not save confirmed skills. Please try again.");
+      console.error("Failed to save confirmed skills/tags:", err);
+      toast.error("Could not save confirmed updates. Please try again.");
     } finally {
       setIsSavingAction(false);
     }
@@ -282,13 +321,19 @@ export function AiProfileOptimizerSection({
   const handleApplySuggestion = async (sug: ProfileAuditSuggestion) => {
     if (!profile?.uid || isSavingAction) return;
 
-    // AT-PROFILE-01: Never blindly auto-claim trade skills without explicit capability confirmation
-    if (sug.actionType === "add_skill" && sug.suggestedValue) {
-      const skillsList = Array.isArray(sug.suggestedValue)
+    // AT-PROFILE-01: Never blindly auto-claim trade skills or tags without explicit confirmation
+    if ((sug.actionType === "add_skill" || sug.actionType === "add_tags") && sug.suggestedValue) {
+      const itemsList = Array.isArray(sug.suggestedValue)
         ? sug.suggestedValue
         : [sug.suggestedValue];
       setPendingSkillConfirmSug(sug);
-      setSelectedSkillsToConfirm(skillsList.length === 1 ? [skillsList[0]] : []);
+      setSelectedSkillsToConfirm(
+        sug.actionType === "add_tags"
+          ? itemsList.slice(0, 3)
+          : itemsList.length === 1
+            ? [itemsList[0]]
+            : []
+      );
       setCapabilityConfirmed(false);
       return;
     }
@@ -367,7 +412,7 @@ export function AiProfileOptimizerSection({
       if (Object.keys(updates).length > 0) {
         await updateDoc(doc(db, "users", profile.uid), updates);
 
-        if (isTradeProviderAccount(profile) || profile?.isBusinessProfile) {
+        if (isServiceProviderProfile(profile) || profile?.isBusinessProfile) {
           const sanitizedPublic = sanitizePublicProfilePayload(updates);
           if (Object.keys(sanitizedPublic).length > 0) {
             await setDoc(doc(db, "public_profiles", profile.uid), sanitizedPublic, {
@@ -415,10 +460,14 @@ export function AiProfileOptimizerSection({
         ? "bg-amber-100 text-black border-white/20"
         : "bg-red-100 text-black border-white/20";
 
+  if (coachState.coachEnabled === false || auditResult?.coachDisabled) {
+    return null;
+  }
+
   return (
     <div
       id="ai-profile-optimizer"
-      className="rounded-[2rem] border border-white/20 shadow-[0_8px_30px_rgb(0,0,0,0.12)] bg-gradient-to-b from-slate-900 via-slate-900 to-black text-white overflow-hidden mb-8 transition-all"
+      className="rounded-[2rem] border border-white/20 shadow-[0_8px_30px_rgb(0,0,0,0.12)] bg-gradient-to-b from-slate-900 via-slate-900 to-black text-white overflow-hidden mb-8 transition-all scroll-mt-24"
     >
       {/* Toast Banner */}
       {toastMessage && (
@@ -718,7 +767,9 @@ export function AiProfileOptimizerSection({
                                   <span>
                                     {sug.actionType === "add_skill"
                                       ? "Review & Confirm Skills"
-                                      : sug.actionLabel}
+                                      : sug.actionType === "add_tags"
+                                        ? "Review & Add Tags"
+                                        : sug.actionLabel}
                                   </span>
                                 </button>
                                 <button
@@ -734,15 +785,19 @@ export function AiProfileOptimizerSection({
                           </div>
                         </div>
 
-                        {/* AT-PROFILE-01: Explicit Capability Confirmation Drawer for Skill Additions */}
+                        {/* AT-PROFILE-01: Explicit Capability Confirmation Drawer for Skill & Tag Additions */}
                         {pendingSkillConfirmSug?.id === sug.id &&
                           Array.isArray(sug.suggestedValue) && (
                             <div className="mt-4 p-4 rounded-xl bg-slate-900 border border-white/20 space-y-3">
                               <p className="text-xs font-black text-amber-300">
-                                Confirm Your Qualifications &amp; Scope of Work
+                                {sug.actionType === "add_tags"
+                                  ? "Confirm Your Job-Matching Search Tags"
+                                  : "Confirm Your Qualifications & Scope of Work"}
                               </p>
                               <p className="text-[11px] text-slate-300">
-                                Select only the specific sub-services you are qualified, experienced, and insured to carry out:
+                                {sug.actionType === "add_tags"
+                                  ? "Select only the specific search keywords that accurately describe jobs you quote on:"
+                                  : "Select only the specific sub-services you are qualified, experienced, and insured to carry out:"}
                               </p>
                               <div className="flex flex-wrap gap-2">
                                 {sug.suggestedValue.map((skill) => {
@@ -787,7 +842,9 @@ export function AiProfileOptimizerSection({
                                   className="mt-0.5"
                                 />
                                 <span>
-                                  I confirm I hold the required competence and insurance to perform the selected services.
+                                  {sug.actionType === "add_tags"
+                                    ? "I confirm these search tags accurately reflect the services I offer and am qualified to undertake."
+                                    : "I confirm I hold the required competence and insurance to perform the selected services."}
                                 </span>
                               </label>
                               <div className="flex items-center gap-2 pt-1">
@@ -803,7 +860,9 @@ export function AiProfileOptimizerSection({
                                 >
                                   {isSavingAction
                                     ? "Saving..."
-                                    : `Save Confirmed Skills (${selectedSkillsToConfirm.length})`}
+                                    : sug.actionType === "add_tags"
+                                      ? `Save Search Tags (${selectedSkillsToConfirm.length})`
+                                      : `Save Confirmed Skills (${selectedSkillsToConfirm.length})`}
                                 </button>
                                 <button
                                   type="button"

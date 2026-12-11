@@ -13,6 +13,9 @@ import { generateMemberId } from "@/src/services/memberIdService";
 import { BLOCKED_DOMAINS, CONSULTANCY_CATEGORIES } from "@/src/constants";
 import { shortlistTradeCategories } from "@/src/lib/tradeCategoryShortlist";
 import { isServiceProviderProfile } from "@/src/lib/accountRoles";
+import { auditProfileAndAccountReadiness } from "@/src/services/aiProfileOptimizationService";
+import { normalizeCoachStateResponse } from "@/src/lib/profileCoachHelpers";
+import { getApiUrl } from "@/src/lib/apiUrl";
 import { tokenize, tokenMatches } from "@/src/lib/fuzzyMatch";
 import { getOnboardingStepProgress, getPreviousOnboardingStep } from "@/src/lib/onboardingSteps";
 import {
@@ -101,6 +104,8 @@ export default function Onboarding() {
   const [postcode, setPostcode] = useState("");
   const [city, setCity] = useState("");
   const [county, setCounty] = useState("");
+  const [lat, setLat] = useState<number | null>(null);
+  const [lng, setLng] = useState<number | null>(null);
   const [selectedTrades, setSelectedTrades] = useState<string[]>([]);
   const [selectedSubcategories, setSelectedSubcategories] = useState<string[]>([]);
   const [verificationDocs, setVerificationDocs] = useState<Array<{
@@ -451,6 +456,32 @@ export default function Onboarding() {
     setLoading(true);
     setError(null);
 
+    // Ensure postcode metadata & coordinates are resolved even if the user didn't blur the input
+    let resolvedCity = city;
+    let resolvedCounty = county;
+    let resolvedPostcode = postcode;
+    let resolvedLat = lat;
+    let resolvedLng = lng;
+    if (role !== "admin" && postcode && (!resolvedCity || resolvedLat === null || resolvedLng === null)) {
+      try {
+        const geo = await lookupPostcode(postcode);
+        if (geo) {
+          resolvedCity = geo.city || resolvedCity;
+          resolvedCounty = geo.county || resolvedCounty;
+          resolvedPostcode = geo.postcode || resolvedPostcode;
+          if (typeof geo.latitude === "number" && Number.isFinite(geo.latitude)) resolvedLat = geo.latitude;
+          if (typeof geo.longitude === "number" && Number.isFinite(geo.longitude)) resolvedLng = geo.longitude;
+          setCity(resolvedCity);
+          setCounty(resolvedCounty);
+          setPostcode(resolvedPostcode);
+          setLat(resolvedLat);
+          setLng(resolvedLng);
+        }
+      } catch (geoErr) {
+        console.warn("[Onboarding] Postcode coordinate lookup skipped:", geoErr);
+      }
+    }
+
     const isBusiness = role === "business" || role === "tradesperson";
 
     // Temporarily disabled for development testing
@@ -621,10 +652,10 @@ export default function Onboarding() {
             : (platformConfig?.feeTiers?.[0]?.name || "Free Explorer")
         ),
         subscriptionType: role === "business" ? "business" : null,
-        businessCategory: role === "business" ? businessCategory : null,
+        businessCategory: role === "business" ? (isPropertyOnlyBusiness ? businessCategory : (selectedTrades[0] || businessCategory)) : null,
         category: isPropertyOnlyBusiness
           ? (businessCategory || "Property & Asset Management")
-          : (businessCategory || selectedTrades[0] || (role === "homeowner" ? "" : "General Trades")),
+          : (selectedTrades[0] || businessCategory || (role === "homeowner" ? "" : "General Trades")),
         primaryTrade: isPropertyOnlyBusiness
           ? ""
           : (selectedTrades[0] || businessCategory || (role === "homeowner" ? "" : "General Trades")),
@@ -636,11 +667,14 @@ export default function Onboarding() {
         fairnessScore: 100, // Starting score
         joinedDuringBeta: true,
         phantomFeesSaved: 0,
-        postcode: finalRole === "admin" && !postcode ? "N/A" : postcode.toUpperCase().replace(/\s/g, ""),
-        city,
-        county,
+        postcode: finalRole === "admin" && !resolvedPostcode ? "N/A" : resolvedPostcode.toUpperCase().replace(/\s/g, ""),
+        city: resolvedCity,
+        county: resolvedCounty,
+        ...(typeof resolvedLat === "number" && typeof resolvedLng === "number" ? { lat: resolvedLat, lng: resolvedLng } : {}),
         trades: profileTrades,
+        categories: profileTrades,
         subcategories: isPropertyOnlyBusiness ? [] : selectedSubcategories,
+        services: isPropertyOnlyBusiness ? [] : selectedSubcategories,
         vehicleCategories: finalRole === "fleet_driver" ? normalizeVehicleCategoriesList(vehicleCategories) : null,
         isPetFriendly: finalRole === "fleet_driver" ? isPetFriendly : false,
         referralCode: user.uid.slice(0, 8).toUpperCase(), // Generate a simple referral code
@@ -673,13 +707,16 @@ export default function Onboarding() {
             role: finalRole,
             name: finalName,
             phone: finalPhone || undefined,
-            postcode: postcode ? postcode.toUpperCase().replace(/\s/g, "") : undefined,
-            city: city || undefined,
-            county: county || undefined,
+            postcode: resolvedPostcode ? resolvedPostcode.toUpperCase().replace(/\s/g, "") : undefined,
+            city: resolvedCity || undefined,
+            county: resolvedCounty || undefined,
+            ...(typeof resolvedLat === "number" && typeof resolvedLng === "number"
+              ? { lat: resolvedLat, lng: resolvedLng }
+              : {}),
             trades: profileTrades,
             subcategories: isPropertyOnlyBusiness ? [] : selectedSubcategories,
             businessLayer: role === "business" ? businessLayer : null,
-            businessCategory: role === "business" ? businessCategory : null,
+            businessCategory: role === "business" ? (isPropertyOnlyBusiness ? businessCategory : (selectedTrades[0] || businessCategory)) : null,
             vehicleCategories: finalRole === "fleet_driver" ? normalizeVehicleCategoriesList(vehicleCategories) : null,
             isPetFriendly: finalRole === "fleet_driver" ? isPetFriendly : false,
             verificationDocs: effectiveDocs.map((d) => ({
@@ -757,8 +794,8 @@ export default function Onboarding() {
       }
 
       // Sync non-PII public profile from client ONLY when server bootstrap fell back to client
-      // and strictly for verified-eligible trade execution profiles (matching firestore.rules allowlist).
-      if (!profileSavedServerSide && canonicalCapabilities.includes("tradesperson") && isServiceProviderProfile(profile)) {
+      // and strictly for service provider profiles (Tradespeople, Field Services, Consultancy).
+      if (!profileSavedServerSide && isServiceProviderProfile(profile)) {
         try {
           const publicProfileRef = doc(db, "public_profiles", user.uid);
           const existingPubSnap = await getDoc(publicProfileRef).catch(() => null);
@@ -773,7 +810,7 @@ export default function Onboarding() {
           console.warn("Public profile creation skipped:", pubErr);
         }
       }
-      
+
       // Uploaded verification documents enter the authoritative Admin Verification Queue as "pending"
 
       if (invitationKind === "admin" && invitationId && inviteToken) {
@@ -790,6 +827,44 @@ export default function Onboarding() {
         } catch (invErr) {
           console.warn("Server invitation acceptance check failed:", invErr);
         }
+      }
+
+      // Proactively kick off the initial Profile Coach readiness audit & welcome notification
+      // for newly onboarded tradespeople and consultancy businesses (non-blocking, respects Admin kill switch).
+      if (isServiceProviderProfile(profile)) {
+        void (async () => {
+          try {
+            const idToken = await user.getIdToken().catch(() => null);
+            let loadedState = {};
+            if (idToken) {
+              const stateRes = await fetch(getApiUrl("/api/profile/coach/state"), {
+                headers: { Authorization: `Bearer ${idToken}` },
+              }).catch(() => null);
+              if (stateRes?.ok) {
+                const rawState = await stateRes.json().catch(() => ({}));
+                loadedState = normalizeCoachStateResponse(rawState);
+              }
+            }
+            const auditRes = await auditProfileAndAccountReadiness(profile, false, loadedState);
+            if (idToken && auditRes && !auditRes.coachDisabled) {
+              await fetch(getApiUrl("/api/profile/coach/acknowledge"), {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${idToken}`,
+                },
+                body: JSON.stringify({
+                  action: "record_audit",
+                  healthScore: auditRes.healthScore,
+                  auditSummary: auditRes.summary,
+                  notified: Boolean(auditRes.notificationDispatched),
+                }),
+              });
+            }
+          } catch (coachErr) {
+            console.warn("[Onboarding] Non-blocking initial profile coach audit skipped:", coachErr);
+          }
+        })();
       }
 
       // Affiliate usage attribution is incremented atomically server-side inside /api/account/bootstrap-profile
@@ -1122,7 +1197,11 @@ export default function Onboarding() {
                         className="w-full p-3.5 pl-10 rounded-xl border border-black bg-slate-50/60 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 focus:bg-white transition-all font-medium text-slate-900 uppercase text-sm"
                         placeholder="e.g. SW1A 1AA"
                         value={postcode}
-                        onChange={(e) => setPostcode(e.target.value)}
+                        onChange={(e) => {
+                          setPostcode(e.target.value);
+                          setLat(null);
+                          setLng(null);
+                        }}
                         onBlur={async (e) => {
                           const val = e.target.value;
                           if (!val) return;
@@ -1132,6 +1211,8 @@ export default function Onboarding() {
                               setCity(data.city);
                               setCounty(data.county);
                               setPostcode(data.postcode);
+                              setLat(typeof data.latitude === "number" && Number.isFinite(data.latitude) ? data.latitude : null);
+                              setLng(typeof data.longitude === "number" && Number.isFinite(data.longitude) ? data.longitude : null);
                             }
                           } catch (err) {
                             console.error("Error looking up postcode:", err);
@@ -1231,7 +1312,49 @@ export default function Onboarding() {
               <div className="space-y-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={async () => {
+                    setError(null);
+                    if (role !== "admin") {
+                      const emailDomain = user?.email?.split("@")[1]?.toLowerCase();
+                      if (emailDomain && BLOCKED_DOMAINS.includes(emailDomain)) {
+                        setError("Sorry, we do not accept registrations from this email provider. Please use a standard email address.");
+                        return;
+                      }
+                      const cleanPhoneCheck = phone ? phone.replace(/\s/g, "") : "";
+                      if (!user?.isAnonymous && !/^(\+44|0)7\d{9}$/.test(cleanPhoneCheck)) {
+                        setError("Please enter a valid UK mobile number (e.g., 07123 456789).");
+                        return;
+                      }
+                      if (platformConfig?.onboardingRestrictionsEnabled) {
+                        const allowedPostcodes = platformConfig.allowedPostcodes || [];
+                        const userClean = postcode.toUpperCase().replace(/\s/g, "");
+                        const isAllowed = allowedPostcodes.some((p: string) => {
+                          const allowed = p.toUpperCase().replace(/\s/g, "");
+                          if (/^[A-Z]+$/.test(allowed)) return userClean.startsWith(allowed);
+                          const userOutward = userClean.length > 3 ? userClean.slice(0, -3) : userClean;
+                          return userOutward === allowed || userClean === allowed;
+                        });
+                        if (!isAllowed) {
+                          setError("Sorry, we are not currently accepting registrations in your area. Please check back later.");
+                          return;
+                        }
+                      }
+                      if (postcode && (!city || lat === null || lng === null)) {
+                        try {
+                          const geo = await lookupPostcode(postcode);
+                          if (geo) {
+                            setCity(geo.city);
+                            setCounty(geo.county);
+                            setPostcode(geo.postcode);
+                            setLat(typeof geo.latitude === "number" && Number.isFinite(geo.latitude) ? geo.latitude : null);
+                            setLng(typeof geo.longitude === "number" && Number.isFinite(geo.longitude) ? geo.longitude : null);
+                          }
+                        } catch {
+                          // Best-effort geocode before advancing
+                        }
+                      }
+                    }
+
                     if (role === "fleet_driver") {
                       setStep(3); // Go straight to driver verification
                       return;
@@ -1309,8 +1432,15 @@ export default function Onboarding() {
 
               <div className="grid grid-cols-1 gap-4">
                 <button
+                  type="button"
                   onClick={() => {
                      setBusinessLayer('properties');
+                     setBusinessCategory(null);
+                     setSelectedTrades([]);
+                     setSelectedSubcategories([]);
+                     setTradeSearch("");
+                     setCategorySearch("");
+                     setError(null);
                      setStep(2);
                   }}
                   className={cn(
@@ -1339,8 +1469,15 @@ export default function Onboarding() {
                 </button>
 
                 <button
+                  type="button"
                   onClick={() => {
                      setBusinessLayer('field_services');
+                     setBusinessCategory(null);
+                     setSelectedTrades([]);
+                     setSelectedSubcategories([]);
+                     setTradeSearch("");
+                     setCategorySearch("");
+                     setError(null);
                      setStep(2);
                   }}
                   className={cn(
@@ -1369,8 +1506,15 @@ export default function Onboarding() {
                 </button>
 
                 <button
+                  type="button"
                   onClick={() => {
                      setBusinessLayer('consultancy');
+                     setBusinessCategory(null);
+                     setSelectedTrades([]);
+                     setSelectedSubcategories([]);
+                     setTradeSearch("");
+                     setCategorySearch("");
+                     setError(null);
                      setStep(2);
                   }}
                   className={cn(
@@ -1398,6 +1542,13 @@ export default function Onboarding() {
                   </div>
                 </button>
               </div>
+
+              {error && (
+                <div className="p-3.5 rounded-xl bg-red-50 border border-black text-red-700 text-xs font-bold shadow-sm flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+                  <span>{error}</span>
+                </div>
+              )}
 
             </div>
           )}
@@ -1691,6 +1842,13 @@ export default function Onboarding() {
                   </div>
                 )}
 
+              {error && (
+                <div className="p-3.5 rounded-xl bg-red-50 border border-black text-red-700 text-xs font-bold shadow-sm flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+                  <span>{error}</span>
+                </div>
+              )}
+
               <div className="flex gap-4">
                 <button
                   type="button"
@@ -1816,6 +1974,13 @@ export default function Onboarding() {
                       </div>
                     </div>
                   </div>
+
+                  {error && (
+                    <div className="p-3.5 rounded-xl bg-red-50 border border-black text-red-700 text-xs font-bold shadow-sm flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+                      <span>{error}</span>
+                    </div>
+                  )}
 
                   <div className="flex gap-4">
                     <button

@@ -16,9 +16,13 @@ import {
   evaluateCertificationEligibility,
   evaluateGeographicFit,
   extractTraderRating,
+  extractTraderTags,
   isTraderVideoVerified,
+  normalizeTradeToken,
   parseTimestampToMs,
+  safeTokenContains,
 } from "../lib/unifiedJobMatching.ts";
+import { getCategoryMetadata } from "../lib/fuzzyMatch.ts";
 import { isTradeProviderAccount } from "../lib/accountRoles.ts";
 import { BadRequestError, ForbiddenError, NotFoundError } from "./httpErrors.ts";
 
@@ -185,7 +189,12 @@ export function evaluateInstantMatchCandidate(
   };
 
   // Strict category enforcement (default ON when job category is known, unless explicitly disabled)
-  const categoryAlignment = evaluateCategoryAlignment(mergedTrader, syntheticJob, { mode: "strict" });
+  const categoryMeta = getCategoryMetadata(resolvedJobCategory || "");
+  const categoryAlignment = evaluateCategoryAlignment(mergedTrader, syntheticJob, {
+    mode: "strict",
+    categorySynonyms: categoryMeta?.synonyms || [],
+    categoryRelatedTerms: categoryMeta?.related_terms || [],
+  });
   const targetCatNorm = String(resolvedJobCategory || "").trim().toLowerCase();
   const isSpecificCategory = Boolean(targetCatNorm && targetCatNorm !== "general" && targetCatNorm !== "all");
   if (isSpecificCategory && config?.imRequireCategoryMatch !== false && !categoryAlignment.matched) {
@@ -204,11 +213,12 @@ export function evaluateInstantMatchCandidate(
   }
 
   if (config?.imRequireTagMatch && jobContext.jobText) {
-    const tags = Array.isArray(userData.tags) ? userData.tags : [];
-    const lowerText = jobContext.jobText.toLowerCase();
-    const hasMatch = tags.some(
-      (tag: any) => typeof tag === "string" && tag.trim() && lowerText.includes(tag.toLowerCase().trim())
-    );
+    const tags = extractTraderTags(mergedTrader);
+    const normJobText = normalizeTradeToken(jobContext.jobText);
+    const hasMatch = tags.some((tag) => {
+      const normTag = normalizeTradeToken(tag);
+      return normTag.length >= 3 && safeTokenContains(normJobText, normTag);
+    });
     if (!hasMatch && tags.length > 0) {
       return { eligible: false, score: 0, scheduleSignalApplied: false, rejectionReason: "tag_mismatch" };
     }
@@ -239,12 +249,16 @@ export function evaluateInstantMatchCandidate(
   if (userData.isVerified) score += 20;
   if (categoryAlignment.matched || !isSpecificCategory) score += 30;
 
-  if (jobContext.jobText && Array.isArray(userData.tags)) {
-    const lowerText = jobContext.jobText.toLowerCase();
-    const matchedTags = userData.tags.filter(
-      (tag: any) => typeof tag === "string" && tag.trim() && lowerText.includes(tag.toLowerCase().trim())
-    ).length;
-    score += Math.min(25, matchedTags * 5);
+  if (jobContext.jobText) {
+    const scoringTags = extractTraderTags(mergedTrader);
+    if (scoringTags.length > 0) {
+      const normJobText = normalizeTradeToken(jobContext.jobText);
+      const matchedTags = scoringTags.filter((tag) => {
+        const normTag = normalizeTradeToken(tag);
+        return normTag.length >= 3 && safeTokenContains(normJobText, normTag);
+      }).length;
+      score += Math.min(25, matchedTags * 5);
+    }
   }
 
   if (isTraderVideoVerified(mergedTrader)) {

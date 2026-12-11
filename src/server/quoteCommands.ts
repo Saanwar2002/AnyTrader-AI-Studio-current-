@@ -289,6 +289,8 @@ export const CREATE_QUOTE_SCHEMA = z.object({
   materialsIncluded: z.boolean().optional(),
   materialsBreakdown: z.array(z.record(z.string(), z.any())).optional(),
   lineItems: z.array(z.record(z.string(), z.any())).optional(),
+  materialsFinalized: z.boolean().optional(),
+  materialList: z.array(z.string().max(300)).max(100).optional(),
   attachments: z.array(z.string()).optional(),
   metadata: z.record(z.string(), z.any()).optional(),
 }).strict();
@@ -386,6 +388,8 @@ export const RESPOND_TO_REQUOTE_SCHEMA = z.object({
   materialsIncluded: z.boolean().optional(),
   materialsBreakdown: z.array(z.record(z.string(), z.any())).optional(),
   lineItems: z.array(z.record(z.string(), z.any())).optional(),
+  materialsFinalized: z.boolean().optional(),
+  materialList: z.array(z.string().max(300)).max(100).optional(),
   attachments: z.array(z.string()).optional(),
   metadata: z.record(z.string(), z.any()).optional(),
 }).strict();
@@ -978,6 +982,15 @@ export async function executeQuoteCommand(
           materialsIncluded: !!validatedInput.materialsIncluded,
           materialsBreakdown: canonicalLineItems,
           lineItems: canonicalLineItems,
+          materialList: Array.isArray(validatedInput.materialList)
+            ? validatedInput.materialList.map((s) => String(s).trim()).filter(Boolean).slice(0, 100)
+            : Array.isArray(validatedInput.metadata?.materialList)
+            ? validatedInput.metadata.materialList.map((s: any) => String(s).trim()).filter(Boolean).slice(0, 100)
+            : [],
+          materialsFinalized:
+            validatedInput.materialsFinalized !== undefined
+              ? !!validatedInput.materialsFinalized
+              : Array.isArray(validatedInput.materialList) && validatedInput.materialList.length > 0,
           attachments: validatedInput.attachments || [],
           metadata: validatedInput.metadata || {},
           status: resultingStatus,
@@ -1559,6 +1572,14 @@ export async function executeQuoteCommand(
           materialsIncluded: validatedInput.materialsIncluded !== undefined ? !!validatedInput.materialsIncluded : existingQuoteData?.materialsIncluded,
           materialsBreakdown: requotedLineItems ?? [],
           lineItems: requotedLineItems ?? [],
+          materialList:
+            validatedInput.materialList !== undefined
+              ? validatedInput.materialList.map((s) => String(s).trim()).filter(Boolean).slice(0, 100)
+              : existingQuoteData?.materialList ?? [],
+          materialsFinalized:
+            validatedInput.materialsFinalized !== undefined
+              ? !!validatedInput.materialsFinalized
+              : existingQuoteData?.materialsFinalized ?? false,
           attachments: validatedInput.attachments ?? existingQuoteData?.attachments,
           metadata: { ...(existingQuoteData?.metadata || {}), ...(validatedInput.metadata || {}) },
           status: resultingStatus,

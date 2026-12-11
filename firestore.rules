@@ -2178,6 +2178,66 @@ service cloud.firestore {
     }
 
     // =========================================================================
+    // V8.4: Third-Party Partner AI API Keys, Misuse Audit Logs, Dataset Batches,
+    // Revocation Notices & Auto-Trained Built-In Bot Knowledge Base
+    // Strictly Admin-read only; ALL client writes denied (server Admin SDK only).
+    // =========================================================================
+    match /partner_api_keys/{keyId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false; // Server Admin SDK writes only; hashed keys never client-writable
+    }
+
+    match /partner_api_audit_logs/{eventId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false; // Append-only immutable security audit log
+    }
+
+    match /partner_dataset_batches/{batchId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false; // Immutable watermarked export manifest
+    }
+
+    match /partner_revocation_notices/{noticeId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false; // Server-published revocation feed
+    }
+
+    match /platform_ai_knowledge/{docId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false; // Server auto-trained knowledge snapshot
+    }
+
+    match /platform_ai_knowledge_runs/{runId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false; // Append-only bot training run history
+    }
+
+    match /sentinel_anomaly_resolutions/{anomalyId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false; // Server Admin SDK writes only via /api/admin/sentinel/mitigate
+    }
+
+    match /merchant_price_catalog/{itemId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false; // Server Admin SDK writes only via /api/admin/merchant-catalog
+    }
+
+    match /ai_agent_daily_usage/{usageId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false; // Server Admin SDK per-agent daily cost/run guardrails
+    }
+
+    match /compliance_dispatch_log/{dispatchId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false; // Server Admin SDK 7-day compliance reminder deduplication ledger
+    }
+
+    match /social_campaign_queue/{campaignId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false; // Server Admin SDK queued social drafts
+    }
+
+    // =========================================================================
     // Batch 14: Admin Governance, Broadcast Queue, Payout Batches, Feature Flags & Rate Limit Buckets
     // =========================================================================
     match /driver_payout_batches/{batchId} {

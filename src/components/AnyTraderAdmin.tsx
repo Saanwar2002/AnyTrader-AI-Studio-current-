@@ -34,6 +34,7 @@ import AdminOperationalHealthTab from "./AdminOperationalHealthTab";
 import AdminSystemToolsTab from "./admin/AdminSystemToolsTab";
 import AdminReviewsModerationTab from "./admin/AdminReviewsModerationTab";
 import AdminGdprRequestsTab from "./admin/AdminGdprRequestsTab";
+import AdminIntelligenceApiTab from "./admin/AdminIntelligenceApiTab";
 import AdminAlertToastContainer from "./AdminAlertToastContainer";
 import AdminAlertThresholdsModal from "./AdminAlertThresholdsModal";
 import { SiteVisitAdminAnalyticsCard } from "./SiteVisitAdminAnalyticsCard";
@@ -58,7 +59,7 @@ const VALID_ADMIN_TABS = [
   "users", "jobs", "disputes", "logs", "team", "broadcast", "analytics",
   "settings", "verifications", "insights", "risk", "trends", "categories",
   "security", "guest_jobs", "monetization", "advertising", "affiliates",
-  "ai_agents", "sentinel_analytics", "subscriptions", "reconciliation",
+  "ai_agents", "ai_intelligence", "sentinel_analytics", "subscriptions", "reconciliation",
   "ops_health", "reviews", "gdpr"
 ] as const;
 
@@ -252,6 +253,7 @@ export default function AnyTraderAdmin() {
     { title: "Guest Job Control", tab: "guest_jobs", keywords: ["unregistered", "anonymous"], icon: <Ghost className="w-4 h-4" /> },
     { title: "Reviews Moderation", tab: "reviews", keywords: ["ratings", "hide", "delete", "spam", "feedback"], icon: <Star className="w-4 h-4" /> },
     { title: "GDPR & Privacy Requests", tab: "gdpr", keywords: ["erasure", "export", "compliance", "art 17", "data subject"], icon: <FileCheck2 className="w-4 h-4" /> },
+    { title: "AI Training & Partner APIs", tab: "ai_intelligence", keywords: ["api keys", "partner", "third party", "auto train", "bot", "dataset", "consent", "revocation", "kill switch"], icon: <Cpu className="w-4 h-4" /> },
     { title: "Production Audit & Projection Sync", tab: "security", keywords: ["preflight", "resync", "config history", "projections", "audit"], icon: <Database className="w-4 h-4" /> },
   ];
 
@@ -2444,6 +2446,7 @@ export default function AnyTraderAdmin() {
                 { id: "insights", label: "AI Insights", icon: <Sparkles className="w-4 h-4" /> },
                 { id: "trends", label: "Category Trends", icon: <TrendingUp className="w-4 h-4" /> },
                 { id: "ai_agents", label: "AI Agents", icon: <Bot className="w-4 h-4" /> },
+                { id: "ai_intelligence", label: "AI Training & APIs", icon: <Cpu className="w-4 h-4" /> },
               ],
             },
             {
@@ -2542,6 +2545,7 @@ export default function AnyTraderAdmin() {
                   { id: "insights" as AdminTabId, label: "AI Insights", icon: <Sparkles className="w-4 h-4" /> },
                   { id: "trends" as AdminTabId, label: "Category Trends", icon: <TrendingUp className="w-4 h-4" /> },
                   { id: "ai_agents" as AdminTabId, label: "AI Agents", icon: <Bot className="w-4 h-4" /> },
+                  { id: "ai_intelligence" as AdminTabId, label: "AI Training & APIs", icon: <Cpu className="w-4 h-4" /> },
                 ],
               },
               {
@@ -4471,7 +4475,13 @@ export default function AnyTraderAdmin() {
 
         {activeTab === "ai_agents" && (
           <div className="p-6">
-            <AdminAiAgentsTab users={users} jobs={jobs} reviews={reviews} logs={logs} />
+            <AdminAiAgentsTab
+              users={users}
+              jobs={jobs}
+              reviews={reviews}
+              logs={logs}
+              onNavigateTab={(tab) => setActiveTab(tab as any)}
+            />
           </div>
         )}
 
@@ -6274,6 +6284,8 @@ export default function AnyTraderAdmin() {
           )}
 
           {activeTab === "gdpr" && <AdminGdprRequestsTab />}
+
+          {activeTab === "ai_intelligence" && <AdminIntelligenceApiTab user={user} />}
 
           {(activeTab === "users" || activeTab === "jobs" || activeTab === "logs") && (
             <div className="px-6 py-3 bg-slate-50 border-t border-black flex flex-wrap items-center justify-between gap-2 text-xs text-black">

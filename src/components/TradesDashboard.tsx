@@ -42,6 +42,8 @@ import {
 } from "@/src/lib/flashDeals";
 import TraderNotificationPreferencesModal from "./TraderNotificationPreferencesModal";
 import DocumentComplianceReminderBanner from "./shared/DocumentComplianceReminderBanner";
+import ProfileCoachNudgeBanner from "./shared/ProfileCoachNudgeBanner";
+import TraderRetentionOfferBanner from "./shared/TraderRetentionOfferBanner";
 import {
   checkAndNotifyTraderMatches,
   filterEligibleRecommendedJobs,
@@ -656,6 +658,8 @@ export default function TradesDashboard({ isSubView }: { isSubView?: boolean }) 
 
       {/* Persistent Document Upload Grace Period / Admin Approval Reminder */}
       <DocumentComplianceReminderBanner profile={profile} />
+      <ProfileCoachNudgeBanner profile={profile} />
+      <TraderRetentionOfferBanner profile={profile} />
       
       <motion.div 
         layout

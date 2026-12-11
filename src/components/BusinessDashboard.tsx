@@ -22,6 +22,8 @@ import { useBusinessTab } from "@/src/store/businessTabStore";
 import { canAccessGothamHousingPortal, getAllowedBusinessLayers, getDefaultBusinessTab, isTradeProviderAccount } from "@/src/lib/accountRoles";
 import { evaluateBookkeepingAccess } from "@/src/lib/bookkeepingCore";
 import { toast } from "sonner";
+import ProfileCoachNudgeBanner from "./shared/ProfileCoachNudgeBanner";
+import TraderRetentionOfferBanner from "./shared/TraderRetentionOfferBanner";
 
 export default function BusinessDashboard() {
   const { user, profile, setIsTradeBotOpen } = useAuth();
@@ -451,15 +453,19 @@ export default function BusinessDashboard() {
 
       {/* Field Services Content */}
       {effectiveTab === "field_services" && (
-        <div className="animate-in fade-in slide-in-from-bottom-2 duration-300">
-           <FieldServicesManager />
+        <div className="space-y-4 animate-in fade-in slide-in-from-bottom-2 duration-300">
+          <ProfileCoachNudgeBanner profile={profile} />
+          <TraderRetentionOfferBanner profile={profile} />
+          <FieldServicesManager />
         </div>
       )}
 
       {/* Consultancy Content */}
       {effectiveTab === "consultancy" && (
-        <div className="animate-in fade-in slide-in-from-bottom-2 duration-300">
-           <ConsultancyManager />
+        <div className="space-y-4 animate-in fade-in slide-in-from-bottom-2 duration-300">
+          <ProfileCoachNudgeBanner profile={profile} />
+          <TraderRetentionOfferBanner profile={profile} />
+          <ConsultancyManager />
         </div>
       )}
     </div>

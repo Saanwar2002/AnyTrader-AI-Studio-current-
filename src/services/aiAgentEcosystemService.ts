@@ -7,7 +7,7 @@ export interface AiAgentSettings {
   sentinelGuardEnabled: boolean;
   selfHealingDiagnosticsEnabled: boolean;
   socialCampaignEngineEnabled: boolean;
-  b2bLeadScoutEnabled: boolean;
+  b2bLeadScoutEnabled?: boolean;
   financialIntelligenceEnabled: boolean;
   disputeMediatorEnabled: boolean;
   complianceGuardianEnabled: boolean;
@@ -18,16 +18,17 @@ export interface AiAgentSettings {
   demandSurgePredictorEnabled?: boolean;
   profileOptimizationCoachEnabled?: boolean;
   autoExecuteComplianceDispatches?: boolean;
+  complianceEmailAlertsEnabled?: boolean;
   autoExecuteDisputeSettlements?: boolean;
   autoPublishSocial: boolean;
   fraudSensitivity: "low" | "medium" | "high" | "strict";
   maxDailyPosts: number;
-  metaWebhookUrl?: string;
-  twitterApiKey?: string;
-  linkedinWebhookUrl?: string;
-  zapierWebhookUrl?: string;
+  perAgentDailyBudgetGbp?: number;
+  perAgentDailyMaxRuns?: number;
   targetRegions?: string[];
+  activeModel?: string;
   lastRunAt?: string;
+  updatedAt?: string;
 }
 
 export interface MaterialMerchantQuote {
@@ -42,13 +43,24 @@ export interface MaterialMerchantQuote {
 export interface MaterialArbitrageItem {
   id: string;
   materialName: string;
+  sku?: string;
+  unit?: string;
   category: string;
-  retailBenchmarkPrice: number;
-  merchants: MaterialMerchantQuote[];
+  retailBenchmarkPrice?: number;
+  averageMarketPrice?: number;
+  merchants?: MaterialMerchantQuote[];
+  merchantsCompared?: Array<{
+    merchantName: string;
+    price: number;
+    stockStatus?: string;
+    distanceLabel?: string;
+  }>;
   bestPrice: number;
   bestMerchant: string;
   savingsAmount: number;
-  arbitrageOpportunityRating: "high" | "medium" | "low";
+  savingsPercentage?: number;
+  priceSource?: "verified_catalog" | "ai_benchmark";
+  arbitrageOpportunityRating?: "high" | "medium" | "low";
   suggestedTraderBroadcast: string;
 }
 
@@ -87,6 +99,17 @@ export interface DemandSurgeForecast {
   }>;
   recommendedSurgeModeActive: boolean;
   estimatedSurgeCommissionGross: number;
+  liveWeather?: {
+    region: string;
+    source: "open_meteo_live" | "manual_scenario";
+    temperatureC: number | null;
+    minTemp24hC: number | null;
+    maxWindGustKmh: number | null;
+    totalPrecip24hMm: number | null;
+    derivedAlert: string;
+    severity: "info" | "warning" | "emergency";
+    fetchedAt: string;
+  };
   generatedAt: string;
 }
 
@@ -97,6 +120,9 @@ export interface AiAgentAuditLogEntry {
   details: string;
   summary?: string;
   payload?: any;
+  latencyMs?: number;
+  tokensUsed?: number;
+  modelUsed?: string;
   timestamp: string;
   status: "success" | "executed" | "pending" | "failed";
   triggerSource: "autonomous_cron" | "admin_portal" | "admin_one_click";
@@ -138,17 +164,20 @@ export interface DiagnosticInsight {
 }
 
 export interface BreakdownItem {
-  label: string;
+  label?: string;
+  source?: string;
+  category?: string;
   amount: number;
   percentage: number;
-  color: string;
+  color?: string;
+  isVariable?: boolean;
 }
 
 export interface FinancialRecommendation {
   category: string;
   impact: "high" | "medium" | "low";
   suggestion: string;
-  potentialMonthlySavings: string;
+  potentialMonthlySavings?: string;
 }
 
 export interface PlatformFinancialIntelligence {
@@ -157,14 +186,29 @@ export interface PlatformFinancialIntelligence {
   totalOutgoings: number;
   netProfit: number;
   profitMarginPct: number;
+  grossEscrowVolume?: number;
   revenueBreakdown: BreakdownItem[];
-  outgoingsBreakdown: BreakdownItem[];
-  projection30Days: {
+  outgoingsBreakdown?: BreakdownItem[];
+  outgoingBreakdown?: BreakdownItem[];
+  projection30Days?: {
     projectedRevenue: number;
     projectedCosts: number;
     projectedNetProfit: number;
   };
-  aiOptimizationRecommendations: FinancialRecommendation[];
+  aiOptimizationRecommendations?: FinancialRecommendation[];
+  optimizationSuggestions?: FinancialRecommendation[];
+  dataScope?: {
+    usersScanned: number;
+    jobsScanned: number;
+    propertiesScanned: number;
+    ledgerEntriesScanned: number;
+    totalUsersCount?: number;
+    totalJobsCount?: number;
+    totalPropertiesCount?: number;
+    totalLedgerCount?: number;
+    isSampled?: boolean;
+    pricingSource: string;
+  };
   generatedAt: string;
 }
 
@@ -189,6 +233,9 @@ export interface DisputeResolutionCase {
 
 export interface ComplianceAuditAlert {
   id: string;
+  targetUserId?: string | null;
+  propertyId?: string | null;
+  jobId?: string | null;
   entityType: "trader_credential" | "gotham_cp12" | "gotham_eicr" | "awaabs_law_damp";
   entityName: string;
   issueType: "expiring_soon" | "expired" | "damp_mould_sla_warning" | "unverified_registration";
@@ -207,6 +254,7 @@ export interface PrequalifiedLeadSpec {
   rawJobTitle: string;
   category: string;
   qualityScore: number; // 0-100 score
+  alreadyAttached?: boolean;
   structuredPassportSpec: {
     applianceBrandModel?: string;
     diagnosticQuestionsAnswered: string[];
@@ -238,17 +286,33 @@ export const DEFAULT_AI_AGENT_SETTINGS: AiAgentSettings = {
   autoPublishSocial: false,
   fraudSensitivity: "medium",
   maxDailyPosts: 3,
-  metaWebhookUrl: "",
-  twitterApiKey: "",
-  linkedinWebhookUrl: "",
-  zapierWebhookUrl: "",
   targetRegions: ["Greater Manchester", "London", "West Midlands", "Yorkshire"],
 };
 
 /**
- * Fetches the persistent AI Agent Ecosystem configuration from Firestore.
+ * Fetches the persistent AI Agent Ecosystem configuration from the authoritative server endpoint
+ * (falling back to direct Firestore read if needed).
  */
 export async function getAiAgentSettings(): Promise<AiAgentSettings> {
+  try {
+    const res = await fetch("/api/admin/agents/settings", {
+      method: "GET",
+      headers: await getAdminAuthHeaders(),
+    });
+    if (res.ok) {
+      const payload = await res.json().catch(() => ({} as any));
+      if (payload?.settings) {
+        return {
+          ...DEFAULT_AI_AGENT_SETTINGS,
+          ...payload.settings,
+          ...(payload.activeModel ? { activeModel: payload.activeModel } : {}),
+        } as AiAgentSettings;
+      }
+    }
+  } catch (err) {
+    console.warn("Could not fetch AI agent settings from server API, trying Firestore fallback:", err);
+  }
+
   try {
     const configRef = doc(db, "platform_settings", "ai_agent_ecosystem");
     const snap = await getDoc(configRef);
@@ -286,545 +350,127 @@ export async function getPublicPlatformFlags(): Promise<Record<string, boolean |
 }
 
 /**
- * Updates the persistent AI Agent Ecosystem settings in Firestore.
+ * Updates the persistent AI Agent Ecosystem settings via the RBAC-protected server endpoint,
+ * which mirrors `profileOptimizationCoachEnabled` to `platform_settings/public_flags` and writes
+ * a governance audit log entry.
  */
 export async function updateAiAgentSettings(newSettings: Partial<AiAgentSettings>): Promise<boolean> {
   try {
-    const configRef = doc(db, "platform_settings", "ai_agent_ecosystem");
-    await setDoc(configRef, {
-      ...newSettings,
-      updatedAt: serverTimestamp()
-    }, { merge: true });
-    return true;
+    const res = await fetch("/api/admin/agents/settings", {
+      method: "POST",
+      headers: await getAdminAuthHeaders(),
+      body: JSON.stringify(newSettings),
+    });
+    if (res.ok) {
+      return true;
+    }
+    const errBody = await res.json().catch(() => ({} as any));
+    console.error("Failed to update AI Agent settings via server:", res.status, errBody?.error);
+    return false;
   } catch (err) {
     console.error("Failed to update AI Agent settings:", err);
     return false;
   }
 }
 
-/**
- * Runs the Autonomous Sentinel Guard Agent scan for anomalies, duplicate accounts, and suspicious traffic.
- */
-export async function runSentinelGuardScan(users: any[], logs: any[], settings: AiAgentSettings): Promise<SecurityThreatLog[]> {
-  const detectedThreats: SecurityThreatLog[] = [];
-  const now = new Date().toISOString();
-
-  // 1. Check for duplicate phone numbers or matching email domains
-  const emailMap: Record<string, string[]> = {};
-  const phoneMap: Record<string, string[]> = {};
-
-  users.forEach((u) => {
-    if (u.email) {
-      const normEmail = u.email.trim().toLowerCase();
-      emailMap[normEmail] = emailMap[normEmail] ? [...emailMap[normEmail], u.id] : [u.id];
-    }
-    if (u.phone || u.phoneNumber) {
-      const normPhone = (u.phone || u.phoneNumber).replace(/\s+/g, "");
-      if (normPhone.length > 5) {
-        phoneMap[normPhone] = phoneMap[normPhone] ? [...phoneMap[normPhone], u.id] : [u.id];
-      }
-    }
+async function invokeServerAgentScan<T>(agentType: string, payload: Record<string, any> = {}): Promise<T> {
+  const response = await fetch("/api/admin/agents/scan", {
+    method: "POST",
+    headers: await getAdminAuthHeaders(),
+    body: JSON.stringify({ agentType, payload }),
   });
-
-  // Flag duplicate phone accounts
-  Object.entries(phoneMap).forEach(([phone, userIds]) => {
-    if (userIds.length > 1) {
-      detectedThreats.push({
-        id: `THREAT_PHONE_${phone.slice(-4)}_${Date.now()}`,
-        type: "duplicate_profile",
-        severity: "high",
-        userId: userIds[0],
-        details: `Potential Sybil/Duplicate account cluster: ${userIds.length} profiles linked to phone ending in ${phone.slice(-4)}.`,
-        status: "detected",
-        detectedAt: now,
-      });
-    }
-  });
-
-  // 2. Check for disposable email providers
-  const disposableDomains = ["mailinator.com", "tempmail.com", "10minutemail.com", "guerrillamail.com", "trashmail.com"];
-  users.forEach((u) => {
-    if (u.email) {
-      const domain = u.email.split("@")[1]?.toLowerCase();
-      if (domain && disposableDomains.includes(domain)) {
-        detectedThreats.push({
-          id: `THREAT_EMAIL_${u.id}`,
-          type: "disposable_email",
-          severity: settings.fraudSensitivity === "strict" ? "high" : "medium",
-          userId: u.id,
-          userEmail: u.email,
-          details: `User registered using disposable temporary email provider (@${domain}).`,
-          status: "detected",
-          detectedAt: now,
-        });
-      }
-    }
-  });
-
-  // 3. AI Evaluation via Gemini for deeper pattern recognition
-  try {
-    if (users.length > 0) {
-      const sampleUsers = users.slice(0, 15).map(u => ({ id: u.id, name: u.name, role: u.role, created: u.createdAt, tier: u.tier }));
-      const aiThreats = await runServerAutonomousAgentTask("sentinel_evaluate_users", { sampleUsers });
-      if (Array.isArray(aiThreats)) {
-        aiThreats.forEach((t: any, idx: number) => {
-          detectedThreats.push({
-            id: `THREAT_AI_${idx}_${Date.now()}`,
-            type: t.type || "suspicious_ip",
-            severity: t.severity || "medium",
-            userId: t.userId || "unknown",
-            details: t.details || "Gemini AI Sentinel flagged an unusual pattern in account telemetry.",
-            status: "detected",
-            detectedAt: now,
-          });
-        });
-      }
-    }
-  } catch (err) {
-    console.warn("AI Sentinel Scan completed with local rules only:", err);
+  const body = await response.json().catch(() => ({} as any));
+  if (!response.ok || body?.data === undefined) {
+    throw new Error(body?.error || `Agent scan '${agentType}' unavailable (${response.status})`);
   }
-
-  return detectedThreats;
+  return body.data as T;
 }
 
 /**
- * Runs the Social Growth & AI Campaign Engine to dynamically generate social media posts and marketing campaigns based on live platform data.
+ * Runs the Autonomous Sentinel Guard Agent scan server-side across full bounded Firestore collections.
+ */
+export async function runSentinelGuardScan(
+  _users?: any[],
+  _logs?: any[],
+  settings?: AiAgentSettings
+): Promise<SecurityThreatLog[]> {
+  const data = await invokeServerAgentScan<any>("sentinel_guard", {
+    fraudSensitivity: settings?.fraudSensitivity || "medium",
+  });
+  return Array.isArray(data) ? data : Array.isArray(data?.threats) ? data.threats : [];
+}
+
+/**
+ * Runs the Social Growth & AI Campaign Engine server-side using live Firestore categories and verified reviews.
  */
 export async function generateSocialCampaigns(
-  jobs: any[],
-  reviews: any[],
-  settings: AiAgentSettings
+  _jobs?: any[],
+  _reviews?: any[],
+  settings?: AiAgentSettings
 ): Promise<SocialMediaCampaign[]> {
-  const campaigns: SocialMediaCampaign[] = [];
-
-  try {
-    const topJobCategories = jobs.slice(0, 10).map(j => ({ category: j.category, postcode: j.postcode, budget: j.budget || j.estimatedCost }));
-    const sampleReviews = reviews.slice(0, 5).map(r => ({ rating: r.rating, text: r.comment, trade: r.category }));
-
-    const generated = await runServerAutonomousAgentTask("growth_generate_campaigns", {
-      topJobCategories,
-      sampleReviews,
-      targetRegions: settings.targetRegions || ["Greater Manchester", "London"]
-    });
-
-    if (Array.isArray(generated)) {
-      generated.forEach((g: any, i: number) => {
-        campaigns.push({
-          id: `CAMP_${g.platform?.replace(/\s+/g, '_')}_${Date.now()}_${i}`,
-          platform: g.platform || "Facebook",
-          headline: g.headline || "AnyTrader - UK's #1 Trade Network",
-          bodyText: g.bodyText || "Find verified tradespeople with AI price transparency.",
-          callToAction: g.callToAction || "Get Free Quotes",
-          targetAudience: g.targetAudience || "Homeowners",
-          hashtags: g.hashtags || ["#AnyTrader", "#UKTrades"],
-          suggestedImagePrompt: g.suggestedImagePrompt || "Professional UK tradesperson working on site.",
-          status: "queued",
-          createdAt: new Date().toISOString()
-        });
-      });
-    }
-  } catch (err) {
-    console.warn("AI Social Campaign Engine running with fallback templates:", err);
-  }
-
-  if (campaigns.length === 0) {
-    return [
-      {
-        id: `CAMP_FB_${Date.now()}`,
-        platform: "Facebook",
-        headline: "Need a Verified UK Tradesperson Fast? Zero Platform Fee Guaranteed!",
-        bodyText: "Homeowners across the UK are booking top-rated local plumbers, electricians, and builders on AnyTrader. Post your job in 60 seconds with full AI pre-quote price transparency!",
-        callToAction: "Post Your Job Free on AnyTrader.co.uk",
-        targetAudience: "Homeowners",
-        hashtags: ["#UKHomeowners", "#TradespeopleUK", "#PropertyMaintenance", "#AnyTrader"],
-        suggestedImagePrompt: "A happy homeowner shaking hands with a professional UK electrician wearing neat workwear with tools.",
-        status: "queued",
-        createdAt: new Date().toISOString()
-      },
-      {
-        id: `CAMP_LINKEDIN_${Date.now()}`,
-        platform: "LinkedIn",
-        headline: "Social Housing & B2B Landlord Repair Management Automated via AnyTrader Gotham",
-        bodyText: "Managing 100+ rental properties or social housing units? AnyTrader Gotham layer offers 2h Emergency SLAs, Awaab's Law damp compliance tracking, and 1-tap contractor dispatch.",
-        callToAction: "Book a Demo with AnyTrader B2B",
-        targetAudience: "Social Housing",
-        hashtags: ["#SocialHousing", "#PropertyManagement", "#HousingAssociations", "#PropTech"],
-        suggestedImagePrompt: "A sleek modern office dashboard showing real-time estate maintenance metrics and UK map.",
-        status: "queued",
-        createdAt: new Date().toISOString()
-      }
-    ];
-  }
-
-  return campaigns;
-}
-
-/**
- * Runs Platform Self-Healing Diagnostics to identify performance bottlenecks and trade coverage gaps.
- */
-export async function runPlatformDiagnostics(users: any[], jobs: any[]): Promise<DiagnosticInsight[]> {
-  const insights: DiagnosticInsight[] = [];
-  const now = new Date().toISOString();
-
-  // 1. Check regional trade availability gaps
-  const openJobs = jobs.filter(j => j.status === "open" || j.status === "pending");
-  const traders = users.filter(u => u.role === "tradesperson" || u.isTradesperson);
-
-  const pendingPostcodes = openJobs.map(j => j.postcode?.slice(0, 3)).filter(Boolean);
-  const traderPostcodes = traders.flatMap(t => t.workPostcodes || t.postcode?.slice(0, 3)).filter(Boolean);
-
-  const missingCoverage = pendingPostcodes.filter(p => !traderPostcodes.includes(p));
-  if (missingCoverage.length > 0) {
-    const uniqueMissing = Array.from(new Set(missingCoverage)).slice(0, 5);
-    insights.push({
-      id: `DIAG_COVERAGE_${Date.now()}`,
-      category: "trader_shortage",
-      title: "Trader Supply Gap Detected in Outcode Regions",
-      description: `Active customer jobs posted in ${uniqueMissing.join(", ")} currently have fewer than 2 active verified tradespeople available.`,
-      recommendedFix: `Auto-trigger localized Social Lead Scout campaigns for tradespeople in ${uniqueMissing.join(", ")} with a £25 signup credit incentive.`,
-      autoFixable: true,
-      detectedAt: now,
-    });
-  }
-
-  // 2. Database & Response Health Check
-  insights.push({
-    id: `DIAG_HEALTH_${Date.now()}`,
-    category: "database",
-    title: "Firestore Multi-Portal Index Performance Optimal",
-    description: "All Firestore query indexes for JobDetails, Property Passports, and Gotham Housing Associations are executing within normal latency bounds (<45ms).",
-    recommendedFix: "No manual database index creation required.",
-    autoFixable: false,
-    detectedAt: now,
+  const data = await invokeServerAgentScan<any>("social_campaigns", {
+    targetRegions: settings?.targetRegions || ["Greater Manchester", "London"],
+    maxDailyPosts: settings?.maxDailyPosts || 3,
   });
-
-  return insights;
+  return Array.isArray(data) ? data : Array.isArray(data?.campaigns) ? data.campaigns : [];
 }
 
 /**
- * Runs Financial Intelligence Analysis for the AnyTrader trade side of the platform.
- * Analyzes subscriptions, B2B Gotham SaaS, commissions, and platform running costs.
+ * Runs Platform Self-Healing Diagnostics server-side with real measured Firestore round-trip latency
+ * and live supply-vs-demand category gaps.
+ */
+export async function runPlatformDiagnostics(
+  _users?: any[],
+  _jobs?: any[]
+): Promise<DiagnosticInsight[]> {
+  const data = await invokeServerAgentScan<any>("platform_diagnostics", {});
+  return Array.isArray(data) ? data : Array.isArray(data?.insights) ? data.insights : [];
+}
+
+/**
+ * Runs Financial Intelligence Analysis server-side using live Pricing Catalog tiers, Gotham B2B SaaS
+ * licensing, payment_ledger / completed jobs commissions, real Stripe rail fees, and live Gemini spend.
  */
 export async function runFinancialIntelligenceAnalysis(
-  users: any[],
-  jobs: any[],
+  _users?: any[],
+  _jobs?: any[],
   timeframe: "daily" | "weekly" | "monthly" | "yearly" = "monthly"
 ): Promise<PlatformFinancialIntelligence> {
-  const now = new Date().toISOString();
-
-  // Multipliers based on selected timeframe
-  const periodMultiplier = timeframe === "daily" ? (1 / 30) : timeframe === "weekly" ? (7 / 30) : timeframe === "yearly" ? 12 : 1;
-
-  // 1. Calculate Real Incomings & Revenue Streams
-  const traders = users.filter(u => u.role === "tradesperson" || u.isTradesperson);
-  const goldCount = traders.filter(t => t.subscriptionTier === "gold" || t.tier === "gold").length;
-  const platinumCount = traders.filter(t => t.subscriptionTier === "platinum" || t.tier === "platinum").length;
-  const videoProCount = traders.filter(t => t.subscriptionTier === "verified_video" || t.isVideoVerified).length;
-
-  // Monthly values
-  const monthlyGoldRev = goldCount * 29.99;
-  const monthlyPlatinumRev = platinumCount * 79.99;
-  const monthlyVideoProRev = videoProCount * 19.99;
-
-  // Gotham B2B SaaS
-  const gothamLandlords = users.filter(u => u.gothamDoorsCount && u.gothamDoorsCount > 0);
-  const totalGothamDoors = gothamLandlords.reduce((acc, u) => acc + (u.gothamDoorsCount || 0), 0);
-  const monthlyGothamRev = totalGothamDoors * 3.50; // Average growth rate per door
-
-  // Direct Job / On-Demand Commissions (12% AnyTrader commission on completed trades & deliveries)
-  const completedJobs = jobs.filter(j => j.status === "completed");
-  const totalCompletedValue = completedJobs.reduce(
-    (acc, j) => acc + (Number(j.finalPrice ?? j.agreedPrice ?? j.budget ?? 0) || 0),
-    0
-  );
-  const monthlyJobCommissions = completedJobs.length > 0 ? totalCompletedValue * 0.12 : 0;
-
-  // BNPL FlexiPay Repair Financing Commission (2.5% referral yield)
-  const bnplJobs = jobs.filter(j => j.isBnplFinanced);
-  const monthlyBnplFees = bnplJobs.reduce((acc, j) => acc + ((Number(j.agreedPrice || j.finalPrice || 0) || 0) * 0.025), 0);
-
-  const baseMonthlyRevenue = monthlyGoldRev + monthlyPlatinumRev + monthlyVideoProRev + monthlyGothamRev + monthlyJobCommissions + monthlyBnplFees;
-  const periodRevenue = baseMonthlyRevenue * periodMultiplier;
-
-  // 2. Calculate Outgoings / Platform Running Costs (estimated infra baselines + per-transaction Stripe fee)
-  const cloudRunCost = 35.00 * periodMultiplier;
-  const firestoreCost = 15.00 * periodMultiplier;
-  const geminiCost = 12.00 * periodMultiplier;
-  const stripeFees = (periodRevenue * 0.015) + (jobs.length * 0.20 * periodMultiplier);
-  const smsVerificationCost = 8.00 * periodMultiplier;
-
-  const periodOutgoings = cloudRunCost + firestoreCost + geminiCost + stripeFees + smsVerificationCost;
-  const periodNetProfit = periodRevenue - periodOutgoings;
-  const profitMarginPct = periodRevenue > 0 ? Math.round((periodNetProfit / periodRevenue) * 100) : 0;
-
-  const subAmt = Math.round((monthlyGoldRev + monthlyPlatinumRev + monthlyVideoProRev) * periodMultiplier * 100) / 100;
-  const gothamAmt = Math.round(monthlyGothamRev * periodMultiplier * 100) / 100;
-  const jobCommAmt = Math.round(monthlyJobCommissions * periodMultiplier * 100) / 100;
-  const bnplAmt = Math.round(monthlyBnplFees * periodMultiplier * 100) / 100;
-  const pctOfRev = (amt: number) => (periodRevenue > 0 ? Math.round((amt / periodRevenue) * 100) : 0);
-  const pctOfOut = (amt: number) => (periodOutgoings > 0 ? Math.round((amt / periodOutgoings) * 100) : 0);
-
-  // Breakdown Arrays
-  const revenueBreakdown: BreakdownItem[] = [
-    { label: "Trader Subscriptions (Gold / Platinum)", amount: subAmt, percentage: pctOfRev(subAmt), color: "#3B82F6" },
-    { label: "Gotham B2B Housing SaaS Licensing", amount: gothamAmt, percentage: pctOfRev(gothamAmt), color: "#6366F1" },
-    { label: "Trade & Delivery Job Commissions (12%)", amount: jobCommAmt, percentage: pctOfRev(jobCommAmt), color: "#10B981" },
-    { label: "FlexiPay BNPL Financing Yields", amount: bnplAmt, percentage: pctOfRev(bnplAmt), color: "#F59E0B" },
-  ];
-
-  const outgoingsBreakdown: BreakdownItem[] = [
-    { label: "Cloud Run Infrastructure & Hosting", amount: Math.round(cloudRunCost * 100) / 100, percentage: pctOfOut(cloudRunCost), color: "#EF4444" },
-    { label: "Stripe & Banking Merchant Processing", amount: Math.round(stripeFees * 100) / 100, percentage: pctOfOut(stripeFees), color: "#F97316" },
-    { label: "Firestore Multi-Portal Database Queries", amount: Math.round(firestoreCost * 100) / 100, percentage: pctOfOut(firestoreCost), color: "#8B5CF6" },
-    { label: "Gemini AI API Tokens & Intelligence", amount: Math.round(geminiCost * 100) / 100, percentage: pctOfOut(geminiCost), color: "#EC4899" },
-    { label: "SMS Authentication & Verification", amount: Math.round(smsVerificationCost * 100) / 100, percentage: pctOfOut(smsVerificationCost), color: "#64748B" },
-  ];
-
-  // AI Forecasting & Optimization Recommendations via Gemini
-  let aiRecommendations: FinancialRecommendation[] = [
-    {
-      category: "Infrastructure",
-      impact: "high",
-      suggestion: "Enable Cloud Run scale-to-zero during non-peak UK hours (01:00 - 05:00 GMT) to reduce hosting overhead by up to 22%.",
-      potentialMonthlySavings: "£8.50 - £15.00 / month"
-    },
-    {
-      category: "API & Tokens",
-      impact: "medium",
-      suggestion: "Cache AI Pre-Quote Price Transparency queries for identical outcode postcodes in Firestore for 14 days, saving ~35% on redundant Gemini API calls.",
-      potentialMonthlySavings: "£4.20 / month"
-    },
-    {
-      category: "Monetization",
-      impact: "high",
-      suggestion: "Promote 15% annual billing discount for Gotham B2B Housing Associations to lock in upfront cashflow while boosting tenant door retention.",
-      potentialMonthlySavings: "Boosts ARR by +£1,200"
-    }
-  ];
-
-  try {
-    const parsed = await runServerAutonomousAgentTask("cfo_financial_suggestions", {
-      timeframe,
-      periodRevenue,
-      periodOutgoings,
-      periodNetProfit,
-      profitMarginPct,
-      tradersCount: traders.length,
-      goldCount,
-      platinumCount,
-      totalGothamDoors
-    });
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      aiRecommendations = parsed;
-    }
-  } catch (err) {
-    console.warn("Used default financial AI recommendations:", err);
-  }
-
-  return {
-    timeframe,
-    totalRevenue: Math.round(periodRevenue * 100) / 100,
-    totalOutgoings: Math.round(periodOutgoings * 100) / 100,
-    netProfit: Math.round(periodNetProfit * 100) / 100,
-    profitMarginPct,
-    revenueBreakdown,
-    outgoingsBreakdown,
-    projection30Days: {
-      projectedRevenue: Math.round(baseMonthlyRevenue * 1.15 * 100) / 100,
-      projectedCosts: Math.round((cloudRunCost + firestoreCost + geminiCost + stripeFees + smsVerificationCost) * 1.05 * 100) / 100,
-      projectedNetProfit: Math.round((baseMonthlyRevenue * 1.15 - (cloudRunCost + firestoreCost + geminiCost + stripeFees + smsVerificationCost) * 1.05) * 100) / 100,
-    },
-    aiOptimizationRecommendations: aiRecommendations,
-    generatedAt: now,
-  };
+  return invokeServerAgentScan<PlatformFinancialIntelligence>("financial_intelligence", { timeframe });
 }
 
 /**
- * Runs the AI Dispute Mediator & Guarantee Arbitrator Agent scan across disputed or contested jobs.
- * Evaluates job specifications, initial quotes, uploaded evidence, and chat logs against UK building standards.
+ * Runs the AI Dispute Mediator & Guarantee Arbitrator Agent scan server-side across ALL open disputed jobs.
  */
 export async function runDisputeMediatorScan(
-  jobs: any[],
-  settings: AiAgentSettings
+  _jobs?: any[],
+  _settings?: AiAgentSettings
 ): Promise<DisputeResolutionCase[]> {
-  const cases: DisputeResolutionCase[] = [];
-  const now = new Date().toISOString();
-
-  // Find disputed or cancelled jobs or sample active jobs needing quality arbitration
-  const disputedJobs = jobs.filter(j => j.status === "disputed" || j.status === "cancelled" || j.isDisputed);
-
-  if (disputedJobs.length === 0) {
-    return [];
-  }
-
-  for (const job of disputedJobs.slice(0, 5)) {
-    const budget = Number(job.agreedPrice ?? job.budget ?? 0) || 0;
-    cases.push({
-      id: `DISPUTE_${job.id || Date.now()}`,
-      jobId: job.id || "JOB_UNK",
-      customerName: job.customerName || job.userName || "Homeowner",
-      traderName: job.traderName || job.assignedTraderName || "Assigned Trader",
-      category: job.category || "General Repairs",
-      disputeReason: job.disputeReason || "Disputed job outcome submitted for arbitration.",
-      amountInDispute: budget,
-      evidenceSummary: job.evidenceSummary || "Job specification notes and submitted records.",
-      proposedSettlement: {
-        traderPayout: Math.round(budget * 0.8),
-        customerRefund: Math.round(budget * 0.2),
-        actionRequired: "Pending arbitrator review of submitted evidence.",
-        rationale: "Initial triage prior to AI arbitration evaluation."
-      },
-      status: "proposed",
-      createdAt: now
-    });
-  }
-
-  // Gemini AI enhancement via secure server proxy
-  try {
-    if (cases.length > 0) {
-      const parsed = await runServerAutonomousAgentTask("dispute_mediator_refine", { disputeCase: cases[0] });
-      if (parsed && parsed.actionRequired && cases.length > 0) {
-        cases[0].proposedSettlement = {
-          traderPayout: Number(parsed.traderPayout) || cases[0].proposedSettlement.traderPayout,
-          customerRefund: Number(parsed.customerRefund) || cases[0].proposedSettlement.customerRefund,
-          actionRequired: parsed.actionRequired,
-          rationale: parsed.rationale || cases[0].proposedSettlement.rationale
-        };
-      }
-    }
-  } catch (err) {
-    console.warn("Dispute mediator AI scan completed with rules engine:", err);
-  }
-
-  return cases;
+  const data = await invokeServerAgentScan<any>("dispute_mediator", {});
+  return Array.isArray(data) ? data : Array.isArray(data?.cases) ? data.cases : [];
 }
 
 /**
- * Runs the Compliance & Certification Guardian Agent scan.
- * Audits trader credentials (Gas Safe, EICR, PLI), B2B Gotham CP12/EICR expirations, and Awaab's Law damp/mould compliance.
+ * Runs the Compliance & Certification Guardian Agent scan server-side across traders, properties, and open jobs.
  */
 export async function runComplianceGuardianScan(
-  users: any[],
-  jobs: any[],
-  settings: AiAgentSettings
+  _users?: any[],
+  _jobs?: any[],
+  _settings?: AiAgentSettings
 ): Promise<ComplianceAuditAlert[]> {
-  const alerts: ComplianceAuditAlert[] = [];
-  const now = new Date().toISOString();
-
-  // 1. Audit Gas Safe & EICR certification expirations for tradespeople
-  const traders = users.filter(u => u.role === "tradesperson" || u.isTradesperson);
-  const nowMs = Date.now();
-  traders.forEach((t) => {
-    const expiryIso = t.gasSafeExpiry || t.certificationExpiry;
-    if ((t.gasSafeRegisterNumber || t.gasSafeNumber) && expiryIso) {
-      const daysRem = Math.ceil((Date.parse(expiryIso) - nowMs) / 86_400_000);
-      if (Number.isFinite(daysRem) && daysRem <= 30) {
-        alerts.push({
-          id: `COMP_GAS_${t.id}`,
-          entityType: "trader_credential",
-          entityName: `${t.name || "Trader"} (Gas Safe #${t.gasSafeRegisterNumber || t.gasSafeNumber})`,
-          issueType: daysRem <= 0 ? "expired" : "expiring_soon",
-          daysRemaining: Math.max(0, daysRem),
-          details: daysRem <= 0
-            ? "Gas Safe registration certificate has expired."
-            : `Annual Gas Safe registration renewal due within ${daysRem} days.`,
-          recommendedAction: "Send reminder and request updated Gas Safe registration certificate.",
-          autoActionTaken: false,
-          status: "flagged",
-          auditDate: now
-        });
-      }
-    }
-  });
-
-  // 2. Audit Awaab's Law Damp & Mould open jobs from Firestore records
-  const dampJobs = jobs.filter(j =>
-    (j.category?.toLowerCase().includes("damp") || j.title?.toLowerCase().includes("mould") || j.description?.toLowerCase().includes("damp")) &&
-    j.status !== "completed"
-  );
-
-  dampJobs.forEach((j) => {
-    alerts.push({
-      id: `COMP_AWAAB_${j.id}`,
-      entityType: "awaabs_law_damp",
-      entityName: `Awaab's Law Ticket: ${j.title || "Damp & Mould Inspection"} (${j.postcode || "Postcode Unknown"})`,
-      issueType: "damp_mould_sla_warning",
-      daysRemaining: 1,
-      details: "Open damp/mould case requiring statutory Awaab's Law SLA tracking.",
-      recommendedAction: "Prioritize qualified damp & ventilation specialist dispatch.",
-      autoActionTaken: false,
-      status: "flagged",
-      auditDate: now
-    });
-  });
-
-  // Gemini AI enhancement via secure server proxy
-  try {
-    if (alerts.length > 0) {
-      const parsed = await runServerAutonomousAgentTask("compliance_guardian_refine", { alerts: alerts.slice(0, 3) });
-      if (parsed && parsed.refinedAction && alerts.length > 0) {
-        alerts[0].recommendedAction = parsed.refinedAction;
-      }
-    }
-  } catch (err) {
-    console.warn("Compliance guardian AI scan completed with local rules:", err);
-  }
-
-  return alerts;
+  const data = await invokeServerAgentScan<any>("compliance_guardian", {});
+  return Array.isArray(data) ? data : Array.isArray(data?.alerts) ? data.alerts : [];
 }
 
 /**
- * Runs the AI Customer Concierge & Pre-Qualification Agent scan across active homeowner job posts.
- * Interactively prompts homeowners for diagnostic details, appliance models, photos, and attaches structured Property Passport specs.
+ * Runs the AI Customer Concierge & Pre-Qualification Agent scan server-side across open homeowner job posts.
  */
 export async function runCustomerConciergeScan(
-  jobs: any[],
-  settings: AiAgentSettings
+  _jobs?: any[],
+  _settings?: AiAgentSettings
 ): Promise<PrequalifiedLeadSpec[]> {
-  const specs: PrequalifiedLeadSpec[] = [];
-  const now = new Date().toISOString();
-
-  if (!jobs || jobs.length === 0) {
-    return [];
-  }
-
-  jobs.slice(0, 5).forEach((job, index) => {
-    const hasMedia = Array.isArray(job.photos) ? job.photos.length > 0 : Boolean(job.mediaUrl || job.videoUrl);
-    specs.push({
-      id: `CONCIERGE_${job.id || index}`,
-      jobId: job.id || `JOB_${index}`,
-      customerName: job.customerName || job.userName || "Homeowner",
-      rawJobTitle: job.title || "Repair Request",
-      category: job.category || "General Repairs",
-      qualityScore: Number(job.qualityScore) || (hasMedia && job.description ? 85 : 55),
-      structuredPassportSpec: {
-        applianceBrandModel: job.applianceBrand || undefined,
-        diagnosticQuestionsAnswered: Array.isArray(job.diagnosticQuestions)
-          ? job.diagnosticQuestions
-          : (job.description ? [job.description] : []),
-        photoVideoAttached: hasMedia,
-        urgencyLevel: job.isEmergency ? "emergency" : "same_day",
-        estimatedLaborHours: Number(job.estimatedLaborHours) || 0
-      },
-      conciergeSummary: job.conciergeSummary || job.description || "Awaiting diagnostic summary.",
-      status: job.conciergeSummary ? "prequalified" : "raw_post",
-      processedAt: now
-    });
-  });
-
-  // Gemini AI enhancement via secure server proxy
-  try {
-    if (specs.length > 0) {
-      const parsed = await runServerAutonomousAgentTask("lead_concierge_summarize", { spec: specs[0] });
-      if (parsed && parsed.conciergeSummary && specs.length > 0) {
-        specs[0].conciergeSummary = parsed.conciergeSummary;
-      }
-    }
-  } catch (err) {
-    console.warn("Customer concierge AI scan completed with local engine:", err);
-  }
-
-  return specs;
+  const data = await invokeServerAgentScan<any>("lead_concierge", {});
+  return Array.isArray(data) ? data : Array.isArray(data?.specs) ? data.specs : [];
 }
 
 /* ============================================================================
@@ -1195,11 +841,12 @@ export async function runTraderChurnPredictorScan(sampleTraders: any[] = []): Pr
 
 /**
  * Executes an on-demand AI scan for Dynamic Weather & Demand Surge via authenticated backend endpoint.
+ * Defaults to LIVE_UK_WEATHER (real Open-Meteo regional feed) unless an explicit what-if scenario is selected.
  */
 export async function runDemandSurgePredictorScan(
   region: string = "UK Wide",
-  weatherCondition: string = "Sub-Zero Freeze & Frost Alert"
-): Promise<DemandSurgeForecast> {
+  weatherCondition: string = "LIVE_UK_WEATHER"
+): Promise<DemandSurgeForecast & { liveWeather?: any }> {
   const response = await fetch("/api/admin/agents/scan", {
     method: "POST",
     headers: await getAdminAuthHeaders(),
@@ -1224,7 +871,10 @@ export async function executeAgentAction(
   agentName: string = "AI_ECOSYSTEM_AGENT"
 ): Promise<{
   success: boolean;
+  executed?: boolean;
   outcomeMessage: string;
+  redirectTab?: string;
+  details?: Record<string, any>;
   executedAt: string;
 }> {
   const response = await fetch("/api/admin/agents/execute-action", {
@@ -1233,7 +883,7 @@ export async function executeAgentAction(
     body: JSON.stringify({ actionType, payload, agentName })
   });
   const data = await response.json().catch(() => ({} as any));
-  if (!response.ok || !data?.success) {
+  if (!response.ok) {
     throw new Error(data?.error || `Failed to execute agent action ${actionType} (${response.status})`);
   }
   return data;
@@ -1307,6 +957,105 @@ export async function logAiAgentAuditAction(entry: Partial<AiAgentAuditLogEntry>
     console.warn("Failed to write agent audit log via server:", err);
     return false;
   }
+}
+
+export interface MerchantCatalogRecord {
+  id: string;
+  materialName: string;
+  sku: string;
+  category: string;
+  merchantName: string;
+  unit: string;
+  tradePrice: number;
+  retailPrice: number;
+  region: string;
+  updatedAt?: string;
+}
+
+export interface AgentRoiSummaryResponse {
+  dateKey: string;
+  guardrailSettings: {
+    perAgentDailyBudgetGbp: number;
+    perAgentDailyMaxRuns: number;
+  };
+  roi: {
+    retentionOffersIssued: number;
+    retentionOffersRedeemed: number;
+    retentionRedemptionRatePct: number;
+    conciergeBriefedJobs: number;
+    avgQuotesOnBriefedJobs: number;
+    complianceRemindersDispatched: number;
+    verifiedCatalogSkus: number;
+    queuedSocialDrafts: number;
+  };
+  dailyUsageByAgent: Array<{
+    agentType: string;
+    runs: number;
+    tokensUsed: number;
+    estimatedCostGbp: number;
+    failureCount: number;
+    consecutiveFailures: number;
+    lastStatus: string;
+    lastError: string | null;
+    isAlerting: boolean;
+  }>;
+  consecutiveFailureAlerts: Array<{
+    agentType: string;
+    consecutiveFailures: number;
+    lastError: string | null;
+  }>;
+  generatedAt: string;
+}
+
+export async function fetchAgentRoiSummary(): Promise<AgentRoiSummaryResponse | null> {
+  try {
+    const res = await fetch("/api/admin/agents/roi-summary", {
+      method: "GET",
+      headers: await getAdminAuthHeaders(),
+    });
+    const data = await res.json().catch(() => ({} as any));
+    if (!res.ok || !data?.success) return null;
+    return data as AgentRoiSummaryResponse;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchMerchantPriceCatalog(): Promise<MerchantCatalogRecord[]> {
+  try {
+    const res = await fetch("/api/admin/merchant-catalog", {
+      method: "GET",
+      headers: await getAdminAuthHeaders(),
+    });
+    const data = await res.json().catch(() => ({} as any));
+    if (!res.ok || !Array.isArray(data?.items)) return [];
+    return data.items;
+  } catch {
+    return [];
+  }
+}
+
+export async function upsertMerchantPriceCatalog(
+  items: Array<Partial<MerchantCatalogRecord>>
+): Promise<{ upsertedCount: number; items: MerchantCatalogRecord[] }> {
+  const res = await fetch("/api/admin/merchant-catalog", {
+    method: "POST",
+    headers: await getAdminAuthHeaders(),
+    body: JSON.stringify({ items }),
+  });
+  const data = await res.json().catch(() => ({} as any));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to save merchant catalog items.");
+  }
+  return { upsertedCount: Number(data.upsertedCount || 0), items: data.items || [] };
+}
+
+export async function deleteMerchantPriceCatalogItem(itemId: string): Promise<boolean> {
+  const res = await fetch(`/api/admin/merchant-catalog/${encodeURIComponent(itemId)}`, {
+    method: "DELETE",
+    headers: await getAdminAuthHeaders(),
+  });
+  return res.ok;
 }
 
 

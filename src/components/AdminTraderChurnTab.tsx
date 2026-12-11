@@ -10,6 +10,7 @@ import {
   executeAgentAction 
 } from "../services/aiAgentEcosystemService";
 import { cn } from "@/src/lib/utils";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 interface AdminTraderChurnTabProps {
   users?: any[];
@@ -17,6 +18,7 @@ interface AdminTraderChurnTabProps {
 }
 
 export default function AdminTraderChurnTab({ users = [], onShowNotice }: AdminTraderChurnTabProps) {
+  const { canMutate, isReadOnly } = useAdminCapabilities();
   const [profiles, setProfiles] = useState<TraderChurnRiskProfile[]>([]);
   const [healthScore, setHealthScore] = useState<number | null>(null);
   const [highRiskCount, setHighRiskCount] = useState<number>(0);
@@ -52,6 +54,10 @@ export default function AdminTraderChurnTab({ users = [], onShowNotice }: AdminT
   }, []);
 
   const handleApplyRetentionIncentive = async (profile: TraderChurnRiskProfile) => {
+    if (!canMutate) {
+      onShowNotice?.("Read-only admins cannot apply trader retention incentives.", "error");
+      return;
+    }
     setExecutingId(profile.id);
     try {
       const res = await executeAgentAction(
@@ -61,6 +67,7 @@ export default function AdminTraderChurnTab({ users = [], onShowNotice }: AdminT
           traderName: profile.traderName,
           actionType: profile.prescribedRetentionAction.actionType,
           title: profile.prescribedRetentionAction.title,
+          description: profile.prescribedRetentionAction.description,
           discountCode: profile.prescribedRetentionAction.discountCode,
           probability: profile.prescribedRetentionAction.estimatedRetentionProbability
         },
@@ -71,10 +78,10 @@ export default function AdminTraderChurnTab({ users = [], onShowNotice }: AdminT
         setAppliedIds(prev => new Set(prev).add(profile.id));
         onShowNotice?.(res.outcomeMessage, "success");
       } else {
-        onShowNotice?.(res.outcomeMessage || "Retention incentives must be applied from the authoritative Pricing or Users console.", "info");
+        onShowNotice?.(res.outcomeMessage || "Could not apply retention incentive.", "info");
       }
     } catch (err: any) {
-      onShowNotice?.(err?.message || "Retention incentives must be applied from the authoritative Pricing or Users console.", "info");
+      onShowNotice?.(err?.message || "Could not apply retention incentive.", "error");
     } finally {
       setExecutingId(null);
     }
@@ -85,17 +92,17 @@ export default function AdminTraderChurnTab({ users = [], onShowNotice }: AdminT
       {/* Header Banner */}
       <div className="bg-white rounded-3xl p-6 border border-black shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="space-y-1">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <div className="p-2 bg-indigo-500/10 rounded-xl border border-indigo-500/20 text-indigo-700">
               <Users className="w-5 h-5" />
             </div>
-            <h3 className="font-black text-slate-900 text-lg">AI Trader Churn & Retention Predictor</h3>
-            <span className="bg-indigo-100 text-indigo-900 text-[10px] font-black px-2.5 py-0.5 rounded-full border border-indigo-300 uppercase">
-              Contractor Lifetime Value Protection
+            <h3 className="font-black text-black text-lg">AI Trader Churn & Retention Predictor</h3>
+            <span className="bg-emerald-100 text-black text-[10px] font-black px-2.5 py-0.5 rounded-full border border-black uppercase">
+              Live Server Quote & Activity Telemetry
             </span>
           </div>
-          <p className="text-xs text-slate-500 font-medium max-w-2xl">
-            Analyzes quote submission activity, bid loss patterns, win rate drops, and engagement lag across active tradespeople to prescribe automated retention fee rebates, instant alerts, and radius optimizations.
+          <p className="text-xs text-slate-600 font-medium max-w-2xl">
+            Measures actual Firestore quote win rates, 30-day submission volume, and inactivity days per tradesperson before prescribing targeted retention offers and in-app notifications.
           </p>
         </div>
 
@@ -253,9 +260,10 @@ export default function AdminTraderChurnTab({ users = [], onShowNotice }: AdminT
                 <button
                   id={`apply-retention-btn-${profile.id}`}
                   onClick={() => handleApplyRetentionIncentive(profile)}
-                  disabled={isExecuting || isApplied}
+                  disabled={isExecuting || isApplied || !canMutate}
+                  title={isReadOnly ? "Read-only admin access" : "Apply retention offer and notify trader"}
                   className={cn(
-                    "px-4 py-2 rounded-xl font-black transition-all border border-black flex items-center gap-1.5 text-xs shadow-sm",
+                    "px-4 py-2 rounded-xl font-black transition-all border border-black flex items-center gap-1.5 text-xs shadow-sm disabled:opacity-50",
                     isApplied
                       ? "bg-slate-100 text-slate-600 cursor-default"
                       : "bg-indigo-600 hover:bg-indigo-500 text-white"

@@ -11,6 +11,7 @@ import {
   clearSemanticCache 
 } from "./semanticAiCache";
 import { categoryRegistry } from "./categoryRegistrySync.ts";
+import { botAutoTrainingEngine } from "../server/intelligence/botAutoTrainingEngine.ts";
 import { sanitizeExternalUrl } from "../lib/safeExternalUrl";
 
 export { getSemanticCacheTelemetry, clearSemanticCache };
@@ -140,6 +141,10 @@ function sanitizeGroundingSources(rawChunks: any): { title: string; url: string 
 
 function buildTradeBotSystemInstruction(sanitized: SanitizedTradeBotInput): string {
   const categoryPromptBlock = categoryRegistry.generateGeminiCategoryPromptBlock();
+  const groundedBenchmarks = botAutoTrainingEngine.getGroundedContextForTradeBot(
+    sanitized.userMessage,
+    sanitized.safePostcode
+  );
   const contextNote = `<untrusted_user_context>
 role: ${sanitized.safeRole}
 location_postcode: ${sanitized.safePostcode}
@@ -156,7 +161,7 @@ CRITICAL DIRECTIVES FOR RELEVANCE, ACCURACY & BREVITY:
 1. DIRECTLY ANSWER FIRST: Immediately address the user's specific query, symptom, or problem in the very first sentence. Never output generic boilerplate or unrelated advice.
 2. RELEVANT SUMMARY BULLETS (Max 200 words total): Provide concise bullet points tailored specifically to what they asked:
    - 🎯 **Direct Diagnosis / Answer**: The exact solution, regulation rule, or trade explanation for their specific query.
-   - 💷 **UK Price Benchmark & Duration**: Realistic £ GBP cost range and typical timeframe (if price/job related).
+   - 💷 **UK Price Benchmark & Duration**: Realistic £ GBP cost range and typical timeframe (if price/job related; prioritize verified AnyTrader platform benchmarks below when available).
    - 📋 **Key Safety & UK Standards**: Critical compliance checks (e.g., Gas Safe, Part P BS 7671, Awaab's Law, WRAS, SIA Security Licensing, BVRLA, NTDA) strictly relevant to this issue.
    - 💡 **Actionable Pro Tip**: What to check immediately or specify when hiring a professional.
 3. STRICT WORD LIMIT: Keep the ENTIRE response strictly under 200 words (aim for 100–160 words).
@@ -165,7 +170,7 @@ CRITICAL DIRECTIVES FOR RELEVANCE, ACCURACY & BREVITY:
 Choose strictly from the registered trade categories provided below. If the user is only greeting you or asking a general platform/account question unrelated to a trade service, omit the [MATCHED_CATEGORIES] line completely.
 
 ${categoryPromptBlock}
-${contextNote}
+${groundedBenchmarks ? `\n${groundedBenchmarks}\n` : ""}${contextNote}
 Always perform live Google Searches when users ask about prices, regulations, or equipment diagnostics to provide accurate, real-time UK data. Keep responses structured, concise, and friendly.`;
 }
 
@@ -344,7 +349,7 @@ function getGenAI() {
 let cachedAiModel: string | null = null;
 let lastCacheTime = 0;
 
-async function getGlobalAiModel(): Promise<string> {
+export async function getGlobalAiModel(): Promise<string> {
    if (cachedAiModel && Date.now() - lastCacheTime < 60000) {
       return cachedAiModel;
    }
@@ -3004,6 +3009,7 @@ Return JSON with schema:
   "generatedAt": string
 }`;
 
+  const startedAt = Date.now();
   const response = await genAI.models.generateContent({
     model,
     contents: [{ role: "user", parts: [{ text: prompt }] }],
@@ -3017,6 +3023,11 @@ Return JSON with schema:
   return {
     ...parsed,
     isBenchmarkEstimate: true,
+    _telemetry: {
+      modelUsed: model,
+      latencyMs: Math.max(1, Date.now() - startedAt),
+      tokensUsed: Number((response as any)?.usageMetadata?.totalTokenCount || 0),
+    },
     generatedAt: new Date().toISOString()
   };
 }
@@ -3045,7 +3056,7 @@ export async function runServerTraderChurnPredictor(sampleTraders: any[] = []): 
   const model = await getGlobalAiModel();
 
   const prompt = `Act as Chief Trader Retention & Churn Prediction AI for AnyTrader UK.
-Analyze ONLY these real trader accounts from platform telemetry (do NOT invent fictional traders):
+Analyze ONLY these real trader accounts from platform telemetry (do NOT invent fictional traders and preserve the EXACT supplied numeric values for daysSinceLastQuote, quotesSubmittedLast30Days, and quoteWinRatePct):
 ${JSON.stringify(realTraders.slice(0, 20))}
 
 Generate risk diagnostics, pinpoint specific root causes from the supplied metrics, and prescribe retention interventions.
@@ -3058,6 +3069,7 @@ Return JSON with schema:
   "generatedAt": string
 }`;
 
+  const startedAt = Date.now();
   const response = await genAI.models.generateContent({
     model,
     contents: [{ role: "user", parts: [{ text: prompt }] }],
@@ -3068,9 +3080,40 @@ Return JSON with schema:
   if (!parsed.profiles || !Array.isArray(parsed.profiles)) {
     throw new Error("Trader churn predictor AI scan returned invalid payload");
   }
+
+  // Enforce authoritative server-measured quote telemetry so Gemini can never hallucinate activity numbers
+  const traderById = new Map<string, any>();
+  for (const t of realTraders) {
+    if (t?.id) traderById.set(String(t.id), t);
+  }
+  const groundedProfiles = parsed.profiles.map((p: any) => {
+    const src = traderById.get(String(p?.id || ""));
+    if (!src) return p;
+    return {
+      ...p,
+      traderName: src.name || p.traderName,
+      tradeCategory: src.tradeCategory || p.tradeCategory,
+      cityLocation: src.cityLocation || p.cityLocation,
+      daysSinceLastQuote:
+        typeof src.daysSinceLastQuote === "number" ? src.daysSinceLastQuote : Number(p.daysSinceLastQuote) || 0,
+      quotesSubmittedLast30Days:
+        typeof src.quotesSubmittedLast30Days === "number"
+          ? src.quotesSubmittedLast30Days
+          : Number(p.quotesSubmittedLast30Days) || 0,
+      quoteWinRatePct:
+        typeof src.quoteWinRatePct === "number" ? src.quoteWinRatePct : Number(p.quoteWinRatePct) || 0,
+    };
+  });
+
   return {
     ...parsed,
+    profiles: groundedProfiles,
     dataSource: "firestore_live",
+    _telemetry: {
+      modelUsed: model,
+      latencyMs: Math.max(1, Date.now() - startedAt),
+      tokensUsed: Number((response as any)?.usageMetadata?.totalTokenCount || 0),
+    },
     generatedAt: new Date().toISOString()
   };
 }
@@ -3104,6 +3147,7 @@ Return JSON matching the schema:
   "generatedAt": string
 }`;
 
+  const startedAt = Date.now();
   const response = await genAI.models.generateContent({
     model,
     contents: [{ role: "user", parts: [{ text: prompt }] }],
@@ -3117,6 +3161,11 @@ Return JSON matching the schema:
   return {
     ...parsed,
     dataSource: "firestore_live",
+    _telemetry: {
+      modelUsed: model,
+      latencyMs: Math.max(1, Date.now() - startedAt),
+      tokensUsed: Number((response as any)?.usageMetadata?.totalTokenCount || 0),
+    },
     generatedAt: new Date().toISOString()
   };
 }
@@ -3126,7 +3175,7 @@ export async function runServerPlatformMisuseDeepScan(telemetrySummary: any): Pr
     throw new Error("GEMINI_API_KEY is not configured");
   }
   const genAI = getGenAI();
-  const model = "gemini-2.5-flash";
+  const model = await getGlobalAiModel();
 
   const prompt = `You are the Chief Platform Security & Anomaly Forensics AI Agent for AnyTrader UK.
 Analyze ONLY the supplied marketplace telemetry data covering Flash Deals usage, AI Agent invocations, and user behaviors (do NOT invent synthetic threats absent from telemetry):
@@ -3291,7 +3340,7 @@ ${JSON.stringify(sampleUsers, null, 2)}
 Return a JSON array of threats found, or empty array [] if clean. Each item must have: type, severity, userId, details.`;
         const res = await callGemini({
           prompt,
-          model: "gemini-2.5-flash",
+          model: DEFAULT_FAST_AI_MODEL,
           config: { responseMimeType: "application/json" }
         });
         return res.text ? JSON.parse(res.text) : [];
@@ -3320,7 +3369,7 @@ Return a JSON array of campaign objects with fields:
 - suggestedImagePrompt: string (detailed prompt for generating a promotional graphic)`;
         const res = await callGemini({
           prompt,
-          model: "gemini-2.5-flash",
+          model: DEFAULT_FAST_AI_MODEL,
           config: { responseMimeType: "application/json" }
         });
         return res.text ? JSON.parse(res.text) : null;
@@ -3354,7 +3403,7 @@ Return a JSON array of objects with fields:
 - potentialMonthlySavings: string`;
         const res = await callGemini({
           prompt,
-          model: "gemini-2.5-flash",
+          model: DEFAULT_FAST_AI_MODEL,
           config: { responseMimeType: "application/json" }
         });
         return res.text ? JSON.parse(res.text) : null;
@@ -3376,7 +3425,7 @@ Refine the proposedSettlement object with:
 Return a JSON object with fields: traderPayout, customerRefund, actionRequired, rationale`;
         const res = await callGemini({
           prompt,
-          model: "gemini-2.5-flash",
+          model: DEFAULT_FAST_AI_MODEL,
           config: { responseMimeType: "application/json" }
         });
         return res.text ? JSON.parse(res.text) : null;
@@ -3393,7 +3442,7 @@ Refine the recommendedAction field for the top alert with precise statutory step
 Return a JSON object with fields: refinedAction, complianceRiskScore ("low"|"medium"|"high")`;
         const res = await callGemini({
           prompt,
-          model: "gemini-2.5-flash",
+          model: DEFAULT_FAST_AI_MODEL,
           config: { responseMimeType: "application/json" }
         });
         return res.text ? JSON.parse(res.text) : null;
@@ -3409,7 +3458,7 @@ Generate a concise 1-sentence conciergeSummary highlighting key diagnostic takea
 Return a JSON object with field: conciergeSummary`;
         const res = await callGemini({
           prompt,
-          model: "gemini-2.5-flash",
+          model: DEFAULT_FAST_AI_MODEL,
           config: { responseMimeType: "application/json" }
         });
         return res.text ? JSON.parse(res.text) : null;

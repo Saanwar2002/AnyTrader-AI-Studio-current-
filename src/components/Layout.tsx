@@ -23,6 +23,7 @@ import { HeaderAccountSearch } from "./HeaderAccountSearch";
 import { TaxiComingSoonModal } from "./shared/TaxiComingSoonModal";
 import { EmailVerificationBanner } from "./shared/EmailVerificationBanner";
 import { GlobalInstantMatchOverlay } from "./GlobalInstantMatchOverlay";
+import { AmberOptInCampaignModal } from "./shared/AmberOptInCampaignModal";
 import {
   getAllowedBusinessLayers,
   getDefaultBusinessTab,
@@ -1739,6 +1740,8 @@ export default function Layout() {
 
       {/* App-Wide AnyTrader Instant Match Emergency Dispatch Alert */}
       <GlobalInstantMatchOverlay />
+      {/* Periodic Amber Zone AI Opt-In & Real-Time Perk Dialog (AnyTrader only, 90d cadence, max 3 declines) */}
+      <AmberOptInCampaignModal />
     </div>
   );
 }

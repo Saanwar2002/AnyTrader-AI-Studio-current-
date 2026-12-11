@@ -1,5 +1,6 @@
 import { db, auth } from "@/src/firebase";
 import { doc, updateDoc, getDoc } from "firebase/firestore";
+import { getApiUrl } from "@/src/lib/apiUrl";
 
 /**
  * STRIPE INTEGRATION SERVICE
@@ -191,7 +192,7 @@ export async function getStripeOnboardingLink(
   if (returnTarget) payload.returnTarget = returnTarget;
   if (businessType) payload.businessType = businessType;
 
-  const res = await fetch("/api/stripe/create-connect-account", {
+  const res = await fetch(getApiUrl("/api/stripe/create-connect-account"), {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -220,7 +221,7 @@ export async function getStripeAccountStatus(): Promise<{
 }> {
   try {
     const token = await auth.currentUser?.getIdToken();
-    const res = await fetch("/api/stripe/account-status", {
+    const res = await fetch(getApiUrl("/api/stripe/account-status"), {
       headers: {
         ...(token ? { Authorization: `Bearer ${token}` } : {})
       }
@@ -248,7 +249,7 @@ export async function getStripeAccountStatus(): Promise<{
 export async function getStripeLoginLink(): Promise<string | null> {
   try {
     const token = await auth.currentUser?.getIdToken();
-    const res = await fetch("/api/stripe/create-login-link", {
+    const res = await fetch(getApiUrl("/api/stripe/create-login-link"), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -271,7 +272,7 @@ export async function getStripeLoginLink(): Promise<string | null> {
 export async function getStripeConnectBalance(): Promise<{ available: number; pending: number; currency: string }> {
   try {
     const token = await auth.currentUser?.getIdToken();
-    const res = await fetch("/api/stripe/balance", {
+    const res = await fetch(getApiUrl("/api/stripe/balance"), {
       headers: {
         ...(token ? { Authorization: `Bearer ${token}` } : {})
       }
@@ -295,7 +296,7 @@ export async function requestStripeConnectPayout(
   try {
     const token = await auth.currentUser?.getIdToken();
     const idemKey = idempotencyKey || (typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `payout_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
-    const res = await fetch("/api/stripe/request-payout", {
+    const res = await fetch(getApiUrl("/api/stripe/request-payout"), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

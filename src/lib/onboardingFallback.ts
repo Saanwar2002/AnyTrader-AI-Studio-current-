@@ -11,18 +11,28 @@ export interface OnboardingFallbackProfileInput {
   name?: string;
   phone?: string;
   role?: string;
-  businessLayer?: string;
-  businessCategory?: string;
+  businessLayer?: string | null;
+  businessCategory?: string | null;
   category?: string;
   primaryTrade?: string;
   postcode?: string;
+  postcodeArea?: string;
   city?: string;
   county?: string;
+  lat?: number | null;
+  lng?: number | null;
   trades?: string[];
   subcategories?: string[];
-  vehicleCategories?: string[];
+  services?: string[];
+  vehicleCategories?: string[] | null;
   isPetFriendly?: boolean;
   referralCode?: string;
+}
+
+function deriveOutwardPostcode(raw?: string): string {
+  const clean = String(raw || "").trim().toUpperCase().replace(/\s+/g, "");
+  if (!clean) return "";
+  return clean.length > 4 ? clean.slice(0, clean.length - 3) : clean;
 }
 
 export function buildClientFallbackUserPayload(params: {
@@ -35,6 +45,17 @@ export function buildClientFallbackUserPayload(params: {
   nowValue: unknown;
 }): Record<string, unknown> {
   const { uid, email, isAnonymous, safeClientRole, profile, existingUserDoc, nowValue } = params;
+  const tradesList = Array.isArray(profile.trades) ? profile.trades : [];
+  const subcategoriesList = Array.isArray(profile.subcategories) ? profile.subcategories : [];
+  const servicesList = Array.isArray(profile.services) ? profile.services : subcategoriesList;
+  const outwardPostcode = profile.postcodeArea || deriveOutwardPostcode(profile.postcode);
+  const validCoords =
+    typeof profile.lat === "number" &&
+    Number.isFinite(profile.lat) &&
+    typeof profile.lng === "number" &&
+    Number.isFinite(profile.lng)
+      ? { lat: profile.lat, lng: profile.lng }
+      : {};
 
   const baseMutableFields: Record<string, unknown> = {
     id: uid,
@@ -47,10 +68,14 @@ export function buildClientFallbackUserPayload(params: {
     category: profile.category ?? "",
     primaryTrade: profile.primaryTrade ?? "",
     postcode: profile.postcode ?? "",
+    ...(outwardPostcode ? { postcodeArea: outwardPostcode } : {}),
     city: profile.city ?? "",
     county: profile.county ?? "",
-    trades: Array.isArray(profile.trades) ? profile.trades : [],
-    subcategories: Array.isArray(profile.subcategories) ? profile.subcategories : [],
+    ...validCoords,
+    trades: tradesList,
+    categories: tradesList,
+    subcategories: subcategoriesList,
+    services: servicesList,
     updatedAt: nowValue,
   };
 
@@ -80,6 +105,17 @@ export function buildClientFallbackPublicProfilePayload(params: {
   nowValue: unknown;
 }): Record<string, unknown> {
   const { uid, profile, existingPublicProfileDoc, nowValue } = params;
+  const tradesList = Array.isArray(profile.trades) ? profile.trades : [];
+  const subcategoriesList = Array.isArray(profile.subcategories) ? profile.subcategories : [];
+  const servicesList = Array.isArray(profile.services) ? profile.services : subcategoriesList;
+  const outwardPostcode = profile.postcodeArea || deriveOutwardPostcode(profile.postcode);
+  const validCoords =
+    typeof profile.lat === "number" &&
+    Number.isFinite(profile.lat) &&
+    typeof profile.lng === "number" &&
+    Number.isFinite(profile.lng)
+      ? { lat: profile.lat, lng: profile.lng }
+      : {};
 
   const baseMutableFields: Record<string, unknown> = {
     id: uid,
@@ -88,11 +124,17 @@ export function buildClientFallbackPublicProfilePayload(params: {
     displayName: profile.name ?? "",
     role: profile.role ?? "tradesperson",
     primaryTrade: profile.primaryTrade || "",
-    trades: Array.isArray(profile.trades) ? profile.trades : [],
+    trades: tradesList,
     category: profile.category || "",
-    categories: Array.isArray(profile.trades) ? profile.trades : [],
-    subcategories: Array.isArray(profile.subcategories) ? profile.subcategories : [],
+    categories: tradesList,
+    subcategories: subcategoriesList,
+    services: servicesList,
     city: profile.city || "",
+    county: profile.county || "",
+    ...(outwardPostcode ? { postcodeArea: outwardPostcode, postcode: outwardPostcode } : {}),
+    ...validCoords,
+    serviceRadius: 20,
+    acceptingNewWork: true,
     updatedAt: nowValue,
   };
 

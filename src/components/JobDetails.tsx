@@ -834,6 +834,7 @@ const libraries: any[] = ['places', 'geometry'];
             }
           : {}),
         ...(validLineItems.length > 0 ? { lineItems: validLineItems } : {}),
+        ...(materialList.length > 0 ? { materialList, materialsFinalized: true } : {}),
       };
 
       const quotePayload = {
@@ -853,6 +854,7 @@ const libraries: any[] = ['places', 'geometry'];
         milestones: defaultMilestones,
         materialsIncluded: isCompletePackageScope(quoteScope),
         ...(validLineItems.length > 0 ? { lineItems: validLineItems, materialsBreakdown: validLineItems } : {}),
+        ...(materialList.length > 0 ? { materialList, materialsFinalized: true } : {}),
         ...(Object.keys(quoteMetadata).length > 0 ? { metadata: quoteMetadata } : {}),
       };
 
@@ -895,6 +897,7 @@ const libraries: any[] = ['places', 'geometry'];
       setQuoteStartDate("");
       setIsImmediateStart(false);
       setEstimatedTimeline("");
+      setMaterialList([]);
     } catch (err: any) {
       console.error("Error submitting quote:", err);
       const msg = err?.message || "Failed to submit quote. Please check your connection and try again.";
@@ -983,12 +986,24 @@ const libraries: any[] = ['places', 'geometry'];
 
       // 5. Direct Merchant AI BOM 1-Click Ordering Trigger
       try {
+        const mergedQuoteMaterials: string[] = [
+          ...(Array.isArray(quote.materialList) ? quote.materialList : []),
+          ...(Array.isArray(quote.lineItems || quote.materialsBreakdown)
+            ? (quote.lineItems || quote.materialsBreakdown)
+                .map((li: any) => {
+                  const desc = String(li?.description || li?.name || "").trim();
+                  const amt = Number(li?.amount || 0);
+                  return desc ? (amt > 0 ? `${desc} (£${amt})` : desc) : "";
+                })
+                .filter(Boolean)
+            : []),
+        ];
         const extractedBOM = await extractBillOfMaterials({
           jobTitle: job.title,
           category: job.category,
           description: job.description,
           quoteMessage: quote.message || quote.notes,
-          quoteMaterialList: quote.materialList || [],
+          quoteMaterialList: mergedQuoteMaterials,
           propertyPassportSpecs: job.propertyPassportSpecs
         });
         if (extractedBOM && extractedBOM.length > 0) {
@@ -1220,12 +1235,14 @@ const libraries: any[] = ['places', 'geometry'];
     if (!id || !finalizingQuoteId || !user) return;
     setIsProcessing(true);
     try {
+      const targetQuote = quotes.find((q) => q.id === finalizingQuoteId);
+      const preservesAllInclusive = isCompletePackageScope(targetQuote?.quoteScope || quoteScope);
       await updateQuoteViaCommand({
         user: user as any,
         jobId: id,
         quoteId: finalizingQuoteId,
         payload: {
-          materialsIncluded: true,
+          materialsIncluded: preservesAllInclusive,
           materialsFinalized: true,
           materialList: materialList.length > 0 ? materialList : [],
           metadata: {
@@ -2485,6 +2502,11 @@ const libraries: any[] = ['places', 'geometry'];
           }))
         );
         setUseLineItems(true);
+      }
+      if (Array.isArray(myQuote.materialList) && myQuote.materialList.length > 0) {
+        setMaterialList(myQuote.materialList.map((m: any) => String(m)));
+      } else if (Array.isArray(myQuote.metadata?.materialList) && myQuote.metadata.materialList.length > 0) {
+        setMaterialList(myQuote.metadata.materialList.map((m: any) => String(m)));
       }
       if (myQuote.depositTerm) setDepositTerm(myQuote.depositTerm);
       if (myQuote.guaranteeTerm) setGuaranteeTerm(myQuote.guaranteeTerm);
@@ -3989,6 +4011,30 @@ const libraries: any[] = ['places', 'geometry'];
               </div>
               <p className="text-slate-600 font-medium leading-relaxed">{job.description}</p>
             </div>
+
+            {job.conciergeSummary && (
+              <div
+                id="ai-concierge-job-brief"
+                className="bg-slate-50 rounded-2xl p-4 border border-black space-y-1.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-indigo-700" />
+                    <span className="text-xs font-black uppercase tracking-wide text-black">
+                      AI Pre-Qualified Job Brief
+                    </span>
+                  </div>
+                  {typeof job.conciergeQualityScore === "number" && (
+                    <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-100 border border-black text-black">
+                      Readiness {Math.round(job.conciergeQualityScore)}/100
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-black font-medium leading-relaxed">
+                  {job.conciergeSummary}
+                </p>
+              </div>
+            )}
 
             {job.quoteScope && (
               <div className="pt-4 border-t border-slate-50">

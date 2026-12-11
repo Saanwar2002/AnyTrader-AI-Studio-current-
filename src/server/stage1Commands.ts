@@ -784,6 +784,8 @@ export async function executeCreateBomOrderCommand(options: {
     if (jobRef) {
       tx.update(jobRef, {
         materialsCost: subtotalCost,
+        bomOrderSubtotal: subtotalCost,
+        bomOrderTotal: subtotalCost,
         hasBOMOrder: true,
         bomOrderId: orderId,
         bomMerchant: input.selectedMerchant.merchantName,

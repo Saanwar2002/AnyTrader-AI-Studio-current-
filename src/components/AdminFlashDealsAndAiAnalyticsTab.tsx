@@ -49,7 +49,7 @@ import {
 } from "recharts";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "motion/react";
-import { db, collection, onSnapshot, doc, query, orderBy, limit } from "@/src/firebase";
+import { auth, db, collection, onSnapshot, doc, query, orderBy, limit } from "@/src/firebase";
 import { FlashDeal } from "@/src/lib/flashDeals";
 import {
   FlashDealsTelemetry,
@@ -60,6 +60,12 @@ import {
   detectPlatformAnomalies,
   executeAnomalyMitigation
 } from "@/src/services/adminAnalyticsService";
+import {
+  getAiAgentSettings,
+  AiAgentSettings,
+  fetchAgentRoiSummary,
+  AgentRoiSummaryResponse
+} from "@/src/services/aiAgentEcosystemService";
 import {
   runPlatformMisuseDeepScan,
   DeepScanForensicsResult
@@ -78,6 +84,10 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [users, setUsers] = useState<any[]>([]);
   const [jobs, setJobs] = useState<any[]>([]);
+  const [aiSettings, setAiSettings] = useState<AiAgentSettings | null>(null);
+  const [roiSummary, setRoiSummary] = useState<AgentRoiSummaryResponse | null>(null);
+  const [refreshingRoi, setRefreshingRoi] = useState(false);
+  const [persistedResolutions, setPersistedResolutions] = useState<Record<string, any>>({});
   const [isLoading, setIsLoading] = useState(true);
   const [showThresholdModal, setShowThresholdModal] = useState(false);
 
@@ -138,6 +148,28 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
       }
     );
 
+    // Load authoritative AI agent settings, ROI & guardrail telemetry, and persisted Sentinel resolutions
+    getAiAgentSettings().then((cfg) => setAiSettings(cfg)).catch(() => {});
+    fetchAgentRoiSummary().then((summary) => setRoiSummary(summary)).catch(() => {});
+
+    (async () => {
+      try {
+        const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : "";
+        if (!idToken) return;
+        const res = await fetch("/api/admin/sentinel/resolutions", {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (res.ok) {
+          const data = await res.json().catch(() => ({} as any));
+          if (data?.resolutions && typeof data.resolutions === "object") {
+            setPersistedResolutions(data.resolutions);
+          }
+        }
+      } catch (err) {
+        console.warn("Sentinel resolutions fetch notice:", err);
+      }
+    })();
+
     return () => {
       unsubDeals();
       unsubLogs();
@@ -151,14 +183,29 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
     return calculateFlashDealsTelemetry(flashDeals, jobs);
   }, [flashDeals, jobs]);
 
+  const activeModel = aiSettings?.activeModel || "gemini-4-hydrogen";
+
   const agentsTelemetry: AiAgentsTelemetry = useMemo(() => {
-    return calculateAiAgentsTelemetry(auditLogs);
-  }, [auditLogs]);
+    return calculateAiAgentsTelemetry(auditLogs, aiSettings || undefined, activeModel);
+  }, [auditLogs, aiSettings, activeModel]);
 
   useEffect(() => {
-    const detected = detectPlatformAnomalies(flashDeals, users, jobs, auditLogs);
+    const detected = detectPlatformAnomalies(flashDeals, users, jobs, auditLogs).map((incident) => {
+      const saved = persistedResolutions[incident.id];
+      if (!saved) return incident;
+      const savedStatus =
+        saved.status === "dismissed" || saved.status === "whitelisted" || saved.status === "mitigated"
+          ? saved.status
+          : "mitigated";
+      return {
+        ...incident,
+        status: savedStatus,
+        mitigationActionTaken: saved.actionType || saved.status,
+        mitigatedAt: saved.resolvedAt || saved.updatedAt,
+      };
+    });
     setAnomalies(detected);
-  }, [flashDeals, users, jobs, auditLogs]);
+  }, [flashDeals, users, jobs, auditLogs, persistedResolutions]);
 
   // 3. Filtered Anomalies
   const filteredAnomalies = useMemo(() => {
@@ -177,7 +224,7 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
   // 4. Action Handlers
   const handleRunDeepScan = async () => {
     setIsDeepScanning(true);
-    toast.info("Invoking Gemini 2.5 Security Deep Scan across platform telemetry...");
+    toast.info(`Invoking ${activeModel} Security Deep Scan across platform telemetry...`);
     try {
       const summaryPayload = {
         totalDeals: dealsTelemetry.totalDeals,
@@ -208,6 +255,17 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
     }
   };
 
+  const handleRefreshRoiSummary = async () => {
+    setRefreshingRoi(true);
+    try {
+      const next = await fetchAgentRoiSummary();
+      setRoiSummary(next);
+      toast.success("Agent ROI & daily cost guardrails refreshed.");
+    } finally {
+      setRefreshingRoi(false);
+    }
+  };
+
   const handleMitigateAction = async (
     anomaly: PlatformAnomalyIncident,
     actionType: "freeze_account" | "revoke_deal" | "throttle_ai" | "flag_kyc" | "dismiss" | "whitelist"
@@ -227,21 +285,27 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
 
       if (res.success) {
         toast.success(res.message);
-        // Update local state to show mitigated status
+        const resolvedStatus =
+          actionType === "dismiss" ? "dismissed" : actionType === "whitelist" ? "whitelisted" : "mitigated";
+        const resolvedAt = new Date().toISOString();
+        setPersistedResolutions(prev => ({
+          ...prev,
+          [anomaly.id]: { status: resolvedStatus, actionType, resolvedAt }
+        }));
         setAnomalies(prev =>
           prev.map(a =>
             a.id === anomaly.id
               ? {
                   ...a,
-                  status: actionType === "dismiss" ? "dismissed" : actionType === "whitelist" ? "whitelisted" : "mitigated",
+                  status: resolvedStatus,
                   mitigationActionTaken: actionType,
-                  mitigatedAt: new Date().toISOString()
+                  mitigatedAt: resolvedAt
                 }
               : a
           )
         );
         if (selectedIncident?.id === anomaly.id) {
-          setSelectedIncident(prev => prev ? { ...prev, status: "mitigated" } : null);
+          setSelectedIncident(prev => prev ? { ...prev, status: resolvedStatus } : null);
         }
       } else {
         toast.error(res.message);
@@ -375,6 +439,40 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
         onClose={() => setShowThresholdModal(false)}
       />
 
+      {/* Consecutive Agent Failure Alert Banner (>= 3 failures) */}
+      {roiSummary && roiSummary.consecutiveFailureAlerts.length > 0 && (
+        <div
+          id="agent-consecutive-failure-banner"
+          className="bg-rose-50 border border-black rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-3">
+            <AlertOctagon className="w-5 h-5 text-rose-700 shrink-0 mt-0.5" />
+            <div className="space-y-1 text-xs">
+              <p className="font-black text-black">
+                Agent Operational Alert: {roiSummary.consecutiveFailureAlerts.length} agent(s) reached ≥3 consecutive failures today ({roiSummary.dateKey})
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {roiSummary.consecutiveFailureAlerts.map((a) => (
+                  <span
+                    key={a.agentType}
+                    className="inline-flex items-center gap-1 bg-white text-black font-bold px-2.5 py-0.5 rounded-lg border border-black text-[11px]"
+                  >
+                    {a.agentType}: {a.consecutiveFailures} fails{a.lastError ? ` — ${a.lastError.slice(0, 60)}` : ""}
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveSubTab("agents")}
+            className="px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-black border border-black shrink-0"
+          >
+            Inspect Agent Health
+          </button>
+        </div>
+      )}
+
       {/* 2. Top-Level Metric KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Metric 1: Flash Deals Usage */}
@@ -423,7 +521,7 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
             </p>
           </div>
           <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] font-semibold text-slate-600">
-            <span>8 Active Agents</span>
+            <span>{agentsTelemetry.activeAgentsCount} Active Agents</span>
             <span className="text-blue-700">{agentsTelemetry.autonomousActionsExecuted24h} actions / 24h</span>
           </div>
         </div>
@@ -454,8 +552,10 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
             </p>
           </div>
           <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] font-semibold text-slate-600">
-            <span>{anomalies.filter(a => a.status === "mitigated").length} Mitigated</span>
-            <span className="text-blue-600 font-bold">Sentinel Guard ON</span>
+            <span>{anomalies.filter(a => a.status === "mitigated" || a.status === "dismissed" || a.status === "whitelisted").length} Resolved</span>
+            <span className={aiSettings?.sentinelGuardEnabled ? "text-emerald-700 font-bold" : "text-slate-500 font-bold"}>
+              {aiSettings?.sentinelGuardEnabled ? "Sentinel Cron ON" : "Sentinel Cron OFF"}
+            </span>
           </div>
         </div>
 
@@ -485,8 +585,12 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
             </p>
           </div>
           <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] font-semibold text-slate-600">
-            <span>Sybil Protection: Strict</span>
-            <span className="text-emerald-700 font-bold">Anti-Bot Shield 100%</span>
+            <span>Sensitivity: {(aiSettings?.fraudSensitivity || "medium").toUpperCase()}</span>
+            <span className={criticalCount > 0 ? "text-red-700 font-bold" : "text-emerald-700 font-bold"}>
+              {anomalies.filter(a => a.status === "active_investigation").length === 0
+                ? "All Clear"
+                : `${criticalCount} Critical`}
+            </span>
           </div>
         </div>
       </div>
@@ -799,7 +903,7 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
                   <p className="text-xs text-slate-500">Real-time claim surge tracking throughout the day.</p>
                 </div>
                 <span className="text-xs font-bold text-amber-700 bg-amber-100 px-2.5 py-1 rounded-lg">
-                  Peak: 12:00 - 18:00
+                  Peak: {dealsTelemetry.peakHourWindow || "No claims yet"}
                 </span>
               </div>
               <div className="h-64">
@@ -924,6 +1028,127 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
       {/* 6. TAB 3: AI AGENTS TELEMETRY */}
       {activeSubTab === "agents" && (
         <div className="space-y-6">
+          {/* Agent Impact, ROI & Daily Cost Guardrails */}
+          <div className="bg-white p-6 rounded-2xl border border-black shadow-sm space-y-5" id="agent-roi-guardrails-section">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-base font-black text-black flex items-center gap-2">
+                  <BarChart3 className="w-4 h-4 text-emerald-700" />
+                  Agent Impact, ROI &amp; Daily Cost Guardrails
+                </h3>
+                <p className="text-xs text-black/70 font-medium">
+                  Real outcomes from retention redemptions, pre-qualified job briefs, compliance dispatches, and server-enforced daily spend/run caps.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleRefreshRoiSummary}
+                disabled={refreshingRoi}
+                className="px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold border border-black flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshingRoi ? "animate-spin" : ""}`} />
+                Refresh ROI
+              </button>
+            </div>
+
+            {roiSummary ? (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="p-4 bg-slate-50 rounded-2xl border border-black space-y-1">
+                    <span className="text-[10px] font-black uppercase text-black/65">Retention Offer ROI</span>
+                    <p className="text-xl font-black text-black">
+                      {roiSummary.roi.retentionOffersRedeemed}/{roiSummary.roi.retentionOffersIssued}
+                    </p>
+                    <p className="text-[11px] font-bold text-emerald-700">
+                      {roiSummary.roi.retentionRedemptionRatePct}% redeemed by traders
+                    </p>
+                  </div>
+                  <div className="p-4 bg-slate-50 rounded-2xl border border-black space-y-1">
+                    <span className="text-[10px] font-black uppercase text-black/65">Concierge Briefed Jobs</span>
+                    <p className="text-xl font-black text-black">{roiSummary.roi.conciergeBriefedJobs}</p>
+                    <p className="text-[11px] font-bold text-indigo-700">
+                      Avg {roiSummary.roi.avgQuotesOnBriefedJobs} quotes / briefed job
+                    </p>
+                  </div>
+                  <div className="p-4 bg-slate-50 rounded-2xl border border-black space-y-1">
+                    <span className="text-[10px] font-black uppercase text-black/65">Compliance Notices Sent</span>
+                    <p className="text-xl font-black text-black">{roiSummary.roi.complianceRemindersDispatched}</p>
+                    <p className="text-[11px] font-bold text-black/70">7-day deduped ledger</p>
+                  </div>
+                  <div className="p-4 bg-slate-50 rounded-2xl border border-black space-y-1">
+                    <span className="text-[10px] font-black uppercase text-black/65">Catalog &amp; Social Queue</span>
+                    <p className="text-xl font-black text-black">{roiSummary.roi.verifiedCatalogSkus} SKUs</p>
+                    <p className="text-[11px] font-bold text-black/70">
+                      {roiSummary.roi.queuedSocialDrafts} queued social draft(s)
+                    </p>
+                  </div>
+                </div>
+
+                {/* Per-Agent Today's Usage vs Guardrail Cap */}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-black text-black">Today&apos;s Usage vs Guardrails ({roiSummary.dateKey})</span>
+                    <span className="font-bold text-black/75">
+                      Caps: £{roiSummary.guardrailSettings.perAgentDailyBudgetGbp.toFixed(2)}/day • {roiSummary.guardrailSettings.perAgentDailyMaxRuns} runs/day per agent
+                    </span>
+                  </div>
+                  {roiSummary.dailyUsageByAgent.length === 0 ? (
+                    <div className="p-4 rounded-xl border border-black bg-slate-50 text-xs font-medium text-black/75">
+                      No agent scans executed yet today ({roiSummary.dateKey}). Spend is £0.00.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto border border-black rounded-xl">
+                      <table className="w-full text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-black bg-slate-100 text-black font-black">
+                            <th className="py-2 px-3">Agent</th>
+                            <th className="py-2 px-3 text-right">Runs / Cap</th>
+                            <th className="py-2 px-3 text-right">Est. Cost / Cap</th>
+                            <th className="py-2 px-3 text-right">Tokens</th>
+                            <th className="py-2 px-3 text-right">Health</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {roiSummary.dailyUsageByAgent.map((u) => (
+                            <tr key={u.agentType} className="hover:bg-slate-50">
+                              <td className="py-2 px-3 font-bold text-black">{u.agentType}</td>
+                              <td className="py-2 px-3 text-right font-semibold text-black">
+                                {u.runs} / {roiSummary.guardrailSettings.perAgentDailyMaxRuns}
+                              </td>
+                              <td className="py-2 px-3 text-right font-black text-emerald-700">
+                                £{u.estimatedCostGbp.toFixed(4)} / £{roiSummary.guardrailSettings.perAgentDailyBudgetGbp.toFixed(2)}
+                              </td>
+                              <td className="py-2 px-3 text-right text-black/75">{u.tokensUsed.toLocaleString()}</td>
+                              <td className="py-2 px-3 text-right">
+                                {u.isAlerting ? (
+                                  <span className="px-2 py-0.5 rounded-full bg-rose-100 text-black border border-black text-[10px] font-black">
+                                    ALERT ({u.consecutiveFailures} fails)
+                                  </span>
+                                ) : u.failureCount > 0 ? (
+                                  <span className="px-2 py-0.5 rounded-full bg-amber-100 text-black border border-black text-[10px] font-black">
+                                    {u.failureCount} err
+                                  </span>
+                                ) : (
+                                  <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-black border border-black text-[10px] font-black">
+                                    Healthy
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="p-4 rounded-xl border border-black bg-slate-50 text-xs font-medium text-black/75">
+                Loading Agent ROI &amp; guardrail summary...
+              </div>
+            )}
+          </div>
+
           {/* Agent Health Grid */}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
             {agentsTelemetry.agentBreakdown.map((agent) => (
@@ -936,8 +1161,14 @@ export default function AdminFlashDealsAndAiAnalyticsTab() {
                   <div className="w-8 h-8 rounded-lg bg-slate-100 border border-slate-300 flex items-center justify-center">
                     <Bot className="w-4 h-4 text-blue-600" />
                   </div>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-300">
-                    HEALTHY
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border uppercase ${
+                    agent.status === "healthy"
+                      ? "bg-emerald-100 text-emerald-800 border-emerald-300"
+                      : agent.status === "degraded"
+                      ? "bg-rose-100 text-rose-800 border-rose-300"
+                      : "bg-slate-100 text-slate-700 border-slate-300"
+                  }`}>
+                    {agent.status}
                   </span>
                 </div>
 

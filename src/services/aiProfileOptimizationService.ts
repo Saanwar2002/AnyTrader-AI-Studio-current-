@@ -1,19 +1,33 @@
 import { sendNotification } from "@/src/firebase";
 import { polishBio } from "@/src/services/gemini";
-import { TRADE_CATEGORIES } from "@/src/constants";
+import { TRADE_CATEGORIES, CONSULTANCY_CATEGORIES } from "@/src/constants";
 import { fetchCoachDemandGaps } from "./searchOptimizationService";
-import { isTradeProviderAccount } from "@/src/lib/accountRoles";
+import { getPublicPlatformFlags } from "./aiAgentEcosystemService";
+import {
+  isConsultancyAccount,
+  isServiceProviderProfile,
+  isTradeProviderAccount,
+} from "@/src/lib/accountRoles";
+import {
+  extractTraderCategories,
+  extractTraderServices,
+  extractTraderTags,
+} from "@/src/lib/unifiedJobMatching";
 import { summarizeTraderDocumentHealth } from "@/src/lib/verificationComplianceHelpers";
 import { hasConfiguredStandardRates, sanitizeFaqsList } from "@/src/lib/ratesAndFaqsHelpers";
 import {
+  auditProfileTagsAndKeywords,
   buildTruthfulDefaultBio,
   filterRelevantDemandGaps,
   getCoachPayoutStatus,
   getCoachVideoStatus,
   type ProfileCoachState,
+  type SanitizedDemandGap,
 } from "@/src/lib/profileCoachHelpers";
 
 export type { ProfileCoachState };
+
+const ALL_PROVIDER_CATEGORIES = [...TRADE_CATEGORIES, ...CONSULTANCY_CATEGORIES];
 
 function toTitleCase(str: string): string {
   return str.replace(/\w\S*/g, (txt) => txt.charAt(0).toUpperCase() + txt.substring(1).toLowerCase());
@@ -22,6 +36,7 @@ function toTitleCase(str: string): string {
 export type ProfileAuditActionType =
   | "apply_bio"
   | "add_skill"
+  | "add_tags"
   | "upload_video"
   | "upload_portfolio"
   | "verify_credentials"
@@ -56,13 +71,17 @@ export interface ProfileAuditResult {
   suggestions: ProfileAuditSuggestion[];
   professionalBioDraft?: string;
   recommendedSkillsToAdd?: string[];
+  recommendedTagsToAdd?: string[];
   auditType: "initial_signup" | "periodic_audit" | "manual_request";
+  notificationDispatched?: boolean;
+  coachDisabled?: boolean;
 }
 
 /**
  * Executes the AI Profile Optimization & Readiness Coach Agent audit.
- * Audits trader or homeowner profile completeness, truthful wording,
- * category skill parity, demand gaps, credentials, rates/FAQs, and payment/settings readiness.
+ * Audits trader, consultancy business, or homeowner profile completeness, truthful wording,
+ * category skill parity, search tags/keywords, local demand gaps, credentials, rates/FAQs,
+ * and payment/settings readiness. Respects the Admin `profileOptimizationCoachEnabled` switch.
  */
 export async function auditProfileAndAccountReadiness(
   profile: any,
@@ -89,6 +108,37 @@ export async function auditProfileAndAccountReadiness(
         },
       ],
       auditType: "initial_signup",
+      notificationDispatched: false,
+    };
+  }
+
+  // Enforce Admin kill switch (explicit coachState.coachEnabled takes precedence, then public_flags)
+  let coachEnabled = coachState?.coachEnabled;
+  if (typeof coachEnabled !== "boolean") {
+    try {
+      const publicFlags = await getPublicPlatformFlags();
+      if (typeof publicFlags.profileOptimizationCoachEnabled === "boolean") {
+        coachEnabled = publicFlags.profileOptimizationCoachEnabled;
+      } else {
+        coachEnabled = true;
+      }
+    } catch {
+      coachEnabled = true;
+    }
+  }
+
+  if (coachEnabled === false) {
+    return {
+      lastAuditedAt: coachState?.lastAuditedAt || new Date().toISOString(),
+      healthScore: coachState?.lastHealthScore ?? 100,
+      status: "optimized",
+      totalSuggestions: 0,
+      unreadSuggestionsCount: 0,
+      summary: "AI Profile Optimization Coach is currently paused by platform administrators.",
+      suggestions: [],
+      auditType: forceFresh ? "manual_request" : "periodic_audit",
+      notificationDispatched: false,
+      coachDisabled: true,
     };
   }
 
@@ -98,11 +148,13 @@ export async function auditProfileAndAccountReadiness(
     const daysSinceLastAudit =
       (Date.now() - new Date(existingAudit.lastAuditedAt).getTime()) / (1000 * 60 * 60 * 24);
     if (Number.isFinite(daysSinceLastAudit) && daysSinceLastAudit < 14) {
-      return existingAudit;
+      return { ...existingAudit, notificationDispatched: false };
     }
   }
 
-  const isTrader = isTradeProviderAccount(profile);
+  const isServiceProvider = isServiceProviderProfile(profile);
+  const isTradeProvider = isTradeProviderAccount(profile);
+  const isConsultancyProvider = isConsultancyAccount(profile) && !isTradeProvider;
   const auditType: "initial_signup" | "periodic_audit" | "manual_request" = forceFresh
     ? "manual_request"
     : !existingAudit
@@ -116,9 +168,9 @@ export async function auditProfileAndAccountReadiness(
   const rawBio = String(profile.bio || profile.description || "").trim();
   let professionalBioDraft = rawBio;
 
-  if (isTrader) {
+  if (isServiceProvider) {
     if (!rawBio || rawBio.length < 30) {
-      points -= 20;
+      points -= 18;
       const generatedBio = buildTruthfulDefaultBio(profile);
       professionalBioDraft = generatedBio;
       suggestions.push({
@@ -127,7 +179,7 @@ export async function auditProfileAndAccountReadiness(
         title: "Enhance Professional Bio & Service Intro",
         impact: "high",
         description:
-          "Your bio is currently very short or empty. A clear, accurate description helps homeowners understand your trade and builds confidence when comparing quotes.",
+          "Your bio is currently very short or empty. A clear, accurate description helps clients understand your expertise and builds confidence when comparing quotes.",
         currentValue: rawBio || "(Empty Bio)",
         suggestedValue: generatedBio,
         actionType: "apply_bio",
@@ -136,8 +188,8 @@ export async function auditProfileAndAccountReadiness(
     } else if (forceFresh) {
       // Only invoke live Gemini bio refinement on explicit fresh re-audits to avoid silent unnecessary AI calls
       try {
-        const tradesStr = (Array.isArray(profile.trades) ? profile.trades : []).join(", ") || "General Trade";
-        const tagsStr = (Array.isArray(profile.tags) ? profile.tags : []).join(", ") || "";
+        const tradesStr = extractTraderCategories(profile).join(", ") || "General Trade";
+        const tagsStr = extractTraderTags(profile).join(", ") || "";
         const aiText = await polishBio(rawBio, tradesStr, tagsStr);
         const cleanAiText = String(aiText || "").trim();
         if (cleanAiText.length > 20 && cleanAiText.toLowerCase() !== rawBio.toLowerCase()) {
@@ -148,7 +200,7 @@ export async function auditProfileAndAccountReadiness(
             title: "Upgrade to Professional Plain-English Bio",
             impact: "medium",
             description:
-              "AI reframed your bio into clear, plain English for homeowners without changing your verified facts or adding unverified claims.",
+              "AI reframed your bio into clear, plain English for customers without changing your verified facts or adding unverified claims.",
             currentValue: rawBio,
             suggestedValue: cleanAiText,
             actionType: "apply_bio",
@@ -161,32 +213,25 @@ export async function auditProfileAndAccountReadiness(
     }
   }
 
-  // 2. CATEGORY SKILL PARITY & LOCAL DEMAND GAP ANALYSIS
+  // 2. CATEGORY SKILL PARITY, SEARCH TAGS/KEYWORDS & LOCAL DEMAND GAP ANALYSIS
   const recommendedSkillsToAdd: string[] = [];
-  if (isTrader) {
-    const userTrades: string[] = Array.isArray(profile.trades)
-      ? profile.trades.filter((t: unknown): t is string => typeof t === "string" && t.trim().length > 0)
-      : profile.trade
-        ? [String(profile.trade)]
-        : [];
-    const userServices: string[] = Array.isArray(profile.services)
-      ? profile.services
-      : Array.isArray(profile.skills)
-        ? profile.skills
-        : [];
+  let recommendedTagsToAdd: string[] = [];
+  let fetchedDemandGaps: SanitizedDemandGap[] = [];
+
+  if (isServiceProvider) {
+    const userTrades = extractTraderCategories(profile);
+    const userServices = extractTraderServices(profile);
+    const lowerServicesSet = new Set(userServices.map((s) => s.toLowerCase()));
 
     const seenRecommended = new Set<string>();
     userTrades.forEach((tradeName) => {
-      const categoryObj = TRADE_CATEGORIES.find(
+      const categoryObj = ALL_PROVIDER_CATEGORIES.find(
         (c) => c.name.toLowerCase() === tradeName.toLowerCase()
       );
       if (categoryObj && Array.isArray(categoryObj.subcategories)) {
         categoryObj.subcategories.forEach((subcat) => {
           const lower = subcat.toLowerCase();
-          if (
-            !seenRecommended.has(lower) &&
-            !userServices.some((s) => String(s || "").toLowerCase() === lower)
-          ) {
+          if (!seenRecommended.has(lower) && !lowerServicesSet.has(lower)) {
             seenRecommended.add(lower);
             recommendedSkillsToAdd.push(subcat);
           }
@@ -195,14 +240,14 @@ export async function auditProfileAndAccountReadiness(
     });
 
     if (recommendedSkillsToAdd.length > 0) {
-      points -= 12;
+      points -= 10;
       const topRecommended = recommendedSkillsToAdd.slice(0, 4);
       suggestions.push({
         id: "sug_skills_gap",
         category: "skills",
-        title: "Add Missing Category Search Keywords",
+        title: "Add Missing Category Sub-Services",
         impact: "high",
-        description: `Homeowners frequently search for these sub-services in your main categories: ${topRecommended.join(", ")}. Confirm and add only the services you are qualified to carry out.`,
+        description: `Customers frequently search for these sub-services in your declared categories: ${topRecommended.join(", ")}. Confirm and add only the services you are qualified to deliver.`,
         currentValue: userServices,
         suggestedValue: topRecommended,
         actionType: "add_skill",
@@ -212,8 +257,13 @@ export async function auditProfileAndAccountReadiness(
 
     // 2b. SERVER-MEDIATED UNMATCHED SEARCH DEMAND GAPS (PII-free aggregated telemetry)
     try {
-      const demandGaps = await fetchCoachDemandGaps(25);
-      const relevantUnmatched = filterRelevantDemandGaps(demandGaps, userTrades, userServices, 3);
+      fetchedDemandGaps = await fetchCoachDemandGaps(25);
+      const relevantUnmatched = filterRelevantDemandGaps(
+        fetchedDemandGaps,
+        userTrades,
+        userServices,
+        3
+      );
 
       relevantUnmatched.forEach((item) => {
         const displayTerm = toTitleCase(item.query);
@@ -222,7 +272,7 @@ export async function auditProfileAndAccountReadiness(
           category: "skills",
           title: `Local Search Demand: "${displayTerm}"`,
           impact: "high",
-          description: `Homeowners searched for "${item.query}"${item.searchCount > 1 ? ` (${item.searchCount} times)` : ""}${item.postcodeArea ? ` around ${item.postcodeArea}` : ""} in your trade category with limited matches. Confirm if you offer this service to capture these leads.`,
+          description: `Customers searched for "${item.query}"${item.searchCount > 1 ? ` (${item.searchCount} times)` : ""}${item.postcodeArea ? ` around ${item.postcodeArea}` : ""} in your category with limited matches. Confirm if you offer this service to capture these leads.`,
           currentValue: userServices,
           suggestedValue: [displayTerm],
           actionType: "add_skill",
@@ -232,13 +282,35 @@ export async function auditProfileAndAccountReadiness(
     } catch (telemetryErr) {
       console.warn("Demand gap audit skipped:", telemetryErr);
     }
+
+    // 2c. SEARCH TAGS & JOB-MATCHING KEYWORDS AUDIT
+    const tagAudit = auditProfileTagsAndKeywords(profile, fetchedDemandGaps, 6);
+    recommendedTagsToAdd = tagAudit.recommendedTags;
+    if (tagAudit.needsEnhancement && tagAudit.recommendedTags.length > 0) {
+      points -= 10;
+      const genericWarning =
+        tagAudit.genericTagsFound.length > 0
+          ? ` Generic tags like "${tagAudit.genericTagsFound.slice(0, 2).join('", "')}" do not match job posts.`
+          : "";
+      suggestions.push({
+        id: "sug_tags_keywords",
+        category: "skills",
+        title: "Add High-Match Search Tags & Keywords",
+        impact: "high",
+        description: `You currently have ${tagAudit.highSignalTagCount} specific job-matching tag(s).${genericWarning} Adding exact phrases customers type (e.g. ${tagAudit.recommendedTags.slice(0, 3).join(", ")}) directly boosts your Job Feed & Instant Match ranking.`,
+        currentValue: tagAudit.existingTags,
+        suggestedValue: tagAudit.recommendedTags.slice(0, 5),
+        actionType: "add_tags",
+        actionLabel: `Review & Add Tags (${Math.min(5, tagAudit.recommendedTags.length)})`,
+      });
+    }
   }
 
   // 3. CREDENTIALS, VIDEO VERIFICATION & PORTFOLIO MEDIA
-  if (isTrader) {
+  if (isServiceProvider) {
     const videoStatus = getCoachVideoStatus(profile);
     if (!videoStatus.isVerified) {
-      points -= videoStatus.status === "pending" ? 5 : 15;
+      points -= videoStatus.status === "pending" ? 5 : 12;
       if (videoStatus.status === "rejected") {
         suggestions.push({
           id: "sug_video_rejected",
@@ -257,7 +329,7 @@ export async function auditProfileAndAccountReadiness(
           title: "Record 15-Second Video Intro (+35 Match Boost)",
           impact: "high",
           description:
-            "Profiles with an admin-verified video intro build instant homeowner trust and earn +35 matching points.",
+            "Profiles with an admin-verified video intro build instant client trust and earn +35 matching points.",
           actionType: "upload_video",
           actionLabel: "Record Video Intro",
         });
@@ -270,13 +342,13 @@ export async function auditProfileAndAccountReadiness(
         ? profile.galleryImages.length
         : 0;
     if (portfolioCount < 3) {
-      points -= 10;
+      points -= 8;
       suggestions.push({
         id: "sug_portfolio_photos",
         category: "credentials",
-        title: "Upload Past Job Work Photos",
+        title: isConsultancyProvider ? "Upload Project Case Studies & Work Samples" : "Upload Past Job Work Photos",
         impact: "medium",
-        description: `You currently have ${portfolioCount} portfolio photo(s). Adding 3–5 clear photos of completed work helps homeowners evaluate workmanship.`,
+        description: `You currently have ${portfolioCount} portfolio item(s). Adding 3–5 clear examples of completed work helps clients evaluate your quality.`,
         actionType: "upload_portfolio",
         actionLabel: "Add Work Photos",
       });
@@ -303,10 +375,13 @@ export async function auditProfileAndAccountReadiness(
       suggestions.push({
         id: "sug_insurance_cert",
         category: "credentials",
-        title: "Verify Public Liability Insurance",
+        title: isConsultancyProvider
+          ? "Verify Professional Indemnity / Insurance"
+          : "Verify Public Liability Insurance",
         impact: "medium",
-        description:
-          "Homeowners look for verified Public Liability Insurance before accepting quotes. Upload your certificate in Verification Center for review.",
+        description: isConsultancyProvider
+          ? "Clients look for verified Professional Indemnity or Public Liability cover before instructing a consultant. Upload your certificate in Verification Center."
+          : "Homeowners look for verified Public Liability Insurance before accepting quotes. Upload your certificate in Verification Center for review.",
         actionType: "verify_credentials",
         actionLabel: "Verify Insurance",
       });
@@ -314,16 +389,18 @@ export async function auditProfileAndAccountReadiness(
   }
 
   // 4. STANDARD RATES & CUSTOMER FAQS READINESS (PHASE C15 ALIGNMENT)
-  if (isTrader) {
+  if (isServiceProvider) {
     if (!hasConfiguredStandardRates(profile)) {
       points -= 8;
       suggestions.push({
         id: "sug_standard_rates",
         category: "pricing",
-        title: "Publish Standard Call-Out & Hourly Rates",
+        title: isConsultancyProvider
+          ? "Publish Standard Consultation & Hourly Rates"
+          : "Publish Standard Call-Out & Hourly Rates",
         impact: "medium",
         description:
-          "Showing clear guide rates (including £0 Free call-out if applicable) reduces back-and-forth messaging and attracts higher-intent quote requests.",
+          "Showing clear guide rates (including £0 Free initial call-out/consultation if applicable) reduces back-and-forth messaging and attracts higher-intent quote requests.",
         actionType: "configure_rates",
         actionLabel: "Set Standard Rates",
       });
@@ -337,7 +414,7 @@ export async function auditProfileAndAccountReadiness(
         title: "Add 2–3 Customer FAQs to Your Public Profile",
         impact: "low",
         description:
-          "Answer common homeowner questions (guarantees, materials, emergency cover) upfront on your public profile.",
+          "Answer common client questions (guarantees, turnaround times, materials/reports) upfront on your public profile.",
         actionType: "configure_faqs",
         actionLabel: "Add FAQs",
       });
@@ -346,7 +423,7 @@ export async function auditProfileAndAccountReadiness(
 
   // 5. ACCOUNT & PAYMENT READINESS CHECK
   const payoutStatus = getCoachPayoutStatus(profile);
-  const hasPaymentSetup = isTrader
+  const hasPaymentSetup = isServiceProvider
     ? payoutStatus.isReady
     : Boolean(profile.stripeCustomerId || profile.paymentMethodAdded || payoutStatus.isReady);
 
@@ -355,19 +432,19 @@ export async function auditProfileAndAccountReadiness(
     suggestions.push({
       id: "sug_payment_setup",
       category: "payments",
-      title: isTrader
+      title: isServiceProvider
         ? payoutStatus.state === "incomplete"
           ? "Finish Stripe Payout Verification"
           : "Connect Stripe Payout Account"
         : "Add Saved Payment Method",
       impact: "high",
-      description: isTrader
+      description: isServiceProvider
         ? payoutStatus.state === "incomplete"
           ? "Your Stripe payout onboarding is still incomplete. Finish verification to receive direct milestone escrow payouts."
           : "Connect your bank account via Stripe Connect so escrow milestone releases pay out directly to you."
         : "Add a default payment method for quick job deposits and bookings.",
       actionType: "setup_payment",
-      actionLabel: isTrader
+      actionLabel: isServiceProvider
         ? payoutStatus.state === "incomplete"
           ? "Finish Payout Setup"
           : "Setup Stripe Payouts"
@@ -394,7 +471,7 @@ export async function auditProfileAndAccountReadiness(
   }
 
   // 7. OPTIONAL GROWTH & VISIBILITY TOOLS (TRUTHFUL TO ZERO-LEAD-FEE MODEL)
-  if (isTrader) {
+  if (isServiceProvider) {
     const isProSubscriber =
       profile.subscriptionStatus === "active" ||
       profile.isProSubscriber === true ||
@@ -432,7 +509,7 @@ export async function auditProfileAndAccountReadiness(
           title: "Boost Local Visibility via Ad Studio",
           impact: "low",
           description:
-            "Promote your profile in local homeowner search results with transparent CPC budgets and live performance reporting.",
+            "Promote your profile in local customer search results with transparent CPC budgets and live performance reporting.",
           actionType: "explore_ads",
           actionLabel: "Open Ad Studio",
         });
@@ -454,6 +531,38 @@ export async function auditProfileAndAccountReadiness(
   const status: "optimized" | "needs_attention" | "critical_gaps" =
     healthScore >= 90 ? "optimized" : healthScore >= 60 ? "needs_attention" : "critical_gaps";
 
+  // Dispatch In-App Notification ONLY during automatic/periodic audits (never on manual Re-Audit)
+  // and only when >14 days have elapsed since the previous notification (or audit) timestamp
+  const lastNotifiedIso = coachState?.lastNotifiedAt || coachState?.lastAuditedAt || null;
+  const lastNotifiedMs = lastNotifiedIso ? new Date(lastNotifiedIso).getTime() : 0;
+  const shouldNotify =
+    !forceFresh &&
+    unreadSuggestions.length > 0 &&
+    Boolean(profile.uid) &&
+    (!lastNotifiedMs ||
+      !Number.isFinite(lastNotifiedMs) ||
+      Date.now() - lastNotifiedMs >= 14 * 24 * 60 * 60 * 1000);
+
+  let notificationDispatched = false;
+  if (shouldNotify) {
+    try {
+      const hasTagSuggestion = unreadSuggestions.some((s) => s.id === "sug_tags_keywords");
+      const notifBody = hasTagSuggestion
+        ? `Your AI Profile Coach found ${unreadSuggestions.length} ways to boost your job matching — including high-match search tags and keywords.`
+        : `Your AI Profile Coach found ${unreadSuggestions.length} ways to strengthen your profile readiness for local jobs.`;
+      await sendNotification(
+        profile.uid,
+        "Profile Optimization Suggestions Available",
+        notifBody,
+        "profile_optimization",
+        "/profile#ai-profile-optimizer"
+      );
+      notificationDispatched = true;
+    } catch (notifErr) {
+      console.warn("Could not dispatch profile optimization notification:", notifErr);
+    }
+  }
+
   const auditResult: ProfileAuditResult = {
     lastAuditedAt: new Date().toISOString(),
     healthScore,
@@ -467,31 +576,10 @@ export async function auditProfileAndAccountReadiness(
     suggestions: visibleSuggestions,
     professionalBioDraft,
     recommendedSkillsToAdd: recommendedSkillsToAdd.slice(0, 6),
+    recommendedTagsToAdd: recommendedTagsToAdd.slice(0, 6),
     auditType,
+    notificationDispatched,
   };
-
-  // Dispatch In-App Notification ONLY during automatic/periodic audits (never on manual Re-Audit)
-  // and only when >14 days have elapsed since the previous audited timestamp
-  const lastAuditedMs = coachState?.lastAuditedAt ? new Date(coachState.lastAuditedAt).getTime() : 0;
-  const shouldNotify =
-    !forceFresh &&
-    unreadSuggestions.length > 0 &&
-    Boolean(profile.uid) &&
-    (!lastAuditedMs || Date.now() - lastAuditedMs >= 14 * 24 * 60 * 60 * 1000);
-
-  if (shouldNotify) {
-    try {
-      await sendNotification(
-        profile.uid,
-        "Profile Optimization Suggestions Available",
-        `Your AI Profile Coach found ${unreadSuggestions.length} ways to strengthen your profile readiness for local jobs.`,
-        "profile_optimization",
-        "/profile#ai-profile-optimizer"
-      );
-    } catch (notifErr) {
-      console.warn("Could not dispatch profile optimization notification:", notifErr);
-    }
-  }
 
   return auditResult;
 }

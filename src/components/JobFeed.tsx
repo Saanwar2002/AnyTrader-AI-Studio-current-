@@ -25,10 +25,14 @@ import {
   extractJobDate,
   extractJobSubCategory,
   extractTraderCategories,
+  extractTraderServices,
+  extractTraderTags,
   hasExclusiveLeadAccess,
   isTraderCalendarAvailableForDate,
   isWithinExclusiveWindow,
+  normalizeTradeToken,
   parseTimestampToMs,
+  safeTokenContains,
 } from "@/src/lib/unifiedJobMatching";
 import {
   isExclusiveDirectJob,
@@ -783,45 +787,31 @@ export default function JobFeed() {
       }
     }
 
-    // Normalize user's registered trades, categories, services, and skills safely
-    const rawTrades = Array.isArray(profile?.trades)
-      ? profile.trades
-      : typeof profile?.trades === "string"
-      ? (profile.trades as string).split(",")
-      : [];
-    const userTrades: string[] = [
-      ...rawTrades,
-      profile?.category,
-      profile?.tradeCategory,
-      profile?.businessCategory,
-      profile?.primaryTrade,
-      profile?.businessType,
-      profile?.selectedCategory
-    ].filter(Boolean).map((t: string) => t.trim());
+    // Normalize user's registered trades, categories, subcategories, services, tags, and specialisms safely
+    const userTrades: string[] = Array.from(
+      new Set([
+        ...extractTraderCategories(profile),
+        ...[
+          profile?.tradeCategory,
+          profile?.businessCategory,
+          profile?.businessType,
+          profile?.selectedCategory,
+        ].filter((t): t is string => typeof t === "string" && t.trim().length > 0).map((t) => t.trim()),
+      ])
+    );
 
-    const rawServices = Array.isArray(profile?.services)
-      ? profile.services
-      : typeof profile?.services === "string"
-      ? (profile.services as string).split(",")
-      : [];
-    const userServices: string[] = rawServices.filter(Boolean).map((s: string) => s.trim());
-
-    const rawTags = [
-      ...(Array.isArray(profile?.tags) ? profile.tags : typeof profile?.tags === "string" ? (profile.tags as string).split(",") : []),
-      ...(Array.isArray(profile?.skills) ? profile.skills : typeof profile?.skills === "string" ? (profile.skills as string).split(",") : []),
-      ...(Array.isArray(profile?.specialties) ? profile.specialties : typeof profile?.specialties === "string" ? (profile.specialties as string).split(",") : [])
-    ];
-    const userTags: string[] = rawTags.filter(Boolean).map((t: string) => t.trim());
+    const userServices: string[] = extractTraderServices(profile);
+    const userTags: string[] = extractTraderTags(profile);
 
     const jCat = (job.category || "").toLowerCase();
     const jSub = extractJobSubCategory(job).toLowerCase();
     const jTitle = (job.title || "").toLowerCase();
     const jDesc = (job.description || "").toLowerCase();
 
-    const normJobCat = jCat.replace(/\band\b/g, "n").replace(/&/g, "n").replace(/[^a-z0-9]/g, " ").trim();
-    const normJobSub = jSub.replace(/\band\b/g, "n").replace(/&/g, "n").replace(/[^a-z0-9]/g, " ").trim();
-    const normJobTitle = jTitle.replace(/\band\b/g, "n").replace(/&/g, "n").replace(/[^a-z0-9]/g, " ").trim();
-    const normJobDesc = jDesc.replace(/\band\b/g, "n").replace(/&/g, "n").replace(/[^a-z0-9]/g, " ").trim();
+    const normJobCat = normalizeTradeToken(jCat);
+    const normJobSub = normalizeTradeToken(jSub);
+    const normJobTitle = normalizeTradeToken(jTitle);
+    const normJobDesc = normalizeTradeToken(jDesc);
 
     // Category Metadata Resolution (Synonyms & Related Terms)
     const categoryMeta = getCategoryMetadata(job.category || "");
@@ -829,22 +819,23 @@ export default function JobFeed() {
     const categorySynonyms = Array.from(new Set([
       ...(categoryMeta?.synonyms || []),
       ...(regCat?.synonyms || [])
-    ])).map(s => (s || "").toLowerCase());
+    ])).map(s => normalizeTradeToken(s || "")).filter(Boolean);
 
     const categoryRelatedTerms = Array.from(new Set([
       ...(categoryMeta?.related_terms || []),
       ...(regCat?.related_terms || []),
       ...(regCat?.relatedTerms || [])
-    ])).map(r => (r || "").toLowerCase());
+    ])).map(r => normalizeTradeToken(r || "")).filter(Boolean);
 
-    // 1. Direct or Canonical Category Match
+    // 1. Direct or Canonical Category Match (word-boundary safe — eliminates mid-word substring leaks)
     const matchesTradeCategory = userTrades.some((trade: string) => {
       const tLower = trade.toLowerCase();
-      const normTrade = tLower.replace(/\band\b/g, "n").replace(/&/g, "n").replace(/[^a-z0-9]/g, " ").trim();
+      const normTrade = normalizeTradeToken(trade);
+      if (!normTrade) return false;
 
-      if (jCat === tLower || jCat.includes(tLower) || tLower.includes(jCat)) return true;
-      if (normJobCat === normTrade || normJobCat.includes(normTrade) || normTrade.includes(normJobCat)) return true;
-      if (categorySynonyms.some(syn => syn && (syn.includes(tLower) || tLower.includes(syn) || syn.includes(normTrade) || normTrade.includes(syn)))) return true;
+      if (jCat === tLower || normJobCat === normTrade) return true;
+      if (safeTokenContains(normJobCat, normTrade) || safeTokenContains(normTrade, normJobCat)) return true;
+      if (categorySynonyms.some(syn => syn === normTrade || safeTokenContains(syn, normTrade) || safeTokenContains(normTrade, syn))) return true;
       if (textContainsTokenMatch(jCat, tLower)) return true;
       return false;
     });
@@ -852,38 +843,54 @@ export default function JobFeed() {
     // 2. Subcategory, Title, or Description Match for Trade Discipline
     const matchesTradeSubOrText = userTrades.some((trade: string) => {
       const tLower = trade.toLowerCase();
-      const normTrade = tLower.replace(/\band\b/g, "n").replace(/&/g, "n").replace(/[^a-z0-9]/g, " ").trim();
+      const normTrade = normalizeTradeToken(trade);
+      if (!normTrade) return false;
 
-      if (jSub && (jSub === tLower || jSub.includes(tLower) || tLower.includes(jSub) || normJobSub.includes(normTrade) || normTrade.includes(normJobSub))) return true;
-      if (jTitle.includes(tLower) || tLower.includes(jTitle) || normJobTitle.includes(normTrade)) return true;
-      if (jDesc.includes(tLower) || normJobDesc.includes(normTrade)) return true;
+      if (normJobSub && (normJobSub === normTrade || safeTokenContains(normJobSub, normTrade) || safeTokenContains(normTrade, normJobSub))) return true;
+      if (safeTokenContains(normJobTitle, normTrade) || safeTokenContains(normJobDesc, normTrade)) return true;
       if (textContainsTokenMatch(jSub, tLower) || textContainsTokenMatch(jTitle, tLower)) return true;
       return false;
     });
 
     const matchesTrade = matchesTradeCategory || matchesTradeSubOrText;
 
-    // 3. Registered Services Match
+    // 3. Registered Services & Subcategories Match
     const matchesService = userServices.some((service: string) => {
       const sLower = service.toLowerCase();
-      const normService = sLower.replace(/\band\b/g, "n").replace(/&/g, "n").replace(/[^a-z0-9]/g, " ").trim();
+      const normService = normalizeTradeToken(service);
+      if (normService.length < 3) return false;
 
-      return jCat.includes(sLower) || jSub.includes(sLower) || jTitle.includes(sLower) || jDesc.includes(sLower) ||
-             normJobCat.includes(normService) || normJobSub.includes(normService) || normJobTitle.includes(normService) || normJobDesc.includes(normService) ||
-             categoryRelatedTerms.some(rel => rel && (rel.includes(sLower) || sLower.includes(rel))) ||
-             textContainsTokenMatch(jCat, sLower) || textContainsTokenMatch(jSub, sLower) || textContainsTokenMatch(jTitle, sLower) || textContainsTokenMatch(jDesc, sLower);
+      return (
+        safeTokenContains(normJobCat, normService) ||
+        safeTokenContains(normJobSub, normService) ||
+        safeTokenContains(normJobTitle, normService) ||
+        safeTokenContains(normJobDesc, normService) ||
+        categoryRelatedTerms.some(rel => rel === normService || safeTokenContains(rel, normService) || safeTokenContains(normService, rel)) ||
+        textContainsTokenMatch(jCat, sLower) ||
+        textContainsTokenMatch(jSub, sLower) ||
+        textContainsTokenMatch(jTitle, sLower) ||
+        textContainsTokenMatch(jDesc, sLower)
+      );
     });
 
-    // 4. Tags, Skills & Specialties Match
+    // 4. Tags, Skills & Specialisms Match (word-boundary safe: "pet" never matches "carpet")
     const matchesTagOrSkill = userTags.some((tag: string) => {
       const tLower = tag.toLowerCase();
-      const normTag = tLower.replace(/\band\b/g, "n").replace(/&/g, "n").replace(/[^a-z0-9]/g, " ").trim();
+      const normTag = normalizeTradeToken(tag);
+      if (normTag.length < 3) return false;
 
-      return jCat.includes(tLower) || jSub.includes(tLower) || jTitle.includes(tLower) || jDesc.includes(tLower) ||
-             normJobCat.includes(normTag) || normJobSub.includes(normTag) || normJobTitle.includes(normTag) || normJobDesc.includes(normTag) ||
-             categoryRelatedTerms.some(rel => rel && (rel.includes(tLower) || tLower.includes(rel))) ||
-             categorySynonyms.some(syn => syn && (syn.includes(tLower) || tLower.includes(syn))) ||
-             textContainsTokenMatch(jCat, tLower) || textContainsTokenMatch(jSub, tLower) || textContainsTokenMatch(jTitle, tLower) || textContainsTokenMatch(jDesc, tLower);
+      return (
+        safeTokenContains(normJobCat, normTag) ||
+        safeTokenContains(normJobSub, normTag) ||
+        safeTokenContains(normJobTitle, normTag) ||
+        safeTokenContains(normJobDesc, normTag) ||
+        categoryRelatedTerms.some(rel => rel === normTag || safeTokenContains(rel, normTag) || safeTokenContains(normTag, rel)) ||
+        categorySynonyms.some(syn => syn === normTag || safeTokenContains(syn, normTag) || safeTokenContains(normTag, syn)) ||
+        textContainsTokenMatch(jCat, tLower) ||
+        textContainsTokenMatch(jSub, tLower) ||
+        textContainsTokenMatch(jTitle, tLower) ||
+        textContainsTokenMatch(jDesc, tLower)
+      );
     });
 
     const hasTraderSpecialtyDefined = userTrades.length > 0 || userServices.length > 0 || userTags.length > 0;

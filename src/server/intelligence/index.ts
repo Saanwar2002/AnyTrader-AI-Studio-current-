@@ -57,4 +57,7 @@ export * from './scaleLimits';
 export * from './retryPolicy';
 export * from './boundedFirestoreBatch';
 export * from './tenantWorkloadFairness';
-
+export * from './partnerApiKeyService';
+export * from './piiRedactionAndExport';
+export * from './botAutoTrainingEngine';
+export * from './amberOptInCampaign';

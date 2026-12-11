@@ -9,7 +9,7 @@
  * - Bounded skill/service normalization when applying confirmed Coach skills
  */
 
-import { TRADE_CATEGORIES } from "@/src/constants";
+import { TRADE_CATEGORIES, CONSULTANCY_CATEGORIES } from "@/src/constants";
 import { CATEGORY_SYNONYMS, categoryMatchesSearch } from "./fuzzyMatch";
 import {
   normalizeOfferingsList,
@@ -19,11 +19,15 @@ import {
   isCanonicalTraderVideoVerified,
 } from "./videoVerificationHelpers";
 import { getOutwardPostcode } from "./utils";
+import { extractTraderCategories, extractTraderServices, extractTraderTags } from "./unifiedJobMatching";
+
+const ALL_PROVIDER_CATEGORIES = [...TRADE_CATEGORIES, ...CONSULTANCY_CATEGORIES];
 
 export const ALLOWED_COACH_ACTIONS = [
   "acknowledge",
   "dismiss",
   "record_audit",
+  "record_notification",
   "reset_dismissed",
 ] as const;
 
@@ -35,6 +39,7 @@ export interface ProfileCoachState {
   lastAuditedAt?: string | null;
   lastHealthScore?: number | null;
   lastNotifiedAt?: string | null;
+  coachEnabled?: boolean;
 }
 
 export interface SanitizedDemandGap {
@@ -46,6 +51,35 @@ export interface SanitizedDemandGap {
   suggestedCategory?: string;
   suggestedTrade?: string;
   gapType?: "unmatched_category" | "no_traders_found";
+}
+
+export const GENERIC_LOW_SIGNAL_TAGS = new Set<string>([
+  "reliable",
+  "fast",
+  "quick",
+  "expert",
+  "friendly",
+  "professional",
+  "trusted",
+  "best",
+  "quality",
+  "cheap",
+  "good",
+  "honest",
+  "local",
+  "experienced",
+  "recommended",
+  "affordable",
+  "top",
+  "great",
+]);
+
+export interface TagKeywordAuditResult {
+  existingTags: string[];
+  highSignalTagCount: number;
+  genericTagsFound: string[];
+  recommendedTags: string[];
+  needsEnhancement: boolean;
 }
 
 export function isAllowedCoachAction(value: unknown): value is CoachActionType {
@@ -67,6 +101,12 @@ export function normalizeCoachStateResponse(payload: any): ProfileCoachState {
   const rawScore = Number(source.lastHealthScore);
   const lastHealthScore =
     Number.isFinite(rawScore) && rawScore >= 0 && rawScore <= 100 ? Math.round(rawScore) : null;
+  const rawCoachEnabled =
+    typeof source.coachEnabled === "boolean"
+      ? source.coachEnabled
+      : typeof payload?.coachEnabled === "boolean"
+        ? payload.coachEnabled
+        : true;
 
   return {
     acknowledgedSuggestionIds: Array.from(new Set<string>(ack)).slice(0, 200),
@@ -74,6 +114,7 @@ export function normalizeCoachStateResponse(payload: any): ProfileCoachState {
     lastAuditedAt: typeof source.lastAuditedAt === "string" ? source.lastAuditedAt : null,
     lastNotifiedAt: typeof source.lastNotifiedAt === "string" ? source.lastNotifiedAt : null,
     lastHealthScore,
+    coachEnabled: rawCoachEnabled,
   };
 }
 
@@ -100,7 +141,9 @@ export function getCoachVideoStatus(profile: Record<string, any> | null | undefi
 }
 
 /**
- * Computes truthful Stripe Connect payout readiness for traders.
+ * Computes truthful Stripe Connect payout readiness for traders & service providers.
+ * Matches Profile.tsx by requiring BOTH payoutsEnabled AND chargesEnabled before
+ * reporting Stripe Payouts as Connected.
  */
 export function getCoachPayoutStatus(profile: Record<string, any> | null | undefined): {
   state: "connected" | "incomplete" | "not_connected";
@@ -109,8 +152,8 @@ export function getCoachPayoutStatus(profile: Record<string, any> | null | undef
 } {
   const hasStripeId = Boolean(profile?.stripeAccountId);
   const payoutsEnabled = Boolean(profile?.payoutsEnabled);
-  const chargesEnabled = Boolean(profile?.chargesEnabled);
-  if (hasStripeId && (payoutsEnabled || chargesEnabled)) {
+  const chargesExplicitlyDisabled = profile?.chargesEnabled === false;
+  if (hasStripeId && payoutsEnabled && !chargesExplicitlyDisabled) {
     return { state: "connected", label: "Connected", isReady: true };
   }
   if (hasStripeId || Boolean(profile?.stripeOnboardingComplete)) {
@@ -120,18 +163,17 @@ export function getCoachPayoutStatus(profile: Record<string, any> | null | undef
 }
 
 /**
- * Builds a truthful, plain-English default trader bio under 300 characters.
+ * Builds a truthful, plain-English default provider bio under 300 characters.
  * - Uses only outward postcode or city (never leaks full street postcode).
  * - Only mentions Public Liability Insurance when actually verified.
  * - Only mentions emergency availability when explicitly opted in.
+ * - Supports both tradespeople and consultancy service providers.
  */
 export function buildTruthfulDefaultBio(profile: Record<string, any> | null | undefined): string {
-  const tradesArr = Array.isArray(profile?.trades)
-    ? profile.trades.filter((t: unknown): t is string => typeof t === "string" && t.trim().length > 0)
-    : profile?.trade
-      ? [String(profile.trade).trim()]
-      : [];
-  const primaryTrades = tradesArr.slice(0, 2).join(" & ") || "Trade Professional";
+  const tradesArr = extractTraderCategories(profile);
+  const primaryTrades = tradesArr.slice(0, 2).join(" & ") || "Service Professional";
+  const isConsultancy =
+    String(profile?.businessLayer || "").trim().toLowerCase() === "consultancy";
 
   const outwardPostcode = profile?.postcode ? getOutwardPostcode(String(profile.postcode)) : "";
   const city = typeof profile?.city === "string" ? profile.city.trim() : "";
@@ -147,10 +189,19 @@ export function buildTruthfulDefaultBio(profile: Record<string, any> | null | un
   if (acceptsEmergency) {
     tailParts.push("available for planned projects and emergency call-outs");
   } else {
-    tailParts.push("available for planned projects and local quotes");
+    tailParts.push(
+      isConsultancy
+        ? "available for consultations, reports, and project advice"
+        : "available for planned projects and local quotes"
+    );
   }
 
-  const bio = `Professional ${primaryTrades} serving homeowners across ${location}. Focused on quality workmanship, clear upfront pricing, and tidy, reliable service. ${
+  const audience = isConsultancy ? "clients and businesses" : "homeowners";
+  const valueProp = isConsultancy
+    ? "Focused on clear specialist advice, transparent fees, and dependable delivery."
+    : "Focused on quality workmanship, clear upfront pricing, and tidy, reliable service.";
+
+  const bio = `Professional ${primaryTrades} serving ${audience} across ${location}. ${valueProp} ${
     tailParts[0].charAt(0).toUpperCase() + tailParts[0].slice(1)
   }${tailParts.length > 1 ? ` and ${tailParts[1]}` : ""}.`;
 
@@ -207,8 +258,8 @@ export function sanitizeDemandGapItems(rawItems: unknown): SanitizedDemandGap[] 
 }
 
 /**
- * Matches aggregated search demand gaps to a trader's declared trades without recommending
- * services the trader already lists or completely out-of-domain trades.
+ * Matches aggregated search demand gaps to a provider's declared trades/categories without
+ * recommending services the provider already lists or completely out-of-domain trades.
  */
 export function filterRelevantDemandGaps(
   demandGaps: SanitizedDemandGap[],
@@ -236,7 +287,7 @@ export function filterRelevantDemandGaps(
         return true;
       }
 
-      const catObj = TRADE_CATEGORIES.find((c) => c.name.toLowerCase() === lowerTrade) || {
+      const catObj = ALL_PROVIDER_CATEGORIES.find((c) => c.name.toLowerCase() === lowerTrade) || {
         name: tradeName,
         subcategories: [],
       };
@@ -254,6 +305,113 @@ export function filterRelevantDemandGaps(
   return matched.slice(0, maxResults);
 }
 
+function toDisplayKeyword(str: string): string {
+  return str
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
+/**
+ * Audits a service provider's search tags & keywords (`tags`, `specialistTags`, `specialisms`)
+ * to identify low-signal generic fluff tags and recommend domain-specific job-matching keywords
+ * derived from their declared categories, subcategories, synonyms, and local demand gaps.
+ */
+export function auditProfileTagsAndKeywords(
+  profile: Record<string, any> | null | undefined,
+  demandGaps: SanitizedDemandGap[] = [],
+  maxRecommendations = 6
+): TagKeywordAuditResult {
+  const existingTags = extractTraderTags(profile);
+  const existingServices = extractTraderServices(profile);
+  const userCategories = extractTraderCategories(profile);
+
+  const genericTagsFound: string[] = [];
+  const highSignalTags: string[] = [];
+
+  for (const tag of existingTags) {
+    const lower = tag.trim().toLowerCase();
+    if (!lower) continue;
+    const words = lower.split(/\s+/).filter(Boolean);
+    const isGenericFluff =
+      GENERIC_LOW_SIGNAL_TAGS.has(lower) ||
+      (words.length > 0 && words.every((w) => GENERIC_LOW_SIGNAL_TAGS.has(w)));
+    if (isGenericFluff) {
+      genericTagsFound.push(tag);
+    } else if (lower.length >= 3) {
+      highSignalTags.push(tag);
+    }
+  }
+
+  const existingTagSet = new Set(existingTags.map((t) => t.trim().toLowerCase()));
+  const recommendedTags: string[] = [];
+  const seenRecommended = new Set<string>();
+
+  const pushCandidate = (candidate: string) => {
+    const clean = candidate.trim().replace(/\s+/g, " ");
+    if (clean.length < 3 || clean.length > 48) return;
+    const lower = clean.toLowerCase();
+    if (
+      existingTagSet.has(lower) ||
+      seenRecommended.has(lower) ||
+      GENERIC_LOW_SIGNAL_TAGS.has(lower)
+    ) {
+      return;
+    }
+    seenRecommended.add(lower);
+    recommendedTags.push(clean);
+  };
+
+  // 1. Prioritize local unmet search demand queries relevant to the provider's categories
+  const relevantGaps = filterRelevantDemandGaps(demandGaps, userCategories, existingTags, 3);
+  for (const gap of relevantGaps) {
+    pushCandidate(toDisplayKeyword(gap.query));
+  }
+
+  // 2. Promote the provider's own selected subcategories/services that are not yet mirrored as tags
+  for (const svc of existingServices) {
+    if (recommendedTags.length >= maxRecommendations) break;
+    pushCandidate(svc);
+  }
+
+  // 3. Derive domain-specific keywords from official category subcategories & synonym map
+  const lowerCategorySet = new Set(userCategories.map((c) => c.toLowerCase()));
+  for (const catName of userCategories) {
+    if (recommendedTags.length >= maxRecommendations) break;
+    const catObj = ALL_PROVIDER_CATEGORIES.find(
+      (c) => c.name.toLowerCase() === catName.toLowerCase()
+    );
+    if (catObj && Array.isArray(catObj.subcategories)) {
+      for (const sub of catObj.subcategories) {
+        if (recommendedTags.length >= maxRecommendations) break;
+        pushCandidate(sub);
+      }
+    }
+  }
+
+  if (recommendedTags.length < maxRecommendations) {
+    for (const [synonym, meta] of Object.entries(CATEGORY_SYNONYMS)) {
+      if (recommendedTags.length >= maxRecommendations) break;
+      if (lowerCategorySet.has(meta.categoryName.toLowerCase()) && synonym.length >= 4) {
+        pushCandidate(toDisplayKeyword(synonym));
+      }
+    }
+  }
+
+  const finalRecommended = recommendedTags.slice(0, maxRecommendations);
+  const needsEnhancement =
+    (highSignalTags.length < 3 || genericTagsFound.length > 0) &&
+    (finalRecommended.length > 0 || genericTagsFound.length > 0);
+
+  return {
+    existingTags,
+    highSignalTagCount: highSignalTags.length,
+    genericTagsFound,
+    recommendedTags: finalRecommended,
+    needsEnhancement,
+  };
+}
+
 /**
  * Merges and normalizes confirmed Coach skill additions under canonical MAX_OFFERINGS_ITEMS bounds.
  */
@@ -263,4 +421,16 @@ export function normalizeCoachSkillsToSave(
 ): string[] {
   const existing = Array.isArray(existingServices) ? existingServices : [];
   return normalizeOfferingsList([...existing, ...(Array.isArray(confirmedSkills) ? confirmedSkills : [])]);
+}
+
+/**
+ * Merges and normalizes confirmed Coach search tags/keywords under canonical MAX_OFFERINGS_ITEMS bounds,
+ * automatically stripping generic low-signal fluff tags if requested.
+ */
+export function normalizeCoachTagsToSave(
+  existingTags: unknown,
+  confirmedTags: string[]
+): string[] {
+  const existing = Array.isArray(existingTags) ? existingTags : [];
+  return normalizeOfferingsList([...existing, ...(Array.isArray(confirmedTags) ? confirmedTags : [])]);
 }

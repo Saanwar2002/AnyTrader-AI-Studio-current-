@@ -16,6 +16,8 @@ import {
   sanitizeMiniProfilePricingForPublic,
 } from "./ratesAndFaqsHelpers";
 
+export { sanitizeMiniProfilePricingForPublic };
+
 export const PUBLIC_PROFILE_ALLOWED_KEYS = [
   "uid",
   "id",

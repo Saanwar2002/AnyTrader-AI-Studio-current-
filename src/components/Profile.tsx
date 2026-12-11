@@ -27,6 +27,7 @@ import { RecurringContractsCard } from "./profile/RecurringContractsCard";
 import { HomeownerIdentityCard } from "./profile/HomeownerIdentityCard";
 import { SafetyEmergencyCard } from "./profile/SafetyEmergencyCard";
 import { SupportTicketPanel } from "./profile/SupportTicketPanel";
+import { AiDataConsentCard } from "./profile/AiDataConsentCard";
 import { getApiUrl } from "@/src/lib/apiUrl";
 import { useDialogA11y } from "@/src/lib/useDialogA11y";
 import {
@@ -57,8 +58,8 @@ import { OfflineAlertsCard } from "./shared/OfflineAlertsCard";
 import SavedPaymentCardsPanel from "./shared/SavedPaymentCardsPanel";
 import BecomeTradespersonModal from "./shared/BecomeTradespersonModal";
 import DocumentComplianceReminderBanner from "./shared/DocumentComplianceReminderBanner";
-import { cn } from "@/src/lib/utils";
-import { sanitizePublicProfilePayload } from "@/src/lib/publicProfileProjection";
+import { cn, getOutwardPostcode } from "@/src/lib/utils";
+import { sanitizePublicProfilePayload, sanitizeMiniProfilePricingForPublic } from "@/src/lib/publicProfileProjection";
 import {
   canAccessGothamHousingPortal,
   resolveProfileRoleView,
@@ -112,7 +113,7 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 
-import { TRADE_CATEGORIES, PROFESSIONAL_BADGES } from "@/src/constants";
+import { TRADE_CATEGORIES, CONSULTANCY_CATEGORIES, PROFESSIONAL_BADGES } from "@/src/constants";
 import { TermsModal } from "./TermsModal";
 import { CURRENT_TERMS_VERSION } from "../constants/termsAndPrivacy";
 import { getTraderBadges, BadgeOverlay } from "@/src/lib/badges";
@@ -747,6 +748,8 @@ export default function Profile() {
     postcode: profile?.postcode || "",
     city: profile?.city || "",
     county: profile?.county || "",
+    lat: typeof profile?.lat === "number" ? profile.lat : null,
+    lng: typeof profile?.lng === "number" ? profile.lng : null,
     bio: profile?.bio || "",
     trades: (profile?.trades || []).join(", "),
     tags: (profile?.tags || []).join(", "),
@@ -759,9 +762,9 @@ export default function Profile() {
       profile?.professionalBadges ?? profile?.badges ?? [],
       profile
     ),
-    miniProfileSettings: profile?.miniProfileSettings || { hourlyRate: 0, callOutFee: 0, extraInfo: "" },
+    miniProfileSettings: profile?.miniProfileSettings || null,
     isAvailableForInstantMatch: profile?.isAvailableForInstantMatch || false,
-    instantMatchPricing: profile?.instantMatchPricing || { callOutFee: 0, hourlyRate: 0, terms: "" }
+    instantMatchPricing: profile?.instantMatchPricing || null
   });
   const [notificationSettings, setNotificationSettings] = useState(() =>
     normalizeUserNotificationSettings(profile?.notificationSettings, {
@@ -833,6 +836,7 @@ export default function Profile() {
   const [busyCardAction, setBusyCardAction] = useState<"default" | "delete" | null>(null);
   const [stripeConnectStatus, setStripeConnectStatus] = useState<{
     loading: boolean;
+    loadedFromServer: boolean;
     connected: boolean;
     stripeAccountId?: string;
     payoutsEnabled: boolean;
@@ -841,12 +845,14 @@ export default function Profile() {
     error?: string;
   }>({
     loading: false,
+    loadedFromServer: false,
     connected: Boolean(profile?.stripeAccountId),
     stripeAccountId: profile?.stripeAccountId,
     payoutsEnabled: Boolean(profile?.payoutsEnabled),
     chargesEnabled: Boolean(profile?.chargesEnabled),
     detailsSubmitted: Boolean(profile?.stripeOnboardingComplete),
   });
+  const lastStripeStatusFetchRef = React.useRef<number>(0);
   const [isLaunchingConnect, setIsLaunchingConnect] = useState(false);
   const [isOpeningStripeDashboard, setIsOpeningStripeDashboard] = useState(false);
   
@@ -962,15 +968,17 @@ export default function Profile() {
         postcode: profile.postcode || "",
         city: profile.city || "",
         county: profile.county || "",
+        lat: typeof profile.lat === "number" ? profile.lat : null,
+        lng: typeof profile.lng === "number" ? profile.lng : null,
         bio: profile.bio || "",
         trades: (profile.trades || []).join(", "),
         tags: (profile.tags || []).join(", "),
         services: profile.services || [],
         professionalBadges: cleanSelectable,
         searchFeedBadges: sanitizeSearchFeedBadges(profile.searchFeedBadges, cleanSelectable, profile),
-        miniProfileSettings: profile.miniProfileSettings || { hourlyRate: 0, callOutFee: 0, extraInfo: "" },
+        miniProfileSettings: profile.miniProfileSettings || null,
         isAvailableForInstantMatch: profile.isAvailableForInstantMatch || false,
-        instantMatchPricing: profile.instantMatchPricing || { callOutFee: 0, hourlyRate: 0, terms: "" }
+        instantMatchPricing: profile.instantMatchPricing || null
       });
     }
   }, [isEditing, isEditingIM, profile]);
@@ -1029,6 +1037,7 @@ export default function Profile() {
 
   const fetchStripeConnectStatus = async (showFeedback?: "return" | "refresh") => {
     if (!user?.uid) return;
+    lastStripeStatusFetchRef.current = Date.now();
     setStripeConnectStatus(prev => ({ ...prev, loading: true, error: undefined }));
     try {
       const status = await getStripeAccountStatus();
@@ -1039,6 +1048,7 @@ export default function Profile() {
 
       setStripeConnectStatus({
         loading: false,
+        loadedFromServer: !status.error,
         connected: Boolean(status.connected || resolvedAccountId),
         stripeAccountId: resolvedAccountId,
         payoutsEnabled,
@@ -1047,7 +1057,7 @@ export default function Profile() {
         error: status.error,
       });
 
-      if (resolvedAccountId) {
+      if (resolvedAccountId && !status.error) {
         setProfile((prev: any) =>
           prev
             ? {
@@ -1087,6 +1097,9 @@ export default function Profile() {
     setIsLaunchingConnect(true);
     try {
       const onboardingUrl = await getStripeOnboardingLink(user.uid, "profile");
+      if (!isTrustedStripeOrAppRedirectUrl(onboardingUrl, window.location.origin)) {
+        throw new Error("Stripe Connect onboarding returned an untrusted redirect URL.");
+      }
       window.location.href = onboardingUrl;
     } catch (err: any) {
       console.error("Stripe Connect onboarding error:", err);
@@ -1104,6 +1117,10 @@ export default function Profile() {
         toast.error("Unable to open the Stripe Express Dashboard right now. Ensure your Stripe onboarding is completed.");
         return;
       }
+      if (!isTrustedStripeOrAppRedirectUrl(dashboardUrl, window.location.origin)) {
+        toast.error("Stripe Express Dashboard returned an untrusted redirect URL.");
+        return;
+      }
       window.location.href = dashboardUrl;
     } catch (err: any) {
       console.error("Stripe Express Dashboard error:", err);
@@ -1118,10 +1135,19 @@ export default function Profile() {
     fetchPaymentMethods(user.uid);
     const params = new URLSearchParams(location.search);
     const setupParam = params.get("setup");
+    const appointmentsParam = params.get("appointments");
+    const sessionIdParam = params.get("session_id");
     if (setupParam === "success") {
       setExpandedMenuId("#payments");
       toast.success("Payment card linked securely via Stripe.");
       navigate("/profile#payments", { replace: true });
+    } else if (appointmentsParam === "success") {
+      setExpandedMenuId("#appointments");
+      toast.success("Appointment Booking Pro checkout completed. Your subscription will activate shortly.");
+      navigate("/profile", { replace: true });
+    } else if (sessionIdParam) {
+      toast.success("Stripe checkout completed! Your plan and billing status are syncing.");
+      navigate("/profile", { replace: true });
     }
     if (isPayoutEligible) {
       const connectParam = params.get("stripe_connect");
@@ -1141,7 +1167,10 @@ export default function Profile() {
 
   useEffect(() => {
     if (expandedMenuId === "#payments" && user?.uid && isPayoutEligible) {
-      fetchStripeConnectStatus();
+      // Avoid firing a duplicate status request immediately after the mount/return effect
+      if (Date.now() - lastStripeStatusFetchRef.current > 2500) {
+        fetchStripeConnectStatus();
+      }
     }
   }, [expandedMenuId, isPayoutEligible]);
 
@@ -1905,45 +1934,91 @@ export default function Profile() {
 
     setIsSaving(true);
     try {
-      const tradesArray = normalizeOfferingsList(editData.trades, MAX_OFFERINGS_ITEMS);
-      const tagsArray = normalizeOfferingsList(editData.tags, MAX_OFFERINGS_ITEMS);
-      const cleanedServices = normalizeOfferingsList(editData.services, MAX_OFFERINGS_ITEMS);
-      const cleanProfessionalBadges = sanitizeSelectableProfessionalBadges(
-        editData.professionalBadges ?? editData.badges ?? []
-      );
-      const cleanSearchFeedBadges = sanitizeSearchFeedBadges(
-        editData.searchFeedBadges,
-        cleanProfessionalBadges,
-        profile
-      );
+      let resolvedPostcode = String(editData.postcode || "").trim().toUpperCase();
+      let resolvedCity = String(editData.city || "").trim();
+      let resolvedCounty = String(editData.county || "").trim();
+      let resolvedLat = typeof editData.lat === "number" && Number.isFinite(editData.lat) ? editData.lat : null;
+      let resolvedLng = typeof editData.lng === "number" && Number.isFinite(editData.lng) ? editData.lng : null;
 
+      const postcodeChanged = resolvedPostcode.replace(/\s+/g, "") !== String(profile?.postcode || "").trim().toUpperCase().replace(/\s+/g, "");
+      if (resolvedPostcode && (postcodeChanged || resolvedLat === null || resolvedLng === null || !resolvedCity)) {
+        try {
+          const geo = await lookupPostcode(resolvedPostcode);
+          if (geo) {
+            resolvedPostcode = geo.postcode || resolvedPostcode;
+            resolvedCity = geo.city || resolvedCity;
+            resolvedCounty = geo.county || resolvedCounty;
+            if (typeof geo.latitude === "number" && Number.isFinite(geo.latitude)) resolvedLat = geo.latitude;
+            if (typeof geo.longitude === "number" && Number.isFinite(geo.longitude)) resolvedLng = geo.longitude;
+          }
+        } catch {
+          // Best-effort postcode geocode
+        }
+      }
+
+      const outwardArea = getOutwardPostcode(resolvedPostcode);
       const finalData: any = {
-        ...editData,
+        name: String(editData.name || "").trim(),
+        displayName: String(editData.name || "").trim(),
         phone: phoneCheck.normalized,
         phoneNumber: phoneCheck.normalized,
-        trades: tradesArray,
-        tags: tagsArray,
-        services: cleanedServices,
-        productsAndServices: cleanedServices,
-        professionalBadges: cleanProfessionalBadges,
-        searchFeedBadges: cleanSearchFeedBadges,
+        postcode: resolvedPostcode,
+        ...(outwardArea ? { postcodeArea: outwardArea } : {}),
+        city: resolvedCity,
+        county: resolvedCounty,
+        ...(resolvedLat !== null && resolvedLng !== null ? { lat: resolvedLat, lng: resolvedLng } : {}),
+        bio: String(editData.bio || "").trim().slice(0, 600),
       };
-      // `badges` is server-owned in firestore.rules; never send it from client profile saves
-      delete finalData.badges;
 
-      if ((editData as any).miniProfileSettings) {
-        finalData.miniProfilePricing = (editData as any).miniProfileSettings;
-        if ((editData as any).miniProfileSettings.hourlyRate !== undefined) finalData.hourlyRate = (editData as any).miniProfileSettings.hourlyRate;
-        if ((editData as any).miniProfileSettings.callOutFee !== undefined) finalData.callOutFee = (editData as any).miniProfileSettings.callOutFee;
-        if ((editData as any).miniProfileSettings.extraInfo !== undefined) finalData.extraInfo = (editData as any).miniProfileSettings.extraInfo;
+      // Only write trader/consultancy service-provider fields for provider accounts
+      // (never pollute Homeowner or Property Business profiles with trader defaults).
+      if (isBusinessProfile) {
+        const tradesArray = normalizeOfferingsList(editData.trades, MAX_OFFERINGS_ITEMS);
+        const tagsArray = normalizeOfferingsList(editData.tags, MAX_OFFERINGS_ITEMS);
+        const cleanedServices = normalizeOfferingsList(editData.services, MAX_OFFERINGS_ITEMS);
+        const cleanProfessionalBadges = sanitizeSelectableProfessionalBadges(
+          editData.professionalBadges ?? editData.badges ?? []
+        );
+        const cleanSearchFeedBadges = sanitizeSearchFeedBadges(
+          editData.searchFeedBadges,
+          cleanProfessionalBadges,
+          profile
+        );
+
+        finalData.trades = tradesArray;
+        finalData.categories = tradesArray;
+        if (tradesArray.length > 0) {
+          finalData.primaryTrade = tradesArray[0];
+          finalData.category = tradesArray[0];
+        }
+        finalData.tags = tagsArray;
+        finalData.specialistTags = tagsArray;
+        finalData.specialisms = tagsArray;
+        finalData.services = cleanedServices;
+        finalData.productsAndServices = cleanedServices;
+        finalData.professionalBadges = cleanProfessionalBadges;
+        finalData.searchFeedBadges = cleanSearchFeedBadges;
+        finalData.isAvailableForInstantMatch = Boolean(editData.isAvailableForInstantMatch);
+
+        if ((editData as any).miniProfileSettings && typeof (editData as any).miniProfileSettings === "object") {
+          const sanitizedMini = sanitizeMiniProfilePricingForPublic((editData as any).miniProfileSettings);
+          if (sanitizedMini) {
+            finalData.miniProfileSettings = sanitizedMini;
+            finalData.miniProfilePricing = sanitizedMini;
+            if (sanitizedMini.hourlyRate !== undefined) finalData.hourlyRate = sanitizedMini.hourlyRate;
+            if (sanitizedMini.callOutFee !== undefined) finalData.callOutFee = sanitizedMini.callOutFee;
+            if (sanitizedMini.extraInfo !== undefined) finalData.extraInfo = sanitizedMini.extraInfo;
+          }
+        }
+        if ((editData as any).instantMatchPricing && typeof (editData as any).instantMatchPricing === "object") {
+          finalData.instantMatchPricing = (editData as any).instantMatchPricing;
+          finalData.instantMatchSettings = (editData as any).instantMatchPricing;
+          if ((editData as any).instantMatchPricing.callOutFee !== undefined) finalData.emergencyCallOutFee = (editData as any).instantMatchPricing.callOutFee;
+          if ((editData as any).instantMatchPricing.hourlyRate !== undefined) finalData.emergencyHourlyRate = (editData as any).instantMatchPricing.hourlyRate;
+          if ((editData as any).instantMatchPricing.terms !== undefined) finalData.emergencyTerms = (editData as any).instantMatchPricing.terms;
+        }
       }
-      if ((editData as any).instantMatchPricing) {
-        finalData.instantMatchSettings = (editData as any).instantMatchPricing;
-        if ((editData as any).instantMatchPricing.callOutFee !== undefined) finalData.emergencyCallOutFee = (editData as any).instantMatchPricing.callOutFee;
-        if ((editData as any).instantMatchPricing.hourlyRate !== undefined) finalData.emergencyHourlyRate = (editData as any).instantMatchPricing.hourlyRate;
-        if ((editData as any).instantMatchPricing.terms !== undefined) finalData.emergencyTerms = (editData as any).instantMatchPricing.terms;
-      }
-      
+
       await updateDoc(doc(db, "users", user.uid), finalData);
 
       // Sync strictly sanitized non-PII fields to public_profiles ONLY for trade/consultancy service providers (never Property Businesses)
@@ -3386,6 +3461,7 @@ export default function Profile() {
                   <Download className="w-4 h-4" />
                 </button>
               </div>
+              <AiDataConsentCard user={user} />
             </div>
           );
         case "#uimode":
@@ -4135,7 +4211,10 @@ export default function Profile() {
                           <div
                             key={index}
                             id={item.path === "#payments" ? "payments" : undefined}
-                            className="border-b border border-black last:border-0 overflow-hidden transition-all"
+                            className={cn(
+                              "border-b border border-black last:border-0 overflow-hidden transition-all",
+                              item.path === "#payments" && "scroll-mt-24"
+                            )}
                           >
                             <button
                               onClick={() => setExpandedMenuId(isExpanded ? null : item.path)}
@@ -4197,12 +4276,21 @@ export default function Profile() {
 
                                           {(() => {
                                             const activeAccountId = stripeConnectStatus.stripeAccountId || profile?.stripeAccountId;
+                                            // Once live Stripe status has loaded from server, trust it authoritatively so
+                                            // restricted/disabled payouts are never masked by stale cached Firestore booleans.
+                                            const effectivePayoutsEnabled = stripeConnectStatus.loadedFromServer
+                                              ? stripeConnectStatus.payoutsEnabled
+                                              : Boolean(profile?.payoutsEnabled);
+                                            const effectiveChargesEnabled = stripeConnectStatus.loadedFromServer
+                                              ? stripeConnectStatus.chargesEnabled
+                                              : Boolean(profile?.chargesEnabled);
                                             const isPayoutsReady =
                                               Boolean(activeAccountId) &&
-                                              (stripeConnectStatus.payoutsEnabled || Boolean(profile?.payoutsEnabled)) &&
-                                              (stripeConnectStatus.chargesEnabled || Boolean(profile?.chargesEnabled));
-                                            const isDetailsSubmitted =
-                                              stripeConnectStatus.detailsSubmitted || Boolean(profile?.stripeOnboardingComplete);
+                                              effectivePayoutsEnabled &&
+                                              effectiveChargesEnabled;
+                                            const isDetailsSubmitted = stripeConnectStatus.loadedFromServer
+                                              ? stripeConnectStatus.detailsSubmitted
+                                              : Boolean(profile?.stripeOnboardingComplete);
                                             const accountSuffix = activeAccountId ? activeAccountId.slice(-4) : "";
 
                                             if (stripeConnectStatus.loading && !activeAccountId) {
@@ -5038,6 +5126,7 @@ export default function Profile() {
                                           </div>
                                         </div>
                                       </div>
+                                      <AiDataConsentCard user={user} />
                                     </div>
                                   ) : item.path === "#biometrics" || item.path === "#privacy" ? (
                                     <BiometricSettings user={user} />
@@ -5222,18 +5311,20 @@ export default function Profile() {
                     type="text"
                     className="w-full p-3 rounded-xl border border-black focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all uppercase"
                     value={editData.postcode}
-                    onChange={(e) => setEditData({ ...editData, postcode: e.target.value })}
+                    onChange={(e) => setEditData({ ...editData, postcode: e.target.value, lat: null, lng: null })}
                     onBlur={async (e) => {
                       const val = e.target.value;
                       if (!val) return;
                       try {
                         const data = await lookupPostcode(val);
                         if (data) {
-                          setEditData(prev => ({ 
-                            ...prev, 
+                          setEditData(prev => ({
+                            ...prev,
                             city: data.city,
                             county: data.county,
-                            postcode: data.postcode
+                            postcode: data.postcode,
+                            lat: typeof data.latitude === "number" && Number.isFinite(data.latitude) ? data.latitude : prev.lat,
+                            lng: typeof data.longitude === "number" && Number.isFinite(data.longitude) ? data.longitude : prev.lng,
                           }));
                         }
                       } catch (err) {
@@ -5280,31 +5371,60 @@ export default function Profile() {
                   <>
                     <div>
                       <div className="flex items-center justify-between mb-1">
-                        <label className="text-xs font-bold text-slate-400 uppercase tracking-wider block">Trades (comma separated)</label>
-                        <span className="text-[10px] font-bold text-slate-400">{editData.trades.split(',').filter(t => t.trim() !== '').length}/15</span>
+                        <label className="text-xs font-bold text-slate-400 uppercase tracking-wider block">Trades &amp; Categories (comma separated)</label>
+                        <span className="text-[10px] font-bold text-slate-400">{editData.trades.split(',').filter((t: string) => t.trim() !== '').length}/15</span>
                       </div>
                       <input 
                         type="text"
-                        className="w-full p-3 rounded-xl border border-black focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all"
+                        className="w-full p-3 rounded-xl border border-black focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all text-black"
                         value={editData.trades}
                         onChange={(e) => setEditData({ ...editData, trades: e.target.value })}
-                        placeholder="Plumbing, Electrical, etc."
+                        placeholder="e.g. Plumbing, Electrical, Gas & Heating"
                       />
+                      <select
+                        aria-label="Add official category"
+                        value=""
+                        onChange={(e) => {
+                          const picked = e.target.value;
+                          if (!picked) return;
+                          const existing = editData.trades
+                            .split(",")
+                            .map((t: string) => t.trim())
+                            .filter(Boolean);
+                          if (!existing.some((t: string) => t.toLowerCase() === picked.toLowerCase()) && existing.length < 15) {
+                            setEditData({ ...editData, trades: [...existing, picked].join(", ") });
+                          }
+                        }}
+                        className="mt-2 w-full p-2.5 rounded-xl border border-black bg-slate-50 text-xs font-bold text-black focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                      >
+                        <option value="">+ Quick-add an official AnyTrader category...</option>
+                        {(profile?.businessLayer === "consultancy"
+                          ? CONSULTANCY_CATEGORIES
+                          : TRADE_CATEGORIES
+                        ).map((cat) => (
+                          <option key={cat.id} value={cat.name}>
+                            {cat.name}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                     <div>
                       <div className="flex items-center justify-between mb-1">
-                        <label className="text-xs font-bold text-slate-400 uppercase tracking-wider block">Tags (comma separated)</label>
+                        <label className="text-xs font-bold text-slate-400 uppercase tracking-wider block">Search Keywords &amp; Tags (comma separated)</label>
                         <span className="text-[10px] font-bold text-slate-400">
                           {editData.tags ? editData.tags.split(',').filter((t: string) => t.trim() !== '').length : 0}/15
                         </span>
                       </div>
                       <input 
                         type="text"
-                        className="w-full p-3 rounded-xl border border-black focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all"
+                        className="w-full p-3 rounded-xl border border-black focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all text-black"
                         value={editData.tags}
                         onChange={(e) => setEditData({ ...editData, tags: e.target.value })}
-                        placeholder="Reliable, Fast, Expert, etc. (Max 15 tags)"
+                        placeholder="e.g. combi boiler, leak repair, rewire, EICR, emergency (Max 15)"
                       />
+                      <p className="text-[11px] text-black/70 font-medium mt-1">
+                        Use specific job keywords homeowners search for (avoid generic words like &ldquo;fast&rdquo; or &ldquo;reliable&rdquo;).
+                      </p>
                     </div>
                     <div>
                       <div className="flex items-center justify-between mb-3 mt-4">

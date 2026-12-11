@@ -2,7 +2,7 @@ import React, { useState, useEffect } from "react";
 import { motion } from "motion/react";
 import { 
   CloudLightning, RefreshCw, Sparkles, AlertTriangle, CheckCircle2, 
-  Send, ThermometerSnowflake, Wind, Flame, TrendingUp, DollarSign, Clock, ShieldCheck
+  Send, ThermometerSnowflake, Wind, Flame, TrendingUp, DollarSign, Clock, ShieldCheck, Mail, Bell
 } from "lucide-react";
 import { 
   DemandSurgeForecast, 
@@ -10,21 +10,26 @@ import {
   executeAgentAction 
 } from "../services/aiAgentEcosystemService";
 import { cn } from "@/src/lib/utils";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 interface AdminDemandSurgeTabProps {
   onShowNotice?: (text: string, type?: "success" | "error" | "info") => void;
 }
 
 export default function AdminDemandSurgeTab({ onShowNotice }: AdminDemandSurgeTabProps) {
+  const { canMutate, isReadOnly } = useAdminCapabilities();
   const [forecast, setForecast] = useState<DemandSurgeForecast | null>(null);
-  const [selectedWeather, setSelectedWeather] = useState<string>("Sub-Zero Freeze & Frost Alert");
+  const [selectedWeather, setSelectedWeather] = useState<string>("LIVE_UK_WEATHER");
   const [selectedRegion, setSelectedRegion] = useState<string>("UK Wide");
   const [loading, setLoading] = useState<boolean>(false);
   const [executing, setExecuting] = useState<boolean>(false);
   const [broadcasted, setBroadcasted] = useState<boolean>(false);
+  const [alsoEmail, setAlsoEmail] = useState<boolean>(false);
+  const [alsoPush, setAlsoPush] = useState<boolean>(false);
 
   const fetchDemandSurge = async (region: string, weather: string) => {
     setLoading(true);
+    setBroadcasted(false);
     try {
       const data = await runDemandSurgePredictorScan(region, weather);
       setForecast(data);
@@ -42,6 +47,10 @@ export default function AdminDemandSurgeTab({ onShowNotice }: AdminDemandSurgeTa
 
   const handleActivateSurgeAlert = async () => {
     if (!forecast) return;
+    if (!canMutate) {
+      onShowNotice?.("Read-only admins cannot broadcast demand surge alerts.", "error");
+      return;
+    }
     setExecuting(true);
     try {
       const res = await executeAgentAction(
@@ -52,7 +61,11 @@ export default function AdminDemandSurgeTab({ onShowNotice }: AdminDemandSurgeTa
           severity: forecast.severity,
           impactWindow: forecast.impactWindow,
           surges: forecast.projectedDemandSurges,
-          estimatedGross: forecast.estimatedSurgeCommissionGross
+          estimatedGross: forecast.estimatedSurgeCommissionGross,
+          channels: {
+            email: alsoEmail,
+            push: alsoPush
+          }
         },
         "DEMAND_SURGE_PREDICTOR_AGENT"
       );
@@ -61,10 +74,10 @@ export default function AdminDemandSurgeTab({ onShowNotice }: AdminDemandSurgeTa
         setBroadcasted(true);
         onShowNotice?.(res.outcomeMessage, "success");
       } else {
-        onShowNotice?.(res.outcomeMessage || "Surge alerts must be dispatched from the authoritative Broadcasts console.", "info");
+        onShowNotice?.(res.outcomeMessage || "Could not dispatch demand surge broadcast.", "info");
       }
     } catch (err: any) {
-      onShowNotice?.(err?.message || "Surge alerts must be dispatched from the authoritative Broadcasts console.", "info");
+      onShowNotice?.(err?.message || "Could not dispatch demand surge broadcast.", "error");
     } finally {
       setExecuting(false);
     }
@@ -75,31 +88,46 @@ export default function AdminDemandSurgeTab({ onShowNotice }: AdminDemandSurgeTa
       {/* Header Banner */}
       <div className="bg-white rounded-3xl p-6 border border-black shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="space-y-1">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <div className="p-2 bg-sky-500/10 rounded-xl border border-sky-500/20 text-sky-700">
               <CloudLightning className="w-5 h-5" />
             </div>
-            <h3 className="font-black text-slate-900 text-lg">Dynamic Weather & Demand Surge Predictor</h3>
-            <span className="bg-sky-100 text-sky-900 text-[10px] font-black px-2.5 py-0.5 rounded-full border border-sky-300 uppercase">
-              Meteorological Predictive Dispatch
+            <h3 className="font-black text-black text-lg">Dynamic Weather & Demand Surge Predictor</h3>
+            <span className="bg-sky-100 text-black text-[10px] font-black px-2.5 py-0.5 rounded-full border border-black uppercase">
+              Live Open-Meteo UK Feed
             </span>
           </div>
-          <p className="text-xs text-slate-500 font-medium max-w-2xl">
-            Correlates Met Office freeze warnings, storm alerts, and seasonal shifts with historic repair spikes to pre-mobilize emergency plumbing, heating, and roofing contractors.
+          <p className="text-xs text-slate-600 font-medium max-w-2xl">
+            Combines real-time UK regional meteorological data (Open-Meteo) with live AnyTrader job demand and verified contractor supply to dispatch in-app readiness alerts.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
           <select
+            id="surge-region-select"
+            value={selectedRegion}
+            onChange={(e) => setSelectedRegion(e.target.value)}
+            className="text-xs font-bold bg-slate-50 border border-black rounded-xl px-3 py-2.5 text-black"
+          >
+            <option value="UK Wide">UK Wide</option>
+            <option value="Greater Manchester">Greater Manchester</option>
+            <option value="London & M25">London & M25</option>
+            <option value="West Midlands">West Midlands</option>
+            <option value="Yorkshire & Humber">Yorkshire & Humber</option>
+            <option value="North West">North West</option>
+          </select>
+
+          <select
             id="surge-weather-select"
             value={selectedWeather}
             onChange={(e) => setSelectedWeather(e.target.value)}
-            className="text-xs font-bold bg-slate-50 border border-black rounded-xl px-3 py-2.5 text-slate-800"
+            className="text-xs font-bold bg-slate-50 border border-black rounded-xl px-3 py-2.5 text-black"
           >
-            <option value="Sub-Zero Freeze & Frost Alert">❄️ Sub-Zero Freeze & Frost</option>
-            <option value="Storm & Heavy Gale Warning">🌪️ Storm & High Gale Warning</option>
-            <option value="Heavy Flash Flooding Alert">🌧️ Heavy Flash Flooding</option>
-            <option value="Summer Heatwave & AC Spike">☀️ Summer Heatwave (32°C+)</option>
+            <option value="LIVE_UK_WEATHER">Live UK Weather (Open-Meteo)</option>
+            <option value="Sub-Zero Freeze & Frost Alert">What-If: Sub-Zero Freeze & Frost</option>
+            <option value="Storm & Heavy Gale Warning">What-If: Storm & High Gale Warning</option>
+            <option value="Heavy Flash Flooding Alert">What-If: Heavy Flash Flooding</option>
+            <option value="Summer Heatwave & AC Spike">What-If: Summer Heatwave (32°C+)</option>
           </select>
 
           <button
@@ -116,14 +144,14 @@ export default function AdminDemandSurgeTab({ onShowNotice }: AdminDemandSurgeTa
 
       {/* Forecast Status Banner */}
       {forecast && (
-        <div className="bg-gradient-to-r from-slate-900 via-sky-950 to-slate-900 rounded-3xl p-6 text-white border border-black shadow-lg space-y-4">
+        <div className="bg-gradient-to-r from-slate-900 via-sky-950 to-slate-900 rounded-3xl p-6 text-white border border-white/20 shadow-lg space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-4">
             <div className="flex items-center gap-3">
               <div className="p-2.5 bg-sky-500/20 rounded-2xl border border-sky-400/30">
                 <ThermometerSnowflake className="w-6 h-6 text-sky-400" />
               </div>
               <div>
-                <h4 className="font-black text-white text-base flex items-center gap-2">
+                <h4 className="font-black text-white text-base flex flex-wrap items-center gap-2">
                   {forecast.activeWeatherAlert}
                   <span className={cn(
                     "text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase border",
@@ -132,29 +160,77 @@ export default function AdminDemandSurgeTab({ onShowNotice }: AdminDemandSurgeTa
                   )}>
                     {forecast.severity}
                   </span>
+                  {forecast.liveWeather?.source === "open_meteo_live" && (
+                    <span className="text-[10px] font-black px-2 py-0.5 rounded-full uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-400/40">
+                      Live Telemetry
+                    </span>
+                  )}
                 </h4>
                 <p className="text-xs text-slate-300">{forecast.temperatureForecast} • Window: {forecast.impactWindow}</p>
+                {forecast.liveWeather?.source === "open_meteo_live" && (
+                  <div className="flex flex-wrap items-center gap-3 mt-1.5 text-[11px] text-sky-200 font-semibold">
+                    {forecast.liveWeather.temperatureC !== null && (
+                      <span>Now: {forecast.liveWeather.temperatureC}°C</span>
+                    )}
+                    {forecast.liveWeather.minTemp24hC !== null && (
+                      <span>24h Min: {forecast.liveWeather.minTemp24hC}°C</span>
+                    )}
+                    {forecast.liveWeather.maxWindGustKmh !== null && (
+                      <span>Max Gust: {Math.round(forecast.liveWeather.maxWindGustKmh)} km/h</span>
+                    )}
+                    {forecast.liveWeather.totalPrecip24hMm !== null && (
+                      <span>24h Rain: {forecast.liveWeather.totalPrecip24hMm}mm</span>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
 
             <div className="text-right">
               <span className="text-[11px] text-slate-400 font-bold uppercase">Estimated Surge Platform GMV</span>
-              <p className="text-xl font-black text-emerald-400">£{forecast.estimatedSurgeCommissionGross.toFixed(2)}</p>
+              <p className="text-xl font-black text-emerald-400">£{(forecast.estimatedSurgeCommissionGross ?? 0).toFixed(2)}</p>
             </div>
           </div>
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-1">
-            <div className="flex items-center gap-2 text-xs text-slate-300">
-              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-              <span>Surge Mode auto-allocates higher emergency callout rate multiplier (+15%) to boost pro response times.</span>
+            <div className="space-y-2">
+              <div className="flex items-center gap-2 text-xs text-slate-300">
+                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>Dispatches a real in-app readiness broadcast to verified UK tradespeople via Admin Broadcasts (no unapproved pricing mutations).</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-4 text-xs text-slate-200">
+                <label className="inline-flex items-center gap-1.5 font-bold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={alsoEmail}
+                    onChange={(e) => setAlsoEmail(e.target.checked)}
+                    disabled={!canMutate}
+                    className="rounded border-white/40 accent-sky-400"
+                  />
+                  <Mail className="w-3.5 h-3.5 text-sky-300" />
+                  Also queue Email
+                </label>
+                <label className="inline-flex items-center gap-1.5 font-bold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={alsoPush}
+                    onChange={(e) => setAlsoPush(e.target.checked)}
+                    disabled={!canMutate}
+                    className="rounded border-white/40 accent-emerald-400"
+                  />
+                  <Bell className="w-3.5 h-3.5 text-emerald-300" />
+                  Also queue Push
+                </label>
+              </div>
             </div>
 
             <button
               id="activate-surge-alert-btn"
               onClick={handleActivateSurgeAlert}
-              disabled={executing || broadcasted}
+              disabled={executing || broadcasted || !canMutate}
+              title={isReadOnly ? "Read-only admin access" : "Broadcast trader readiness alert"}
               className={cn(
-                "px-5 py-2.5 rounded-2xl font-black transition-all border border-black flex items-center justify-center gap-2 text-xs shadow-md shrink-0",
+                "px-5 py-2.5 rounded-2xl font-black transition-all border border-black flex items-center justify-center gap-2 text-xs shadow-md shrink-0 disabled:opacity-50",
                 broadcasted 
                   ? "bg-emerald-500 text-slate-950 cursor-default" 
                   : "bg-sky-500 hover:bg-sky-400 text-slate-950"
@@ -168,12 +244,12 @@ export default function AdminDemandSurgeTab({ onShowNotice }: AdminDemandSurgeTa
               ) : broadcasted ? (
                 <>
                   <CheckCircle2 className="w-4 h-4" />
-                  Surge Mode Active & Pros Pre-Alerted
+                  Readiness Broadcast Queued
                 </>
               ) : (
                 <>
                   <CloudLightning className="w-4 h-4" />
-                  ⚡ Activate Emergency Surge & Alert On-Call Pros
+                  Broadcast On-Call Surge Alert
                 </>
               )}
             </button>

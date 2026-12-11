@@ -26,6 +26,7 @@ import {
   type FairnessEngineConfig,
 } from "../lib/unifiedJobMatching.ts";
 import { isOpenJobStatus } from "../lib/marketplaceContracts.ts";
+import { getCategoryMetadata } from "../lib/fuzzyMatch.ts";
 
 export interface LeadCandidateRecord {
   id: string;
@@ -104,6 +105,7 @@ export function traderMatchesLeadCategory(
     return collected.length > 0;
   }
 
+  const categoryMeta = getCategoryMetadata(rawCategory);
   const alignment = evaluateCategoryAlignment(
     trader,
     {
@@ -112,7 +114,11 @@ export function traderMatchesLeadCategory(
       title: jobContext?.title,
       description: jobContext?.description,
     },
-    { mode: "strict" }
+    {
+      mode: "strict",
+      categorySynonyms: categoryMeta?.synonyms || [],
+      categoryRelatedTerms: categoryMeta?.related_terms || [],
+    }
   );
   return alignment.matched;
 }
@@ -276,9 +282,12 @@ export function evaluateLeadRecipient(
     (!inQuietHours || traderEmergencyOptIn);
 
   // Unified rank score (proximity + category + reputation + compliance + behavioral velocity & fairness)
+  const categoryMeta = getCategoryMetadata(job.category);
   const matchScore = scoreTraderForJob(trader, job, {
     extraRadiusMiles: job.extraRadiusMiles || 0,
     mode: "strict",
+    categorySynonyms: categoryMeta?.synonyms || [],
+    categoryRelatedTerms: categoryMeta?.related_terms || [],
     fairnessConfig: job.fairnessConfig,
   });
 

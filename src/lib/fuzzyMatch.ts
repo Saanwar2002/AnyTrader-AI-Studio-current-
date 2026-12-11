@@ -1,4 +1,4 @@
-import { TRADE_CATEGORIES } from "@/src/constants";
+import { TRADE_CATEGORIES } from "../constants.ts";
 
 export interface CandidateItem {
   label: string;

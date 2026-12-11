@@ -16,6 +16,7 @@ export interface FlashDealsTelemetry {
   categoryDistribution: { category: string; count: number; claims: number; avgDiscount: number }[];
   dayOfWeekDistribution: { day: string; count: number; claims: number }[];
   hourlyClaimVelocity: { hour: string; claims: number; activeDeals: number }[];
+  peakHourWindow: string;
   topPerformingTraders: { traderId: string; traderName: string; dealsCount: number; claimsCount: number; rating: number }[];
   unlimitedVsCappedRatio: { cappedDeals: number; unlimitedDeals: number; avgSlotFillRate: number };
 }
@@ -27,6 +28,7 @@ export interface AiAgentsTelemetry {
   successRate: number;
   estimatedTokenUsage: number;
   activeAgentsCount: number;
+  configuredEnabledCount: number;
   autonomousActionsExecuted24h: number;
   agentBreakdown: {
     agentId: string;
@@ -35,10 +37,11 @@ export interface AiAgentsTelemetry {
     invocations: number;
     errorRate: number;
     avgLatencyMs: number;
-    status: "healthy" | "degraded" | "throttled";
+    status: "healthy" | "degraded" | "throttled" | "dormant";
     lastActive: string;
     model: string;
     description: string;
+    enabledInSettings?: boolean;
   }[];
   hourlyInvocationVolume: { hour: string; count: number; tokens: number }[];
   agentCategoryDistribution: { name: string; value: number; color: string }[];
@@ -239,6 +242,19 @@ export function calculateFlashDealsTelemetry(deals: FlashDeal[], jobs: any[] = [
     return sum;
   }, 0);
 
+  let peakIdx = -1;
+  let peakClaims = 0;
+  hourlyClaimVelocity.forEach((b, i) => {
+    if (b.claims > peakClaims) {
+      peakClaims = b.claims;
+      peakIdx = i;
+    }
+  });
+  const peakHourWindow =
+    peakIdx >= 0
+      ? `${hourlyClaimVelocity[peakIdx].hour} - ${hours[(peakIdx + 1) % hours.length]}`
+      : "No claims yet";
+
   return {
     totalDeals,
     activeDeals,
@@ -253,6 +269,7 @@ export function calculateFlashDealsTelemetry(deals: FlashDeal[], jobs: any[] = [
     categoryDistribution,
     dayOfWeekDistribution,
     hourlyClaimVelocity,
+    peakHourWindow,
     topPerformingTraders,
     unlimitedVsCappedRatio: {
       cappedDeals,
@@ -262,7 +279,11 @@ export function calculateFlashDealsTelemetry(deals: FlashDeal[], jobs: any[] = [
   };
 }
 
-export function calculateAiAgentsTelemetry(auditLogs: AiAgentAuditLogEntry[] = [], settings: any = null): AiAgentsTelemetry {
+export function calculateAiAgentsTelemetry(
+  auditLogs: AiAgentAuditLogEntry[] = [],
+  settings: any = null,
+  activeModel: string = "gemini-4-hydrogen"
+): AiAgentsTelemetry {
   const totalInvocations = auditLogs.length;
   const nowMs = Date.now();
   const cutoff24hMs = nowMs - 24 * 60 * 60 * 1000;
@@ -281,92 +302,132 @@ export function calculateAiAgentsTelemetry(auditLogs: AiAgentAuditLogEntry[] = [
   const agentTemplates = [
     {
       agentId: "sentinel_guard",
+      settingsKey: "sentinelGuardEnabled",
       matchTokens: ["sentinel"],
       name: "Sentinel Threat Guard",
       icon: "ShieldAlert",
-      model: "gemini-2.5-flash",
-      description: "Real-time KYC verification, fraud risk scoring, IP anomaly detection",
+      description: "Sybil/duplicate cluster detection, disposable emails & Flash Deal anomaly guard",
       category: "Security & KYC"
     },
     {
       agentId: "compliance_guardian",
+      settingsKey: "complianceGuardianEnabled",
       matchTokens: ["compliance"],
       name: "Compliance Guardian",
       icon: "ShieldCheck",
-      model: "gemini-2.5-flash",
-      description: "Gas Safe, CSCS card, EICR & Public Liability expiration auditing",
+      description: "Gas Safe, EICR, PLI & Awaab's Law statutory deadline auditing",
       category: "Security & KYC"
     },
     {
       agentId: "materials_arbitrage",
+      settingsKey: "materialsArbitrageEnabled",
       matchTokens: ["arbitrage", "materials"],
       name: "Materials Arbitrage Bot",
       icon: "ShoppingBag",
-      model: "gemini-2.5-flash",
-      description: "Travis Perkins, Screwfix, Wickes real-time price & rebate optimization",
+      description: "UK trade merchant benchmark savings grounded in live job demand",
       category: "Supply Arbitrage"
     },
     {
       agentId: "dispute_mediator",
+      settingsKey: "disputeMediatorEnabled",
       matchTokens: ["dispute"],
       name: "Dispute Mediator & Claims",
       icon: "AlertTriangle",
-      model: "gemini-2.5-flash",
-      description: "Autonomous contract evidence analysis, fault allocation & settlement drafting",
+      description: "UK building-standards settlement analysis for open disputed jobs",
       category: "Disputes & Legal"
     },
     {
       agentId: "demand_surge",
+      settingsKey: "demandSurgePredictorEnabled",
       matchTokens: ["surge", "weather"],
       name: "Demand Surge & Weather Bot",
       icon: "CloudLightning",
-      model: "gemini-2.5-flash",
-      description: "Met Office freeze/storm weather spike forecasting & emergency rate matching",
+      description: "Live Open-Meteo UK weather alerts correlated with regional job spikes",
       category: "Weather & Surge"
     },
     {
       agentId: "trader_churn",
+      settingsKey: "traderChurnPredictorEnabled",
       matchTokens: ["churn", "retention"],
       name: "Trader Retention & Churn Bot",
       icon: "Users",
-      model: "gemini-2.5-flash",
-      description: "Predictive trader engagement scoring & automated tier upgrade promotions",
+      description: "Quote activity & win-rate retention scoring with targeted trader offers",
       category: "Customer Concierge"
     },
     {
       agentId: "social_campaigns",
+      settingsKey: "socialCampaignEngineEnabled",
       matchTokens: ["social", "growth", "outreach"],
       name: "Multi-Channel Social Agent",
       icon: "Megaphone",
-      model: "gemini-2.5-flash",
-      description: "Automated hyper-local Facebook, Nextdoor & Instagram trade campaign drafting",
+      description: "Localized marketing drafts grounded in live trade demand & 5-star reviews",
       category: "Customer Concierge"
     },
     {
       agentId: "customer_concierge",
+      settingsKey: "leadConciergeEnabled",
       matchTokens: ["concierge", "lead", "tradebot"],
-      name: "TradeBot Concierge",
+      name: "Lead Concierge & Pre-Qualifier",
       icon: "Bot",
-      model: "gemini-2.5-flash",
-      description: "24/7 Homeowner job diagnostic, photo triage & pre-quote estimate builder",
+      description: "Open job specification scoring & 1-click trader diagnostic summaries",
       category: "Customer Concierge"
+    },
+    {
+      agentId: "financial_intelligence",
+      settingsKey: "financialIntelligenceEnabled",
+      matchTokens: ["financial", "cfo", "treasury"],
+      name: "Treasury & CFO Intelligence",
+      icon: "DollarSign",
+      description: "Live Pricing Catalog, Stripe ledger commissions & Gotham door P&L",
+      category: "Supply Arbitrage"
+    },
+    {
+      agentId: "platform_diagnostics",
+      settingsKey: "selfHealingDiagnosticsEnabled",
+      matchTokens: ["diagnostic", "supply"],
+      name: "Supply Gap & DB Diagnostics",
+      icon: "Activity",
+      description: "Live Firestore round-trip probe & trade category supply-demand gap detection",
+      category: "Security & KYC"
     }
   ];
 
   const agentStats = agentTemplates.map((tpl) => {
-    const matching = auditLogs.filter((log) => {
+    const matching = auditLogs.filter((log: any) => {
       const normalizedType = String(log.agentType || "").toLowerCase();
       return tpl.matchTokens.some((token) => normalizedType.includes(token));
     });
-    const failedCount = matching.filter((log) => String(log.status || "").toLowerCase() === "failed" || String(log.status || "").toLowerCase() === "error").length;
-    const latestTs = matching
-      .map((l) => l.timestamp)
-      .filter(Boolean)
-      .sort()
+    const failedCount = matching.filter((log) => {
+      const st = String(log.status || "").toLowerCase();
+      return st === "failed" || st === "error";
+    }).length;
+    const latestLog: any = [...matching]
+      .sort((a, b) => Date.parse(a.timestamp || "") - Date.parse(b.timestamp || ""))
       .pop();
+    const latestTs = latestLog?.timestamp;
+
+    const latencyValues = matching
+      .map((l: any) => Number(l.latencyMs))
+      .filter((v) => Number.isFinite(v) && v > 0);
+    const avgLatencyMs =
+      latencyValues.length > 0
+        ? Math.round(latencyValues.reduce((s, v) => s + v, 0) / latencyValues.length)
+        : 0;
+
     const errorRate = matching.length > 0 ? Math.round((failedCount / matching.length) * 1000) / 10 : 0;
-    const status: "healthy" | "degraded" | "throttled" =
-      errorRate >= 25 ? "degraded" : "healthy";
+    const enabledInSettings =
+      settings && typeof settings[tpl.settingsKey] === "boolean"
+        ? Boolean(settings[tpl.settingsKey])
+        : undefined;
+
+    const status: "healthy" | "degraded" | "throttled" | "dormant" =
+      errorRate >= 25
+        ? "degraded"
+        : enabledInSettings === false && matching.length === 0
+          ? "dormant"
+          : enabledInSettings === false
+            ? "dormant"
+            : "healthy";
 
     return {
       agentId: tpl.agentId,
@@ -374,11 +435,12 @@ export function calculateAiAgentsTelemetry(auditLogs: AiAgentAuditLogEntry[] = [
       icon: tpl.icon,
       invocations: matching.length,
       errorRate,
-      avgLatencyMs: 0,
+      avgLatencyMs,
       status,
       lastActive: formatLastActive(latestTs),
-      model: tpl.model,
+      model: latestLog?.modelUsed || activeModel,
       description: tpl.description,
+      enabledInSettings,
       _category: tpl.category,
     };
   });
@@ -395,16 +457,30 @@ export function calculateAiAgentsTelemetry(auditLogs: AiAgentAuditLogEntry[] = [
   }).length;
   const successRate = totalInvocations > 0 ? Math.round((successfulLogs / totalInvocations) * 1000) / 10 : 0;
 
+  const allLatencies = auditLogs
+    .map((l: any) => Number(l.latencyMs))
+    .filter((v) => Number.isFinite(v) && v > 0);
+  const avgResponseTimeMs =
+    allLatencies.length > 0
+      ? Math.round(allLatencies.reduce((s, v) => s + v, 0) / allLatencies.length)
+      : 0;
+
+  const estimatedTokenUsage = auditLogs.reduce(
+    (sum, l: any) => sum + Math.max(0, Number(l.tokensUsed) || 0),
+    0
+  );
+
   const hourBuckets = ["02:00", "05:00", "08:00", "11:00", "14:00", "17:00", "20:00", "23:00"].map((hour) => ({
     hour,
     count: 0,
     tokens: 0,
   }));
-  auditLogs.forEach((log) => {
+  auditLogs.forEach((log: any) => {
     const ms = log.timestamp ? Date.parse(log.timestamp) : NaN;
     if (Number.isFinite(ms)) {
       const idx = Math.min(7, Math.floor(new Date(ms).getHours() / 3));
       hourBuckets[idx].count += 1;
+      hourBuckets[idx].tokens += Math.max(0, Number(log.tokensUsed) || 0);
     }
   });
 
@@ -427,13 +503,20 @@ export function calculateAiAgentsTelemetry(auditLogs: AiAgentAuditLogEntry[] = [
       color: colorByCat[name] || "#64748b",
     }));
 
+  const configuredEnabledCount = settings
+    ? agentStats.filter((a) => a.enabledInSettings === true).length
+    : agentStats.filter((a) => a.invocations > 0).length;
+
   return {
     totalInvocations,
     invocations24h,
-    avgResponseTimeMs: 0,
+    avgResponseTimeMs,
     successRate,
-    estimatedTokenUsage: 0,
-    activeAgentsCount: agentStats.filter(a => a.invocations > 0 && a.status === "healthy").length,
+    estimatedTokenUsage,
+    activeAgentsCount: settings
+      ? configuredEnabledCount
+      : agentStats.filter(a => a.invocations > 0 && a.status === "healthy").length,
+    configuredEnabledCount,
     autonomousActionsExecuted24h,
     agentBreakdown: agentStats.map(({ _category, ...rest }) => rest),
     hourlyInvocationVolume: hourBuckets,
@@ -576,15 +659,11 @@ export async function executeAnomalyMitigation(
   details: { targetUserId?: string; targetDealId?: string; adminName?: string; note?: string }
 ): Promise<{ success: boolean; message: string }> {
   try {
-    const adminUser = details.adminName || "System Admin";
-    const now = new Date().toISOString();
+    const idToken = auth?.currentUser ? await auth.currentUser.getIdToken() : "";
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (idToken) headers.Authorization = `Bearer ${idToken}`;
 
-    // 1. If freezing an account, delegate atomically to the server account-lifecycle freeze command
     if (actionType === "freeze_account" && details.targetUserId) {
-      const idToken = auth?.currentUser ? await auth.currentUser.getIdToken() : "";
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (idToken) headers.Authorization = `Bearer ${idToken}`;
-
       const res = await fetch(`/api/admin/users/${encodeURIComponent(details.targetUserId)}/suspend`, {
         method: "POST",
         headers,
@@ -596,35 +675,42 @@ export async function executeAnomalyMitigation(
       if (!res.ok || !freezePayload?.success) {
         throw new Error(freezePayload?.error || `Failed to execute server account freeze (${res.status})`);
       }
-    }
-
-    // 2. If revoking a flash deal
-    if (actionType === "revoke_deal" && details.targetDealId) {
-      const dealRef = doc(db, "flash_deals", details.targetDealId);
-      await updateDoc(dealRef, {
-        status: "paused",
-        revokedByAdmin: true,
-        revokedReason: details.note || "Administrative compliance review",
-        updatedAt: now
+      // Also persist Sentinel resolution state so alert remains mitigated across refreshes
+      await fetch("/api/admin/sentinel/mitigate", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          anomalyId,
+          actionType: "dismiss",
+          targetUserId: details.targetUserId,
+          note: `Account frozen: ${details.note || "Platform Misuse"}`,
+        }),
       }).catch(() => {});
+
+      return {
+        success: true,
+        message: `Account ${details.targetUserId} frozen via authoritative server suspension.`,
+      };
     }
 
-    // 3. Log mitigation to Firestore
-    const logRef = collection(db, "ai_agent_audit_logs");
-    await addDoc(logRef, {
-      agentType: "Sentinel Security Sentinel",
-      actionTaken: `Mitigated Anomaly [${anomalyId}]: ${actionType}`,
-      details: `Action: ${actionType}. Target: User: ${details.targetUserId || 'N/A'}, Deal: ${details.targetDealId || 'N/A'}. Note: ${details.note || 'None'}`,
-      executedBy: adminUser,
-      timestamp: serverTimestamp(),
-      isoTimestamp: now,
-      status: "success",
-      triggerSource: "admin_manual_action"
-    }).catch(() => {});
-
+    const res = await fetch("/api/admin/sentinel/mitigate", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        anomalyId,
+        actionType,
+        targetUserId: details.targetUserId,
+        targetDealId: details.targetDealId,
+        note: details.note,
+      }),
+    });
+    const payload = await res.json().catch(() => ({} as any));
+    if (!res.ok || !payload?.success) {
+      throw new Error(payload?.error || `Mitigation failed (${res.status})`);
+    }
     return {
       success: true,
-      message: `Successfully executed mitigation action: ${actionType.replace('_', ' ').toUpperCase()}`
+      message: payload.message || `Executed mitigation: ${actionType}`,
     };
   } catch (error: any) {
     console.error("Error executing anomaly mitigation:", error);

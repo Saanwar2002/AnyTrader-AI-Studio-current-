@@ -4753,6 +4753,72 @@
         "$ref": "#/entities/SosAlert"
       },
       "description": "Live AnyRoller Passenger and Driver emergency SOS alerts created via POST /api/rides/sos and managed by Dispatch Admins via PATCH /api/admin/sos/:alertId."
+    },
+    "/partner_api_keys/{keyId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Server-authoritative hashed third-party AI partner API keys with commercial tier, least-privilege scopes, IP allowlists, rate/quota metering, and anti-misuse strike tracking. Admin-read only; client writes strictly denied."
+    },
+    "/partner_api_audit_logs/{eventId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Append-only immutable audit log of third-party AI partner API key lifecycle actions, authorized requests, blocked misuse attempts, and automated suspensions."
+    },
+    "/partner_dataset_batches/{batchId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Watermarked SHA-256 dataset manifests tracking pseudonymous record tokens exported to third-party AI partners for compliance auditing."
+    },
+    "/partner_revocation_notices/{noticeId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Pseudonymous consent-withdrawal and GDPR erasure revocation notices published for third-party AI partner purge compliance."
+    },
+    "/platform_ai_knowledge/{docId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Server-authoritative k-anonymous UK trade pricing, scope, and UX optimization knowledge snapshot auto-trained from consented AnyTrader jobs to ground TradeBot."
+    },
+    "/platform_ai_knowledge_runs/{runId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Append-only versioned history of scheduled and admin-triggered TradeBot auto-training cycles with SHA-256 dataset fingerprints."
+    },
+    "/sentinel_anomaly_resolutions/{anomalyId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Persistent Sentinel security anomaly mitigation, dismissal, and whitelist records written exclusively by server Admin SDK."
+    },
+    "/merchant_price_catalog/{itemId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Admin-managed verified UK trade merchant SKU and price catalog used to ground Materials Arbitrage and AI BOM extraction."
+    },
+    "/ai_agent_daily_usage/{usageId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Daily per-agent execution counts, token spend estimates, and consecutive failure tracking written exclusively by server Admin SDK."
+    },
+    "/compliance_dispatch_log/{dispatchId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "7-day deduplication ledger for automated Compliance Guardian renewal reminder dispatches."
+    },
+    "/social_campaign_queue/{campaignId}": {
+      "schema": {
+        "$ref": "#/entities/Job"
+      },
+      "description": "Scheduled social campaign drafts queued when autoPublishSocial is enabled in Admin AI Agent settings."
     }
   }
 }

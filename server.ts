@@ -2,6 +2,13 @@ import express from "express";
 import { buildPartnerLeadDedupeKey } from "./src/lib/monetizationPerksHelpers.ts";
 import { isTerminalSubscriptionStatus, resolveFreeTierAccountEligibility } from "./src/lib/billingSubscriptionHelpers.ts";
 import { registerPropertyQuotaRoutes } from "./src/server/propertyQuotaRoutes.ts";
+import { registerIntelligenceApiRoutes } from "./src/server/intelligence/intelligenceApiRoutes.ts";
+import { botAutoTrainingEngine } from "./src/server/intelligence/botAutoTrainingEngine.ts";
+import { partnerApiKeyService } from "./src/server/intelligence/partnerApiKeyService.ts";
+import {
+  isInternalAiUseAllowedForTenant,
+  emitPartnerRevocationNoticeForTenant,
+} from "./src/server/intelligence/piiRedactionAndExport.ts";
 import { getSubscriptionIdForProduct, isExplicitMockSubscriptionAllowed, isMockSubscriptionId, resolveVerifiedSubscriptionTarget } from "./src/server/stripeSubscriptionGuards.ts";
 import { buildLandlordCheckoutFulfillmentPatch, buildSubscriptionLifecyclePatch, extractInvoiceSubscriptionId, isStripeSubscriptionLifecycleEventType, resolveSubscriptionProductMatch } from "./src/server/subscriptionLifecycle.ts";
 import { ownsStripeWebhookClaim } from "./src/server/stripeWebhookIdempotency.ts";
@@ -81,6 +88,22 @@ import twilio from 'twilio';
 import rateLimit from "express-rate-limit";
 import { startInstantMatchEngine, advanceInstantMatchAfterDecline } from "./instantMatchWorker.ts";
 import * as geminiServer from "./src/services/geminiServer.ts";
+import {
+  getAiAgentSettingsServer,
+  isAiAgentEnabledServer,
+  updateAiAgentSettingsServer,
+  executeServerAgentScan,
+  executeServerAgentAction,
+  executeSentinelMitigationServer,
+  redeemTraderRetentionOfferServer,
+  dismissTraderRetentionOfferServer,
+  runAutoComplianceDispatchesIfEnabled,
+  listMerchantPriceCatalogServer,
+  upsertMerchantPriceCatalogServer,
+  deleteMerchantPriceCatalogItemServer,
+  lookupVerifiedMerchantPrices,
+  getAgentRoiAndGuardrailSummaryServer,
+} from "./src/server/aiAgentOperations.ts";
 import { sendHttpError, BadRequestError, UnauthorizedError, ForbiddenError, NotFoundError, ConflictError, InternalServerError, ServiceUnavailableError } from "./src/server/httpErrors.ts";
 import { runProductionChecks } from "./src/server/productionChecks.ts";
 import { isMaintenanceModeActive, invalidateMaintenanceCache, createMaintenanceEmergencyStopMiddleware } from "./src/server/maintenanceGate.ts";
@@ -1078,40 +1101,89 @@ async function runConsultancyScoreRecalculator() {
   return await runConsultancyScoreRecalculatorCommand(db, { maintenanceActive });
 }
 
-// Scheduled task: Autonomous Compliance Guardian Audit (Real Firestore Counts)
+// Scheduled task: Autonomous Compliance Guardian Audit (Toggle-Gated & Real Firestore Counts)
 async function runComplianceGuardianAudit() {
   if (!db) return;
   if (await isMaintenanceModeActive({ db })) {
     console.log("[Maintenance] Compliance Guardian audit paused (maintenance mode active).");
     return;
   }
+  if (!(await isAiAgentEnabledServer(db, "complianceGuardianEnabled"))) {
+    console.log("[AiAgentOps] Compliance Guardian cron skipped (disabled in Admin Master Toggles).");
+    return;
+  }
   console.log("🤖 Running Compliance Guardian audit...");
+  const startedAt = Date.now();
   try {
     const [tradersSnap, propertiesSnap] = await Promise.all([
-      db.collection("users").where("role", "==", "tradesperson").limit(200).get(),
-      db.collection("properties").limit(200).get(),
+      db.collection("users").where("role", "==", "tradesperson").limit(500).get(),
+      db.collection("properties").limit(500).get(),
     ]);
     const unverifiedTraders = tradersSnap.docs.filter((d) => !d.data().idVerified && !d.data().verifiedTrader).length;
+    const autoDispatchAlerts: Array<{
+      entityId: string;
+      targetUserId: string;
+      entityName: string;
+      certificateType: string;
+      recommendedAction: string;
+      propertyId?: string;
+    }> = [];
+
     const expiringGasSafe = tradersSnap.docs.filter((d) => {
-      const exp = d.data().gasSafeExpiry;
-      return exp && Date.parse(exp) - Date.now() <= 30 * 86_400_000;
+      const data = d.data() || {};
+      const exp = data.gasSafeExpiry;
+      const isDue = Boolean(exp && Date.parse(exp) - Date.now() <= 30 * 86_400_000);
+      if (isDue) {
+        autoDispatchAlerts.push({
+          entityId: d.id,
+          targetUserId: d.id,
+          entityName: data.businessName || data.name || "Tradesperson",
+          certificateType: "gas_safe",
+          recommendedAction: `Your Gas Safe registration expires on ${String(exp).slice(0, 10)}. Upload your renewed certificate in Profile → Verification to keep receiving gas & heating leads.`,
+        });
+      }
+      return isDue;
     }).length;
+
     const expiringCp12 = propertiesSnap.docs.filter((d) => {
-      const exp = d.data().cp12Expiry;
-      return exp && Date.parse(exp) - Date.now() <= 30 * 86_400_000;
+      const data = d.data() || {};
+      const exp = data.cp12Expiry;
+      const isDue = Boolean(exp && Date.parse(exp) - Date.now() <= 30 * 86_400_000);
+      if (isDue) {
+        const ownerUid = data.ownerId || data.userId || data.landlordId || data.homeownerId || "";
+        if (ownerUid) {
+          autoDispatchAlerts.push({
+            entityId: d.id,
+            targetUserId: ownerUid,
+            entityName: data.name || data.addressLine1 || "Property",
+            certificateType: "cp12",
+            propertyId: d.id,
+            recommendedAction: `CP12 Gas Safety certificate for ${data.name || data.addressLine1 || "your property"} expires on ${String(exp).slice(0, 10)}. Book a Gas Safe inspection to stay compliant.`,
+          });
+        }
+      }
+      return isDue;
     }).length;
+
+    const autoDispatchResult = await runAutoComplianceDispatchesIfEnabled(db, autoDispatchAlerts);
+    const latencyMs = Math.max(1, Date.now() - startedAt);
 
     await db.collection("ai_agent_audit_logs").add({
       agentType: "compliance_guardian",
       action: "AUTONOMOUS_CRON_AUDIT",
-      details: `Audited ${propertiesSnap.size} properties (${expiringCp12} CP12 due <=30d) and ${tradersSnap.size} traders (${unverifiedTraders} unverified, ${expiringGasSafe} Gas Safe due <=30d).`,
+      details: `Audited ${propertiesSnap.size} properties (${expiringCp12} CP12 due <=30d) and ${tradersSnap.size} traders (${unverifiedTraders} unverified, ${expiringGasSafe} Gas Safe due <=30d). Auto-dispatched ${autoDispatchResult.dispatchedCount} reminder(s).`,
       metrics: {
         propertiesAudited: propertiesSnap.size,
         expiringCp12,
         tradersAudited: tradersSnap.size,
         unverifiedTraders,
         expiringGasSafe,
+        autoDispatchedCount: autoDispatchResult.dispatchedCount,
+        skippedCooldownCount: autoDispatchResult.skippedCooldownCount,
       },
+      latencyMs,
+      tokensUsed: 0,
+      modelUsed: "deterministic_cron",
       timestamp: new Date().toISOString(),
       status: "success",
       triggerSource: "autonomous_cron"
@@ -1124,16 +1196,21 @@ async function runComplianceGuardianAudit() {
   }
 }
 
-// Scheduled task: Autonomous Sentinel Guard Anomaly Scan (Real Firestore Telemetry)
+// Scheduled task: Autonomous Sentinel Guard Anomaly Scan (Toggle-Gated & Real Firestore Telemetry)
 async function runSentinelAnomalyScan() {
   if (!db) return;
   if (await isMaintenanceModeActive({ db })) {
     console.log("[Maintenance] Sentinel Guard anomaly scan paused (maintenance mode active).");
     return;
   }
+  if (!(await isAiAgentEnabledServer(db, "sentinelGuardEnabled"))) {
+    console.log("[AiAgentOps] Sentinel Guard cron skipped (disabled in Admin Master Toggles).");
+    return;
+  }
   console.log("🛡️ Running Sentinel Guard anomaly check...");
+  const startedAt = Date.now();
   try {
-    const usersSnap = await db.collection("users").limit(200).get();
+    const usersSnap = await db.collection("users").limit(500).get();
     const phoneCounts: Record<string, number> = {};
     const disposableDomains = new Set(["mailinator.com", "tempmail.com", "10minutemail.com", "guerrillamail.com", "trashmail.com"]);
     let disposableEmailCount = 0;
@@ -1149,6 +1226,7 @@ async function runSentinelAnomalyScan() {
     });
 
     const duplicatePhoneClusters = Object.values(phoneCounts).filter((c) => c > 1).length;
+    const latencyMs = Math.max(1, Date.now() - startedAt);
 
     await db.collection("ai_agent_audit_logs").add({
       agentType: "sentinel_guard",
@@ -1159,6 +1237,9 @@ async function runSentinelAnomalyScan() {
         duplicatePhoneClusters,
         disposableEmailCount,
       },
+      latencyMs,
+      tokensUsed: 0,
+      modelUsed: "deterministic_cron",
       timestamp: new Date().toISOString(),
       status: "success",
       triggerSource: "autonomous_cron"
@@ -1169,6 +1250,60 @@ async function runSentinelAnomalyScan() {
       console.warn("Sentinel anomaly scan error:", e);
     }
   }
+}
+
+// Priority 2 Scheduled Task: Toggle-Gated Live UK Weather Demand Surge Cron
+async function runDemandSurgeWeatherCron() {
+  if (!db) return { skipped: true, reason: "no_db" };
+  if (await isMaintenanceModeActive({ db })) return { skipped: true, reason: "maintenance_mode" };
+  if (!(await isAiAgentEnabledServer(db, "demandSurgePredictorEnabled"))) {
+    return { skipped: true, reason: "agent_disabled" };
+  }
+  const scanRes = await executeServerAgentScan(db, "demand_surge", {
+    region: "UK Wide",
+    weatherCondition: "LIVE_UK_WEATHER",
+    _triggerSource: "autonomous_cron",
+  });
+  if (scanRes.data?.severity === "emergency" || scanRes.data?.severity === "warning") {
+    await db.collection("security_alerts").add({
+      type: "weather_demand_surge",
+      severity: scanRes.data.severity === "emergency" ? "high" : "medium",
+      message: `Live UK Weather Surge (${scanRes.data.severity}): ${scanRes.data.activeWeatherAlert}. Review Admin → Demand Surge to alert tradespeople.`,
+      resolved: false,
+      createdAt: new Date().toISOString(),
+    });
+  }
+  return { executed: true, severity: scanRes.data?.severity || "info" };
+}
+
+// Priority 2 Scheduled Task: Toggle-Gated Daily Trader Churn Scan
+async function runTraderChurnDailyCron() {
+  if (!db) return { skipped: true, reason: "no_db" };
+  if (await isMaintenanceModeActive({ db })) return { skipped: true, reason: "maintenance_mode" };
+  if (!(await isAiAgentEnabledServer(db, "traderChurnPredictorEnabled"))) {
+    return { skipped: true, reason: "agent_disabled" };
+  }
+  const scanRes = await executeServerAgentScan(db, "trader_churn", {
+    _triggerSource: "autonomous_cron",
+  });
+  return { executed: true, highRiskCount: Number(scanRes.data?.highRiskCount || 0) };
+}
+
+// Priority 2 Scheduled Task: Toggle-Gated Daily Platform Diagnostics Scan
+async function runPlatformDiagnosticsDailyCron() {
+  if (!db) return { skipped: true, reason: "no_db" };
+  if (await isMaintenanceModeActive({ db })) return { skipped: true, reason: "maintenance_mode" };
+  if (!(await isAiAgentEnabledServer(db, "selfHealingDiagnosticsEnabled"))) {
+    return { skipped: true, reason: "agent_disabled" };
+  }
+  const scanRes = await executeServerAgentScan(db, "platform_diagnostics", {
+    _triggerSource: "autonomous_cron",
+  });
+  return {
+    executed: true,
+    measuredFirestoreLatencyMs: scanRes.data?.measuredFirestoreLatencyMs ?? null,
+    findingsCount: Array.isArray(scanRes.data?.diagnostics) ? scanRes.data.diagnostics.length : 0,
+  };
 }
 
 // In-process Background Schedulers Starter
@@ -1267,6 +1402,29 @@ const startBackgroundSchedulers = () => {
         originUrl: process.env.APP_URL || process.env.PUBLIC_APP_URL || "https://anytrader.app",
       })
     );
+  });
+
+  // 13. Every 6 hours Auto-Train Built-In AnyTrader AI Bot on Consented Platform Data
+  cron.schedule("20 */6 * * *", async () => {
+    await runWithSchedulerLease("bot_auto_training", 180000, async () => {
+      botAutoTrainingEngine.setFirestoreDb(db);
+      return botAutoTrainingEngine.runAutoTrainingCycle("scheduled_cron", false);
+    });
+  });
+
+  // 14. Every 6 hours Live UK Weather Demand Surge Check (skipped at £0 when toggled OFF)
+  cron.schedule("30 */6 * * *", async () => {
+    await runWithSchedulerLease("demand_surge_weather", 180000, async () => runDemandSurgeWeatherCron());
+  });
+
+  // 15. Daily 07:00 Trader Churn & Retention Scan (skipped at £0 when toggled OFF)
+  cron.schedule("0 7 * * *", async () => {
+    await runWithSchedulerLease("trader_churn_daily", 180000, async () => runTraderChurnDailyCron());
+  });
+
+  // 16. Daily 07:30 Platform Diagnostics & Supply Gap Probe (skipped at £0 when toggled OFF)
+  cron.schedule("30 7 * * *", async () => {
+    await runWithSchedulerLease("platform_diagnostics_daily", 180000, async () => runPlatformDiagnosticsDailyCron());
   });
 };
 
@@ -7531,17 +7689,24 @@ async function startServerInternal() {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const uid = String((req as any).user?.uid || "");
-      const stateSnap = await db.collection("users").doc(uid).collection("profile_coach_state").doc("current").get();
+      const [stateSnap, agentSettingsSnap] = await Promise.all([
+        db.collection("users").doc(uid).collection("profile_coach_state").doc("current").get(),
+        db.collection("platform_settings").doc("ai_agent_ecosystem").get().catch(() => null),
+      ]);
       const data = stateSnap.exists ? (stateSnap.data() || {}) : {};
+      const agentData = agentSettingsSnap?.exists ? (agentSettingsSnap.data() || {}) : {};
+      const coachEnabled = agentData.profileOptimizationCoachEnabled !== false;
       const state = {
         acknowledgedSuggestionIds: Array.isArray(data.acknowledgedSuggestionIds) ? data.acknowledgedSuggestionIds : [],
         dismissedSuggestionIds: Array.isArray(data.dismissedSuggestionIds) ? data.dismissedSuggestionIds : [],
         lastNotifiedAt: data.lastNotifiedAt || null,
         lastAuditedAt: data.lastAuditedAt || null,
         lastHealthScore: typeof data.lastHealthScore === "number" ? data.lastHealthScore : null,
+        coachEnabled,
       };
       return res.json({
         success: true,
+        coachEnabled,
         ...state,
         state,
       });
@@ -7554,14 +7719,19 @@ async function startServerInternal() {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const uid = String((req as any).user?.uid || "");
-      const { suggestionId, action = "acknowledge", auditSummary, healthScore } = req.body || {};
-      const allowedActions = new Set(["acknowledge", "dismiss", "record_audit", "reset_dismissed"]);
+      const { suggestionId, action = "acknowledge", auditSummary, healthScore, notified } = req.body || {};
+      const allowedActions = new Set(["acknowledge", "dismiss", "record_audit", "record_notification", "reset_dismissed"]);
       if (typeof action !== "string" || !allowedActions.has(action)) {
         throw new BadRequestError("Invalid coach action.");
       }
 
       const cleanId = typeof suggestionId === "string" ? suggestionId.trim().slice(0, 120) : "";
-      if (!cleanId && action !== "record_audit" && action !== "reset_dismissed") {
+      if (
+        !cleanId &&
+        action !== "record_audit" &&
+        action !== "record_notification" &&
+        action !== "reset_dismissed"
+      ) {
         throw new BadRequestError("suggestionId is required.");
       }
 
@@ -7594,10 +7764,12 @@ async function startServerInternal() {
           }
         }
 
+        const shouldStampNotified = action === "record_notification" || notified === true;
         nextState = {
           acknowledgedSuggestionIds: Array.from(ackSet).slice(0, 200),
           dismissedSuggestionIds: Array.from(dismissSet).slice(0, 200),
           lastAuditedAt: action === "record_audit" ? nowIso : (existing.lastAuditedAt || nowIso),
+          lastNotifiedAt: shouldStampNotified ? nowIso : (existing.lastNotifiedAt || null),
           lastAuditSummary: typeof auditSummary === "string" ? auditSummary.slice(0, 300) : (existing.lastAuditSummary || null),
           lastHealthScore: parsedHealthScore !== null ? parsedHealthScore : (typeof existing.lastHealthScore === "number" ? existing.lastHealthScore : null),
           updatedAt: nowIso,
@@ -7981,7 +8153,11 @@ async function startServerInternal() {
       const chargesEnabled = Boolean(account.charges_enabled);
       const detailsSubmitted = Boolean(account.details_submitted);
 
-      if (payoutsEnabled !== userData.payoutsEnabled || chargesEnabled !== userData.chargesEnabled) {
+      if (
+        payoutsEnabled !== Boolean(userData.payoutsEnabled) ||
+        chargesEnabled !== Boolean(userData.chargesEnabled) ||
+        detailsSubmitted !== Boolean(userData.stripeOnboardingComplete)
+      ) {
         await db.collection("users").doc(authUid).set({
           payoutsEnabled,
           chargesEnabled,
@@ -8854,6 +9030,16 @@ async function startServerInternal() {
         confirmationText: req.body?.confirmationText,
         reason: req.body?.reason,
       });
+      // Propagate anonymized revocation notice to third-party AI partners
+      try {
+        await emitPartnerRevocationNoticeForTenant(
+          db,
+          caller.uid,
+          "UK GDPR Article 17 self-service account erasure"
+        );
+      } catch {
+        // Non-blocking audit notice; deletion already succeeded
+      }
       res.status(200).json(result);
     } catch (error: any) {
       sendHttpError(res, error, req);
@@ -10154,18 +10340,29 @@ Return a JSON object with an 'items' array:
   ]
 }`;
 
+      // Enforce Admin Monthly AI Budget Cap and global AI model selection
+      await assertAiBudgetAvailable(db, { operationName: "extractBom" });
+      const activeBomModel = await geminiServer.getGlobalAiModel();
+
       const result = await client.models.generateContent({
-        model: "gemini-2.5-flash",
+        model: activeBomModel,
         contents: [{ role: "user", parts: [{ text: prompt }] }],
         config: { responseMimeType: "application/json" }
       });
+      void recordAiSpendIncrement(db, "extractBom");
 
-      let parsedResult = { items: [] };
+      let parsedResult: { items: any[] } = { items: [] };
       if (result.text && result.text !== "undefined") {
         parsedResult = JSON.parse(result.text.replace(/```json/g, "").replace(/```/g, "").trim());
       }
+      if (Array.isArray(parsedResult.items) && parsedResult.items.length > 0 && db) {
+        parsedResult.items = await lookupVerifiedMerchantPrices(db, parsedResult.items);
+      }
       res.json(parsedResult);
     } catch (error: any) {
+      if (error instanceof ServiceUnavailableError) {
+        return sendHttpError(res, error, req);
+      }
       console.error("AI BOM Extraction error:", error);
       res.json({ items: [] });
     }
@@ -10300,6 +10497,39 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       if (ADMIN_ONLY_GEMINI_FUNCTIONS.has(functionName) && !(req as any).user?.isAdmin) {
         console.warn(`[Gemini RPC Blocked] Admin function '${functionName}' invoked by non-admin user '${(req as any).user?.uid}'`);
         return res.status(403).json({ error: `Function '${functionName}' requires administrator privileges` });
+      }
+
+      // Enforce Sentinel Guard per-user AI throttle for non-admin accounts
+      const callerUid = (req as any).user?.uid;
+      if (db && callerUid && !(req as any).user?.isAdmin) {
+        try {
+          const callerSnap = await db.collection("users").doc(callerUid).get();
+          const throttleIso = callerSnap?.exists ? callerSnap.data()?.aiThrottledUntil : null;
+          if (throttleIso && Date.parse(String(throttleIso)) > Date.now()) {
+            return res.status(429).json({
+              error: "AI access is temporarily throttled for your account due to security review.",
+              code: "AI_ACCOUNT_THROTTLED",
+              retryAfter: throttleIso,
+            });
+          }
+        } catch {
+          // Do not block legitimate AI traffic on transient user doc read errors
+        }
+      }
+
+      // Enforce Trader Outreach Agent master toggle server-side
+      if (
+        functionName === "runServerAutonomousAgentTask" &&
+        Array.isArray(args) &&
+        (args[0] === "trader_outreach_pack" || args[0] === "parse_raw_leads")
+      ) {
+        const outreachEnabled = await isAiAgentEnabledServer(db, "traderOutreachAgentEnabled");
+        if (!outreachEnabled) {
+          return res.status(403).json({
+            error: "Trader Outreach Agent is currently disabled in Admin Master Toggles.",
+            code: "AGENT_DISABLED",
+          });
+        }
       }
 
       // Phase 6 (P6-01): Enforce Admin Monthly AI Budget Cap before executing Gemini calls
@@ -10504,96 +10734,43 @@ Limit your response to just the text of the tip. Do not use quotes.`;
     }
   });
 
-  // --- AI Agent Ecosystem Endpoints ---
+  // --- AI Agent Ecosystem Endpoints (Server-Authoritative Real Data & Live Telemetry) ---
+  app.get("/api/admin/agents/settings", requireAdmin, async (_req, res) => {
+    try {
+      const settings = await getAiAgentSettingsServer(db);
+      const activeModel = await geminiServer.getGlobalAiModel();
+      res.json({ success: true, settings, activeModel });
+    } catch (error: any) {
+      sendHttpError(res, error);
+    }
+  });
+
+  app.post("/api/admin/agents/settings", requireAdmin, requireAdminTier("financial_operator", "updating AI agent settings"), async (req, res) => {
+    try {
+      const actor: AdminActor = (req as any).adminActor;
+      const settings = await updateAiAgentSettingsServer(db, actor, req.body || {});
+      res.json({ success: true, settings });
+    } catch (error: any) {
+      sendHttpError(res, error);
+    }
+  });
+
   app.post("/api/admin/agents/scan", requireAdmin, async (req, res) => {
     try {
       const { agentType, payload } = req.body || {};
-      if (!db) {
-        return res.status(503).json({
-          success: false,
-          status: "unavailable",
-          error: "Service Unavailable: Firestore telemetry database is required for live agent scans.",
-        });
-      }
-
-      let result: any = {};
-
-      switch (agentType) {
-        case "materials_arbitrage": {
-          const jobsSnap = await db.collection("jobs").limit(30).get();
-          const observedDemandSignals = jobsSnap.docs.map((d) => {
-            const j = d.data() || {};
-            return {
-              category: j.category,
-              title: j.title,
-              postcode: j.postcode,
-              budget: j.budget || j.agreedPrice || null,
-            };
-          });
-          result = await geminiServer.runServerMaterialsArbitrage(
-            payload?.region || "Greater Manchester",
-            observedDemandSignals
-          );
-          break;
-        }
-        case "trader_churn": {
-          let liveTraders = Array.isArray(payload?.sampleTraders) && payload.sampleTraders.length > 0
-            ? payload.sampleTraders
-            : [];
-          if (liveTraders.length === 0) {
-            const tradersSnap = await db.collection("users").where("role", "==", "tradesperson").limit(30).get();
-            liveTraders = tradersSnap.docs.map((d) => {
-              const u = d.data() || {};
-              return {
-                id: d.id,
-                name: u.name || u.businessName || "Tradesperson",
-                tradeCategory: u.primaryTrade || u.category || (Array.isArray(u.trades) ? u.trades[0] : "General"),
-                cityLocation: u.city || u.postcode || "UK",
-                rating: u.rating ?? null,
-                completedJobs: u.completedJobs ?? 0,
-                verified: Boolean(u.idVerified || u.verifiedTrader),
-                lastActiveAt: u.lastActiveAt || u.updatedAt || null,
-              };
-            });
-          }
-          result = await geminiServer.runServerTraderChurnPredictor(liveTraders);
-          break;
-        }
-        case "demand_surge": {
-          const jobsSnap = await db.collection("jobs").limit(50).get();
-          const platformDemandSignals = jobsSnap.docs.map((d) => {
-            const j = d.data() || {};
-            return {
-              category: j.category,
-              urgency: j.urgency || (j.isEmergency ? "emergency" : "standard"),
-              postcode: j.postcode,
-              status: j.status,
-            };
-          });
-          result = await geminiServer.runServerDemandSurgePredictor(
-            payload?.region || "UK Wide",
-            payload?.weatherCondition || "Sub-Zero Freeze & Frost Alert",
-            platformDemandSignals
-          );
-          break;
-        }
-        default:
-          return res.status(400).json({ error: `Unknown agentType: ${agentType}` });
-      }
-
-      await db.collection("ai_agent_audit_logs").add({
-        agentType,
-        action: "SCAN_COMPLETED",
-        details: `Live telemetry scan completed for ${agentType}`,
-        summary: result.executiveSummary || result.recommendedInterventionSummary || result.activeWeatherAlert || "Scan completed",
-        timestamp: new Date().toISOString(),
-        status: "success",
-        triggerSource: "admin_portal"
-      }).catch((logErr) => console.warn("Audit log write error:", logErr));
-
-      res.json({ success: true, agentType, data: result });
+      const actor: AdminActor | undefined = (req as any).adminActor;
+      const { data, telemetry } = await executeServerAgentScan(
+        db,
+        String(agentType || ""),
+        payload && typeof payload === "object" ? payload : {},
+        actor
+      );
+      res.json({ success: true, agentType, data, telemetry });
     } catch (error: any) {
       const msg = error?.message || "Failed to execute agent scan";
+      if (error instanceof BadRequestError || error instanceof ServiceUnavailableError) {
+        return sendHttpError(res, error);
+      }
       const isUnavailable = /GEMINI_API_KEY|API_KEY|PERMISSION_DENIED|ACCESS_DENIED|unavailable/i.test(msg);
       console.error("AI Agent Scan API Error:", error);
       res.status(isUnavailable ? 503 : 500).json({
@@ -10604,63 +10781,51 @@ Limit your response to just the text of the tip. Do not use quotes.`;
     }
   });
 
-  // Honest AI Agent Action Handler (Never fabricates unexecuted Stripe, dispatch, webhook, or broadcast actions)
+  // Closed-Loop AI Agent Action Executor (Real Broadcasts, Notifications, Concierge Attachments, Retention Offers)
   app.post("/api/admin/agents/execute-action", requireAdmin, requireAdminTier("financial_operator", "executing AI agent actions"), async (req, res) => {
     try {
       const { actionType, payload, agentName } = req.body || {};
-      const timestamp = new Date().toISOString();
-      const caller = (req as any).user || {};
-      const cleanAction = String(actionType || "UNKNOWN_ACTION").trim().slice(0, 80);
-
-      const guidanceMap: Record<string, string> = {
-        EXECUTE_DISPUTE_SETTLEMENT:
-          "Automated AI escrow settlement is disabled. Use the Disputes tab (/api/admin/disputes/:jobId/resolve) to execute verified Stripe escrow settlements.",
-        DISPATCH_COMPLIANCE_JOB:
-          "Automated AI contractor dispatch is not connected to live job dispatch. Create or assign the compliance job through the Property Passport or Jobs console.",
-        PUBLISH_SOCIAL_CAMPAIGN:
-          "Direct Meta/X publishing webhooks are not active. Copy the campaign draft and publish through your verified social media manager.",
-        BROADCAST_ARBITRAGE_ALERT:
-          "AI one-click arbitrage broadcasting is disabled. Send verified trader announcements through the Admin Broadcasts console (/api/admin/broadcasts).",
-        APPLY_TRADER_RETENTION_INCENTIVE:
-          "Automated fee rebates and promo activation are disabled here. Manage promo codes or tier overrides directly in the Pricing & Promo Codes console.",
-        BROADCAST_DEMAND_SURGE_ALERT:
-          "AI one-click demand surge broadcasting is disabled. Dispatch verified surge alerts through the Admin Broadcasts console (/api/admin/broadcasts).",
-      };
-
-      const guidance =
-        guidanceMap[cleanAction] ||
-        `Automated execution for '${cleanAction}' is not implemented. Perform this operation through the corresponding audited admin workflow.`;
-
-      if (db) {
-        try {
-          await db.collection("ai_agent_audit_logs").add({
-            agentType: String(agentName || "AI_ECOSYSTEM_AGENT").slice(0, 80),
-            action: cleanAction,
-            details: `Blocked unimplemented one-click action '${cleanAction}': ${guidance}`,
-            payload: payload && typeof payload === "object" ? payload : {},
-            adminUid: caller.uid || null,
-            adminEmail: caller.email || null,
-            timestamp,
-            status: "not_implemented",
-            executed: false,
-            triggerSource: "admin_one_click",
-          });
-        } catch (logErr) {
-          console.warn("Audit log save error:", logErr);
-        }
-      }
-
-      return res.status(501).json({
-        success: false,
-        executed: false,
-        actionType: cleanAction,
-        error: guidance,
-        outcomeMessage: guidance,
-        recordedAt: timestamp,
-      });
+      const actor: AdminActor = (req as any).adminActor;
+      const outcome = await executeServerAgentAction(
+        db,
+        actor,
+        String(actionType || ""),
+        payload && typeof payload === "object" ? payload : {},
+        String(agentName || "AI_ECOSYSTEM_AGENT"),
+        process.env
+      );
+      res.status(outcome.success ? 200 : 200).json(outcome);
     } catch (error: any) {
-      console.error("Execute Agent Action Error:", error);
-      res.status(500).json({ success: false, executed: false, error: error.message || "Failed to process agent action" });
+      sendHttpError(res, error);
+    }
+  });
+
+  // Persistent Sentinel Security Anomaly Mitigations & Resolutions
+  app.get("/api/admin/sentinel/resolutions", requireAdmin, async (_req, res) => {
+    try {
+      if (!db) return res.json({ success: true, resolutions: [] });
+      const snap = await db.collection("sentinel_anomaly_resolutions").limit(200).get();
+      const resolutions = (snap.docs || []).map((d: any) => ({ id: d.id, ...d.data() }));
+      res.json({ success: true, resolutions });
+    } catch (error: any) {
+      res.json({ success: true, resolutions: [] });
+    }
+  });
+
+  app.post("/api/admin/sentinel/mitigate", requireAdmin, requireAdminTier("financial_operator", "executing Sentinel security mitigations"), async (req, res) => {
+    try {
+      const actor: AdminActor = (req as any).adminActor;
+      const { anomalyId, actionType, targetUserId, targetDealId, note } = req.body || {};
+      const result = await executeSentinelMitigationServer(db, actor, {
+        anomalyId,
+        actionType,
+        targetUserId,
+        targetDealId,
+        note,
+      });
+      res.json(result);
+    } catch (error: any) {
+      sendHttpError(res, error);
     }
   });
 
@@ -10699,6 +10864,90 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       res.status(500).json({ error: error.message });
     }
   });
+
+  // Priority 2: Trader Retention Offer Redemption & Dismissal (Authenticated Trader)
+  app.post("/api/trader/retention-offer/redeem", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      const uid = (req as any).user?.uid;
+      const result = await redeemTraderRetentionOfferServer(db, uid, req.body?.offerCode);
+      res.json(result);
+    } catch (error: any) {
+      sendHttpError(res, error, req);
+    }
+  });
+
+  app.post("/api/trader/retention-offer/dismiss", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      const uid = (req as any).user?.uid;
+      const result = await dismissTraderRetentionOfferServer(db, uid);
+      res.json(result);
+    } catch (error: any) {
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Priority 2: Agent ROI & Per-Agent Daily Guardrail Summary (Admin Read)
+  app.get("/api/admin/agents/roi-summary", requireAdmin, async (req, res) => {
+    try {
+      const summary = await getAgentRoiAndGuardrailSummaryServer(db);
+      res.json({ success: true, ...summary });
+    } catch (error: any) {
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Priority 2: Admin Verified UK Merchant Price Catalog CRUD
+  app.get("/api/admin/merchant-catalog", requireAdmin, async (req, res) => {
+    try {
+      const items = await listMerchantPriceCatalogServer(db, 200);
+      res.json({ success: true, items });
+    } catch (error: any) {
+      sendHttpError(res, error, req);
+    }
+  });
+
+  app.post(
+    "/api/admin/merchant-catalog",
+    requireAdmin,
+    requireAdminTier("financial_operator", "updating verified UK merchant price catalog"),
+    async (req, res) => {
+      try {
+        const actor = (req as any).adminActor || {
+          uid: (req as any).user?.uid || "admin",
+          email: (req as any).user?.email || null,
+          tier: "super_admin",
+        };
+        const rows = Array.isArray(req.body?.items)
+          ? req.body.items
+          : req.body && typeof req.body === "object"
+          ? [req.body]
+          : [];
+        const result = await upsertMerchantPriceCatalogServer(db, actor, rows);
+        res.json({ success: true, ...result });
+      } catch (error: any) {
+        sendHttpError(res, error, req);
+      }
+    }
+  );
+
+  app.delete(
+    "/api/admin/merchant-catalog/:itemId",
+    requireAdmin,
+    requireAdminTier("financial_operator", "deleting verified UK merchant catalog item"),
+    async (req, res) => {
+      try {
+        const actor = (req as any).adminActor || {
+          uid: (req as any).user?.uid || "admin",
+          email: (req as any).user?.email || null,
+          tier: "super_admin",
+        };
+        const result = await deleteMerchantPriceCatalogItemServer(db, actor, req.params.itemId);
+        res.json(result);
+      } catch (error: any) {
+        sendHttpError(res, error, req);
+      }
+    }
+  );
 
   // Admin Security & Misuse Email Alert Dispatcher (Real Transport + Queue Persistence)
   app.post("/api/admin/send-email-alert", requireAdmin, requireAdminTier("financial_operator", "sending admin email alerts"), async (req, res) => {
@@ -11526,6 +11775,24 @@ Limit your response to just the text of the tip. Do not use quotes.`;
             })
           );
           break;
+        case "demand-surge-weather":
+          canonicalJob = "demand_surge_weather";
+          outcome = await runWithSchedulerLease("demand_surge_weather", 180000, async () =>
+            runDemandSurgeWeatherCron()
+          );
+          break;
+        case "trader-churn-daily":
+          canonicalJob = "trader_churn_daily";
+          outcome = await runWithSchedulerLease("trader_churn_daily", 180000, async () =>
+            runTraderChurnDailyCron()
+          );
+          break;
+        case "platform-diagnostics-daily":
+          canonicalJob = "platform_diagnostics_daily";
+          outcome = await runWithSchedulerLease("platform_diagnostics_daily", 180000, async () =>
+            runPlatformDiagnosticsDailyCron()
+          );
+          break;
         default:
           return res.status(404).json({ error: `Unknown cron job '${jobName}'` });
       }
@@ -11565,6 +11832,10 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         "sweep-payment-intents",
         "publish-cooling-off-reviews",
         "site-visit-overdue-reminders",
+        "bot-auto-training",
+        "demand-surge-weather",
+        "trader-churn-daily",
+        "platform-diagnostics-daily",
       ];
       if (!db) {
         return res.json({
@@ -11914,6 +12185,18 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       const isAdminUser = await checkIsAdmin(user);
       if (!isOwner && !isAssignedTrader && !isAdminUser) {
         return res.status(403).json({ error: "Forbidden: insufficient permissions to analyze this job" });
+      }
+
+      // V8.4 Runtime Consent Gate: enforce owner's internal_ai_use opt-out before extracting job intelligence
+      const jobOwnerUid = String(jobData.homeownerId || jobData.userId || "");
+      if (jobOwnerUid) {
+        const internalAiPermitted = await isInternalAiUseAllowedForTenant(db, jobOwnerUid);
+        if (!internalAiPermitted) {
+          return res.status(403).json({
+            error: "AI analysis skipped: job owner has opted out of internal AI data processing.",
+            code: "INTERNAL_AI_OPTED_OUT",
+          });
+        }
       }
 
       const contentVersionHash = computeJobAnalysisVersionHash(jobData);
@@ -12768,6 +13051,25 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       }
       sendHttpError(res, err, req);
     }
+  });
+
+  // ==========================================
+  // V8.4 — END-USER AI CONSENT, ADMIN GOVERNANCE, BOT AUTO-TRAINING & SECURED PARTNER API GATEWAY
+  // ==========================================
+  partnerApiKeyService.setFirestoreDb(db);
+  botAutoTrainingEngine.setFirestoreDb(db);
+  if (db) {
+    // Non-blocking warmup so TradeBot immediately has cached UK platform benchmarks
+    void botAutoTrainingEngine.getActiveSnapshot(true);
+  }
+  registerIntelligenceApiRoutes(app, {
+    getDb: () => db,
+    requireAuth,
+    requireAdmin,
+    requireAdminMutate: requireAdminTier("financial_operator", "managing AI training & partner API keys"),
+    requireCronOrAdmin,
+    runWithSchedulerLease,
+    sendHttpError,
   });
 
   // ==========================================

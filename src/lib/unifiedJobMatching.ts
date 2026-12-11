@@ -224,6 +224,7 @@ export function extractTraderServices(trader: Record<string, any> | null | undef
   if (!trader || typeof trader !== "object") return [];
   const list = [
     ...toStringArray(trader.services),
+    ...toStringArray(trader.productsAndServices),
     ...toStringArray(trader.subcategories),
     ...toStringArray(trader.subCategories),
   ];
@@ -236,6 +237,9 @@ export function extractTraderTags(trader: Record<string, any> | null | undefined
     ...toStringArray(trader.tags),
     ...toStringArray(trader.skills),
     ...toStringArray(trader.specialties),
+    ...toStringArray(trader.specialisms),
+    ...toStringArray(trader.specialistTags),
+    ...toStringArray(trader.specializations),
   ];
   return Array.from(new Set(list.map((t) => t.trim()).filter(Boolean)));
 }
@@ -459,7 +463,7 @@ export function evaluateGeographicFit(
 // 3. Category & Regulated Certification Alignment
 // ---------------------------------------------------------------------------
 
-function safeTokenContains(haystack: string, needle: string): boolean {
+export function safeTokenContains(haystack: string, needle: string): boolean {
   if (!haystack || !needle) return false;
   if (haystack === needle) return true;
   if (needle.length < 3) return false;
@@ -511,15 +515,24 @@ export function evaluateCategoryAlignment(
   const synonyms = (options?.categorySynonyms || []).map((s) => normalizeTradeToken(s)).filter(Boolean);
   const relatedTerms = (options?.categoryRelatedTerms || []).map((s) => normalizeTradeToken(s)).filter(Boolean);
 
-  // Count matched tags (for scoring granularity)
+  // Count matched tags (for scoring granularity; supports exact phrase or all-meaningful-tokens boundary match)
+  const combinedJobSearchText = `${normJobCat} ${normJobSub} ${jobText}`.trim();
   const matchedTagsCount = traderTags.filter((tag) => {
     const normTag = normalizeTradeToken(tag);
     if (normTag.length < 3) return false;
-    return (
+    if (
       safeTokenContains(normJobCat, normTag) ||
       safeTokenContains(normJobSub, normTag) ||
       safeTokenContains(jobText, normTag)
-    );
+    ) {
+      return true;
+    }
+    // For multi-word tags (e.g. "combi boiler repair"), match when every significant token (>=4 chars) appears
+    const meaningfulTokens = normTag.split(/\s+/).filter((tok) => tok.length >= 4);
+    if (meaningfulTokens.length >= 2) {
+      return meaningfulTokens.every((tok) => safeTokenContains(combinedJobSearchText, tok));
+    }
+    return false;
   }).length;
 
   // 1. Direct or normalized primary category match
