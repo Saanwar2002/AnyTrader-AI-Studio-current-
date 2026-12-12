@@ -7,6 +7,7 @@ import {
   MAX_SEARCH_FEED_BADGES,
   SELECTABLE_GUARANTEE_BADGE_IDS,
   dedupePortfolioUrls,
+  extractCanonicalPortfolioMedia,
   getCanonicalCompletedJobsCount,
   getCanonicalRating,
   getCanonicalResponseRate,
@@ -19,7 +20,9 @@ import {
   isCanonicalTraderVerified,
   isSelectableGuaranteeBadgeId,
   isSystemEarnedBadgeId,
+  movePortfolioUrl,
   normalizeOfferingsList,
+  replacePortfolioUrlAtIndex,
   resolveTraderCardBadges,
   sanitizeSearchFeedBadges,
   sanitizeSelectableProfessionalBadges,
@@ -322,6 +325,110 @@ describe("Phase C14 — Bio, Professional Badges, Offerings, Portfolio & Cross-C
 
       const quoteComparison = fs.readFileSync(path.join(ROOT, "src/components/QuoteComparisonModal.tsx"), "utf8");
       expect(quoteComparison).toContain("isCanonicalTraderVideoVerified(tpProfile)");
+    });
+  });
+
+  describe("5. Live Portfolio Showcase (Option A Main/Midi Carousel + Option C Search Mini-Card Media Button, Max 20)", () => {
+    it("keeps MAX_PORTFOLIO_IMAGES at 20 and extracts canonical deduplicated media with Cover flag and safe URLs", () => {
+      expect(MAX_PORTFOLIO_IMAGES).toBe(20);
+      const profile = {
+        businessName: "Apex Plumbing",
+        portfolio: [
+          "https://cdn.example.com/cover.jpg",
+          "javascript:alert(1)",
+          "https://cdn.example.com/boiler.jpg",
+          "https://cdn.example.com/cover.jpg",
+        ],
+      };
+      const structured = [
+        {
+          id: "doc-1",
+          title: "Bathroom Refit",
+          description: "Full wet-room installation",
+          imageUrls: ["https://cdn.example.com/boiler.jpg", "https://cdn.example.com/bath.jpg"],
+        },
+      ];
+
+      const media = extractCanonicalPortfolioMedia(profile, structured);
+      expect(media).toHaveLength(3);
+      expect(media[0].url).toBe("https://cdn.example.com/cover.jpg");
+      expect(media[0].isCover).toBe(true);
+      expect(media[1].url).toBe("https://cdn.example.com/boiler.jpg");
+      expect(media[1].isCover).toBe(false);
+      expect(media[2].url).toBe("https://cdn.example.com/bath.jpg");
+      expect(media[2].title).toBe("Bathroom Refit");
+      expect(media[2].description).toBe("Full wet-room installation");
+    });
+
+    it("enforces max 20 items across combined profile.portfolio and structured portfolioItems", () => {
+      const profile = {
+        name: "Pro Builder",
+        portfolio: Array.from({ length: 18 }, (_, i) => `https://cdn.example.com/p-${i}.jpg`),
+      };
+      const structured = Array.from({ length: 10 }, (_, i) => ({
+        id: `s-${i}`,
+        imageUrl: `https://cdn.example.com/s-${i}.jpg`,
+      }));
+      const media = extractCanonicalPortfolioMedia(profile, structured);
+      expect(media).toHaveLength(20);
+      expect(media[0].isCover).toBe(true);
+    });
+
+    it("supports in-place slot replacement and mobile reorder / Set-as-Cover without changing other slots", () => {
+      const initial = [
+        "https://cdn.example.com/a.jpg",
+        "https://cdn.example.com/b.jpg",
+        "https://cdn.example.com/c.jpg",
+      ];
+
+      const replacedCover = replacePortfolioUrlAtIndex(initial, 0, "https://cdn.example.com/new-cover.jpg");
+      expect(replacedCover).toEqual([
+        "https://cdn.example.com/new-cover.jpg",
+        "https://cdn.example.com/b.jpg",
+        "https://cdn.example.com/c.jpg",
+      ]);
+
+      const promotedToCover = movePortfolioUrl(replacedCover, 2, 0);
+      expect(promotedToCover).toEqual([
+        "https://cdn.example.com/c.jpg",
+        "https://cdn.example.com/new-cover.jpg",
+        "https://cdn.example.com/b.jpg",
+      ]);
+
+      const movedRight = movePortfolioUrl(promotedToCover, 0, 1);
+      expect(movedRight).toEqual([
+        "https://cdn.example.com/new-cover.jpg",
+        "https://cdn.example.com/c.jpg",
+        "https://cdn.example.com/b.jpg",
+      ]);
+    });
+
+    it("wires Option A carousel on Main Public Profile & Midi Preview Drawer and Option C Camera viewer on Search Mini Card with live Firestore sync", () => {
+      const publicProfileCode = fs.readFileSync(path.join(ROOT, "src/components/PublicProfile.tsx"), "utf8");
+      expect(publicProfileCode).toContain("PortfolioShowcaseCarousel");
+      expect(publicProfileCode).toContain("extractCanonicalPortfolioMedia");
+      expect(publicProfileCode).toContain("onSnapshot(");
+      expect(publicProfileCode).toContain('variant="main"');
+
+      const findTradesCode = fs.readFileSync(path.join(ROOT, "src/components/FindTrades.tsx"), "utf8");
+      expect(findTradesCode).toContain("PortfolioShowcaseCarousel");
+      expect(findTradesCode).toContain("PortfolioLightboxModal");
+      expect(findTradesCode).toContain("extractCanonicalPortfolioMedia");
+      expect(findTradesCode).toContain('variant="midi"');
+      expect(findTradesCode).toContain("liveSelectedTrader");
+      expect(findTradesCode).toContain("liveLightboxMedia");
+      expect(findTradesCode).toContain("setLightboxTraderId(tp.uid)");
+
+      const profileCode = fs.readFileSync(path.join(ROOT, "src/components/Profile.tsx"), "utf8");
+      expect(profileCode).toContain("replacePortfolioImage");
+      expect(profileCode).toContain("movePortfolioImage");
+      expect(profileCode).toContain("compressPortfolioImageFile");
+      expect(profileCode).toContain("deleteObject");
+
+      const bioCardCode = fs.readFileSync(path.join(ROOT, "src/components/profile/BioOfferingsCard.tsx"), "utf8");
+      expect(bioCardCode).toContain("handleReplacePortfolioImage");
+      expect(bioCardCode).toContain("handleMovePortfolioImage");
+      expect(bioCardCode).toContain("Set as Cover photo");
     });
   });
 });

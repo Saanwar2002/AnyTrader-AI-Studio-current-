@@ -22,6 +22,7 @@ import { coordinateJobCancellationFinancials } from "./cancellationCoordination.
 import { isCategoryRegulated } from "../lib/traderCompliance.ts";
 import { dispatchAuthoritativeFcmPush } from "./notificationEngine.ts";
 import { enqueueWhatsAppFallback } from "./whatsappNotificationEngine.ts";
+import { syncCourierJobLifecycleToBomOrder } from "./bomSettlementEngine.ts";
 
 /**
  * Server-owned & privileged fields that clients are strictly forbidden from supplying
@@ -742,6 +743,39 @@ export async function executeJobLifecycleCommand(
       rawIdempotencyKey,
       db
     );
+
+    // Phase 2 Supply Network: 2-way live sync for Category 84 BOM courier job start / completion
+    if (
+      (commandType === "StartJob" || commandType === "CompleteJob") &&
+      transactionResult.job?.isBOMDeliveryJob &&
+      transactionResult.job?.bomOrderId
+    ) {
+      try {
+        const podPhotoUrl =
+          commandType === "CompleteJob"
+            ? String(
+                rawPayload.proofOfDeliveryUrl ||
+                  rawPayload.podPhotoUrl ||
+                  rawPayload.afterPhotoUrl ||
+                  ""
+              ).trim() || null
+            : null;
+        await syncCourierJobLifecycleToBomOrder({
+          db,
+          courierJobData: transactionResult.job,
+          courierJobId: jobId,
+          eventType: commandType === "StartJob" ? "picked_up" : "delivered",
+          driverUid: identity.uid,
+          driverName:
+            transactionResult.job?.traderName ||
+            transactionResult.job?.tradespersonName ||
+            "Assigned Courier",
+          podPhotoUrl,
+        });
+      } catch (bomSyncErr) {
+        console.warn("[JobLifecycle] Non-blocking BOM courier sync failed:", bomSyncErr);
+      }
+    }
 
     // Non-blocking FCM push & WhatsApp fallback for StartJob / CompleteJob
     if (commandType === "StartJob" || commandType === "CompleteJob") {

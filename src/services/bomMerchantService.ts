@@ -1,7 +1,24 @@
 import { auth, db, collection, doc, setDoc, getDoc, updateDoc, serverTimestamp, query, where, onSnapshot } from "@/src/firebase";
 import { calculateMaterialMerchantAffiliateCommission, MaterialMerchantAffiliateBreakdown } from "./stripeIntegrationService";
 import { getApiUrl } from "@/src/lib/apiUrl";
-import { createJobViaCommand } from "./jobCommandService";
+
+import type {
+  BomFulfillmentType,
+  BomItemClass,
+  BomItemSelectionStatus,
+  BomOrderStatus,
+  BomPrepUrgency,
+  BulkyLoadAdvisory,
+} from "@/src/lib/bomMaterialsHelpers";
+
+export interface BOMItemVariantSelection {
+  colourOrFinish?: string;
+  sizeOrDimension?: string;
+  brandOrRange?: string;
+  skuOrCode?: string;
+  productUrl?: string;
+  notes?: string;
+}
 
 export interface BOMItem {
   id: string;
@@ -13,10 +30,24 @@ export interface BOMItem {
   unitCost: number; // Trade price
   retailCost: number; // Retail price
   totalCost: number;
-  suggestedSupplier: string; // "Screwfix" | "Toolstation" | "Travis Perkins" | "City Plumbing" | "B&Q TradePoint" | "Jewson"
-  compatibilityNotes?: string; // e.g. "Verified with Worcester Bosch 30i boiler spec", "15mm copper compression"
+  suggestedSupplier: string;
+  compatibilityNotes?: string;
+  technicalConstraints?: string;
   stockStatus: "in_stock_1hr" | "in_stock_today" | "next_day_delivery" | "low_stock";
   isPassportComponent?: boolean;
+  // Phase 1 Collaborative BOM & Category-Specific Fields
+  itemClass?: BomItemClass;
+  selectionStatus?: BomItemSelectionStatus;
+  allowanceBudgetGbp?: number;
+  selectedVariant?: BOMItemVariantSelection;
+  neededByDate?: string;
+  supplyGroup?: "phase_1_rough_in" | "phase_2_finishes" | "variation_addon";
+  selfSuppliedByHomeowner?: boolean;
+  specFlagReason?: string | null;
+  vehicleRegOrModel?: string;
+  customDimensions?: string;
+  hireStartDate?: string;
+  hireEndDate?: string;
 }
 
 export interface MerchantBranch {
@@ -25,13 +56,20 @@ export interface MerchantBranch {
   address: string;
   distanceMiles: number;
   openHours: string;
-  clickAndCollectSpeed: string; // "Ready in 1 min", "Ready in 15 mins"
+  clickAndCollectSpeed: string;
   phone: string;
 }
 
 export interface MerchantQuoteComparison {
+  merchantId?: string;
+  isPartnerMerchant?: boolean;
+  assistMode?: "partner_live" | "self_purchase_assist";
+  accuracyScore?: number;
+  completedOrders?: number;
+  prepWindowLabel?: string;
+  supportsUrgentPrep?: boolean;
   merchantName: string;
-  brand: "Screwfix" | "Toolstation" | "Travis Perkins" | "City Plumbing" | "B&Q TradePoint" | "Jewson" | "Selco";
+  brand: string;
   logoColor: string;
   badge: string;
   distanceMiles: number;
@@ -60,10 +98,26 @@ export interface CourierDispatchDetails {
   pickupAddress: string;
   deliveryAddress: string;
   estimatedDistanceMiles: number;
-  courierFee: number; // e.g. £24.00
-  platformCommission: number; // 12% AnyTrader commission = £2.88
-  driverPayout: number; // £21.12
-  status: "unassigned" | "assigned" | "at_merchant" | "in_transit" | "delivered";
+  courierFee: number;
+  platformCommission: number;
+  driverPayout: number;
+  status:
+    | "held_until_ready"
+    | "searching_driver"
+    | "driver_assigned"
+    | "picked_up"
+    | "unassigned"
+    | "assigned"
+    | "at_merchant"
+    | "in_transit"
+    | "delivered";
+  dispatchHoldState?: "held_until_ready" | "published";
+  linkedCourierJobId?: string;
+  publishedAt?: string;
+  pickedUpAt?: string;
+  deliveredAt?: string;
+  podPhotoUrl?: string | null;
+  bayReference?: string;
   driverId?: string;
   driverName?: string;
   driverPhone?: string;
@@ -81,27 +135,167 @@ export interface BOMOrderRecord {
   homeownerId?: string;
   homeownerName?: string;
   propertyId?: string;
+  orderSequence?: number;
+  phaseLabel?: string;
+  neededByDate?: string | null;
   items: BOMItem[];
   itemCount: number;
   selectedMerchant: string;
   merchantBranch?: string;
   subtotalCost: number;
+  allowanceTotalGbp?: number;
   tradeDiscountAmount: number;
   vatAmount: number;
   totalAmount: number;
   affiliateCommissionEarned: number;
-  fulfillmentType: "click_and_collect" | "courier_dispatch";
+  fulfillmentType: BomFulfillmentType;
+  authorizedCollectorRole?: "homeowner" | "tradesperson" | "delegate";
+  authorizedCollectorName?: string;
+  collectorDelegateName?: string | null;
+  handoverPin?: string;
   pickupReferenceCode: string;
   pickupBarcode: string;
+  visitPassCode?: string;
+  showroomTechnicalRules?: string[];
+  showroomNotes?: string | null;
+  prepUrgency?: BomPrepUrgency;
+  urgentReason?: string | null;
+  urgentMerchantAlertQueued?: boolean;
+  prepWindowMinMinutes?: number;
+  prepWindowMaxMinutes?: number;
+  estimatedReadyByIso?: string | null;
+  prepWindowLabel?: string;
+  doNotTravelUntilReady?: boolean;
+  doNotTravelNotice?: string;
+  bulkyLoadAdvisory?: BulkyLoadAdvisory;
+  paidDirectlyInStore?: boolean;
+  actualAmountPaidGbp?: number;
+  receiptReference?: string | null;
+  receiptUrl?: string | null;
+  chosenVariantsSummary?: string | null;
+  upgradeDeltaGbp?: number;
+  upgradeDeltaPaid?: boolean;
+  upgradeDeltaPaidAt?: string | null;
+  allowanceCreditGbp?: number;
+  onSiteConfirmed?: boolean;
+  onSiteConfirmedAt?: string | null;
+  onSiteNote?: string | null;
+  // Phase 2 Stripe Escrow, Inspection Window & Fair Line-Item Settlement Fields
+  bomOrderPaid?: boolean;
+  paidAmountGbp?: number;
+  paidAt?: string | null;
+  paidByUid?: string | null;
+  paidByRole?: string | null;
+  vatInvoiceRecipientName?: string | null;
+  vatInvoiceRecipientRole?: string | null;
+  escrowStatus?:
+    | "unfunded"
+    | "held_in_escrow"
+    | "inspection_window"
+    | "partial_hold"
+    | "released"
+    | "refunded";
+  settlementStatus?: string;
+  inspectionWindowStartsAt?: string | null;
+  inspectionWindowEndsAt?: string | null;
+  inspectionConfirmedAt?: string | null;
+  heldAmountGbp?: number;
+  undisputedReleaseAmountGbp?: number;
+  releasedAmountGbp?: number;
+  refundedAmountGbp?: number;
+  openDisputeCount?: number;
+  hasCatastrophicHold?: boolean;
+  // Phase 3 Partner Merchant Fulfillment, Substitute Proposal & Connect Payout Fields
+  merchantId?: string | null;
+  isPartnerMerchant?: boolean;
+  bayReference?: string | null;
+  merchantNotes?: string | null;
+  merchantPayoutStatus?: string | null;
+  merchantStripeTransferId?: string | null;
+  pendingSubstitute?: {
+    id: string;
+    originalItemId: string;
+    originalItemName: string;
+    proposedName: string;
+    proposedSku: string;
+    unitPriceDeltaGbp: number;
+    reason: string;
+    proposedAt: string;
+    status: "pending" | "approved" | "declined";
+    respondedAt?: string | null;
+    responseNote?: string | null;
+  } | null;
+  partialReadySummary?: {
+    readyItemIds: string[];
+    backorderedItemIds: string[];
+    backorderEtaNote?: string;
+    updatedAt: string;
+  } | null;
+  // Phase 4 Mid-Job Urgent Variation & Post-Job Leftovers
+  isUrgentVariation?: boolean;
+  variationReason?: string | null;
+  variationApprovalStatus?: string | null;
+  leftovers?: Array<{
+    id: string;
+    itemId?: string | null;
+    itemName: string;
+    sku?: string | null;
+    leftoverQuantity: number;
+    unit: string;
+    unitCost: number;
+    estimatedValueGbp: number;
+    disposition: "return_requested" | "stored_as_spare";
+    returnStatus?: string | null;
+    storageLocation?: string | null;
+    notes?: string | null;
+    recordedAt: string;
+  }>;
   courierDetails?: CourierDispatchDetails;
   vatInvoiceNumber: string;
   paymentSource: "homeowner_materials_escrow" | "trader_trade_credit" | "stripe_card";
-  status: "draft" | "ordered" | "ready_for_pickup" | "out_for_delivery" | "delivered" | "collected" | "cancelled";
+  status: "draft" | BomOrderStatus;
   propertyPassportSynced: boolean;
   syncedComponentsCount?: number;
   courierDispatchWarning?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface BomLineDisputeRecord {
+  id: string;
+  orderId: string;
+  jobId?: string | null;
+  homeownerId?: string | null;
+  tradespersonId?: string | null;
+  merchantName: string;
+  raisedByUid: string;
+  itemId?: string | null;
+  itemName: string;
+  affectedQuantity: number;
+  reason: "wrong_item" | "damaged" | "missing_qty" | "not_delivered" | "catastrophic_defect";
+  description: string;
+  photoProofUrl?: string | null;
+  holdType: "line_item_partial" | "full_order";
+  disputedAmountGbp: number;
+  isMicroDispute: boolean;
+  microDisputeThresholdGbp: number;
+  recommendedActions: Array<"refund_without_return" | "free_replacement" | "dismiss_and_release">;
+  status: "open" | "resolved";
+  resolution?: "refund_without_return" | "free_replacement" | "dismiss_and_release" | null;
+  resolutionNote?: string | null;
+  resolvedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BomSettlementConfigClient {
+  microDisputeThresholdGbp: number;
+  inspectionWindowHours: number;
+  preStartReadinessHours: number;
+  autoReleaseEnabled: boolean;
+  defaultSupplierCommissionRate: number;
+  updatedAt?: string;
+  updatedBy?: string;
 }
 
 /**
@@ -610,7 +804,14 @@ export async function createBOMOrder(params: {
   propertyId?: string;
   items: BOMItem[];
   selectedMerchant: MerchantQuoteComparison;
-  fulfillmentType: "click_and_collect" | "courier_dispatch";
+  fulfillmentType: BomFulfillmentType;
+  prepUrgency?: BomPrepUrgency;
+  urgentReason?: string;
+  phaseLabel?: string;
+  neededByDate?: string;
+  authorizedCollectorName?: string;
+  authorizedCollectorRole?: "homeowner" | "tradesperson" | "delegate";
+  collectorDelegateName?: string;
   courierDetails?: CourierDispatchDetails;
   paymentSource: "homeowner_materials_escrow" | "trader_trade_credit" | "stripe_card";
   idempotencyKey?: string;
@@ -640,6 +841,12 @@ export async function createBOMOrder(params: {
         ...(params.propertyId ? { propertyId: params.propertyId } : {}),
         items: params.items,
         selectedMerchant: {
+          ...(params.selectedMerchant.merchantId
+            ? { merchantId: params.selectedMerchant.merchantId }
+            : {}),
+          ...(params.selectedMerchant.isPartnerMerchant
+            ? { isPartnerMerchant: true }
+            : {}),
           brand: params.selectedMerchant.brand,
           merchantName: params.selectedMerchant.merchantName,
           branchAddress: params.selectedMerchant.branchAddress,
@@ -650,6 +857,13 @@ export async function createBOMOrder(params: {
           },
         },
         fulfillmentType: params.fulfillmentType,
+        prepUrgency: params.prepUrgency || "standard",
+        ...(params.urgentReason ? { urgentReason: params.urgentReason } : {}),
+        ...(params.phaseLabel ? { phaseLabel: params.phaseLabel } : {}),
+        ...(params.neededByDate ? { neededByDate: params.neededByDate } : {}),
+        ...(params.authorizedCollectorName ? { authorizedCollectorName: params.authorizedCollectorName } : {}),
+        ...(params.authorizedCollectorRole ? { authorizedCollectorRole: params.authorizedCollectorRole } : {}),
+        ...(params.collectorDelegateName ? { collectorDelegateName: params.collectorDelegateName } : {}),
         courierDetails: params.courierDetails,
         paymentSource: params.paymentSource,
         idempotencyKey,
@@ -661,47 +875,11 @@ export async function createBOMOrder(params: {
     }
     const persistedOrder: BOMOrderRecord = orderJson.order;
 
-    // 2. If Courier Dispatch selected, create Category 84 dispatch job cleanly without failing the already-saved BOM order
-    if (params.fulfillmentType === "courier_dispatch" && params.courierDetails && auth.currentUser) {
-      try {
-        await createJobViaCommand({
-          user: auth.currentUser,
-          payload: {
-            title: `Express Materials Delivery: ${params.selectedMerchant.merchantName} to Site`,
-            description: `Pick up pre-ordered TradeOS materials basket from ${params.selectedMerchant.merchantName} (${params.courierDetails.pickupAddress}) and deliver to site (${params.courierDetails.deliveryAddress}). Collection Code: ${persistedOrder.pickupReferenceCode}. Items: ${params.items.length} parts. Van requirement: ${params.courierDetails.vanTypeLabel}.${params.courierDetails.notes ? ` Special notes: ${params.courierDetails.notes}` : ''}`,
-            category: "Courier, Parcel & Express Delivery",
-            subCategory: "Bulky Item & Heavy Appliance Transport (Washing Machines, Fridges, Dishwashers)",
-            postcode: params.courierDetails.deliveryAddress?.match(/[A-Z]{1,2}[0-9][A-Z0-9]?\s?[0-9][A-Z]{2}/i)?.[0]?.toUpperCase() || "SW1A 1AA",
-            urgency: params.courierDetails.deliveryWindow === "asap_90min" ? "emergency" : "standard",
-            budget: params.courierDetails.courierFee,
-            bomOrderId: persistedOrder.id,
-            parentJobId: params.jobId || null,
-            isBOMDeliveryJob: true,
-            propertyId: params.propertyId || null,
-            address: params.courierDetails.deliveryAddress,
-            metadata: {
-              categoryCode: "84",
-              pickupAddress: params.courierDetails.pickupAddress,
-              deliveryAddress: params.courierDetails.deliveryAddress,
-              scheduledDeliveryTime: params.courierDetails.scheduledTime,
-              vanType: params.courierDetails.vanType,
-              vanTypeLabel: params.courierDetails.vanTypeLabel,
-              fixedPrice: params.courierDetails.courierFee,
-              platformFee: params.courierDetails.platformCommission,
-              driverPayout: params.courierDetails.driverPayout,
-              pickupReferenceCode: persistedOrder.pickupReferenceCode,
-              merchantName: params.selectedMerchant.merchantName,
-            },
-          },
-        });
-      } catch (courierErr: any) {
-        console.warn("BOM order persisted, but Category 84 courier job creation failed:", courierErr);
-        persistedOrder.courierDispatchWarning =
-          courierErr?.message ||
-          "Materials order was saved, but automatic courier job dispatch could not be created right now.";
-      }
-    }
-
+    // 2. Phase 2 Just-in-Time Courier Dispatch:
+    // Category 84 courier jobs are NO LONGER published immediately at checkout while the merchant
+    // still needs 2–3 hours to pick & pack. The server holds `courierDetails.dispatchHoldState =
+    // "held_until_ready"` and auto-publishes the Category 84 courier job as soon as the order
+    // transitions to `ready_for_pickup`.
     return persistedOrder;
   } catch (err) {
     console.error("Failed to place BOM order:", err);
@@ -798,3 +976,1101 @@ export async function syncBOMToPropertyPassport(
     return 0;
   }
 }
+
+/**
+ * Loads all split child BOM orders linked to a job (`job.bomOrderIds` or fallback `job.bomOrderId`).
+ */
+export async function fetchBOMOrdersByIds(orderIds: string[]): Promise<BOMOrderRecord[]> {
+  const uniqueIds = Array.from(new Set(orderIds.filter((id) => typeof id === "string" && id.trim())));
+  if (uniqueIds.length === 0) return [];
+  const loaded = await Promise.all(uniqueIds.map((id) => fetchBOMOrderById(id)));
+  return loaded
+    .filter((o): o is BOMOrderRecord => Boolean(o))
+    .sort((a, b) => (a.orderSequence || 0) - (b.orderSequence || 0));
+}
+
+/**
+ * Supply Network Phase 1: Save collaborative BOM draft (triggers Trader Spec Check on homeowner edits).
+ */
+export async function saveCollaborativeBomDraft(
+  jobId: string,
+  items: BOMItem[],
+  revisionNote?: string
+): Promise<{
+  success: boolean;
+  items: BOMItem[];
+  subtotalGbp: number;
+  bomApprovalStatus: string;
+  bomRevisionVersion: number;
+}> {
+  if (!auth.currentUser) throw new Error("Authentication required to save materials draft.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl(`/api/jobs/${encodeURIComponent(jobId)}/bom/draft-update`), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ items, ...(revisionNote ? { revisionNote } : {}) }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to save BOM draft.");
+  }
+  return data;
+}
+
+/**
+ * Supply Network Phase 1: Tradesperson 1-tap technical compatibility spec check.
+ */
+export async function submitTraderBomSpecCheck(
+  jobId: string,
+  payload: {
+    decision: "approve_no_change" | "approve_with_labour_variation" | "flag_incompatible";
+    labourVariationGbp?: number;
+    note?: string;
+    flaggedItemIds?: string[];
+    flaggedReasonsByItemId?: Record<string, string>;
+  }
+): Promise<{
+  success: boolean;
+  bomApprovalStatus: string;
+  items: BOMItem[];
+}> {
+  if (!auth.currentUser) throw new Error("Authentication required for BOM spec check.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl(`/api/jobs/${encodeURIComponent(jobId)}/bom/spec-check`), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to submit BOM technical spec check.");
+  }
+  return data;
+}
+
+/**
+ * Supply Network Phase 1: Generate a Digital Showroom / Branch Visit Pass (hold without paying yet).
+ */
+export async function createShowroomVisitPass(
+  jobId: string,
+  payload: {
+    items: BOMItem[];
+    preferredShowroomName?: string;
+    showroomAddress?: string;
+    phaseLabel?: string;
+    neededByDate?: string;
+    technicalRules?: string[];
+    notes?: string;
+  }
+): Promise<BOMOrderRecord> {
+  if (!auth.currentUser) throw new Error("Authentication required to create Showroom Visit Pass.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl(`/api/jobs/${encodeURIComponent(jobId)}/bom/showroom-pass`), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.order) {
+    throw new Error(data?.error || "Failed to generate Showroom Visit Pass.");
+  }
+  return data.order;
+}
+
+/**
+ * Supply Network Phase 1: Record Homeowner In-Store Self-Purchase + Receipt Sync.
+ */
+export async function recordSelfPurchasedBomOrder(
+  orderId: string,
+  payload: {
+    merchantName: string;
+    actualAmountPaidGbp: number;
+    receiptReference?: string;
+    receiptUrl?: string;
+    chosenVariantsSummary?: string;
+    items?: BOMItem[];
+    confirmOnSiteImmediately?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  orderId: string;
+  status: "self_purchased";
+  upgradeDeltaGbp: number;
+  allowanceCreditGbp: number;
+  propertyPassportSynced: boolean;
+  onSiteConfirmed: boolean;
+}> {
+  if (!auth.currentUser) throw new Error("Authentication required to log self-purchase.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl(`/api/bom/orders/${encodeURIComponent(orderId)}/self-purchase`), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to record in-store self-purchase.");
+  }
+  return data;
+}
+
+/**
+ * Supply Network Phase 1: Confirm Materials Are Safely On Site (2-step handover).
+ */
+export async function confirmBomMaterialsOnSite(
+  orderId: string,
+  payload?: { note?: string; photoUrl?: string }
+): Promise<{ success: boolean; orderId: string; onSiteConfirmed: boolean; onSiteConfirmedAt: string }> {
+  if (!auth.currentUser) throw new Error("Authentication required to confirm materials on site.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl(`/api/bom/orders/${encodeURIComponent(orderId)}/confirm-on-site`), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload || {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to confirm materials on site.");
+  }
+  return data;
+}
+
+/**
+ * Supply Network Phase 2: Create a real Stripe Checkout session to fund a BOM order
+ * (or pay a showroom finish Upgrade Delta) with server-authoritative GBP amounts.
+ */
+export async function createBomStripeCheckoutSession(
+  orderId: string,
+  options?: { paymentKind?: "order_full" | "upgrade_delta"; returnPath?: string }
+): Promise<{
+  url: string;
+  sessionId: string;
+  amountGbp: number;
+  vatInvoiceRecipientName: string;
+  paymentKind: "order_full" | "upgrade_delta";
+}> {
+  if (!auth.currentUser) throw new Error("Authentication required to fund materials order.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(`/api/bom/orders/${encodeURIComponent(orderId)}/checkout-session`),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        paymentKind: options?.paymentKind || "order_full",
+        ...(options?.returnPath ? { returnPath: options.returnPath } : {}),
+      }),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.url) {
+    throw new Error(data?.error || "Failed to initialize Stripe Checkout for this materials order.");
+  }
+  return {
+    ...data,
+    amountGbp: Number(data.chargeAmountGbp ?? data.amountGbp ?? 0),
+  };
+}
+
+/**
+ * Supply Network Phase 2: Upgrade an uncollected self-collect BOM order to Express Category 84 Courier.
+ */
+export async function switchBomOrderToExpressCourier(
+  orderId: string,
+  payload?: { vanType?: "small_van" | "swb_van" | "lwb_van" | "luton_tail_lift"; deliveryAddress?: string; notes?: string }
+): Promise<{
+  success: boolean;
+  orderId: string;
+  courierFeeGbp: number;
+  publishedImmediately: boolean;
+  linkedCourierJobId?: string;
+}> {
+  if (!auth.currentUser) throw new Error("Authentication required to switch to express courier.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(`/api/bom/orders/${encodeURIComponent(orderId)}/switch-to-express-courier`),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload || {}),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to switch order to express courier.");
+  }
+  return data;
+}
+
+/**
+ * Supply Network Phase 2: Buyer 1-tap "All Good — Release Merchant Funds" confirmation.
+ */
+export async function confirmBomInspection(orderId: string): Promise<{
+  success: boolean;
+  orderId: string;
+  releasedAmountGbp: number;
+  heldAmountGbp: number;
+  settlementStatus: string;
+}> {
+  if (!auth.currentUser) throw new Error("Authentication required to confirm inspection.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(`/api/bom/orders/${encodeURIComponent(orderId)}/confirm-inspection`),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({}),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to release merchant funds.");
+  }
+  return data;
+}
+
+/**
+ * Supply Network Phase 2: Flag a specific line-item issue (Fair Partial Line-Item Hold).
+ */
+export async function flagBomLineItemIssue(
+  orderId: string,
+  payload: {
+    itemId?: string;
+    itemName?: string;
+    affectedQuantity?: number;
+    reason: "wrong_item" | "damaged" | "missing_qty" | "not_delivered" | "catastrophic_defect";
+    description: string;
+    photoProofUrl?: string | null;
+  }
+): Promise<{
+  success: boolean;
+  disputeId: string;
+  orderId: string;
+  holdType: "line_item_partial" | "full_order";
+  disputedAmountGbp: number;
+  undisputedReleaseAmountGbp: number;
+  isMicroDispute: boolean;
+  microDisputeThresholdGbp: number;
+}> {
+  if (!auth.currentUser) throw new Error("Authentication required to report a line-item issue.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(`/api/bom/orders/${encodeURIComponent(orderId)}/line-disputes`),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to log BOM line-item issue.");
+  }
+  return data;
+}
+
+/**
+ * Supply Network Phase 2: Fetch open & resolved line-item disputes for a BOM order.
+ */
+export async function fetchBomLineDisputes(orderId: string): Promise<BomLineDisputeRecord[]> {
+  if (!auth.currentUser || !orderId) return [];
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(`/api/bom/orders/${encodeURIComponent(orderId)}/line-disputes`),
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) return [];
+  return Array.isArray(data?.disputes) ? data.disputes : [];
+}
+
+/**
+ * Supply Network Phase 2: Resolve a BOM line-item dispute (Refund Without Return, Free Replacement, Dismiss & Release).
+ */
+export async function resolveBomLineDispute(
+  disputeId: string,
+  payload: {
+    resolution: "refund_without_return" | "free_replacement" | "dismiss_and_release";
+    note?: string;
+  }
+): Promise<{
+  success: boolean;
+  disputeId: string;
+  orderId: string;
+  resolution: "refund_without_return" | "free_replacement" | "dismiss_and_release";
+  refundedGbp: number;
+  releasedGbp: number;
+}> {
+  if (!auth.currentUser) throw new Error("Authentication required to resolve dispute.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(`/api/bom/line-disputes/${encodeURIComponent(disputeId)}/resolve`),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to resolve line-item dispute.");
+  }
+  return data;
+}
+
+/**
+ * Supply Network Phase 2: Fetch & Save Admin BOM Settlement Policy (micro-dispute threshold, 24h window, etc.)
+ */
+export async function fetchBomSettlementConfig(): Promise<BomSettlementConfigClient> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl("/api/admin/bom/settlement-config"), {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.config) {
+    throw new Error(data?.error || "Failed to load BOM settlement policy.");
+  }
+  return data.config;
+}
+
+export async function saveBomSettlementConfig(
+  payload: Partial<BomSettlementConfigClient>
+): Promise<BomSettlementConfigClient> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl("/api/admin/bom/settlement-config"), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.config) {
+    throw new Error(data?.error || "Failed to save BOM settlement policy.");
+  }
+  return data.config;
+}
+
+// ============================================================================
+// Supply Network Phase 3: Partner Merchant Directory, Portal & Magic-Link APIs
+// ============================================================================
+
+export interface PublicRankedPartnerMerchantClient {
+  merchantId: string;
+  businessName: string;
+  brand: string;
+  branchName: string;
+  address: string;
+  postcode: string;
+  openHours: string;
+  merchantTypes: string[];
+  supportedBomProfiles: string[];
+  distanceMiles: number;
+  prepWindowMinMinutes: number;
+  prepWindowMaxMinutes: number;
+  prepWindowLabel: string;
+  supportsUrgentPrep: boolean;
+  urgentPrepMaxMinutes: number;
+  accuracyScore: number;
+  completedOrders: number;
+  matchedSkuCount: number;
+  totalItems: number;
+  estimatedBasketTotalGbp: number;
+  rankScore: number;
+  isPartnerMerchant: true;
+  assistMode: "partner_live";
+}
+
+export interface TradeMerchantClientRecord {
+  id: string;
+  businessName: string;
+  brand: string;
+  branchName: string;
+  address: string;
+  postcode: string;
+  merchantTypes: string[];
+  supportedBomProfiles: string[];
+  prepWindowMinMinutes: number;
+  prepWindowMaxMinutes: number;
+  supportsUrgentPrep: boolean;
+  urgentPrepMaxMinutes: number;
+  commissionRate: number;
+  contactEmail: string;
+  contactPhone: string;
+  openHours: string;
+  ownerUid?: string | null;
+  status: "pending_verification" | "active" | "suspended";
+  stripeConnectAccountId?: string | null;
+  payoutsEnabled?: boolean;
+  totalOrders: number;
+  completedOrders: number;
+  disputedOrders: number;
+  accuracyScore: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface MerchantFulfillmentActionInput {
+  action:
+    | "accept_order"
+    | "propose_substitute"
+    | "mark_partial_ready"
+    | "mark_ready_for_pickup"
+    | "confirm_handover";
+  readyInMinutes?: number;
+  bayReference?: string;
+  note?: string;
+  handoverPin?: string;
+  substitute?: {
+    originalItemId: string;
+    proposedName: string;
+    proposedSku?: string;
+    unitPriceDeltaGbp?: number;
+    reason: string;
+  };
+  partialReady?: {
+    readyItemIds: string[];
+    backorderedItemIds: string[];
+    backorderEtaNote?: string;
+  };
+}
+
+export async function fetchRankedPartnerMerchants(params: {
+  postcode?: string;
+  category?: string;
+  bomProfile?: string;
+  items?: Array<{ name?: string; quantity?: number; unitCost?: number; retailCost?: number }>;
+}): Promise<PublicRankedPartnerMerchantClient[]> {
+  if (!auth.currentUser) return [];
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl("/api/bom/partner-merchants"), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) return [];
+  return Array.isArray(data?.merchants) ? data.merchants : [];
+}
+
+export async function respondToBomSubstituteProposal(
+  orderId: string,
+  payload: { proposalId: string; decision: "approve" | "decline"; note?: string }
+): Promise<{ success: boolean; decision: "approve" | "decline" }> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(`/api/bom/orders/${encodeURIComponent(orderId)}/substitute-response`),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to respond to merchant substitute.");
+  }
+  return data;
+}
+
+export async function fetchMerchantPortalDashboard(): Promise<{
+  merchant: TradeMerchantClientRecord | null;
+  allMerchants?: TradeMerchantClientRecord[];
+  stats: {
+    urgentActiveCount: number;
+    standardActiveCount: number;
+    readyForPickupCount: number;
+    completedCount: number;
+    accuracyScore: number;
+    totalPaidOutGbp: number;
+    pendingPayoutGbp: number;
+  };
+  urgentOrders: Record<string, any>[];
+  standardOrders: Record<string, any>[];
+  completedOrders: Record<string, any>[];
+  recentPayouts: Record<string, any>[];
+  openRfqs?: Record<string, any>[];
+}> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl("/api/merchant/portal"), {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || "Failed to load Merchant Counter Portal.");
+  }
+  return data;
+}
+
+export async function registerLocalPartnerMerchant(payload: {
+  businessName: string;
+  brand?: string;
+  branchName: string;
+  address: string;
+  postcode: string;
+  merchantTypes: string[];
+  prepWindowMinMinutes?: number;
+  prepWindowMaxMinutes?: number;
+  supportsUrgentPrep?: boolean;
+  urgentPrepMaxMinutes?: number;
+  contactEmail: string;
+  contactPhone: string;
+  openHours?: string;
+}): Promise<TradeMerchantClientRecord> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl("/api/merchant/register"), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.merchant) {
+    throw new Error(data?.error || "Failed to submit partner merchant registration.");
+  }
+  return data.merchant;
+}
+
+export async function createMerchantConnectOnboardingLink(
+  merchantId?: string
+): Promise<{ onboardingUrl: string; stripeConnectAccountId: string }> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl("/api/merchant/connect-onboarding"), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(merchantId ? { merchantId } : {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.onboardingUrl) {
+    throw new Error(data?.error || "Failed to create Stripe Connect onboarding link.");
+  }
+  return data;
+}
+
+export async function submitMerchantFulfillmentAction(
+  orderId: string,
+  payload: MerchantFulfillmentActionInput
+): Promise<Record<string, any>> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(`/api/merchant/orders/${encodeURIComponent(orderId)}/action`),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to update merchant fulfillment action.");
+  }
+  return data;
+}
+
+export async function fetchMagicLinkOrderContext(token: string): Promise<{
+  verified: true;
+  merchantName: string;
+  merchantId: string;
+  expiresAt: string;
+  order: Record<string, any>;
+}> {
+  const res = await fetch(
+    getApiUrl(`/api/merchant/magic/${encodeURIComponent(token)}`),
+    { method: "GET" }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.verified) {
+    throw new Error(data?.error || "Invalid or expired merchant fulfillment link.");
+  }
+  return data;
+}
+
+export async function submitMagicLinkFulfillmentAction(
+  token: string,
+  payload: MerchantFulfillmentActionInput
+): Promise<Record<string, any>> {
+  const res = await fetch(
+    getApiUrl(`/api/merchant/magic/${encodeURIComponent(token)}/action`),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to complete fulfillment action.");
+  }
+  return data;
+}
+
+export async function fetchAdminTradeMerchants(): Promise<TradeMerchantClientRecord[]> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl("/api/admin/merchants"), {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || "Failed to load partner merchants directory.");
+  }
+  return Array.isArray(data?.merchants) ? data.merchants : [];
+}
+
+export async function saveAdminTradeMerchant(
+  payload: Record<string, any>
+): Promise<TradeMerchantClientRecord> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl("/api/admin/merchants"), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.merchant) {
+    throw new Error(data?.error || "Failed to save partner merchant.");
+  }
+  return data.merchant;
+}
+
+export async function updateAdminTradeMerchantStatus(
+  merchantId: string,
+  payload: { status: "pending_verification" | "active" | "suspended"; commissionRate?: number }
+): Promise<TradeMerchantClientRecord> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(`/api/admin/merchants/${encodeURIComponent(merchantId)}/status`),
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.merchant) {
+    throw new Error(data?.error || "Failed to update merchant status.");
+  }
+  return data.merchant;
+}
+
+// ============================================================================
+// Supply Network Phase 4: Local Auto-RFQ, Urgent Variations & Leftovers APIs
+// ============================================================================
+
+export interface BomRfqQuoteClient {
+  id: string;
+  rfqId: string;
+  merchantId: string;
+  merchantName: string;
+  branchName: string;
+  branchAddress: string;
+  distanceMiles: number;
+  accuracyScore: number;
+  confirmedBasketTotalGbp: number;
+  vatAmountGbp: number;
+  totalIncVatGbp: number;
+  stockStatus: "all_in_stock" | "partial_stock" | "substitutes_proposed";
+  prepEtaMinutes: number;
+  priceValidUntil: string;
+  isExpired?: boolean;
+  notes?: string | null;
+  substituteNotes?: string | null;
+  status: string;
+  submittedAt: string;
+}
+
+export interface BomRfqClient {
+  id: string;
+  jobId: string;
+  jobTitle: string;
+  category: string;
+  postcode: string;
+  items: BOMItem[];
+  itemCount: number;
+  estimatedSubtotalGbp: number;
+  prepUrgency: "standard" | "urgent";
+  fulfillmentType: BomFulfillmentType;
+  invitedMerchants: Array<{
+    merchantId: string;
+    merchantName: string;
+    branchName: string;
+    distanceMiles: number;
+    accuracyScore: number;
+    status: string;
+  }>;
+  status: string;
+  quoteDeadlineAt: string;
+  selectedQuoteId?: string | null;
+  createdOrderId?: string | null;
+  quotes?: BomRfqQuoteClient[];
+  createdAt: string;
+}
+
+export async function broadcastBomAutoRfq(
+  jobId: string,
+  payload: {
+    items: BOMItem[];
+    prepUrgency?: "standard" | "urgent";
+    fulfillmentType?: BomFulfillmentType;
+    postcode?: string;
+    category?: string;
+    bomProfile?: string;
+    responseWindowMinutes?: number;
+    notes?: string;
+  }
+): Promise<{ success: boolean; rfq: BomRfqClient; invitedCount: number }> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl(`/api/jobs/${encodeURIComponent(jobId)}/bom/rfq`), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to broadcast local Auto-RFQ.");
+  }
+  return data;
+}
+
+export async function fetchJobBomRfqs(jobId: string): Promise<BomRfqClient[]> {
+  if (!auth.currentUser || !jobId) return [];
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl(`/api/jobs/${encodeURIComponent(jobId)}/bom/rfqs`), {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) return [];
+  return Array.isArray(data?.rfqs) ? data.rfqs : [];
+}
+
+export async function submitMerchantRfqQuote(
+  rfqId: string,
+  payload: {
+    merchantId?: string;
+    confirmedBasketTotalGbp: number;
+    stockStatus: "all_in_stock" | "partial_stock" | "substitutes_proposed";
+    prepEtaMinutes: number;
+    priceValidMinutes?: number;
+    notes?: string;
+    substituteNotes?: string;
+  }
+): Promise<{ success: boolean; quote: BomRfqQuoteClient }> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl(`/api/bom/rfqs/${encodeURIComponent(rfqId)}/quotes`), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to submit live RFQ quote.");
+  }
+  return data;
+}
+
+export async function selectWinningBomRfqQuote(
+  rfqId: string,
+  quoteId: string,
+  payload?: {
+    fulfillmentType?: BomFulfillmentType;
+    prepUrgency?: "standard" | "urgent";
+    paymentSource?: "homeowner_materials_escrow" | "trader_trade_credit" | "stripe_card";
+  }
+): Promise<{ success: boolean; order: BOMOrderRecord }> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(
+      `/api/bom/rfqs/${encodeURIComponent(rfqId)}/quotes/${encodeURIComponent(quoteId)}/select`
+    ),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload || {}),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to select winning quote.");
+  }
+  return data;
+}
+
+export async function refreshExpiredBomRfqQuote(
+  rfqId: string,
+  quoteId: string
+): Promise<{ success: boolean; newDeadlineAt: string }> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(
+      `/api/bom/rfqs/${encodeURIComponent(rfqId)}/quotes/${encodeURIComponent(quoteId)}/refresh`
+    ),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({}),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to request price refresh.");
+  }
+  return data;
+}
+
+export async function fetchRfqMagicLinkContext(token: string): Promise<{
+  verified: true;
+  rfqId: string;
+  merchantId: string;
+  merchantName: string;
+  expiresAt: string;
+  rfq: Record<string, any>;
+  existingQuote: Record<string, any> | null;
+}> {
+  const res = await fetch(getApiUrl(`/api/merchant/rfq-magic/${encodeURIComponent(token)}`));
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.verified) {
+    throw new Error(data?.error || "Invalid or expired RFQ quote link.");
+  }
+  return data;
+}
+
+export async function submitRfqMagicLinkQuote(
+  token: string,
+  payload: {
+    confirmedBasketTotalGbp: number;
+    stockStatus: "all_in_stock" | "partial_stock" | "substitutes_proposed";
+    prepEtaMinutes: number;
+    priceValidMinutes?: number;
+    notes?: string;
+    substituteNotes?: string;
+  }
+): Promise<{ success: boolean; quote: Record<string, any> }> {
+  const res = await fetch(getApiUrl(`/api/merchant/rfq-magic/${encodeURIComponent(token)}/quote`), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to submit live quote.");
+  }
+  return data;
+}
+
+export async function setJobBomContingencyCap(
+  jobId: string,
+  payload: { enabled: boolean; contingencyCapGbp: number }
+): Promise<{
+  success: boolean;
+  bomContingencyEnabled: boolean;
+  bomContingencyCapGbp: number;
+  bomContingencySpentGbp: number;
+}> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(`/api/jobs/${encodeURIComponent(jobId)}/bom/contingency-cap`),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to save contingency cap.");
+  }
+  return data;
+}
+
+export async function createUrgentVariationBom(
+  jobId: string,
+  payload: {
+    reason: string;
+    items: BOMItem[];
+    selectedMerchant: {
+      merchantId?: string;
+      isPartnerMerchant?: boolean;
+      brand: string;
+      merchantName: string;
+      branchAddress?: string;
+      basketTotal: number;
+    };
+    fulfillmentType?: BomFulfillmentType;
+    prepUrgency?: "standard" | "urgent";
+    paymentSource?: "homeowner_materials_escrow" | "trader_trade_credit" | "stripe_card";
+  }
+): Promise<{
+  success: boolean;
+  mode: "auto_approved_order_created" | "pending_homeowner_approval";
+  variationId: string;
+  variationTotalIncVatGbp: number;
+  remainingContingencyGbp: number;
+  order?: BOMOrderRecord;
+}> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(`/api/jobs/${encodeURIComponent(jobId)}/bom/urgent-variation`),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to create urgent mid-job variation.");
+  }
+  return data;
+}
+
+export async function respondToUrgentVariationBom(
+  jobId: string,
+  payload: { variationId: string; decision: "approve" | "decline"; note?: string }
+): Promise<{ success: boolean; decision: "approve" | "decline"; order?: BOMOrderRecord }> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(
+    getApiUrl(`/api/jobs/${encodeURIComponent(jobId)}/bom/urgent-variation/respond`),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to respond to urgent variation.");
+  }
+  return data;
+}
+
+export async function recordBomLeftoverMaterial(
+  orderId: string,
+  payload: {
+    itemId?: string;
+    itemName: string;
+    sku?: string;
+    leftoverQuantity: number;
+    unit: string;
+    unitCost: number;
+    disposition: "return_requested" | "stored_as_spare";
+    storageLocation?: string;
+    notes?: string;
+  }
+): Promise<{
+  success: boolean;
+  leftover: NonNullable<BOMOrderRecord["leftovers"]>[number];
+  passportUpdated: boolean;
+}> {
+  if (!auth.currentUser) throw new Error("Authentication required.");
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(getApiUrl(`/api/bom/orders/${encodeURIComponent(orderId)}/leftovers`), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success) {
+    throw new Error(data?.error || "Failed to record leftover material.");
+  }
+  return data;
+}
+
+
+
+

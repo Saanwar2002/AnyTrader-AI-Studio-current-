@@ -38,6 +38,8 @@ import AdminIntelligenceApiTab from "./admin/AdminIntelligenceApiTab";
 import AdminAlertToastContainer from "./AdminAlertToastContainer";
 import AdminAlertThresholdsModal from "./AdminAlertThresholdsModal";
 import { SiteVisitAdminAnalyticsCard } from "./SiteVisitAdminAnalyticsCard";
+import { AdminBomSettlementPolicyCard } from "./admin/AdminBomSettlementPolicyCard";
+import { AdminPartnerMerchantsTab } from "./admin/AdminPartnerMerchantsTab";
 import { startAdminThresholdBreachListener, ActiveBreachAlert } from "../services/adminAlertThresholdService";
 import {  
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, 
@@ -54,6 +56,11 @@ import {
 } from "@/src/lib/traderCompliance";
 import { isServiceProviderProfile } from "@/src/lib/accountRoles";
 import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
+import {
+  BOM_PROFILE_CONFIGS,
+  type BomProfileType,
+  resolveCategoryBomProfile,
+} from "@/src/lib/bomCategoryProfiles";
 
 const VALID_ADMIN_TABS = [
   "users", "jobs", "disputes", "logs", "team", "broadcast", "analytics",
@@ -204,6 +211,7 @@ export default function AnyTraderAdmin() {
   const [catName, setCatName] = useState("");
   const [catIcon, setCatIcon] = useState("");
   const [catSubcategories, setCatSubcategories] = useState<string[]>([]);
+  const [catBomProfile, setCatBomProfile] = useState<BomProfileType>("construction_supply");
   const [newSubcategory, setNewSubcategory] = useState("");
   const [isSavingCategory, setIsSavingCategory] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState<{ id: string, name: string } | null>(null);
@@ -1354,6 +1362,7 @@ export default function AnyTraderAdmin() {
         originalName: catName,
         icon: catIcon,
         subcategories: catSubcategories,
+        bomProfile: catBomProfile,
         updatedAt: serverTimestamp()
       };
 
@@ -1384,7 +1393,7 @@ export default function AnyTraderAdmin() {
         editingCategory ? "edit_category" : "add_category",
         safeName,
         "category",
-        `${editingCategory ? "Updated" : "Added"} category: ${catName}`
+        `${editingCategory ? "Updated" : "Added"} category: ${catName} (BOM Profile: ${catBomProfile})`
       );
 
       showToast("Success", `Category ${editingCategory ? "updated" : "added"} successfully!`);
@@ -1393,6 +1402,7 @@ export default function AnyTraderAdmin() {
       setCatName("");
       setCatIcon("");
       setCatSubcategories([]);
+      setCatBomProfile("construction_supply");
     } catch (err) {
       console.error(err);
       showToast("Error", "Failed to save category.", "error");
@@ -6186,6 +6196,7 @@ export default function AnyTraderAdmin() {
                       setCatName("");
                       setCatIcon("");
                       setCatSubcategories([]);
+                      setCatBomProfile("construction_supply");
                       setShowCategoryModal(true);
                     }}
                     className="flex items-center gap-2 bg-slate-900 text-white px-4 py-2 rounded-xl text-sm font-bold shadow-lg hover:bg-slate-800 transition-all"
@@ -6210,7 +6221,9 @@ export default function AnyTraderAdmin() {
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {categories.map((cat: any) => (
+                  {categories.map((cat: any) => {
+                    const resolvedBom = resolveCategoryBomProfile(cat.name, cat.bomProfile);
+                    return (
                     <div key={cat.docId || cat.id} className="bg-white p-5 rounded-2xl border border-black shadow-sm hover:shadow-md transition-all group">
                       <div className="flex items-center justify-between mb-4">
                         <div className="w-12 h-12 rounded-xl bg-slate-50 flex items-center justify-center text-2xl">
@@ -6223,6 +6236,7 @@ export default function AnyTraderAdmin() {
                               setCatName(cat.name);
                               setCatIcon(cat.icon);
                               setCatSubcategories(cat.subcategories || []);
+                              setCatBomProfile(resolvedBom.profile);
                               setShowCategoryModal(true);
                             }}
                             className="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-all"
@@ -6237,8 +6251,13 @@ export default function AnyTraderAdmin() {
                           </button>
                         </div>
                       </div>
-                      <h4 className="font-bold text-slate-900 text-lg">{cat.name}</h4>
-                      <p className="text-xs text-slate-500 mt-1 font-medium">{cat.subcategories?.length || 0} subcategories</p>
+                      <h4 className="font-bold text-black text-lg">{cat.name}</h4>
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 mt-1">
+                        <p className="text-xs text-black/70 font-medium">{cat.subcategories?.length || 0} subcategories</p>
+                        <span className="text-[10px] font-black px-2 py-0.5 rounded-md bg-slate-100 text-black border border-black">
+                          BOM: {resolvedBom.shortLabel}
+                        </span>
+                      </div>
                       
                       <div className="mt-4 flex flex-wrap gap-1.5">
                         {(expandedCategories.includes(cat.docId) ? cat.subcategories : cat.subcategories?.slice(0, 5)).map((sub: string, i: number) => (
@@ -6262,7 +6281,8 @@ export default function AnyTraderAdmin() {
                         )}
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -6366,6 +6386,16 @@ export default function AnyTraderAdmin() {
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-start">
+                  {/* Supply Network Phase 2: BOM Settlement & Micro-Dispute Policy */}
+                  <div className="md:col-span-2">
+                    <AdminBomSettlementPolicyCard canMutate={canMutateAdmin} />
+                  </div>
+
+                  {/* Supply Network Phase 3: Admin Partner Merchant Directory */}
+                  <div className="md:col-span-2">
+                    <AdminPartnerMerchantsTab canMutate={canMutateAdmin} />
+                  </div>
+
                   {/* Referral Program */}
                   <div className="bg-white p-6 rounded-3xl border border-black shadow-sm space-y-6">
                     <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider">Referral Program</h4>
@@ -8196,6 +8226,30 @@ export default function AnyTraderAdmin() {
                       className="w-full px-4 py-3 rounded-xl border border-black focus:outline-none focus:ring-2 focus:ring-blue-600/10 focus:border-blue-600 transition-all text-center text-xl"
                     />
                   </div>
+                </div>
+
+                {/* BOM & Supply Network Profile Override */}
+                <div className="space-y-2">
+                  <label className="text-xs font-bold text-black uppercase tracking-wider">
+                    BOM &amp; Supply Network Profile
+                  </label>
+                  <select
+                    value={catBomProfile}
+                    onChange={(e) => setCatBomProfile(e.target.value as BomProfileType)}
+                    className="w-full px-4 py-3 rounded-xl border border-black bg-white text-black text-sm font-bold focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                  >
+                    {(Object.keys(BOM_PROFILE_CONFIGS) as BomProfileType[]).map((profileKey) => {
+                      const cfg = BOM_PROFILE_CONFIGS[profileKey];
+                      return (
+                        <option key={profileKey} value={profileKey}>
+                          {cfg.label} ({cfg.shortLabel})
+                        </option>
+                      );
+                    })}
+                  </select>
+                  <p className="text-xs text-black/75">
+                    {BOM_PROFILE_CONFIGS[catBomProfile].sectionSubtitle}
+                  </p>
                 </div>
 
                 <div className="space-y-4">

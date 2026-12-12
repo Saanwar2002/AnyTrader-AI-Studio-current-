@@ -132,6 +132,9 @@ const ClaimPassportPage = lazyWithRetry(() => import("./components/property/Clai
 const SiteVisitWorkspace = lazyWithRetry(() => import("./components/SiteVisitWorkspace"));
 const PublicSiteVisitInvoicePage = lazyWithRetry(() => import("./components/PublicSiteVisitInvoicePage"));
 const BookkeepingWorkspace = lazyWithRetry(() => import("./components/BookkeepingWorkspace"));
+const MerchantPortal = lazyWithRetry(() => import("./components/MerchantPortal"));
+const MerchantMagicFulfill = lazyWithRetry(() => import("./components/MerchantMagicFulfill"));
+const MerchantRfqMagicQuote = lazyWithRetry(() => import("./components/MerchantRfqMagicQuote"));
 
 const PageSkeleton = () => (
   <div className="flex h-[50vh] items-center justify-center">
@@ -564,6 +567,8 @@ export default function App() {
             <Route path="/payment-success" element={<RidePaymentResult mode="success" />} />
             <Route path="/payment-failed" element={<RidePaymentResult mode="failed" />} />
             <Route path="/pay/invoice/:invoiceId" element={<PublicSiteVisitInvoicePage />} />
+            <Route path="/merchant-fulfill/:token" element={<MerchantMagicFulfill />} />
+            <Route path="/merchant-rfq/:token" element={<MerchantRfqMagicQuote />} />
           {!user ? (
             <>
               <Route path="/profile/:id" element={<PublicProfile />} />
@@ -625,6 +630,7 @@ export default function App() {
                 <Route path="corporate" element={<RoleRoute allowed="corporate"><CorporatePortal /></RoleRoute>} />
                 <Route path="social-housing" element={<RoleRoute allowed="corporate"><GothamHousingPortal /></RoleRoute>} />
                 <Route path="gotham-portal" element={<RoleRoute allowed="corporate"><GothamHousingPortal /></RoleRoute>} />
+                <Route path="merchant-portal" element={<MerchantPortal />} />
                 <Route path="job/:id" element={<JobDetails />} />
                 <Route path="job/:id/timeline" element={<JobTimeline />} />
                 

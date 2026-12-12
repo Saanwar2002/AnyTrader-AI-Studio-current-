@@ -592,3 +592,229 @@ export function dedupePortfolioUrls(urls: unknown, maxItems: number = MAX_PORTFO
   }
   return result;
 }
+
+export interface PortfolioMediaItem {
+  id: string;
+  url: string;
+  title?: string;
+  description?: string;
+  isCover?: boolean;
+}
+
+function isSafePortfolioDisplayUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("https://") || trimmed.startsWith("http://") || trimmed.startsWith("data:image/")) {
+    return trimmed;
+  }
+  return null;
+}
+
+/**
+ * Single canonical source of truth for trader portfolio media across Main Profile (Option A),
+ * Midi Preview Card (Option A), and Search Feed Mini Card Camera Trigger / Lightbox (Option C).
+ * Preserves cover order from `profile.portfolio` first, merges any legacy/consultancy `portfolioItems`,
+ * deduplicates by URL, and enforces MAX_PORTFOLIO_IMAGES (20).
+ */
+export function extractCanonicalPortfolioMedia(
+  profileLike: any,
+  portfolioItems?: any[],
+  fallbackTitlePrefix?: string,
+  maxItems: number = MAX_PORTFOLIO_IMAGES
+): PortfolioMediaItem[] {
+  const results: PortfolioMediaItem[] = [];
+  const seen = new Set<string>();
+  const titlePrefix = typeof fallbackTitlePrefix === "string" && fallbackTitlePrefix.trim()
+    ? fallbackTitlePrefix.trim()
+    : typeof profileLike?.businessName === "string" && profileLike.businessName.trim()
+      ? profileLike.businessName.trim()
+      : typeof profileLike?.name === "string" && profileLike.name.trim()
+        ? profileLike.name.trim()
+        : "Work Showcase";
+
+  const pushItem = (rawUrl: unknown, id: string, title?: string, description?: string) => {
+    if (results.length >= maxItems) return;
+    const safeUrl = isSafePortfolioDisplayUrl(rawUrl);
+    if (!safeUrl || seen.has(safeUrl)) return;
+    seen.add(safeUrl);
+    results.push({
+      id,
+      url: safeUrl,
+      title: title?.trim() || `${titlePrefix} — Photo ${results.length + 1}`,
+      description: description?.trim() || undefined,
+      isCover: results.length === 0,
+    });
+  };
+
+  // 1. Primary trader portfolio array (synced between users/{uid} and public_profiles/{uid})
+  const rawPrimary =
+    Array.isArray(profileLike?.portfolio) && profileLike.portfolio.length > 0
+      ? profileLike.portfolio
+      : Array.isArray(profileLike?.portfolioPhotos) && profileLike.portfolioPhotos.length > 0
+        ? profileLike.portfolioPhotos
+        : Array.isArray(profileLike?.workPhotos) && profileLike.workPhotos.length > 0
+          ? profileLike.workPhotos
+          : Array.isArray(profileLike?.portfolioImages) && profileLike.portfolioImages.length > 0
+            ? profileLike.portfolioImages
+            : [];
+
+  rawPrimary.forEach((entry: any, idx: number) => {
+    if (typeof entry === "string") {
+      pushItem(entry, `portfolio-${idx}`);
+    } else if (entry && typeof entry === "object") {
+      pushItem(
+        entry.url || entry.imageUrl || entry.photoUrl || entry.imageUrls?.[0],
+        entry.id || `portfolio-obj-${idx}`,
+        typeof entry.title === "string" ? entry.title : undefined,
+        typeof entry.description === "string" ? entry.description : undefined
+      );
+    }
+  });
+
+  // 2. Optional structured portfolioItems collection docs
+  if (Array.isArray(portfolioItems)) {
+    portfolioItems.forEach((item: any, idx: number) => {
+      if (!item) return;
+      if (typeof item === "string") {
+        pushItem(item, `item-str-${idx}`);
+        return;
+      }
+      const urls: unknown[] = Array.isArray(item.imageUrls) && item.imageUrls.length > 0
+        ? item.imageUrls
+        : [item.imageUrl || item.url || item.photoUrl];
+      urls.forEach((u, uIdx) => {
+        pushItem(
+          u,
+          `${item.id || `item-${idx}`}-${uIdx}`,
+          typeof item.title === "string" ? item.title : undefined,
+          typeof item.description === "string" ? item.description : undefined
+        );
+      });
+    });
+  }
+
+  return results;
+}
+
+/**
+ * Replaces a portfolio image URL in-place at `index`, keeping slot ordering & Cover position intact.
+ */
+export function replacePortfolioUrlAtIndex(
+  urls: unknown,
+  index: number,
+  newUrl: string,
+  maxItems: number = MAX_PORTFOLIO_IMAGES
+): string[] {
+  const cleanList = dedupePortfolioUrls(urls, maxItems);
+  const trimmedNew = String(newUrl || "").trim();
+  if (!trimmedNew) return cleanList;
+  if (index < 0 || index >= cleanList.length) {
+    return dedupePortfolioUrls([...cleanList, trimmedNew], maxItems);
+  }
+  const next = [...cleanList];
+  next[index] = trimmedNew;
+  return dedupePortfolioUrls(next, maxItems);
+}
+
+/**
+ * Moves a portfolio image URL from `fromIndex` to `toIndex` (e.g. mobile arrows or Set as Cover -> 0).
+ */
+export function movePortfolioUrl(
+  urls: unknown,
+  fromIndex: number,
+  toIndex: number,
+  maxItems: number = MAX_PORTFOLIO_IMAGES
+): string[] {
+  const cleanList = dedupePortfolioUrls(urls, maxItems);
+  if (
+    fromIndex < 0 ||
+    fromIndex >= cleanList.length ||
+    toIndex < 0 ||
+    toIndex >= cleanList.length ||
+    fromIndex === toIndex
+  ) {
+    return cleanList;
+  }
+  const next = [...cleanList];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return next;
+}
+
+/**
+ * Best-effort client-side image compression before uploading to Firebase Storage
+ * so mobile carousels stay snappy even with 20 high-res phone photos.
+ */
+export async function compressPortfolioImageFile(
+  file: File,
+  maxDimension: number = 1440,
+  quality: number = 0.82
+): Promise<File> {
+  if (
+    typeof window === "undefined" ||
+    typeof document === "undefined" ||
+    !file ||
+    !file.type.startsWith("image/") ||
+    file.type === "image/gif" ||
+    file.type === "image/heic" ||
+    file.type === "image/heif" ||
+    file.size < 220 * 1024
+  ) {
+    return file;
+  }
+
+  return new Promise<File>((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        let { width, height } = img;
+        if (width > maxDimension || height > maxDimension) {
+          if (width >= height) {
+            height = Math.round((height * maxDimension) / width);
+            width = maxDimension;
+          } else {
+            width = Math.round((width * maxDimension) / height);
+            height = maxDimension;
+          }
+        }
+
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          URL.revokeObjectURL(objectUrl);
+          resolve(file);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const outputMime = file.type === "image/webp" ? "image/webp" : "image/jpeg";
+        const outputExt = outputMime === "image/webp" ? ".webp" : ".jpg";
+        canvas.toBlob(
+          (blob) => {
+            URL.revokeObjectURL(objectUrl);
+            if (!blob || blob.size >= file.size) {
+              resolve(file);
+              return;
+            }
+            const baseName = file.name.replace(/\.[^/.]+$/, "") || "portfolio_photo";
+            resolve(new File([blob], `${baseName}${outputExt}`, { type: outputMime, lastModified: Date.now() }));
+          },
+          outputMime,
+          quality
+        );
+      } catch {
+        URL.revokeObjectURL(objectUrl);
+        resolve(file);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(file);
+    };
+    img.src = objectUrl;
+  });
+}
+

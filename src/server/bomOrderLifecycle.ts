@@ -18,9 +18,15 @@ import {
   formatBomStatusLabel,
   getAllowedNextBomStatuses,
   isTerminalBomStatus,
+  normalizeBomFulfillmentType,
   type BomFulfillmentType,
   type BomOrderStatus,
 } from "../lib/bomMaterialsHelpers.ts";
+import {
+  getBomSettlementConfig,
+  publishJustInTimeCourierJob,
+  startInspectionWindowPatch,
+} from "./bomSettlementEngine.ts";
 
 function isAdminIdentity(identity: CanonicalIdentity): boolean {
   return (
@@ -41,6 +47,9 @@ export interface UpdateBomOrderStatusResult {
   previousStatus: string;
   status: BomOrderStatus;
   updatedAt: string;
+  courierDispatchPublished?: boolean;
+  linkedCourierJobId?: string;
+  inspectionWindowEndsAt?: string;
 }
 
 export async function updateBomOrderStatusCommand(params: {
@@ -62,9 +71,10 @@ export async function updateBomOrderStatusCommand(params: {
     throw new BadRequestError("Target status is required.");
   }
 
+  const settlementConfig = await getBomSettlementConfig(db);
   const orderRef = db.collection("bom_orders").doc(cleanOrderId);
 
-  return db.runTransaction(async (tx: any) => {
+  const txResult = await db.runTransaction(async (tx: any) => {
     const orderSnap = await tx.get(orderRef);
     if (!orderSnap.exists) {
       throw new NotFoundError(`BOM order '${cleanOrderId}' not found.`);
@@ -89,13 +99,14 @@ export async function updateBomOrderStatusCommand(params: {
       );
     }
 
-    const fulfillmentType: BomFulfillmentType =
-      orderData.fulfillmentType === "courier_dispatch"
-        ? "courier_dispatch"
-        : "click_and_collect";
+    const fulfillmentType: BomFulfillmentType = normalizeBomFulfillmentType(
+      orderData.fulfillmentType
+    );
     const allowedNext = getAllowedNextBomStatuses(currentStatus, fulfillmentType);
+    const allowMerchantPreparing =
+      currentStatus === "ordered" && targetStatus === "merchant_preparing";
 
-    if (!allowedNext.includes(targetStatus)) {
+    if (!allowMerchantPreparing && !allowedNext.includes(targetStatus)) {
       throw new ConflictError(
         `Cannot transition ${fulfillmentType} order from '${currentStatus}' to '${targetStatus}'. Allowed: ${allowedNext.join(", ") || "none"}.`
       );
@@ -126,10 +137,30 @@ export async function updateBomOrderStatusCommand(params: {
       },
     ];
 
+    const isReadyOrBeyond = [
+      "ready_for_pickup",
+      "out_for_delivery",
+      "collected",
+      "delivered",
+      "self_purchased",
+    ].includes(targetStatus);
+
+    const inspectionPatch =
+      targetStatus === "collected" || targetStatus === "delivered"
+        ? startInspectionWindowPatch(
+            new Date(nowIso),
+            settlementConfig.inspectionWindowHours,
+            orderData.bomOrderPaid === true
+          )
+        : {};
+
     tx.update(orderRef, {
       status: targetStatus,
       statusHistory: updatedHistory,
       lastStatusUpdatedBy: identity.uid,
+      ...(isReadyOrBeyond ? { doNotTravelUntilReady: false } : {}),
+      ...(targetStatus === "ready_for_pickup" ? { readyForPickupAt: nowIso } : {}),
+      ...inspectionPatch,
       updatedAt: nowIso,
     });
 
@@ -150,10 +181,17 @@ export async function updateBomOrderStatusCommand(params: {
 
     if (counterpartyUid && counterpartyUid !== identity.uid) {
       const notifRef = db.collection("notifications").doc();
+      const readyHint =
+        targetStatus === "ready_for_pickup"
+          ? ` Packed & ready — safe to travel now${orderData.handoverPin ? ` (Collection PIN: ${orderData.handoverPin})` : ""}.`
+          : "";
       tx.set(notifRef, {
         userId: counterpartyUid,
-        title: "Materials Order Update",
-        message: `Materials order ${orderData.pickupReferenceCode || cleanOrderId} (${orderData.selectedMerchant || "Merchant"}) is now ${formatBomStatusLabel(targetStatus)}.`,
+        title:
+          targetStatus === "ready_for_pickup"
+            ? "Materials Packed & Ready for Collection"
+            : "Materials Order Update",
+        message: `Materials order ${orderData.pickupReferenceCode || cleanOrderId} (${orderData.selectedMerchant || "Merchant"}) is now ${formatBomStatusLabel(targetStatus)}.${readyHint}`,
         type: "status",
         link: linkedJobId ? `/job/${linkedJobId}` : "/trade-jobs",
         read: false,
@@ -178,8 +216,50 @@ export async function updateBomOrderStatusCommand(params: {
       previousStatus: currentStatus,
       status: targetStatus,
       updatedAt: nowIso,
+      fulfillmentType,
+      cleanNote,
+      ...(inspectionPatch.inspectionWindowEndsAt
+        ? { inspectionWindowEndsAt: String(inspectionPatch.inspectionWindowEndsAt) }
+        : {}),
     };
   });
+
+  // Phase 2: Just-in-Time Category 84 Courier Dispatch triggers ONLY when merchant confirms Packed & Ready
+  let courierDispatchPublished: boolean | undefined;
+  let linkedCourierJobId: string | undefined;
+  if (
+    txResult.status === "ready_for_pickup" &&
+    txResult.fulfillmentType === "courier_dispatch"
+  ) {
+    try {
+      const pub = await publishJustInTimeCourierJob({
+        db,
+        orderId: cleanOrderId,
+        actorUid: identity.uid,
+        bayReference: txResult.cleanNote,
+      });
+      courierDispatchPublished = pub.published;
+      linkedCourierJobId = pub.courierJobId;
+    } catch (courierErr) {
+      console.warn(
+        `[BOM Lifecycle] Just-in-Time courier publish warning for ${cleanOrderId}:`,
+        courierErr
+      );
+    }
+  }
+
+  return {
+    success: true as const,
+    orderId: txResult.orderId,
+    previousStatus: txResult.previousStatus,
+    status: txResult.status,
+    updatedAt: txResult.updatedAt,
+    ...(typeof courierDispatchPublished === "boolean" ? { courierDispatchPublished } : {}),
+    ...(linkedCourierJobId ? { linkedCourierJobId } : {}),
+    ...(txResult.inspectionWindowEndsAt
+      ? { inspectionWindowEndsAt: txResult.inspectionWindowEndsAt }
+      : {}),
+  };
 }
 
 export interface SyncBomOrderToPropertyPassportInput {

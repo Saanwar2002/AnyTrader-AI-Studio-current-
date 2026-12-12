@@ -68,7 +68,12 @@ import { getGoogleMapsApiKey } from "@/src/lib/capacitor";
 import { useBusinessTab } from "@/src/store/businessTabStore";
 import { toast } from "sonner";
 import VoiceJobAssistant, { type ExtractedVoiceJob } from "./voice/VoiceJobAssistant";
-import { useVoiceDictation, mergeDictatedText, stripAudioMimeCodec } from "@/src/lib/voiceDictation";
+import {
+  useVoiceDictation,
+  mergeDictatedText,
+  stripAudioMimeCodec,
+  mapVoiceQuoteScopeToWizard,
+} from "@/src/lib/voiceDictation";
 
 import { getInstantMatchCopy } from "@/src/lib/boosts";
 import { normalizeJobUrgency, normalizeQuoteScope } from "@/src/lib/marketplaceContracts";
@@ -931,13 +936,17 @@ export default function PostJobWizard() {
       title: extracted.title || prev.title,
       description: extracted.description || prev.description,
       urgency: extracted.urgency || prev.urgency,
-      quoteScope: extracted.quoteScope || prev.quoteScope,
+      quoteScope: extracted.quoteScope
+        ? mapVoiceQuoteScopeToWizard(extracted.quoteScope)
+        : prev.quoteScope,
       city: extracted.city || prev.city,
       postcode: normalizedPostcode || prev.postcode,
       fullAddress: prev.fullAddress || normalizedPostcode || prev.fullAddress,
       estimatedCompletionTime: extracted.estimatedCompletionTime || prev.estimatedCompletionTime,
       estimatedCompletionTimeUnit: extracted.estimatedCompletionTimeUnit || prev.estimatedCompletionTimeUnit
     }));
+    setTitleError("");
+    setDescriptionError("");
 
     if (normalizedPostcode) {
       setAddressInput((prev) => prev || normalizedPostcode);
@@ -954,7 +963,9 @@ export default function PostJobWizard() {
         .catch(() => {});
     }
 
-    toast.success("Voice details structured! Review specifications and add any photos.");
+    toast.success(
+      `${extracted.category || "Job"} details filled! Review, edit, or add photos below.`
+    );
     setStep(3);
 
     // Upload voice memo to Firebase Storage instead of storing raw base64 in Firestore

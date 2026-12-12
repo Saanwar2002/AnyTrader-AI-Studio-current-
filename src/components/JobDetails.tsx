@@ -67,6 +67,8 @@ import { GoogleDocsContractModal } from "@/src/components/shared/GoogleDocsContr
 import { BomOneClickOrderingModal } from "./BomOneClickOrderingModal";
 import { extractBillOfMaterials } from "@/src/services/bomMerchantService";
 import { formatBomStatusLabel, isLabourOnlyScope } from "@/src/lib/bomMaterialsHelpers";
+import { resolveCategoryBomProfile } from "@/src/lib/bomCategoryProfiles";
+import { useCategories } from "@/src/lib/CategoryProvider";
 import { 
   createJobViaCommand, 
   updateJobViaCommand,
@@ -124,7 +126,12 @@ export default function JobDetails() {
   const { id } = useParams();
   const navigate = useNavigate();
   const { user, profile } = useAuth();
+  const { categories } = useCategories();
   const [job, setJob] = useState<any>(null);
+  const matchedJobCategory = categories.find(
+    (c) => c.name.toLowerCase() === String(job?.category || "").toLowerCase()
+  );
+  const jobBomProfile = resolveCategoryBomProfile(job?.category, matchedJobCategory?.bomProfile);
   const [quotes, setQuotes] = useState<any[]>([]);
   const [tradespersonProfiles, setTradespersonProfiles] = useState<Record<string, any>>({});
   const [reviewSummaries, setReviewSummaries] = useState<Record<string, string>>({});
@@ -4856,6 +4863,9 @@ const libraries: any[] = ['places', 'geometry'];
                 {/* Direct Merchant AI BOM One-Click Ordering & Agreed Quote PDF (Full Width) */}
                 {quote.status === "accepted" && (
                   <div className="w-full flex flex-col gap-3 pt-2">
+                    {(jobBomProfile.profile !== "service_only" ||
+                      job.hasBOMOrder ||
+                      (Array.isArray(job.billOfMaterials) && job.billOfMaterials.length > 0)) && (
                     <div className="w-full p-4 rounded-2xl bg-gradient-to-br from-slate-900 via-slate-950 to-blue-950 text-white border border-white/20 shadow-md space-y-3.5 overflow-hidden">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                         <div className="flex items-start gap-3 min-w-0">
@@ -4864,42 +4874,42 @@ const libraries: any[] = ['places', 'geometry'];
                           </div>
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-2">
-                              <h4 className="text-xs sm:text-sm font-black text-white leading-tight">Direct Merchant AI BOM Ordering</h4>
-                              <span className="text-[9px] bg-amber-400 text-slate-950 font-black px-2 py-0.5 rounded-full uppercase shrink-0">
-                                TradeOS
+                              <h4 className="text-xs sm:text-sm font-black text-white leading-tight">{jobBomProfile.sectionTitle}</h4>
+                              <span className="text-[10px] text-amber-300 font-bold shrink-0">
+                                · {jobBomProfile.shortLabel}
                               </span>
                               {isLabourOnlyScope(quote.quoteScope) ? (
-                                <span className="text-[9px] bg-amber-500/20 text-amber-300 border border-amber-400/40 font-bold px-2 py-0.5 rounded-full uppercase shrink-0">
+                                <span className="text-[9px] bg-amber-500/20 text-amber-300 border border-amber-400/40 font-bold px-2 py-0.5 rounded-md uppercase shrink-0">
                                   Labour Only • Parts Extra
                                 </span>
                               ) : (
-                                <span className="text-[9px] bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 font-bold px-2 py-0.5 rounded-full uppercase shrink-0">
+                                <span className="text-[9px] bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 font-bold px-2 py-0.5 rounded-md uppercase shrink-0">
                                   All-Inclusive • Parts in Quote
                                 </span>
                               )}
                             </div>
                             <p className="text-[11px] text-slate-300 leading-snug mt-0.5">
                               {job.hasBOMOrder 
-                                ? `Ordered via ${job.bomMerchant || 'Merchant'} • Ref: ${job.bomPickupRef || 'Ready'}`
+                                ? `Ordered via ${job.bomMerchant || 'Merchant'} • Ref: ${job.bomPickupRef || 'Ready'}${Array.isArray(job.bomOrderIds) && job.bomOrderIds.length > 1 ? ` (${job.bomOrderIds.length} split orders)` : ""}`
                                 : isLabourOnlyScope(quote.quoteScope)
                                 ? (isHomeowner 
-                                    ? "Labour-only quote: You can order parts at direct Trade Discounts with 1-Click collection or van delivery." 
-                                    : "Labour-only quote: Client supplies parts. You can prepare the BOM basket for client approval or pickup.")
+                                    ? "Labour-only quote: Order direct with 2–3h merchant prep, self-collect, or generate a Showroom Visit Pass first." 
+                                    : "Labour-only quote: Client supplies parts. Prepare or spec-check the BOM basket for client approval or showroom visit.")
                                 : (isHomeowner
-                                    ? "All-Inclusive quote: Materials are covered under the agreed quote price. Tradesperson manages procurement."
-                                    : "All-Inclusive quote: 1-Click Trade Discount Basket (Screwfix / Travis Perkins / Toolstation) to save 1-2 hrs.")}
+                                    ? "All-Inclusive quote: Materials are covered under the agreed quote price. Review specs or create a Showroom Visit Pass for finishes."
+                                    : jobBomProfile.sectionSubtitle)}
                             </p>
                           </div>
                         </div>
 
                         <div className="shrink-0 self-start sm:self-auto pl-12 sm:pl-0">
                           {job.hasBOMOrder ? (
-                            <span className="inline-flex items-center text-[10px] font-black bg-emerald-500 text-slate-950 px-2.5 py-1 rounded-full whitespace-nowrap shadow-sm">
+                            <span className="inline-flex items-center text-[10px] font-black bg-emerald-500 text-slate-950 px-2.5 py-1 rounded-md whitespace-nowrap shadow-sm">
                               ✓ {formatBomStatusLabel(job.bomStatus)}
                             </span>
                           ) : (
-                            <span className="inline-flex items-center text-[10px] font-black text-amber-300 bg-amber-400/20 px-2.5 py-1 rounded-full border border-amber-400/30 whitespace-nowrap">
-                              Save 1-2 Hrs
+                            <span className="inline-flex items-center text-[10px] font-black text-amber-300 bg-amber-400/20 px-2.5 py-1 rounded-md border border-amber-400/30 whitespace-nowrap">
+                              2–3h Prep / Urgent
                             </span>
                           )}
                         </div>
@@ -4908,7 +4918,7 @@ const libraries: any[] = ['places', 'geometry'];
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2.5 border-t border-white/10 text-xs">
                         <div className="text-[11px] text-slate-300 flex items-center gap-1.5">
                           <span>Materials Estimate:</span>
-                          <strong className="text-amber-400 font-mono text-xs sm:text-sm">
+                          <strong className="text-amber-400 font-mono tabular-nums text-xs sm:text-sm">
                             £{Number(job.materialsCost || job.aiEstimatedMaterialsCost || quote.materialsCost || 85).toFixed(2)}
                           </strong>
                           <span className="text-emerald-400 text-[10px] font-semibold bg-emerald-950/40 px-1.5 py-0.5 rounded border border-emerald-500/20">
@@ -4923,17 +4933,20 @@ const libraries: any[] = ['places', 'geometry'];
                         >
                           <span>
                             {job.hasBOMOrder 
-                              ? "View Merchant Barcode & Status" 
+                              ? Array.isArray(job.bomOrderIds) && job.bomOrderIds.length > 1
+                                ? `View ${job.bomOrderIds.length} Orders, Passes & PINs`
+                                : "View Merchant Order, Pass & PIN"
                               : isLabourOnlyScope(quote.quoteScope) && isHomeowner
-                              ? "⚡ 1-Click Order Materials"
+                              ? jobBomProfile.actionButtonLabel
                               : isCompletePackageScope(quote.quoteScope) && isHomeowner
-                              ? "📦 View Material Specs & Parts"
-                              : "⚡ 1-Click Order Materials"}
+                              ? "📦 View Material Specs & Showroom Pass"
+                              : jobBomProfile.actionButtonLabel}
                           </span>
                           <Sparkles className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </div>
+                    )}
 
                     <button 
                       onClick={() => handleDownloadQuote(quote)}
@@ -7569,15 +7582,24 @@ const libraries: any[] = ['places', 'geometry'];
         quote={quotes.find(q => q.status === "accepted") || quotes[0]}
         propertyPassportSpecs={job.propertyPassportSpecs}
         onOrderCreated={(order) => {
-          setJob((prev: any) => ({
-            ...prev,
-            hasBOMOrder: true,
-            bomOrderId: order.id,
-            bomMerchant: order.selectedMerchant,
-            bomStatus: order.status,
-            bomPickupRef: order.pickupReferenceCode,
-            materialsCost: order.subtotalCost
-          }));
+          setJob((prev: any) => {
+            const existingIds: string[] = Array.isArray(prev?.bomOrderIds)
+              ? prev.bomOrderIds
+              : prev?.bomOrderId
+              ? [prev.bomOrderId]
+              : [];
+            const nextIds = Array.from(new Set([...existingIds, order.id]));
+            return {
+              ...prev,
+              hasBOMOrder: true,
+              bomOrderId: order.id,
+              bomOrderIds: nextIds,
+              bomMerchant: order.selectedMerchant,
+              bomStatus: order.status,
+              bomPickupRef: order.pickupReferenceCode,
+              materialsCost: order.subtotalCost
+            };
+          });
         }}
         onOrderStatusUpdated={(newStatus) => {
           setJob((prev: any) => (prev ? { ...prev, bomStatus: newStatus } : prev));

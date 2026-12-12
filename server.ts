@@ -309,6 +309,51 @@ import {
   updateBomOrderStatusCommand,
   syncBomOrderToPropertyPassportCommand,
 } from "./src/server/bomOrderLifecycle.ts";
+import {
+  executeUpdateBomDraftCommand,
+  executeTraderBomSpecCheckCommand,
+  executeCreateShowroomPassCommand,
+  executeRecordSelfPurchaseCommand,
+  executeConfirmMaterialsOnSiteCommand,
+} from "./src/server/bomCollaboration.ts";
+import {
+  getBomSettlementConfig,
+  saveBomSettlementConfigCommand,
+  createBomCheckoutSessionCommand,
+  fulfillBomOrderPaymentCommand,
+  publishJustInTimeCourierJob,
+  runPreStartSiteReadinessCheckCron,
+  executeSwitchToExpressCourierCommand,
+  executeFlagBomLineIssueCommand,
+  executeResolveBomLineDisputeCommand,
+  executeConfirmBomInspectionCommand,
+  runBomEscrowAutoReleaseCron,
+} from "./src/server/bomSettlementEngine.ts";
+import {
+  upsertTradeMerchantCommand,
+  listTradeMerchantsAdminCommand,
+  setTradeMerchantStatusCommand,
+  rankPartnerMerchantsForBom,
+  verifyMerchantMagicLinkToken,
+  getMagicLinkOrderContextCommand,
+  executeMerchantFulfillmentActionCommand,
+  executeRespondToSubstituteProposalCommand,
+  createMerchantStripeConnectLinkCommand,
+  listMerchantPortalOrdersCommand,
+} from "./src/server/merchantPartnerEngine.ts";
+import {
+  executeBroadcastBomRfqCommand,
+  listJobBomRfqsCommand,
+  getRfqMagicLinkContextCommand,
+  verifyRfqMagicLinkToken,
+  executeSubmitBomRfqQuoteCommand,
+  executeSelectBomRfqQuoteCommand,
+  executeRefreshBomRfqPriceCommand,
+  executeSetJobContingencyCapCommand,
+  executeCreateUrgentVariationBomCommand,
+  executeRespondUrgentVariationBomCommand,
+  executeRecordBomLeftoverCommand,
+} from "./src/server/bomPhase4Engine.ts";
 import { 
   startPublicJobCardsSync, 
   backfillPublicJobCards, 
@@ -1426,6 +1471,20 @@ const startBackgroundSchedulers = () => {
   cron.schedule("30 7 * * *", async () => {
     await runWithSchedulerLease("platform_diagnostics_daily", 180000, async () => runPlatformDiagnosticsDailyCron());
   });
+
+  // 17. Hourly (minute 05): Supply Network Phase 2 — 24-Hour Pre-Start Site Readiness Check
+  cron.schedule("5 * * * *", async () => {
+    await runWithSchedulerLease("bom_site_readiness", 120000, async () =>
+      runPreStartSiteReadinessCheckCron(db)
+    );
+  });
+
+  // 18. Hourly (minute 35): Supply Network Phase 2/3 — 24-Hour Inspection Window Auto-Release & Partner Payouts
+  cron.schedule("35 * * * *", async () => {
+    await runWithSchedulerLease("bom_escrow_auto_release", 120000, async () =>
+      runBomEscrowAutoReleaseCron(db, new Date(), process.env.STRIPE_SECRET_KEY ? getStripe() : null)
+    );
+  });
 };
 
 const getFirebaseMessagingClient = () => {
@@ -2250,6 +2309,40 @@ async function startServerInternal() {
             });
           });
           return res.status(200).json({ received: true, status: "site_visit_invoice_paid" });
+        }
+
+        // Supply Network Phase 2: Real Stripe Checkout BOM Escrow Funding & Upgrade Delta Fulfillment
+        if (db && session.metadata?.type === "bom_order_payment" && session.metadata?.orderId) {
+          const bomOrderId = String(session.metadata.orderId).trim();
+          const paymentKind =
+            session.metadata.paymentKind === "upgrade_delta" ? "upgrade_delta" : "order_full";
+          const amountPaidPence = Number(session.amount_total || session.metadata.amountPence || 0);
+          await fulfillBomOrderPaymentCommand({
+            db,
+            orderId: bomOrderId,
+            sessionId: session.id,
+            amountPaidPence,
+            paymentIntentId: typeof session.payment_intent === "string" ? session.payment_intent : "",
+            eventId: event.id,
+            paymentKind,
+            payerUid: session.metadata.payerUid || undefined,
+            payerRole: session.metadata.payerRole || undefined,
+            vatInvoiceRecipientName: session.metadata.vatInvoiceRecipientName || undefined,
+          });
+          await db.runTransaction(async (tx: any) => {
+            const claimSnap = await tx.get(eventRef);
+            const claimData = claimSnap.data() || {};
+            if (!ownsStripeWebhookClaim(claimData, claimToken)) {
+              throw new Error("Webhook claim lost before BOM order payment completion.");
+            }
+            tx.update(eventRef, {
+              status: "completed",
+              bomOrderId,
+              bomPaymentKind: paymentKind,
+              claimToken: admin.firestore.FieldValue.delete(),
+            });
+          });
+          return res.status(200).json({ received: true, status: "bom_order_paid" });
         }
 
         // Checkout fulfillment must be backed by the exact server-created intent.
@@ -9705,6 +9798,806 @@ async function startServerInternal() {
     }
   });
 
+  // Supply Network Phase 1: Collaborative BOM Draft Update (Homeowner or Trader)
+  app.post("/api/jobs/:jobId/bom/draft-update", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeUpdateBomDraftCommand({
+        db,
+        identity,
+        jobId: req.params.jobId,
+        payload: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("BOM Draft Update Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Supply Network Phase 1: Tradesperson 1-Tap Technical Compatibility Spec-Check
+  app.post("/api/jobs/:jobId/bom/spec-check", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeTraderBomSpecCheckCommand({
+        db,
+        identity,
+        jobId: req.params.jobId,
+        payload: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("BOM Spec Check Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Supply Network Phase 1: Digital Showroom / Branch Visit Pass (Hold Order Before Paying)
+  app.post("/api/jobs/:jobId/bom/showroom-pass", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const passOrder = await executeCreateShowroomPassCommand({
+        db,
+        identity,
+        jobId: req.params.jobId,
+        payload: req.body || {},
+      });
+      res.status(201).json({ success: true, order: passOrder });
+    } catch (error: any) {
+      console.error("BOM Showroom Pass Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Supply Network Phase 1: Record Homeowner In-Store Self-Purchase + Receipt Sync
+  app.post("/api/bom/orders/:orderId/self-purchase", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeRecordSelfPurchaseCommand({
+        db,
+        identity,
+        orderId: req.params.orderId,
+        payload: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("BOM Self-Purchase Recording Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Supply Network Phase 1: 2-Step Handover — Confirm Materials Are Safely On Site
+  app.post("/api/bom/orders/:orderId/confirm-on-site", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeConfirmMaterialsOnSiteCommand({
+        db,
+        identity,
+        orderId: req.params.orderId,
+        payload: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("BOM On-Site Confirmation Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Supply Network Phase 2: Real Stripe Checkout Session for BOM Escrow Funding & Upgrade Delta
+  app.post("/api/bom/orders/:orderId/checkout-session", requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const stripe = getStripe();
+      const result = await createBomCheckoutSessionCommand({
+        db,
+        stripeClient: stripe,
+        identity,
+        orderId: req.params.orderId,
+        originUrl: getAuthoritativeAppUrl(),
+        payload: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("BOM Stripe Checkout Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Supply Network Phase 2: Manual/Retry Just-in-Time Category 84 Courier Publication (when order is ready_for_pickup)
+  app.post("/api/bom/orders/:orderId/publish-courier", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const orderSnap = await db.collection("bom_orders").doc(String(req.params.orderId || "").trim()).get();
+      if (!orderSnap.exists) throw new NotFoundError("BOM order not found.");
+      const orderData = orderSnap.data() || {};
+      const isParticipant =
+        identity.uid === orderData.homeownerId || identity.uid === orderData.tradespersonId;
+      const isAdmin = identity.accountType === "admin" || (identity as any).isAdmin === true;
+      if (!isAdmin && !isParticipant) {
+        throw new ForbiddenError("Only participants of this materials order can publish courier dispatch.");
+      }
+      const result = await publishJustInTimeCourierJob({
+        db,
+        orderId: req.params.orderId,
+        actorUid: identity.uid,
+        bayReference: typeof req.body?.bayReference === "string" ? req.body.bayReference.slice(0, 120) : undefined,
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("BOM Publish Courier Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Supply Network Phase 2: 1-Tap Switch Uncollected Self-Collect Order to Express Category 84 Courier
+  app.post("/api/bom/orders/:orderId/switch-to-express-courier", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeSwitchToExpressCourierCommand({
+        db,
+        identity,
+        orderId: req.params.orderId,
+        payload: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("BOM Switch to Express Courier Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Supply Network Phase 2: Buyer 1-Tap "All Good — Release Merchant Funds"
+  app.post("/api/bom/orders/:orderId/confirm-inspection", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeConfirmBomInspectionCommand({
+        db,
+        identity,
+        orderId: req.params.orderId,
+        stripeClient: process.env.STRIPE_SECRET_KEY ? getStripe() : null,
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("BOM Confirm Inspection Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Supply Network Phase 2: Flag a Fair Line-Item Issue (Partial Hold Only — Undisputed Funds Unaffected)
+  app.post("/api/bom/orders/:orderId/line-disputes", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeFlagBomLineIssueCommand({
+        db,
+        identity,
+        orderId: req.params.orderId,
+        payload: req.body || {},
+      });
+      res.status(201).json(result);
+    } catch (error: any) {
+      console.error("BOM Flag Line-Item Issue Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Supply Network Phase 2: List Line-Item Disputes for a BOM Order (participant/admin scoped)
+  app.get("/api/bom/orders/:orderId/line-disputes", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const cleanOrderId = String(req.params.orderId || "").trim();
+      const orderSnap = await db.collection("bom_orders").doc(cleanOrderId).get();
+      if (!orderSnap.exists) throw new NotFoundError("BOM order not found.");
+      const orderData = orderSnap.data() || {};
+      const isParticipant =
+        identity.uid === orderData.homeownerId || identity.uid === orderData.tradespersonId;
+      const isAdmin = identity.accountType === "admin" || (identity as any).isAdmin === true;
+      if (!isAdmin && !isParticipant) {
+        throw new ForbiddenError("Only participants of this materials order can view its line disputes.");
+      }
+      const disputesSnap = await db
+        .collection("bom_line_disputes")
+        .where("orderId", "==", cleanOrderId)
+        .limit(50)
+        .get();
+      const disputes = disputesSnap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a: any, b: any) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+      res.status(200).json({ success: true, disputes });
+    } catch (error: any) {
+      console.error("BOM List Line Disputes Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Supply Network Phase 2: Resolve BOM Line-Item Dispute (Refund Without Return / Free Replacement / Dismiss & Release)
+  app.post("/api/bom/line-disputes/:disputeId/resolve", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeResolveBomLineDisputeCommand({
+        db,
+        identity,
+        disputeId: req.params.disputeId,
+        payload: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("BOM Resolve Line Dispute Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Supply Network Phase 2: Admin BOM Settlement Policy (Micro-Dispute Threshold, 24h Inspection & Readiness Config)
+  app.get("/api/admin/bom/settlement-config", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const isAdmin = identity.accountType === "admin" || (identity as any).isAdmin === true;
+      if (!isAdmin) throw new ForbiddenError("Admin access required.");
+      const config = await getBomSettlementConfig(db);
+      res.status(200).json({ success: true, config });
+    } catch (error: any) {
+      console.error("BOM Settlement Config Fetch Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  app.post("/api/admin/bom/settlement-config", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const config = await saveBomSettlementConfigCommand({
+        db,
+        identity,
+        payload: req.body || {},
+      });
+      res.status(200).json({ success: true, config });
+    } catch (error: any) {
+      console.error("BOM Settlement Config Save Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // ============================================================================
+  // Supply Network Phase 3: Partner Merchant Directory, Ranking, Magic-Link & Portal
+  // ============================================================================
+
+  // Ranked Active Partner Merchants for BOM Comparison (strictly sanitized public-safe payload)
+  app.post("/api/bom/partner-merchants", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const body = req.body || {};
+      const merchants = await rankPartnerMerchantsForBom({
+        db,
+        postcode: typeof body.postcode === "string" ? body.postcode : null,
+        lat: typeof body.lat === "number" ? body.lat : null,
+        lng: typeof body.lng === "number" ? body.lng : null,
+        category: typeof body.category === "string" ? body.category : null,
+        bomProfile: typeof body.bomProfile === "string" ? body.bomProfile : null,
+        items: Array.isArray(body.items) ? body.items : [],
+      });
+      res.status(200).json({ success: true, merchants });
+    } catch (error: any) {
+      console.error("Ranked Partner Merchants Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  app.get("/api/bom/partner-merchants", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const merchants = await rankPartnerMerchantsForBom({
+        db,
+        postcode: typeof req.query.postcode === "string" ? req.query.postcode : null,
+        category: typeof req.query.category === "string" ? req.query.category : null,
+        bomProfile: typeof req.query.bomProfile === "string" ? req.query.bomProfile : null,
+        items: [],
+      });
+      res.status(200).json({ success: true, merchants });
+    } catch (error: any) {
+      console.error("Ranked Partner Merchants GET Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // 1-Tap Trader/Homeowner Response to Merchant Substitute SKU Proposal
+  app.post("/api/bom/orders/:orderId/substitute-response", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeRespondToSubstituteProposalCommand({
+        db,
+        identity,
+        orderId: req.params.orderId,
+        payload: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("BOM Substitute Response Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Merchant Counter Portal Dashboard (URGENT PRIORITY pinned top + stats + payouts)
+  app.get("/api/merchant/portal", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const dashboard = await listMerchantPortalOrdersCommand({ db, identity });
+      res.status(200).json({ success: true, ...dashboard });
+    } catch (error: any) {
+      console.error("Merchant Portal Dashboard Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Self-Service Local Partner Merchant Registration (enters pending_verification)
+  app.post("/api/merchant/register", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const merchant = await upsertTradeMerchantCommand({
+        db,
+        identity,
+        payload: req.body || {},
+        mode: "self_register",
+      });
+      res.status(201).json({ success: true, merchant });
+    } catch (error: any) {
+      console.error("Merchant Registration Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Partner Merchant Stripe Connect Express Onboarding
+  app.post("/api/merchant/connect-onboarding", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await createMerchantStripeConnectLinkCommand({
+        db,
+        identity,
+        stripeClient: process.env.STRIPE_SECRET_KEY ? getStripe() : null,
+        merchantId: typeof req.body?.merchantId === "string" ? req.body.merchantId : undefined,
+        originUrl: getAuthoritativeAppUrl(),
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("Merchant Connect Onboarding Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Authenticated Merchant Counter 1-Tap Fulfillment Actions
+  app.post("/api/merchant/orders/:orderId/action", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const isAdmin = identity.accountType === "admin" || (identity as any).isAdmin === true;
+      const result = await executeMerchantFulfillmentActionCommand({
+        db,
+        actor: {
+          via: "portal_auth",
+          uid: identity.uid,
+          isAdmin,
+        },
+        orderId: req.params.orderId,
+        payload: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("Merchant Order Action Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Zero-Friction Magic-Link Fulfillment (HMAC-SHA256 Token Verified, Single-Order Scoped)
+  app.get("/api/merchant/magic/:token", generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const context = await getMagicLinkOrderContextCommand({
+        db,
+        rawToken: req.params.token,
+      });
+      res.status(200).json(context);
+    } catch (error: any) {
+      console.error("Merchant Magic Link Fetch Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  app.post("/api/merchant/magic/:token/action", generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const verified = await verifyMerchantMagicLinkToken({
+        db,
+        rawToken: req.params.token,
+      });
+      const result = await executeMerchantFulfillmentActionCommand({
+        db,
+        actor: {
+          via: "magic_link",
+          uid: `magic:${verified.tokenId}`,
+          merchantId: verified.merchantId,
+          tokenId: verified.tokenId,
+        },
+        orderId: verified.orderId,
+        payload: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("Merchant Magic Link Action Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Admin Partner Merchant Directory CRUD & Verification
+  app.get("/api/admin/merchants", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const merchants = await listTradeMerchantsAdminCommand({ db, identity });
+      res.status(200).json({ success: true, merchants });
+    } catch (error: any) {
+      console.error("Admin List Merchants Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  app.post("/api/admin/merchants", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const merchant = await upsertTradeMerchantCommand({
+        db,
+        identity,
+        payload: req.body || {},
+        mode: "admin",
+      });
+      res.status(200).json({ success: true, merchant });
+    } catch (error: any) {
+      console.error("Admin Upsert Merchant Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  app.patch("/api/admin/merchants/:merchantId/status", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const merchant = await setTradeMerchantStatusCommand({
+        db,
+        identity,
+        merchantId: req.params.merchantId,
+        payload: req.body || {},
+      });
+      res.status(200).json({ success: true, merchant });
+    } catch (error: any) {
+      console.error("Admin Merchant Status Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // ============================================================================
+  // Supply Network Phase 4: 1-Tap Local Auto-RFQ, Urgent Variations & Leftovers
+  // ============================================================================
+
+  // Broadcast 1-Tap Local Auto-RFQ to Top 3 Nearby Partner Merchants (15m Quote Window)
+  app.post("/api/jobs/:jobId/bom/rfq", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeBroadcastBomRfqCommand({
+        db,
+        identity,
+        jobId: req.params.jobId,
+        payload: req.body || {},
+        originUrl: getAuthoritativeAppUrl(),
+      });
+      res.status(201).json(result);
+    } catch (error: any) {
+      console.error("Broadcast BOM Auto-RFQ Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // List Job BOM RFQs & Live Merchant Quotes
+  app.get("/api/jobs/:jobId/bom/rfqs", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const rfqs = await listJobBomRfqsCommand({
+        db,
+        identity,
+        jobId: req.params.jobId,
+      });
+      res.status(200).json({ success: true, rfqs });
+    } catch (error: any) {
+      console.error("List Job BOM RFQs Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Authenticated Merchant Portal Live RFQ Quote Submission
+  app.post("/api/bom/rfqs/:rfqId/quotes", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const isAdmin = identity.accountType === "admin" || (identity as any).isAdmin === true;
+      const result = await executeSubmitBomRfqQuoteCommand({
+        db,
+        actor: {
+          via: "portal_auth",
+          uid: identity.uid,
+          merchantId: typeof req.body?.merchantId === "string" ? req.body.merchantId : null,
+          isAdmin,
+        },
+        rfqId: req.params.rfqId,
+        payload: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("Submit BOM RFQ Quote Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Select Winning Live Merchant Quote -> Creates Authoritative BOM Order
+  app.post("/api/bom/rfqs/:rfqId/quotes/:quoteId/select", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeSelectBomRfqQuoteCommand({
+        db,
+        identity,
+        rfqId: req.params.rfqId,
+        quoteId: req.params.quoteId,
+        payload: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("Select BOM RFQ Quote Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // 1-Tap Refresh Expired RFQ Quote Price
+  app.post("/api/bom/rfqs/:rfqId/quotes/:quoteId/refresh", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeRefreshBomRfqPriceCommand({
+        db,
+        identity,
+        rfqId: req.params.rfqId,
+        quoteId: req.params.quoteId,
+        originUrl: getAuthoritativeAppUrl(),
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("Refresh BOM RFQ Quote Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Zero-Login Merchant RFQ Magic-Link Context & Quote Submission (HMAC-SHA256 Verified)
+  app.get("/api/merchant/rfq-magic/:token", generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const ctx = await getRfqMagicLinkContextCommand({
+        db,
+        rawToken: req.params.token,
+      });
+      res.status(200).json(ctx);
+    } catch (error: any) {
+      console.error("Merchant RFQ Magic Link GET Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  app.post("/api/merchant/rfq-magic/:token/quote", generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const verified = await verifyRfqMagicLinkToken({
+        db,
+        rawToken: req.params.token,
+      });
+      const result = await executeSubmitBomRfqQuoteCommand({
+        db,
+        actor: {
+          via: "magic_link",
+          uid: `rfq_magic:${verified.tokenId}`,
+          merchantId: verified.merchantId,
+        },
+        rfqId: verified.rfqId,
+        payload: {
+          ...(req.body || {}),
+          merchantId: verified.merchantId,
+        },
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("Merchant RFQ Magic Link Quote Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Homeowner Pre-Authorized Mid-Job Contingency Cap Configuration
+  app.post("/api/jobs/:jobId/bom/contingency-cap", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeSetJobContingencyCapCommand({
+        db,
+        identity,
+        jobId: req.params.jobId,
+        payload: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("Set BOM Contingency Cap Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Mid-Job Urgent Variation Fast-Track Add-On BOM
+  app.post("/api/jobs/:jobId/bom/urgent-variation", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeCreateUrgentVariationBomCommand({
+        db,
+        identity,
+        jobId: req.params.jobId,
+        payload: req.body || {},
+      });
+      res.status(201).json(result);
+    } catch (error: any) {
+      console.error("Create Urgent Variation BOM Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Homeowner 1-Tap Approve/Decline Over-Cap Mid-Job Variation BOM
+  app.post("/api/jobs/:jobId/bom/urgent-variation/respond", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeRespondUrgentVariationBomCommand({
+        db,
+        identity,
+        jobId: req.params.jobId,
+        payload: req.body || {},
+      });
+      res.status(200).json(result);
+    } catch (error: any) {
+      console.error("Respond Urgent Variation BOM Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
+  // Post-Job Leftover Materials Tracking (Return for Credit vs Stored as Spare in Property Passport)
+  app.post("/api/bom/orders/:orderId/leftovers", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new BadRequestError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const result = await executeRecordBomLeftoverCommand({
+        db,
+        identity,
+        orderId: req.params.orderId,
+        payload: req.body || {},
+      });
+      res.status(201).json(result);
+    } catch (error: any) {
+      console.error("Record BOM Leftover Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
   // Server-Authoritative Recurring Service Contract Proposal (Phase B10)
   app.post("/api/recurring-schedules", requireAuth, async (req, res) => {
     try {
@@ -11793,6 +12686,18 @@ Limit your response to just the text of the tip. Do not use quotes.`;
             runPlatformDiagnosticsDailyCron()
           );
           break;
+        case "bom-site-readiness":
+          canonicalJob = "bom_site_readiness";
+          outcome = await runWithSchedulerLease("bom_site_readiness", 120000, async () =>
+            runPreStartSiteReadinessCheckCron(db)
+          );
+          break;
+        case "bom-escrow-release":
+          canonicalJob = "bom_escrow_auto_release";
+          outcome = await runWithSchedulerLease("bom_escrow_auto_release", 120000, async () =>
+            runBomEscrowAutoReleaseCron(db, new Date(), process.env.STRIPE_SECRET_KEY ? getStripe() : null)
+          );
+          break;
         default:
           return res.status(404).json({ error: `Unknown cron job '${jobName}'` });
       }
@@ -11836,6 +12741,8 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         "demand-surge-weather",
         "trader-churn-daily",
         "platform-diagnostics-daily",
+        "bom-site-readiness",
+        "bom-escrow-release",
       ];
       if (!db) {
         return res.json({

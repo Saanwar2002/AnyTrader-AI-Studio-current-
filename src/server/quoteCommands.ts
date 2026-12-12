@@ -32,6 +32,7 @@ import {
 import { normalizeQuoteScope } from "../lib/marketplaceContracts.ts";
 import { dispatchAuthoritativeFcmPush } from "./notificationEngine.ts";
 import { enqueueWhatsAppFallback } from "./whatsappNotificationEngine.ts";
+import { syncCourierJobLifecycleToBomOrder } from "./bomSettlementEngine.ts";
 
 const INHERITED_SERVER_OWNED_KEYS = new Set(SERVER_OWNED_PROTECTED_KEYS);
 INHERITED_SERVER_OWNED_KEYS.delete("amount");
@@ -2031,6 +2032,12 @@ export async function executeQuoteCommand(
       ...(commandType === "AcceptQuote" ? { verificationPin: resultingQuoteDoc?.verificationPin } : {}),
       isConfirmedByTradesperson: resultingQuoteDoc?.isConfirmedByTradesperson ?? jobData?.isConfirmedByTradesperson ?? false,
       jobTitle: String(jobData?.title || "your job"),
+      ...(jobData?.isBOMDeliveryJob && jobData?.bomOrderId
+        ? {
+            isBOMDeliveryJob: true,
+            bomOrderId: String(jobData.bomOrderId),
+          }
+        : {}),
       ...(commandType === "AcceptQuote" ? { rejectedCompetingQuotes } : {}),
       quote: resultingQuoteDoc,
       wasReplayed: false,
@@ -2086,6 +2093,33 @@ export async function executeQuoteCommand(
       undefined,
       db
     );
+
+    // Phase 2 Supply Network: 2-way live sync when a Category 84 courier accepts a BOM delivery job
+    if (
+      commandType === "AcceptQuote" &&
+      (transactionResult as any).isBOMDeliveryJob &&
+      (transactionResult as any).bomOrderId
+    ) {
+      try {
+        await syncCourierJobLifecycleToBomOrder({
+          db,
+          courierJobData: {
+            isBOMDeliveryJob: true,
+            bomOrderId: (transactionResult as any).bomOrderId,
+          },
+          courierJobId: jobId,
+          eventType: "driver_assigned",
+          driverUid: transactionResult.acceptedTradespersonId,
+          driverName:
+            transactionResult.quote?.tradespersonName ||
+            transactionResult.quote?.traderName ||
+            transactionResult.quote?.businessName ||
+            "Assigned Courier",
+        });
+      } catch (bomSyncErr) {
+        console.warn("[QuoteCommands] Non-blocking BOM courier driver_assigned sync failed:", bomSyncErr);
+      }
+    }
 
     // Server-authoritative notification dispatch (In-App + FCM Push + Delayed WhatsApp Fallback)
     try {

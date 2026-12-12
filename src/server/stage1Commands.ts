@@ -25,7 +25,10 @@ import {
 import {
   computeBomFinancialTotals,
   computeItemsSubtotal,
+  computeMerchantPrepWindow,
+  detectBulkyBomItems,
   isBasketTotalConsistentWithItems,
+  normalizeBomFulfillmentType,
   roundGbp,
 } from "../lib/bomMaterialsHelpers.ts";
 
@@ -483,6 +486,8 @@ const CREATE_BOM_ORDER_SCHEMA = z.object({
   propertyId: z.string().regex(SAFE_ID_REGEX).optional(),
   items: z.array(BOM_ITEM_SCHEMA).min(1, "At least one material item is required").max(100),
   selectedMerchant: z.object({
+    merchantId: z.string().regex(SAFE_ID_REGEX, "Invalid merchantId").optional(),
+    isPartnerMerchant: z.boolean().optional(),
     brand: z.string().min(1).max(80),
     merchantName: z.string().min(1).max(140),
     branchAddress: z.string().max(250).optional().default(""),
@@ -494,7 +499,20 @@ const CREATE_BOM_ORDER_SCHEMA = z.object({
       })
       .optional(),
   }),
-  fulfillmentType: z.enum(["click_and_collect", "courier_dispatch"]),
+  fulfillmentType: z.enum([
+    "click_and_collect",
+    "homeowner_collect",
+    "trader_collect",
+    "courier_dispatch",
+    "merchant_fleet",
+  ]),
+  prepUrgency: z.enum(["standard", "urgent"]).optional().default("standard"),
+  urgentReason: z.string().max(240).optional(),
+  phaseLabel: z.string().max(120).optional(),
+  neededByDate: z.string().max(40).optional(),
+  authorizedCollectorName: z.string().max(120).optional(),
+  authorizedCollectorRole: z.enum(["homeowner", "tradesperson", "delegate"]).optional(),
+  collectorDelegateName: z.string().max(120).optional(),
   courierDetails: z
     .object({
       pickupAddress: z.string().max(300).optional(),
@@ -615,6 +633,16 @@ export async function executeCreateBomOrderCommand(options: {
         );
       }
 
+      // Enforce collaborative 2-way technical spec-check before ordering edited BOMs
+      const bomApproval = String(jobData.bomApprovalStatus || "").trim().toLowerCase();
+      if (!isAdmin && (bomApproval === "trader_spec_check" || bomApproval === "changes_requested")) {
+        throw new ConflictError(
+          bomApproval === "trader_spec_check"
+            ? "Homeowner edits are awaiting tradesperson technical spec approval before ordering."
+            : "Incompatible material items were flagged by the tradesperson. Please resolve them before ordering."
+        );
+      }
+
       authoritativeHomeownerId = jobHomeowner || authoritativeHomeownerId;
       // Preserve true assigned tradesperson even when homeowner places a labour-only BOM order
       authoritativeTraderId = jobTrader || identity.uid;
@@ -648,19 +676,92 @@ export async function executeCreateBomOrderCommand(options: {
       }
     }
 
-    // 2. Build authoritative BOM order payload with cryptographic codes
+    // Optional Phase 3 Partner Merchant lookup (server-authoritative SLA & owner linking)
+    let linkedMerchantId: string | null = null;
+    let linkedMerchantOwnerUid: string | null = null;
+    let linkedMerchantCommissionRate: number | null = null;
+    let linkedMerchantData: Record<string, any> | null = null;
+    if (input.selectedMerchant.merchantId) {
+      const mSnap = await tx.get(
+        db.collection("trade_merchants").doc(input.selectedMerchant.merchantId)
+      );
+      if (mSnap.exists) {
+        const mData = mSnap.data() || {};
+        if (mData.status === "active") {
+          linkedMerchantId = input.selectedMerchant.merchantId;
+          linkedMerchantOwnerUid = mData.ownerUid || null;
+          linkedMerchantCommissionRate =
+            typeof mData.commissionRate === "number" ? mData.commissionRate : 0.04;
+          linkedMerchantData = mData;
+        }
+      }
+    }
+
+    // 2. Build authoritative BOM order payload with cryptographic codes & realistic 2-3h merchant prep SLA
     const orderId = `bom_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
     const brandCode =
       input.selectedMerchant.brand.replace(/[^a-zA-Z0-9]/g, "").slice(0, 3).toUpperCase() || "TRD";
     const pickupReferenceCode = `AT-${brandCode}-${crypto.randomInt(100000, 1000000)}`;
+    const handoverPin = String(crypto.randomInt(100000, 1000000));
     const vatInvoiceNumber = `VAT-BOM-${new Date().getFullYear()}-${crypto.randomInt(10000, 100000)}`;
-    const nowIso = new Date().toISOString();
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString();
     const todayDate = nowIso.split("T")[0];
-    const status = input.fulfillmentType === "click_and_collect" ? "ready_for_pickup" : "ordered";
+    const normalizedFulfillment = normalizeBomFulfillmentType(input.fulfillmentType);
+
+    // Phase 1/3 Merchant Prep SLA: NEVER falsely mark Click & Collect instantly ready!
+    // Give the merchant their configured standard prep window (default 2-3h) or Urgent Priority Prep (30-60m).
+    const status = "ordered";
+    const basePrepWindow = computeMerchantPrepWindow(input.prepUrgency || "standard", nowDate);
+    const customMin =
+      linkedMerchantData && (input.prepUrgency || "standard") === "standard"
+        ? Number(linkedMerchantData.prepWindowMinMinutes || basePrepWindow.prepWindowMinMinutes)
+        : basePrepWindow.prepWindowMinMinutes;
+    const customMax =
+      linkedMerchantData
+        ? (input.prepUrgency || "standard") === "urgent"
+          ? Number(linkedMerchantData.urgentPrepMaxMinutes || basePrepWindow.prepWindowMaxMinutes)
+          : Number(linkedMerchantData.prepWindowMaxMinutes || basePrepWindow.prepWindowMaxMinutes)
+        : basePrepWindow.prepWindowMaxMinutes;
+    const prepWindow = {
+      ...basePrepWindow,
+      prepWindowMinMinutes: customMin,
+      prepWindowMaxMinutes: customMax,
+      estimatedReadyByIso: new Date(nowDate.getTime() + customMax * 60 * 1000).toISOString(),
+    };
+    const bulkyLoadAdvisory = detectBulkyBomItems(input.items);
+
+    const existingOrderIds: string[] = Array.isArray(jobData?.bomOrderIds)
+      ? jobData.bomOrderIds
+      : jobData?.bomOrderId
+      ? [jobData.bomOrderId]
+      : [];
+    const orderSequence = existingOrderIds.length + 1;
+    const phaseLabel =
+      input.phaseLabel?.trim() ||
+      (orderSequence === 1 ? "Phase 1 — Core Materials Order" : `Phase ${orderSequence} — Split Materials Order`);
+
+    const resolvedCollectorRole =
+      input.authorizedCollectorRole ||
+      (normalizedFulfillment === "homeowner_collect"
+        ? "homeowner"
+        : normalizedFulfillment === "trader_collect"
+        ? "tradesperson"
+        : identity.uid === authoritativeHomeownerId
+        ? "homeowner"
+        : "tradesperson");
+    const resolvedCollectorName =
+      input.collectorDelegateName?.trim() ||
+      input.authorizedCollectorName?.trim() ||
+      (resolvedCollectorRole === "homeowner"
+        ? (input.homeownerName || "Homeowner").slice(0, 120)
+        : authoritativeTraderName);
 
     const sanitizedCourierDetails = input.courierDetails
       ? {
           ...input.courierDetails,
+          dispatchHoldState:
+            normalizedFulfillment === "courier_dispatch" ? "held_until_ready" : undefined,
           status: "unassigned",
         }
       : null;
@@ -745,21 +846,51 @@ export async function executeCreateBomOrderCommand(options: {
           ? "tradesperson"
           : "admin",
       propertyId: authoritativePropertyId,
+      orderSequence,
+      phaseLabel,
+      neededByDate: input.neededByDate || null,
       items: input.items,
       itemCount: input.items.length,
       selectedMerchant: input.selectedMerchant.merchantName,
       merchantBranch: input.selectedMerchant.branchAddress || "",
+      merchantId: linkedMerchantId,
+      merchantOwnerUid: linkedMerchantOwnerUid,
+      merchantCommissionRate: linkedMerchantCommissionRate,
+      isPartnerMerchant: Boolean(linkedMerchantId),
       subtotalCost,
       tradeDiscountAmount,
       vatAmount,
       totalAmount,
       affiliateCommissionEarned,
-      fulfillmentType: input.fulfillmentType,
+      fulfillmentType: normalizedFulfillment,
+      authorizedCollectorRole: resolvedCollectorRole,
+      authorizedCollectorName: resolvedCollectorName,
+      collectorDelegateName: input.collectorDelegateName?.trim() || null,
+      handoverPin,
       pickupReferenceCode,
       pickupBarcode: pickupReferenceCode,
+      prepUrgency: prepWindow.prepUrgency,
+      urgentReason: input.urgentReason?.trim() || null,
+      urgentMerchantAlertQueued: prepWindow.prepUrgency === "urgent",
+      prepWindowMinMinutes: prepWindow.prepWindowMinMinutes,
+      prepWindowMaxMinutes: prepWindow.prepWindowMaxMinutes,
+      estimatedReadyByIso: prepWindow.estimatedReadyByIso,
+      prepWindowLabel: prepWindow.prepWindowLabel,
+      doNotTravelUntilReady: true,
+      doNotTravelNotice: prepWindow.doNotTravelNotice,
+      bulkyLoadAdvisory,
+      onSiteConfirmed: false,
       courierDetails: sanitizedCourierDetails,
       vatInvoiceNumber,
       paymentSource: input.paymentSource,
+      bomOrderPaid: false,
+      escrowStatus: "unfunded",
+      settlementStatus: "awaiting_payment",
+      heldAmountGbp: 0,
+      releasedAmountGbp: 0,
+      refundedAmountGbp: 0,
+      openDisputeCount: 0,
+      hasCatastrophicHold: false,
       status,
       statusHistory: [
         {
@@ -767,6 +898,10 @@ export async function executeCreateBomOrderCommand(options: {
           to: status,
           actorUid: identity.uid,
           at: nowIso,
+          note:
+            prepWindow.prepUrgency === "urgent"
+              ? `URGENT PRIORITY order dispatched to ${input.selectedMerchant.merchantName} (30–60 min target)`
+              : `Order dispatched to ${input.selectedMerchant.merchantName} (standard 2–3h prep window)`,
         },
       ],
       propertyPassportSynced,
@@ -782,20 +917,29 @@ export async function executeCreateBomOrderCommand(options: {
     });
 
     if (jobRef) {
+      const nextOrderIds = Array.from(new Set([...existingOrderIds, orderId]));
+      const prevSubtotal = Number(jobData?.bomOrderSubtotal || 0);
+      const accumulatedSubtotal =
+        orderSequence > 1 && prevSubtotal > 0
+          ? roundGbp(prevSubtotal + subtotalCost)
+          : subtotalCost;
       tx.update(jobRef, {
-        materialsCost: subtotalCost,
-        bomOrderSubtotal: subtotalCost,
-        bomOrderTotal: subtotalCost,
+        materialsCost: accumulatedSubtotal,
+        bomOrderSubtotal: accumulatedSubtotal,
+        bomOrderTotal: accumulatedSubtotal,
         hasBOMOrder: true,
         bomOrderId: orderId,
+        bomOrderIds: nextOrderIds,
         bomMerchant: input.selectedMerchant.merchantName,
         bomStatus: status,
         bomPickupRef: pickupReferenceCode,
+        bomPrepUrgency: prepWindow.prepUrgency,
+        bomEstimatedReadyByIso: prepWindow.estimatedReadyByIso,
         updatedAt: nowIso,
       });
     }
 
-    // Notify counterparty on BOM order placement
+    // Notify counterparty on BOM order placement with clear prep lead-time / urgent notice
     const counterpartyUid =
       identity.uid === authoritativeTraderId
         ? authoritativeHomeownerId
@@ -804,12 +948,33 @@ export async function executeCreateBomOrderCommand(options: {
         : null;
     if (counterpartyUid && counterpartyUid !== identity.uid) {
       const notifRef = db.collection("notifications").doc();
+      const urgentPrefix = prepWindow.prepUrgency === "urgent" ? "URGENT PRIORITY: " : "";
       tx.set(notifRef, {
         userId: counterpartyUid,
-        title: "Materials Order Placed",
-        message: `A TradeOS materials order (${input.items.length} parts, ref ${pickupReferenceCode}) was placed via ${input.selectedMerchant.merchantName}.`,
+        title:
+          prepWindow.prepUrgency === "urgent"
+            ? "Urgent Materials Order Sent to Merchant"
+            : "Materials Order Sent to Merchant (2–3h Prep)",
+        message: `${urgentPrefix}${phaseLabel} (${input.items.length} parts, ref ${pickupReferenceCode}) sent to ${input.selectedMerchant.merchantName}. ${prepWindow.doNotTravelNotice}`,
         type: "status",
         link: input.jobId ? `/job/${input.jobId}` : "/trade-jobs",
+        read: false,
+        createdAt: nowIso,
+      });
+    }
+
+    if (linkedMerchantOwnerUid && linkedMerchantOwnerUid !== identity.uid) {
+      const mNotifRef = db.collection("notifications").doc();
+      const urgentTag = prepWindow.prepUrgency === "urgent" ? "URGENT PRIORITY — " : "";
+      tx.set(mNotifRef, {
+        userId: linkedMerchantOwnerUid,
+        title:
+          prepWindow.prepUrgency === "urgent"
+            ? "URGENT BOM Order Received (30–60m SLA)"
+            : "New Local BOM Order Received (2–3h Prep)",
+        message: `${urgentTag}${phaseLabel} (${input.items.length} parts, ref ${pickupReferenceCode}) assigned to ${input.selectedMerchant.merchantName}. Open Merchant Portal to confirm stock & start picking.`,
+        type: "status",
+        link: "/merchant-portal",
         read: false,
         createdAt: nowIso,
       });
@@ -824,6 +989,29 @@ export async function executeCreateBomOrderCommand(options: {
     }
 
     return orderRecord;
+  }).then(async (createdOrder: Record<string, any>) => {
+    // Post-commit Phase 3: mint hardened single-order Magic Link for active partner merchants
+    if (createdOrder?.isPartnerMerchant && createdOrder?.merchantId) {
+      try {
+        const { mintMerchantMagicLink } = await import("./merchantPartnerEngine.ts");
+        const minted = await mintMerchantMagicLink({
+          db,
+          orderId: createdOrder.id,
+          merchantId: createdOrder.merchantId,
+          merchantName: createdOrder.selectedMerchant,
+        });
+        await db.collection("bom_orders").doc(createdOrder.id).update({
+          magicLinkIssued: true,
+          magicLinkTokenId: minted.tokenId,
+          magicLinkExpiresAt: minted.expiresAt,
+        });
+        createdOrder.magicLinkIssued = true;
+        createdOrder.magicLinkTokenId = minted.tokenId;
+      } catch (magicErr) {
+        console.warn("[BOM Order] Non-fatal magic link minting warning:", magicErr);
+      }
+    }
+    return createdOrder;
   });
 }
 

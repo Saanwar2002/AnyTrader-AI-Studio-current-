@@ -176,6 +176,55 @@ service cloud.firestore {
       );
       allow create, update, delete: if false; // Server-authoritative BOM orders via /api/bom/orders only
     }
+    match /bom_line_disputes/{disputeId} {
+      allow get, list: if isAdmin() || (
+        isSignedIn() && (
+          resource.data.get('tradespersonId', '') == request.auth.uid ||
+          resource.data.get('homeownerId', '') == request.auth.uid
+        )
+      );
+      allow create, update, delete: if false; // Server-authoritative fair line-item holds via /api/bom/orders/:orderId/line-disputes only
+    }
+    match /trade_merchants/{merchantId} {
+      allow get, list: if isAdmin() || (
+        isSignedIn() && (
+          resource.data.get('ownerUid', '') == request.auth.uid ||
+          request.auth.uid in resource.data.get('staffUids', [])
+        )
+      );
+      allow create, update, delete: if false; // Server-authoritative partner merchant directory via /api/admin/merchants & /api/merchant/register
+    }
+    match /merchant_magic_links/{tokenId} {
+      allow read, write: if false; // Server-only HMAC-SHA256 magic-link digests
+    }
+    match /merchant_payouts/{payoutId} {
+      allow get, list: if isAdmin() || (
+        isSignedIn() && resource.data.get('merchantOwnerUid', '') == request.auth.uid
+      );
+      allow create, update, delete: if false; // Server-authoritative Stripe Connect merchant payouts only
+    }
+    match /bom_rfqs/{rfqId} {
+      allow get, list: if isAdmin() || (
+        isSignedIn() && (
+          resource.data.get('homeownerId', '') == request.auth.uid ||
+          resource.data.get('tradespersonId', '') == request.auth.uid
+        )
+      );
+      allow create, update, delete: if false; // Server-authoritative 1-Tap Auto-RFQ broadcasts via /api/jobs/:jobId/bom/rfq only
+    }
+    match /bom_rfq_quotes/{quoteId} {
+      allow get, list: if isAdmin() || (
+        isSignedIn() && (
+          resource.data.get('homeownerId', '') == request.auth.uid ||
+          resource.data.get('tradespersonId', '') == request.auth.uid ||
+          resource.data.get('merchantOwnerUid', '') == request.auth.uid
+        )
+      );
+      allow create, update, delete: if false; // Server-authoritative merchant RFQ quotes via /api/bom/rfqs/:rfqId/quotes & magic link only
+    }
+    match /bom_rfq_magic_links/{tokenId} {
+      allow read, write: if false; // Server-only HMAC-SHA256 RFQ magic-link digests
+    }
     match /platform_categories/{document=**} {
       allow read: if true;
       allow write: if isMutatingAdmin();

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import {
   Mic, StopCircle, Sparkles, RefreshCw, CheckCircle2,
   AlertCircle, AlertTriangle, Clock, Wrench, ShieldCheck,
@@ -9,12 +9,16 @@ import { toast } from "sonner";
 import { processVoiceTranscript, processVoiceAudio } from "@/src/services/gemini";
 import {
   type ExtractedVoiceJob,
+  type QuickJobPrompt,
   combineLiveTranscript,
   stripAudioMimeCodec,
   validateAudioUploadFile,
   normalizeExtractedVoiceJob,
   blobToBase64,
   selectSupportedAudioMimeType,
+  resolveQuickJobPrompts,
+  buildQuickJobFallback,
+  mergeAiQuickJobResult,
 } from "@/src/lib/voiceDictation";
 
 export type { ExtractedVoiceJob };
@@ -28,57 +32,6 @@ interface VoiceJobAssistantProps {
   className?: string;
 }
 
-const VOICE_SAMPLE_PROMPTS = [
-  {
-    icon: "🔥",
-    label: "Boiler breakdown",
-    text: "My Worcester Bosch combi boiler is flashing error code EA, lost all pressure, and there is no hot water or heating. Need a Gas Safe engineer ASAP in Manchester M1 4BT."
-  },
-  {
-    icon: "⚡",
-    label: "Fuse box tripping",
-    text: "The RCD trip switch in our consumer unit keeps tripping whenever the kitchen oven is switched on. Need a certified electrician to inspect the circuit."
-  },
-  {
-    icon: "🚿",
-    label: "Leaking pipe",
-    text: "There is an active water leak coming from the radiator valve in the upstairs bathroom leaking onto floorboards. Need an emergency plumber today."
-  },
-  {
-    icon: "🛣️",
-    label: "Tarmac driveway",
-    text: "Looking to resurface our front driveway, approximately 45 square metres with new black tarmac, edging stones, and soakaway drainage next month."
-  },
-  {
-    icon: "🧱",
-    label: "Ready-mix concrete",
-    text: "Need 6 cubic metres of ready-mix C25 concrete with ground line pump delivery for rear house extension foundation footings on Tuesday."
-  }
-];
-
-const EMERGENCY_SAMPLE_PROMPTS = [
-  {
-    icon: "🚿",
-    label: "Burst pipe leak",
-    text: "Pipe under our kitchen sink has burst and water is leaking fast onto the floor. Stopcock is stiff. Need an emergency plumber immediately in Leeds LS1 4DY."
-  },
-  {
-    icon: "🔥",
-    label: "No heating / boiler fault",
-    text: "Our combi boiler stopped working completely and is showing an ignition fault. No hot water or heating with young children in the house."
-  },
-  {
-    icon: "⚡",
-    label: "Power outage / tripping",
-    text: "Main RCD in the fuse box keeps tripping and won't reset after a burning smell near the kitchen sockets. Need an emergency electrician now."
-  },
-  {
-    icon: "🔑",
-    label: "Locked out / broken lock",
-    text: "Front uPVC door lock cylinder snapped and we cannot lock or secure the house. Need an emergency locksmith right away."
-  }
-];
-
 const MAX_RECORDING_SECONDS = 60;
 
 export default function VoiceJobAssistant({
@@ -90,7 +43,10 @@ export default function VoiceJobAssistant({
   className
 }: VoiceJobAssistantProps) {
   const isEmergencyMode = mode === "emergency";
-  const samplePrompts = isEmergencyMode ? EMERGENCY_SAMPLE_PROMPTS : VOICE_SAMPLE_PROMPTS;
+  const quickPrompts = useMemo(
+    () => resolveQuickJobPrompts(categories, mode),
+    [categories, mode]
+  );
 
   const [isRecording, setIsRecording] = useState(false);
   const [recordingDuration, setRecordingDuration] = useState(0);
@@ -98,6 +54,7 @@ export default function VoiceJobAssistant({
   const [interimTranscript, setInterimTranscript] = useState("");
   const [audioLevel, setAudioLevel] = useState(0);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [activeQuickPromptId, setActiveQuickPromptId] = useState<string | null>(null);
   const [extractedJob, setExtractedJob] = useState<ExtractedVoiceJob | null>(null);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
@@ -575,11 +532,26 @@ export default function VoiceJobAssistant({
     }
   };
 
-  const handleSamplePromptClick = async (sampleText: string) => {
+  const handleQuickPromptClick = async (prompt: QuickJobPrompt) => {
+    if (isProcessing || activeQuickPromptId) return;
     clearRecordedAudio();
-    setTranscript(sampleText);
+    setVoiceError(null);
+    setTranscript(prompt.promptText);
     setInterimTranscript("");
-    await processTranscriptWithAI(sampleText);
+    setActiveQuickPromptId(prompt.id);
+
+    try {
+      const categoryNames = categories.map((c) => c.name);
+      const aiResult = await processVoiceTranscript(prompt.promptText, categoryNames);
+      const resolvedJob = mergeAiQuickJobResult(aiResult, prompt, categories, mode);
+      onApplyVoiceJob(resolvedJob);
+    } catch (err) {
+      console.warn("Live quick-fill AI structuring unavailable, applying canonical quick-fill:", err);
+      const fallbackJob = buildQuickJobFallback(prompt, categories, mode);
+      onApplyVoiceJob(fallbackJob);
+    } finally {
+      setActiveQuickPromptId(null);
+    }
   };
 
   const handleAudioFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -679,17 +651,17 @@ export default function VoiceJobAssistant({
   return (
     <div
       className={cn(
-        "w-full max-w-full min-w-0 bg-white rounded-2xl sm:rounded-3xl p-3.5 sm:p-5 border border-black shadow-sm space-y-4 box-border overflow-hidden",
+        "w-full max-w-full min-w-0 bg-white rounded-2xl p-3 sm:p-4 border border-black shadow-sm space-y-3 box-border overflow-hidden",
         className
       )}
     >
       {/* Error Banner */}
       {voiceError && (
-        <div className="p-3.5 sm:p-4 bg-amber-50 rounded-2xl border border-black text-black text-xs font-semibold leading-relaxed space-y-2 relative">
+        <div className="p-3 sm:p-3.5 bg-amber-50 rounded-xl border border-black text-black text-xs font-semibold leading-relaxed space-y-1.5 relative">
           <button
             type="button"
             onClick={() => setVoiceError(null)}
-            className="absolute top-2 right-2 text-slate-600 hover:text-black p-1 cursor-pointer"
+            className="absolute top-2 right-2 text-black/70 hover:text-black p-1 cursor-pointer"
             title="Dismiss error"
           >
             <X className="w-4 h-4" />
@@ -705,15 +677,16 @@ export default function VoiceJobAssistant({
 
       {/* Main Interactive Mic State */}
       {!extractedJob && !isProcessing && (
-        <div className="space-y-3.5 min-w-0">
+        <div className="space-y-2.5 min-w-0">
           {!isRecording ? (
-            <div className="space-y-3 min-w-0">
+            <div className="space-y-2.5 min-w-0">
               {/* Primary Interactive Speak Button */}
               <button
                 type="button"
                 onClick={startVoiceRecording}
+                disabled={Boolean(activeQuickPromptId)}
                 className={cn(
-                  "w-full p-3.5 sm:p-5 rounded-2xl border border-black text-black font-black active:scale-[0.99] transition-all flex items-center gap-3 sm:gap-3.5 cursor-pointer shadow-sm group min-w-0",
+                  "w-full p-3 sm:p-4 rounded-xl border border-black text-black font-black active:scale-[0.99] transition-all flex items-center gap-3 cursor-pointer shadow-sm group min-w-0 disabled:opacity-60",
                   isEmergencyMode
                     ? "bg-gradient-to-r from-red-50 via-orange-50/70 to-red-50 hover:bg-red-100/70"
                     : "bg-gradient-to-r from-blue-50 via-indigo-50/50 to-blue-50 hover:bg-blue-100/70"
@@ -721,22 +694,22 @@ export default function VoiceJobAssistant({
               >
                 <div
                   className={cn(
-                    "w-10 h-10 sm:w-11 sm:h-11 rounded-full text-white flex items-center justify-center shadow-md group-hover:scale-110 transition-transform shrink-0",
+                    "w-9 h-9 sm:w-10 sm:h-10 rounded-full text-white flex items-center justify-center shadow-md group-hover:scale-110 transition-transform shrink-0",
                     isEmergencyMode ? "bg-red-600" : "bg-blue-600"
                   )}
                 >
-                  <Mic className="w-5 h-5" />
+                  <Mic className="w-4 h-4 sm:w-5 sm:h-5" />
                 </div>
                 <div className="text-left flex-1 min-w-0">
-                  <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-                    <span className="text-sm sm:text-lg font-black text-black leading-tight">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-sm sm:text-base font-black text-black leading-tight">
                       {isEmergencyMode
                         ? "Tap to speak your emergency"
                         : "Tap to speak with microphone"}
                     </span>
                     <span
                       className={cn(
-                        "text-white text-[9px] sm:text-[9.5px] font-black px-2 py-0.5 rounded-full uppercase tracking-wider shadow-2xs",
+                        "text-white text-[9px] font-black px-2 py-0.5 rounded-full uppercase tracking-wider shadow-2xs",
                         isEmergencyMode
                           ? "bg-red-600"
                           : "bg-gradient-to-r from-orange-500 to-amber-500"
@@ -745,9 +718,9 @@ export default function VoiceJobAssistant({
                       {isEmergencyMode ? "Fast Voice Fill" : "AI Powered"}
                     </span>
                   </div>
-                  <span className="block text-[11px] sm:text-xs font-semibold text-black/75 mt-0.5 leading-snug">
+                  <span className="block text-[11px] sm:text-xs font-semibold text-black mt-0.5 leading-snug">
                     {isEmergencyMode
-                      ? "Say what happened and your postcode — AI auto-selects the trade & fills details"
+                      ? "Say what happened and your postcode — AI auto-fills your emergency"
                       : targetTradespersonName
                         ? `Describe the work needed for ${targetTradespersonName} — including postcode or fault`
                         : "Describe fault, boiler model, postcode, or required work"}
@@ -755,30 +728,50 @@ export default function VoiceJobAssistant({
                 </div>
               </button>
 
-              {/* Inspiration Chips */}
-              <div className="pt-1 space-y-2 min-w-0">
-                <p className="text-[11px] font-bold text-black/70 uppercase tracking-wider flex items-center gap-1">
-                  <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                  <span>
-                    {isEmergencyMode
-                      ? "Or tap a common emergency to pre-fill:"
-                      : "Or tap an example to test AI:"}
-                  </span>
-                </p>
-                <div className="flex flex-wrap gap-1.5 min-w-0">
-                  {samplePrompts.map((prompt, idx) => (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => handleSamplePromptClick(prompt.text)}
-                      className="text-left bg-slate-50 hover:bg-orange-50 border border-black rounded-xl px-2.5 py-1.5 text-xs font-semibold text-black transition-all flex items-center gap-1.5 active:scale-95 cursor-pointer max-w-full shrink-0"
-                    >
-                      <span className="shrink-0">{prompt.icon}</span>
-                      <span className="truncate">{prompt.label}</span>
-                    </button>
-                  ))}
+              {/* Compact Quick-Fill Job Pills (strictly 2 columns × max 3 rows = 6 max) */}
+              {quickPrompts.length > 0 && (
+                <div className="pt-0.5 space-y-1.5 min-w-0">
+                  <p className="text-[10px] font-black text-black uppercase tracking-wide flex items-center gap-1">
+                    <Sparkles className="w-3 h-3 text-amber-600 shrink-0" />
+                    <span>
+                      {isEmergencyMode
+                        ? "Quick-fill an emergency:"
+                        : "Quick-fill a common job:"}
+                    </span>
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5 min-w-0">
+                    {quickPrompts.slice(0, 6).map((prompt) => {
+                      const isThisLoading = activeQuickPromptId === prompt.id;
+                      return (
+                        <button
+                          key={prompt.id}
+                          type="button"
+                          disabled={Boolean(activeQuickPromptId)}
+                          onClick={() => handleQuickPromptClick(prompt)}
+                          title={`${prompt.label} (${prompt.category})`}
+                          className={cn(
+                            "w-full min-w-0 max-w-full h-8 min-h-0 max-h-8 overflow-hidden justify-start text-left bg-white border border-black rounded-lg px-2 py-1 text-[10px] sm:text-[11px] font-extrabold text-black leading-none transition-all flex items-center gap-1 active:scale-[0.98] cursor-pointer disabled:cursor-wait",
+                            isEmergencyMode ? "hover:bg-red-50" : "hover:bg-orange-50",
+                            isThisLoading && (isEmergencyMode ? "bg-red-50 ring-1 ring-red-600" : "bg-orange-50 ring-1 ring-orange-500"),
+                            activeQuickPromptId && !isThisLoading && "opacity-55"
+                          )}
+                        >
+                          {isThisLoading ? (
+                            <Loader2 className="w-3 h-3 text-black animate-spin shrink-0" />
+                          ) : (
+                            <span className="text-[11px] leading-none shrink-0" aria-hidden="true">
+                              {prompt.icon}
+                            </span>
+                          )}
+                          <span className="truncate whitespace-nowrap text-black font-extrabold tracking-tight">
+                            {isThisLoading ? "Filling..." : prompt.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
+              )}
 
               {/* Hidden file input for phone voice memo bypass */}
               <input
@@ -790,8 +783,9 @@ export default function VoiceJobAssistant({
               />
               <button
                 type="button"
+                disabled={Boolean(activeQuickPromptId)}
                 onClick={() => fileInputRef.current?.click()}
-                className="w-full py-1.5 text-center text-xs font-bold text-black/70 hover:text-black underline decoration-slate-400 hover:decoration-black transition-colors cursor-pointer"
+                className="w-full min-h-0 py-1 text-center text-[10.5px] font-bold text-black hover:opacity-80 underline decoration-black/60 hover:decoration-black transition-colors cursor-pointer disabled:opacity-50"
               >
                 Or upload an audio note file / phone memo (max 6 MB)
               </button>

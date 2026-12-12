@@ -619,9 +619,11 @@ export async function createOrGetJobInvoiceCommand(options: {
     : hasConfirmedSeparateMaterialsOrder
     ? Number(jobData.bomOrderTotal || jobData.materialsCost || acceptedQuote.materialsCost || 0)
     : 0;
+  const selfPurchasedByHomeownerGbp = Math.max(0, Number(jobData.bomSelfPurchasedTotal || 0));
+  const netSeparateMaterials = Math.max(0, rawSeparateMaterials - selfPurchasedByHomeownerGbp);
   const materialsAmount = isAllInclusiveScope && Number(acceptedQuote.extraMaterialsAmount || 0) <= 0 && jobData.bomOrderPaid !== true
     ? 0
-    : Math.max(0, Math.round(rawSeparateMaterials * 100) / 100);
+    : Math.max(0, Math.round(netSeparateMaterials * 100) / 100);
 
   const explicitQuoteFee = Number(acceptedQuote.platformFee);
   let platformFee = 0;

@@ -571,7 +571,7 @@ describe("Phase 6 — Platform Admin Control Center, AI Budget Guard, RBAC & Cro
       // Cloud Scheduler POST /api/cron/lead-wave-expansion ALSO runs dispatchDeferredExclusiveWindowPushes
       const cronRouteStart = serverSrc.indexOf('app.post("/api/cron/:jobName"');
       expect(cronRouteStart).toBeGreaterThan(-1);
-      const cronRouteBlock = serverSrc.slice(cronRouteStart, cronRouteStart + 5500);
+      const cronRouteBlock = serverSrc.slice(cronRouteStart, cronRouteStart + 7000);
       expect(cronRouteBlock).toContain('"lead-wave-expansion"');
       expect(cronRouteBlock).toContain("dispatchDeferredExclusiveWindowPushes");
       expect(cronRouteBlock).toContain("expandLowQuoteJobsWave2");

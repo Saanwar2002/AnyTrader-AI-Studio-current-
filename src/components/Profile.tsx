@@ -3,6 +3,7 @@ import { useAuth } from "./AuthProvider";
 import { BiometricService } from "@/src/services/biometricService";
 import { Fingerprint, ScanFace } from "lucide-react";
 import { EmailAuthProvider, reauthenticateWithCredential } from "firebase/auth";
+import { deleteObject } from "firebase/storage";
 import { auth, logout, db, doc, updateDoc, setDoc, addDoc, serverTimestamp, handleFirestoreError, OperationType, storage, ref, uploadBytes, getDownloadURL, uploadStorageFile, collection, collectionGroup, query, where, or, and, orderBy, getDoc, getDocs, onSnapshot, sendNotification } from "@/src/firebase";
 import { 
   LogOut, User, Mail, MapPin, Calendar, Shield, Edit2, Check, X, Loader2, Download, FileCheck, Upload, Clock, Star, Image as ImageIcon, Trash2, Briefcase, ChevronRight, Plus,
@@ -75,12 +76,15 @@ import {
   MAX_OFFERINGS_ITEMS,
   MAX_PORTFOLIO_IMAGES,
   MAX_SEARCH_FEED_BADGES,
+  compressPortfolioImageFile,
   dedupePortfolioUrls,
   getSelectableGuaranteeCatalog,
   getSystemEarnedCatalog,
   isSelectableGuaranteeBadgeId,
   isSystemEarnedBadgeId,
+  movePortfolioUrl,
   normalizeOfferingsList,
+  replacePortfolioUrlAtIndex,
   resolveTraderCardBadges,
   sanitizeSearchFeedBadges,
   sanitizeSelectableProfessionalBadges,
@@ -802,6 +806,7 @@ export default function Profile() {
   const [visibleReviewsCount, setVisibleReviewsCount] = useState<number>(5);
   const [loadingReviews, setLoadingReviews] = useState(false);
   const [isUploadingPortfolio, setIsUploadingPortfolio] = useState(false);
+  const [replacingPortfolioIndex, setReplacingPortfolioIndex] = useState<number | null>(null);
   const [usage, setUsage] = useState({ quotes: 0, acceptedQuotes: 0 });
   const [loadingUsage, setLoadingUsage] = useState(false);
   const [showCheckoutForTier, setShowCheckoutForTier] = useState<any | null>(null);
@@ -1598,6 +1603,34 @@ export default function Profile() {
     }
   };
 
+  const cleanupOldPortfolioStorageFile = async (oldUrl: string) => {
+    if (!oldUrl || typeof oldUrl !== "string") return;
+    const isFirebaseStorageUrl =
+      oldUrl.includes("firebasestorage.googleapis.com") ||
+      oldUrl.includes("storage.googleapis.com") ||
+      oldUrl.startsWith("gs://");
+    if (!isFirebaseStorageUrl) return;
+    try {
+      await deleteObject(ref(storage, oldUrl));
+    } catch {
+      // Best-effort cleanup only; ignore already-deleted or external objects
+    }
+  };
+
+  const getCurrentPortfolioList = () => {
+    if (!profile) return [] as string[];
+    const rawCurrent = (profile.portfolio && profile.portfolio.length > 0)
+      ? profile.portfolio
+      : (profile.portfolioPhotos && profile.portfolioPhotos.length > 0)
+      ? profile.portfolioPhotos
+      : (profile.workPhotos && profile.workPhotos.length > 0)
+      ? profile.workPhotos
+      : (profile.images && profile.images.length > 0)
+      ? profile.images
+      : [];
+    return dedupePortfolioUrls(rawCurrent, MAX_PORTFOLIO_IMAGES);
+  };
+
   const handlePortfolioUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const inputEl = e.target;
     const files = Array.from(inputEl.files || []);
@@ -1611,20 +1644,11 @@ export default function Profile() {
         return;
       }
 
-      const rawCurrent = (profile.portfolio && profile.portfolio.length > 0)
-        ? profile.portfolio
-        : (profile.portfolioPhotos && profile.portfolioPhotos.length > 0)
-        ? profile.portfolioPhotos
-        : (profile.workPhotos && profile.workPhotos.length > 0)
-        ? profile.workPhotos
-        : (profile.images && profile.images.length > 0)
-        ? profile.images
-        : [];
-      const currentPortfolio = dedupePortfolioUrls(rawCurrent, MAX_PORTFOLIO_IMAGES);
+      const currentPortfolio = getCurrentPortfolioList();
       const remainingSlots = MAX_PORTFOLIO_IMAGES - currentPortfolio.length;
 
       if (remainingSlots <= 0) {
-        toast.error(`Portfolio limit reached (maximum ${MAX_PORTFOLIO_IMAGES} photos). Remove an image first.`);
+        toast.error(`Portfolio limit reached (maximum ${MAX_PORTFOLIO_IMAGES} photos). Remove or replace an image first.`);
         return;
       }
 
@@ -1642,10 +1666,11 @@ export default function Profile() {
           skippedErrors.push(`${file.name}: ${validation.error}`);
           continue;
         }
-        const safeName = file.name.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 120) || "photo.jpg";
+        const optimizedFile = await compressPortfolioImageFile(file);
+        const safeName = optimizedFile.name.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 120) || "photo.jpg";
         const storagePath = `portfolio/${user.uid}/${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${safeName}`;
-        const downloadUrl = await uploadStorageFile(file, storagePath, {
-          contentType: file.type || "image/jpeg",
+        const downloadUrl = await uploadStorageFile(optimizedFile, storagePath, {
+          contentType: optimizedFile.type || file.type || "image/jpeg",
         });
         if (downloadUrl) {
           uploadedUrls.push(downloadUrl);
@@ -1694,22 +1719,99 @@ export default function Profile() {
     }
   };
 
-  const removePortfolioImage = async (url: string) => {
-    if (!user || !profile) return;
+  const replacePortfolioImage = async (index: number, file: File) => {
+    if (!file || !user || !profile) return;
+    if (user.isAnonymous) {
+      toast.error("Guest accounts cannot replace portfolio photos. Please sign in with a registered account.");
+      return;
+    }
+
+    const validation = validatePortfolioImageFile(file);
+    if (!validation.valid) {
+      toast.error(validation.error || "Invalid image file.");
+      return;
+    }
+
+    setReplacingPortfolioIndex(index);
+    setError(null);
     try {
-      const currentPortfolio = dedupePortfolioUrls(
-        (profile.portfolio && profile.portfolio.length > 0)
-          ? profile.portfolio
-          : (profile.portfolioPhotos && profile.portfolioPhotos.length > 0)
-          ? profile.portfolioPhotos
-          : (profile.workPhotos && profile.workPhotos.length > 0)
-          ? profile.workPhotos
-          : (profile.images && profile.images.length > 0)
-          ? profile.images
-          : [],
+      const currentPortfolio = getCurrentPortfolioList();
+      const oldUrl = currentPortfolio[index];
+      const optimizedFile = await compressPortfolioImageFile(file);
+      const safeName = optimizedFile.name.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 120) || "photo.jpg";
+      const storagePath = `portfolio/${user.uid}/${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${safeName}`;
+      const downloadUrl = await uploadStorageFile(optimizedFile, storagePath, {
+        contentType: optimizedFile.type || file.type || "image/jpeg",
+      });
+
+      if (!downloadUrl) {
+        toast.error("Failed to upload replacement photo.");
+        return;
+      }
+
+      const newPortfolio = replacePortfolioUrlAtIndex(
+        currentPortfolio,
+        index,
+        downloadUrl,
         MAX_PORTFOLIO_IMAGES
       );
 
+      await updateDoc(doc(db, "users", user.uid), {
+        portfolio: newPortfolio,
+        portfolioPhotos: newPortfolio,
+      });
+      if (roleView.shouldSyncPublicProfile) {
+        await setDoc(
+          doc(db, "public_profiles", user.uid),
+          sanitizePublicProfilePayload({ portfolio: newPortfolio }),
+          { merge: true }
+        ).catch((pubErr) => console.warn("Public profile portfolio replace sync skipped:", pubErr));
+      }
+
+      setProfile((prev: any) => ({ ...prev, portfolio: newPortfolio, portfolioPhotos: newPortfolio }));
+      if (oldUrl && oldUrl !== downloadUrl) {
+        void cleanupOldPortfolioStorageFile(oldUrl);
+      }
+      toast.success(index === 0 ? "Cover photo replaced and published." : "Portfolio photo replaced and published.");
+    } catch (err: any) {
+      console.error("Error replacing portfolio image:", err);
+      toast.error(err?.message || "Failed to replace portfolio photo.");
+    } finally {
+      setReplacingPortfolioIndex(null);
+    }
+  };
+
+  const movePortfolioImage = async (fromIndex: number, toIndex: number) => {
+    if (!user || !profile || fromIndex === toIndex) return;
+    const currentPortfolio = getCurrentPortfolioList();
+    const newPortfolio = movePortfolioUrl(currentPortfolio, fromIndex, toIndex, MAX_PORTFOLIO_IMAGES);
+    if (newPortfolio === currentPortfolio) return;
+
+    setProfile((prev: any) => ({ ...prev, portfolio: newPortfolio, portfolioPhotos: newPortfolio }));
+    try {
+      await updateDoc(doc(db, "users", user.uid), {
+        portfolio: newPortfolio,
+        portfolioPhotos: newPortfolio,
+      });
+      if (roleView.shouldSyncPublicProfile) {
+        await setDoc(
+          doc(db, "public_profiles", user.uid),
+          sanitizePublicProfilePayload({ portfolio: newPortfolio }),
+          { merge: true }
+        ).catch((pubErr) => console.warn("Public profile portfolio reorder sync skipped:", pubErr));
+      }
+      toast.success(toIndex === 0 ? "Cover photo updated." : "Portfolio order saved.");
+    } catch (err) {
+      console.error("Error moving portfolio image:", err);
+      setProfile((prev: any) => ({ ...prev, portfolio: currentPortfolio, portfolioPhotos: currentPortfolio }));
+      toast.error("Failed to save new portfolio order.");
+    }
+  };
+
+  const removePortfolioImage = async (url: string) => {
+    if (!user || !profile) return;
+    try {
+      const currentPortfolio = getCurrentPortfolioList();
       const newPortfolio = currentPortfolio.filter((item: string) => item !== url);
       await updateDoc(doc(db, "users", user.uid), {
         portfolio: newPortfolio,
@@ -1723,6 +1825,7 @@ export default function Profile() {
         ).catch((pubErr) => console.warn("Public profile portfolio removal sync skipped:", pubErr));
       }
       setProfile((prev: any) => ({ ...prev, portfolio: newPortfolio, portfolioPhotos: newPortfolio }));
+      void cleanupOldPortfolioStorageFile(url);
       toast.success("Portfolio photo removed.");
     } catch (err) {
       console.error("Error removing portfolio image:", err);
@@ -4055,8 +4158,11 @@ export default function Profile() {
           portfolioImages={profile.portfolio || []}
           handlePortfolioUpload={handlePortfolioUpload}
           handleRemovePortfolioImage={removePortfolioImage}
+          handleReplacePortfolioImage={replacePortfolioImage}
+          handleMovePortfolioImage={movePortfolioImage}
           handleDragEnd={handleDragEnd}
           isUploadingPortfolio={isUploadingPortfolio}
+          replacingPortfolioIndex={replacingPortfolioIndex}
         />
       )}
 

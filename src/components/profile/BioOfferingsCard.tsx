@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { 
   FileText, Info, Pencil, CheckCircle2, Briefcase, Plus, Trash2, 
   ImageIcon, Loader2, GripVertical, Check, X, ShieldCheck, Clock, Shield,
-  CheckCircle, MapPin, Heart, Star, AlertTriangle, Lock
+  CheckCircle, MapPin, Heart, Star, AlertTriangle, Lock, RefreshCw, ChevronLeft, ChevronRight
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { 
@@ -35,7 +35,23 @@ import {
   resolveTraderCardBadges,
 } from "@/src/lib/profileOfferingsAndBadges";
 
-function SortablePortfolioItem({ url, onRemove }: any) {
+function SortablePortfolioItem({
+  url,
+  index,
+  totalCount,
+  isReplacing,
+  onRemove,
+  onReplace,
+  onMove,
+}: {
+  url: string;
+  index: number;
+  totalCount: number;
+  isReplacing?: boolean;
+  onRemove: (url: string) => void;
+  onReplace?: (index: number, file: File) => void;
+  onMove?: (fromIndex: number, toIndex: number) => void;
+}) {
   const safeUrl = sanitizeExternalUrl(url);
   const {
     attributes,
@@ -60,35 +76,138 @@ function SortablePortfolioItem({ url, onRemove }: any) {
       ref={setNodeRef} 
       style={style}
       className={cn(
-        "group relative aspect-square rounded-2xl overflow-hidden border border-black shadow-xs bg-slate-50 cursor-grab active:cursor-grabbing",
+        "group relative rounded-2xl overflow-hidden border border-black shadow-xs bg-white flex flex-col",
         isDragging && "shadow-xl ring-2 ring-blue-600 scale-105"
       )}
     >
-      <div className="w-full h-full" {...attributes} {...listeners}>
+      {/* Draggable Image Frame */}
+      <div
+        className="relative aspect-square w-full bg-slate-100 overflow-hidden cursor-grab active:cursor-grabbing"
+        {...attributes}
+        {...listeners}
+      >
         <img 
           src={safeUrl} 
-          alt="Portfolio work sample" 
-          className="w-full h-full object-cover transition-transform group-hover:scale-110" 
+          alt={`Portfolio work sample ${index + 1}`} 
+          className={cn(
+            "w-full h-full object-cover transition-transform group-hover:scale-105",
+            isReplacing && "opacity-40"
+          )}
           referrerPolicy="no-referrer"
         />
-        <div className="absolute top-2 right-2 p-1.5 bg-white/95 backdrop-blur-xs rounded-lg opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity shadow-xs text-black border border-black">
-          <GripVertical className="w-4 h-4" />
+
+        {/* Cover / Slot Number Badge */}
+        <div className="absolute top-1.5 left-1.5 pointer-events-none">
+          {index === 0 ? (
+            <span className="px-1.5 py-0.5 rounded-md bg-white/95 border border-black text-[9px] font-black text-black uppercase tracking-wide shadow-xs">
+              Cover
+            </span>
+          ) : (
+            <span className="px-1.5 py-0.5 rounded-md bg-black/75 border border-white/25 text-[9px] font-black text-white shadow-xs">
+              #{index + 1}
+            </span>
+          )}
         </div>
-      </div>
-      
-      <div className="absolute inset-0 bg-black/40 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity flex items-center justify-center pointer-events-none">
-        <button 
-          type="button"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.stopPropagation();
-            onRemove(url);
-          }}
-          className="p-2 bg-white rounded-full text-red-600 hover:bg-red-50 transition-colors shadow-md pointer-events-auto active:scale-90 cursor-pointer border border-black"
-          title="Delete Image"
+
+        {/* Drag Handle */}
+        <div
+          className="absolute top-1.5 right-1.5 w-6 h-6 bg-white/95 backdrop-blur-xs rounded-md flex items-center justify-center shadow-xs text-black border border-black"
+          title="Drag to reorder"
         >
-          <Trash2 className="w-4 h-4" />
-        </button>
+          <GripVertical className="w-3.5 h-3.5" />
+        </div>
+
+        {isReplacing && (
+          <div className="absolute inset-0 bg-black/45 flex items-center justify-center">
+            <Loader2 className="w-6 h-6 text-white animate-spin" />
+          </div>
+        )}
+      </div>
+
+      {/* Compact Touch-Friendly Action Bar (Replace, Set Cover / Move, Delete) */}
+      <div
+        className="flex items-center justify-between gap-1 px-1.5 py-1.5 bg-white border-t border-black"
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center gap-1">
+          {onMove && index > 0 && (
+            <button
+              type="button"
+              onClick={() => onMove(index, 0)}
+              disabled={isReplacing}
+              className="min-h-0 min-w-0 w-6 h-6 rounded-md border border-black bg-amber-50 hover:bg-amber-100 text-black flex items-center justify-center cursor-pointer active:scale-95 disabled:opacity-50"
+              title="Set as Cover photo"
+              aria-label="Set as Cover photo"
+            >
+              <Star className="w-3 h-3 fill-amber-400 text-black" />
+            </button>
+          )}
+          {onMove && index > 0 && (
+            <button
+              type="button"
+              onClick={() => onMove(index, index - 1)}
+              disabled={isReplacing}
+              className="min-h-0 min-w-0 w-6 h-6 rounded-md border border-black bg-slate-50 hover:bg-slate-100 text-black flex items-center justify-center cursor-pointer active:scale-95 disabled:opacity-50"
+              title="Move earlier"
+              aria-label="Move photo earlier"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {onMove && index < totalCount - 1 && (
+            <button
+              type="button"
+              onClick={() => onMove(index, index + 1)}
+              disabled={isReplacing}
+              className="min-h-0 min-w-0 w-6 h-6 rounded-md border border-black bg-slate-50 hover:bg-slate-100 text-black flex items-center justify-center cursor-pointer active:scale-95 disabled:opacity-50"
+              title="Move later"
+              aria-label="Move photo later"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1 ml-auto">
+          {onReplace && (
+            <label
+              className={cn(
+                "min-h-0 min-w-0 px-1.5 h-6 rounded-md border border-black bg-blue-50 hover:bg-blue-100 text-black text-[9px] font-black inline-flex items-center gap-0.5 cursor-pointer active:scale-95",
+                isReplacing && "opacity-50 pointer-events-none"
+              )}
+              title="Replace photo in this slot"
+            >
+              {isReplacing ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <RefreshCw className="w-2.5 h-2.5" />
+              )}
+              <span>Replace</span>
+              <input
+                type="file"
+                className="hidden"
+                accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif"
+                disabled={isReplacing}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) onReplace(index, f);
+                  e.target.value = "";
+                }}
+              />
+            </label>
+          )}
+          <button 
+            type="button"
+            disabled={isReplacing}
+            onClick={() => onRemove(url)}
+            className="min-h-0 min-w-0 w-6 h-6 rounded-md bg-red-50 text-red-700 hover:bg-red-100 transition-colors active:scale-90 cursor-pointer border border-black flex items-center justify-center disabled:opacity-50"
+            title="Delete Image"
+            aria-label={`Delete photo ${index + 1}`}
+          >
+            <Trash2 className="w-3 h-3" />
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -116,8 +235,11 @@ interface BioOfferingsCardProps {
   portfolioImages: string[];
   handlePortfolioUpload: (e: React.ChangeEvent<HTMLInputElement>) => void;
   handleRemovePortfolioImage: (url: string) => void;
+  handleReplacePortfolioImage?: (index: number, file: File) => void;
+  handleMovePortfolioImage?: (fromIndex: number, toIndex: number) => void;
   handleDragEnd: (event: DragEndEvent) => void;
   isUploadingPortfolio: boolean;
+  replacingPortfolioIndex?: number | null;
 }
 
 export const BioOfferingsCard: React.FC<BioOfferingsCardProps> = ({
@@ -140,8 +262,11 @@ export const BioOfferingsCard: React.FC<BioOfferingsCardProps> = ({
   portfolioImages,
   handlePortfolioUpload,
   handleRemovePortfolioImage,
+  handleReplacePortfolioImage,
+  handleMovePortfolioImage,
   handleDragEnd,
   isUploadingPortfolio,
+  replacingPortfolioIndex = null,
 }) => {
   const [itemToDelete, setItemToDelete] = useState<{ name: string; type: "trade" | "tag" } | null>(null);
 
@@ -591,7 +716,7 @@ export const BioOfferingsCard: React.FC<BioOfferingsCardProps> = ({
                 Work Portfolio Gallery ({actualPortfolioImages.length}/{MAX_PORTFOLIO_IMAGES})
               </h3>
               <p className="text-[10px] text-slate-600 font-medium">
-                Drag photos to reorder · JPG, PNG, WebP up to 10 MB each
+                Photo #1 is your Cover · Replace, reorder, or delete anytime · Syncs live to your profile & search cards
               </p>
             </div>
           </div>
@@ -627,11 +752,16 @@ export const BioOfferingsCard: React.FC<BioOfferingsCardProps> = ({
               strategy={rectSortingStrategy}
             >
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-                {actualPortfolioImages.map((url) => (
+                {actualPortfolioImages.map((url, idx) => (
                   <SortablePortfolioItem 
                     key={url} 
-                    url={url} 
-                    onRemove={handleRemovePortfolioImage} 
+                    url={url}
+                    index={idx}
+                    totalCount={actualPortfolioImages.length}
+                    isReplacing={replacingPortfolioIndex === idx}
+                    onRemove={handleRemovePortfolioImage}
+                    onReplace={handleReplacePortfolioImage}
+                    onMove={handleMovePortfolioImage}
                   />
                 ))}
               </div>

@@ -6,6 +6,7 @@ import { syncCategoryRegistryWithServer } from "@/src/services/gemini";
 import { getCategoryMetadata } from "@/src/lib/fuzzyMatch";
 import { useAuth } from "@/src/components/AuthProvider";
 import { isAdminAccount } from "@/src/lib/accountRoles";
+import type { BomProfileType } from "@/src/lib/bomCategoryProfiles";
 
 export interface Category {
   id: number;
@@ -18,6 +19,7 @@ export interface Category {
   relatedTerms?: string[];
   docId?: string;
   description?: string;
+  bomProfile?: BomProfileType;
 }
 
 interface CategoryContextType {

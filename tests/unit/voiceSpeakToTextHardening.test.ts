@@ -10,12 +10,20 @@ import {
 } from "../../src/services/geminiServer";
 import {
   MAX_VOICE_AUDIO_FILE_BYTES,
+  MAX_QUICK_JOB_PILLS,
+  NORMAL_QUICK_JOB_PROMPTS,
+  EMERGENCY_QUICK_JOB_PROMPTS,
   combineLiveTranscript,
   mergeDictatedText,
   stripAudioMimeCodec,
   validateAudioUploadFile,
   normalizeExtractedVoiceJob,
+  resolveQuickJobPrompts,
+  buildQuickJobFallback,
+  mergeAiQuickJobResult,
+  mapVoiceQuoteScopeToWizard,
 } from "../../src/lib/voiceDictation";
+import { TRADE_CATEGORIES } from "../../src/constants";
 
 describe("Speak-to-Text Hardening (Normal & Emergency Job Wizards)", () => {
   describe("Server-side Gemini audio transcription helpers", () => {
@@ -194,6 +202,90 @@ describe("Speak-to-Text Hardening (Normal & Emergency Job Wizards)", () => {
       expect(emergencyJobWizardSrc).toContain("emergencyDictation");
       expect(emergencyJobWizardSrc).toContain("Speak to Text");
       expect(emergencyJobWizardSrc).toContain("rawParamPostcode");
+    });
+
+    it("renders compact 2-column max-6 quick-fill pills with dark readable text and no test-AI placeholder copy", () => {
+      expect(voiceAssistantSrc).toContain("grid grid-cols-2");
+      expect(voiceAssistantSrc).toContain("quickPrompts.slice(0, 6)");
+      expect(voiceAssistantSrc).toContain("min-h-0");
+      expect(voiceAssistantSrc).toContain("max-h-8");
+      expect(voiceAssistantSrc).toContain("font-extrabold");
+      expect(voiceAssistantSrc).toContain("text-black");
+      expect(voiceAssistantSrc).not.toContain("Or tap an example to test AI:");
+      expect(voiceAssistantSrc).not.toContain("VOICE_SAMPLE_PROMPTS");
+      expect(voiceAssistantSrc).not.toContain("EMERGENCY_SAMPLE_PROMPTS");
+      expect(voiceAssistantSrc).not.toContain("LS1 4DY");
+    });
+  });
+
+  describe("Quick-fill job pills (2x3 max-6 & real-time prefill)", () => {
+    it("strictly caps normal and emergency quick-fill pills at 6 and maps to real TRADE_CATEGORIES", () => {
+      expect(MAX_QUICK_JOB_PILLS).toBe(6);
+
+      const normalPills = resolveQuickJobPrompts(TRADE_CATEGORIES, "normal");
+      const emergencyPills = resolveQuickJobPrompts(TRADE_CATEGORIES, "emergency");
+
+      expect(normalPills).toHaveLength(6);
+      expect(emergencyPills).toHaveLength(6);
+
+      for (const pill of [...normalPills, ...emergencyPills]) {
+        const matchedCategory = TRADE_CATEGORIES.find((c) => c.name === pill.category);
+        expect(matchedCategory).toBeDefined();
+        expect(matchedCategory?.subcategories).toContain(pill.subcategory);
+        expect(pill.label.length).toBeLessThanOrEqual(15);
+        expect(pill.promptText).not.toMatch(/M1\s*4BT|LS1\s*4DY|Manchester|Leeds/i);
+      }
+    });
+
+    it("dynamically scopes quick-fill pills to a targeted tradesperson's categories and still caps at 6", () => {
+      const painterOnly = TRADE_CATEGORIES.filter((c) => c.name === "Painting & Decorating");
+      const pills = resolveQuickJobPrompts(painterOnly, "normal");
+
+      expect(pills.length).toBeGreaterThan(0);
+      expect(pills.length).toBeLessThanOrEqual(6);
+      for (const pill of pills) {
+        expect(pill.category).toBe("Painting & Decorating");
+      }
+    });
+
+    it("merges live AI extraction with canonical category safeguards and strips fabricated postcodes/cities", () => {
+      const prompt = NORMAL_QUICK_JOB_PROMPTS[0];
+      const merged = mergeAiQuickJobResult(
+        {
+          title: "Combi Boiler No Heating Diagnosis",
+          description: "Boiler is running but radiators are cold and hot water is intermittent.",
+          category: "Nonexistent Hallucinated Category",
+          urgency: "asap",
+          quoteScope: "supply_and_fit",
+          postcode: "M1 4BT",
+          city: "Manchester",
+        },
+        prompt,
+        TRADE_CATEGORIES,
+        "normal"
+      );
+
+      expect(merged.title).toBe("Combi Boiler No Heating Diagnosis");
+      expect(merged.category).toBe(prompt.category);
+      expect(merged.subcategory).toBe(prompt.subcategory);
+      expect(merged.postcode).toBeUndefined();
+      expect(merged.city).toBeUndefined();
+
+      const emergencyFallback = buildQuickJobFallback(
+        EMERGENCY_QUICK_JOB_PROMPTS[0],
+        TRADE_CATEGORIES,
+        "emergency"
+      );
+      expect(emergencyFallback.urgency).toBe("emergency");
+      expect(emergencyFallback.category).toBe("Plumbing");
+      expect(emergencyFallback.postcode).toBeUndefined();
+    });
+
+    it("maps AI quoteScope values to PostJobWizard Step 3 dropdown options", () => {
+      expect(mapVoiceQuoteScopeToWizard("supply_and_fit")).toBe("complete_package");
+      expect(mapVoiceQuoteScopeToWizard("labour_only")).toBe("labour_only");
+      expect(mapVoiceQuoteScopeToWizard("materials_only")).toBe("materials_only");
+      expect(mapVoiceQuoteScopeToWizard(undefined)).toBe("complete_package");
     });
   });
 });

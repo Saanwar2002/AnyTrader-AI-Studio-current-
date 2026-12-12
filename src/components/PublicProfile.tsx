@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { useParams, Link, useNavigate, useLocation } from "react-router-dom";
 import { 
-  db, doc, getDoc, collection, query, where, orderBy, onSnapshot, 
+  db, doc, collection, query, where, orderBy, onSnapshot, 
   handleFirestoreError, OperationType, addDoc, updateDoc, serverTimestamp, sendNotification, getDocs 
 } from "@/src/firebase";
 import { arrayUnion, limit } from "firebase/firestore";
@@ -29,6 +29,7 @@ import { findCategoryForTrader, getCategoryHotSearches, isJobMatchingTrader, Cat
 import { isProfileAcceptingNewWork } from "@/src/lib/marketplaceContracts";
 import { isPublicVideoShowcaseVisible } from "@/src/lib/videoVerificationHelpers";
 import {
+  extractCanonicalPortfolioMedia,
   getCanonicalCompletedJobsCount,
   getCanonicalRating,
   getCanonicalResponseRate,
@@ -37,6 +38,7 @@ import {
   getMemberSinceYear,
   resolveTraderCardBadges,
 } from "@/src/lib/profileOfferingsAndBadges";
+import PortfolioShowcaseCarousel from "./profile/PortfolioShowcaseCarousel";
 import {
   formatCallOutFeeDisplay,
   formatDayRateDisplay,
@@ -74,11 +76,6 @@ export default function PublicProfile() {
   const [isDocViewerOpen, setIsDocViewerOpen] = useState(false);
   const [docViewerBadgeId, setDocViewerBadgeId] = useState<string>("liability_insurance");
   const [activeDeals, setActiveDeals] = useState<any[]>([]);
-  const [selectedPortfolioPhoto, setSelectedPortfolioPhoto] = useState<{
-    url: string;
-    title?: string;
-    description?: string;
-  } | null>(null);
 
   // Instant scroll to top on mount
   useEffect(() => {
@@ -243,7 +240,7 @@ export default function PublicProfile() {
       }
     });
 
-    const fetchProfile = async () => {
+    const fetchProfile = () => {
       if (!id) {
         if (!cancelled) {
           setProfile(null);
@@ -266,51 +263,56 @@ export default function PublicProfile() {
         setLoading(true);
       }
 
-      try {
-        const docRef = doc(db, "public_profiles", id);
-        const docSnap = await getDoc(docRef);
-        if (cancelled) return;
-        if (docSnap.exists()) {
-          const profileData = { uid: docSnap.id, ...docSnap.data() };
-          setProfile(profileData);
+      const docRef = doc(db, "public_profiles", id);
+      let recordedRecentView = false;
+      const unsubProfile = onSnapshot(
+        docRef,
+        (docSnap) => {
+          if (cancelled) return;
+          if (docSnap.exists()) {
+            const profileData = { uid: docSnap.id, ...docSnap.data() };
+            setProfile(profileData);
 
-          // Update Recently Viewed
-          try {
-            const stored = localStorage.getItem("recentlyViewedTraders");
-            let ids: string[] = [];
-            try {
-              ids = stored && stored !== "undefined" ? JSON.parse(stored) : [];
-            } catch (e) {
-              console.warn("Invalid JSON in localStorage for recentlyViewedTraders");
+            // Update Recently Viewed once per profile visit
+            if (!recordedRecentView) {
+              recordedRecentView = true;
+              try {
+                const stored = localStorage.getItem("recentlyViewedTraders");
+                let ids: string[] = [];
+                try {
+                  ids = stored && stored !== "undefined" ? JSON.parse(stored) : [];
+                } catch (e) {
+                  console.warn("Invalid JSON in localStorage for recentlyViewedTraders");
+                }
+                ids = ids.filter(item => item !== id);
+                ids.unshift(id);
+                ids = ids.slice(0, 10);
+                localStorage.setItem("recentlyViewedTraders", JSON.stringify(ids));
+              } catch (e) {
+                console.error("Error updating recently viewed:", e);
+              }
             }
-            // Remove if already exists to move to front
-            ids = ids.filter(item => item !== id);
-            // Add to front
-            ids.unshift(id);
-            // Keep only last 10
-            ids = ids.slice(0, 10);
-            localStorage.setItem("recentlyViewedTraders", JSON.stringify(ids));
-          } catch (e) {
-            console.error("Error updating recently viewed:", e);
+          } else {
+            setProfile(null);
+            console.error("No such profile!");
           }
-        } else {
-          setProfile(null);
-          console.error("No such profile!");
-        }
-      } catch (error) {
-        if (cancelled) return;
-        console.error("Error fetching profile:", error);
-        handleFirestoreError(error, OperationType.GET, `public_profiles/${id}`);
-      } finally {
-        if (!cancelled) {
+          setLoading(false);
+        },
+        (error) => {
+          if (cancelled) return;
+          console.error("Error fetching profile:", error);
+          handleFirestoreError(error, OperationType.GET, `public_profiles/${id}`);
           setLoading(false);
         }
-      }
+      );
+
+      return unsubProfile;
     };
 
-    fetchProfile();
+    const unsubProfile = fetchProfile();
     return () => {
       cancelled = true;
+      if (typeof unsubProfile === "function") unsubProfile();
       unsubConfig();
     };
   }, [id]);
@@ -1387,88 +1389,36 @@ export default function PublicProfile() {
         )}
       </div>
 
-      {/* Portfolio Section */}
+      {/* Portfolio Section (Option A: Swipeable Showcase Carousel + Slim Thumbnail Strip + Fullscreen Lightbox) */}
       {(() => {
-        const safeBasicPortfolio = Array.isArray(profile.portfolio)
-          ? profile.portfolio
-              .map((rawUrl: unknown) => getSafePublicImageUrl(rawUrl))
-              .filter((u): u is string => Boolean(u))
-          : [];
-        if (safeBasicPortfolio.length === 0 && portfolioItems.length === 0) return null;
+        const canonicalPortfolioMedia = extractCanonicalPortfolioMedia(
+          profile,
+          portfolioItems,
+          displayHeader.mainHeading
+        );
+        if (canonicalPortfolioMedia.length === 0) return null;
         return (
-          <div className="bg-white rounded-3xl border border-black shadow-sm p-6 sm:p-8 mb-8">
-            <div className="flex items-center justify-between gap-2 mb-6">
-              <div className="flex items-center gap-2">
-                <div className="w-10 h-10 bg-orange-50 rounded-xl border border-black flex items-center justify-center text-orange-600">
-                  <ImageIcon className="w-5 h-5" />
+          <div className="bg-white rounded-3xl border border-black shadow-sm p-5 sm:p-7 mb-8">
+            <div className="flex items-center justify-between gap-2 mb-4">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 bg-orange-50 rounded-xl border border-black flex items-center justify-center text-black shrink-0">
+                  <ImageIcon className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="text-xl font-black text-black">Work Portfolio</h3>
-                  <p className="text-xs text-black/70 font-medium">Tap any photo to inspect full size</p>
+                  <h3 className="text-lg sm:text-xl font-black text-black leading-tight">
+                    Work Portfolio ({canonicalPortfolioMedia.length})
+                  </h3>
+                  <p className="text-[11px] text-black/75 font-semibold">
+                    Swipe through photos or tap to inspect full size
+                  </p>
                 </div>
               </div>
             </div>
-            <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
-              {safeBasicPortfolio.map((safeUrl: string, index: number) => (
-                <button
-                  key={`basic-${index}`}
-                  type="button"
-                  onClick={() =>
-                    setSelectedPortfolioPhoto({
-                      url: safeUrl,
-                      title: `${displayHeader.mainHeading} — Project ${index + 1}`,
-                    })
-                  }
-                  className="aspect-square rounded-2xl overflow-hidden border border-black bg-slate-100 cursor-pointer group focus:outline-none focus:ring-2 focus:ring-blue-600"
-                >
-                  <img
-                    src={safeUrl}
-                    alt={`Portfolio ${index + 1}`}
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    referrerPolicy="no-referrer"
-                  />
-                </button>
-              ))}
-              {portfolioItems.map((item) => {
-                const safeItemUrl = getSafePublicImageUrl(item.imageUrls?.[0]);
-                return (
-                  <button
-                    key={`complex-${item.id}`}
-                    type="button"
-                    disabled={!safeItemUrl}
-                    onClick={() => {
-                      if (safeItemUrl) {
-                        setSelectedPortfolioPhoto({
-                          url: safeItemUrl,
-                          title: item.title,
-                          description: item.description,
-                        });
-                      }
-                    }}
-                    className="aspect-square rounded-2xl overflow-hidden border border-black bg-slate-100 relative group text-left cursor-pointer disabled:cursor-default focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  >
-                    {safeItemUrl ? (
-                      <img
-                        src={safeItemUrl}
-                        alt={item.title}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                        referrerPolicy="no-referrer"
-                      />
-                    ) : (
-                      <div className="flex items-center justify-center h-full w-full bg-slate-100">
-                        <ImageIcon className="w-8 h-8 text-slate-300" />
-                      </div>
-                    )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent flex flex-col justify-end p-4">
-                      <h4 className="text-white font-bold text-sm leading-tight mb-1">{item.title}</h4>
-                      {item.description && (
-                        <p className="text-white/80 text-[10px] line-clamp-2">{item.description}</p>
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+            <PortfolioShowcaseCarousel
+              items={canonicalPortfolioMedia}
+              traderName={displayHeader.mainHeading}
+              variant="main"
+            />
           </div>
         );
       })()}
@@ -2153,53 +2103,6 @@ export default function PublicProfile() {
                 </div>
               </div>
               <div className="h-4 bg-white shrink-0 sm:hidden" />
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
-
-      {/* Portfolio Fullscreen Lightbox Modal */}
-      <AnimatePresence>
-        {selectedPortfolioPhoto && (
-          <div
-            className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm"
-            onClick={() => setSelectedPortfolioPhoto(null)}
-          >
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              onClick={(e) => e.stopPropagation()}
-              className="relative max-w-3xl w-full bg-white rounded-3xl border border-black overflow-hidden shadow-2xl"
-            >
-              <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-black bg-white">
-                <p className="text-sm font-black text-black truncate">
-                  {selectedPortfolioPhoto.title || "Portfolio Photo"}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setSelectedPortfolioPhoto(null)}
-                  aria-label="Close photo preview"
-                  className="p-1.5 rounded-xl border border-black bg-slate-50 hover:bg-slate-100 text-black transition-colors"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <div className="bg-slate-950 flex items-center justify-center max-h-[70vh] overflow-hidden">
-                <img
-                  src={selectedPortfolioPhoto.url}
-                  alt={selectedPortfolioPhoto.title || "Portfolio Photo"}
-                  className="max-h-[70vh] w-auto object-contain"
-                  referrerPolicy="no-referrer"
-                />
-              </div>
-              {selectedPortfolioPhoto.description && (
-                <div className="px-5 py-3.5 border-t border-black bg-white">
-                  <p className="text-xs font-medium text-black leading-relaxed">
-                    {selectedPortfolioPhoto.description}
-                  </p>
-                </div>
-              )}
             </motion.div>
           </div>
         )}

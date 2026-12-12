@@ -16,12 +16,14 @@ import { getApiUrl } from "@/src/lib/apiUrl";
 import { calculateMaterialMerchantAffiliateCommission } from "@/src/services/stripeIntegrationService";
 import { BomOneClickOrderingModal } from "./BomOneClickOrderingModal";
 import { BomOrderStatusTracker } from "./BomOrderStatusTracker";
-import { BOMOrderRecord, fetchBOMOrderById } from "@/src/services/bomMerchantService";
+import { BOMOrderRecord, fetchBOMOrderById, fetchBOMOrdersByIds } from "@/src/services/bomMerchantService";
 import {
   computeItemsSubtotal,
   formatBomStatusLabel,
   sanitizeMaterialItemInput,
 } from "@/src/lib/bomMaterialsHelpers";
+import { resolveCategoryBomProfile } from "@/src/lib/bomCategoryProfiles";
+import { useCategories } from "@/src/lib/CategoryProvider";
 
 export interface MaterialItem {
   id: string;
@@ -64,19 +66,39 @@ export function MaterialsTracker({
   const [loadingBomOrder, setLoadingBomOrder] = useState(false);
   const [showOrderTracker, setShowOrderTracker] = useState(false);
 
-  // Load real persisted BOM order from Firestore when linked to job (eliminates TDZ crash & fake hardcoded data)
+  const { categories } = useCategories();
+  const effectiveCategory = category || job?.category || "";
+  const matchedCategoryDoc = categories.find(
+    (c) => c.name.toLowerCase() === effectiveCategory.toLowerCase()
+  );
+  const bomProfile = resolveCategoryBomProfile(effectiveCategory, matchedCategoryDoc?.bomProfile);
+  const [showOptionalServiceExpenses, setShowOptionalServiceExpenses] = useState(false);
+  const [jobOrders, setJobOrders] = useState<BOMOrderRecord[]>([]);
+
+  // Load real persisted BOM order(s) from Firestore when linked to job
   useEffect(() => {
     let cancelled = false;
-    const bomOrderId = job?.bomOrderId;
-    if (!job?.hasBOMOrder || !bomOrderId) {
+    const linkedIds: string[] =
+      Array.isArray(job?.bomOrderIds) && job.bomOrderIds.length > 0
+        ? job.bomOrderIds
+        : job?.bomOrderId
+        ? [job.bomOrderId]
+        : [];
+    if (!job?.hasBOMOrder || linkedIds.length === 0) {
+      setJobOrders([]);
       setActiveBomOrder(null);
       return;
     }
     setLoadingBomOrder(true);
-    fetchBOMOrderById(bomOrderId)
-      .then((order) => {
+    const loader =
+      linkedIds.length > 1
+        ? fetchBOMOrdersByIds(linkedIds)
+        : fetchBOMOrderById(linkedIds[0]).then((single) => (single ? [single] : []));
+    loader
+      .then((orders) => {
         if (!cancelled) {
-          setActiveBomOrder(order);
+          setJobOrders(orders);
+          setActiveBomOrder(orders.length > 0 ? orders[orders.length - 1] : null);
         }
       })
       .finally(() => {
@@ -88,7 +110,7 @@ export function MaterialsTracker({
     return () => {
       cancelled = true;
     };
-  }, [job?.hasBOMOrder, job?.bomOrderId]);
+  }, [job?.hasBOMOrder, job?.bomOrderId, job?.bomOrderIds?.length]);
 
   const totalMaterialsCost = computeItemsSubtotal(materials);
 
@@ -204,6 +226,38 @@ export function MaterialsTracker({
     }
   };
 
+  if (
+    bomProfile.profile === "service_only" &&
+    materials.length === 0 &&
+    !activeBomOrder &&
+    !showOptionalServiceExpenses
+  ) {
+    return (
+      <div className="p-4 bg-white rounded-2xl border border-black shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 bg-slate-100 text-black rounded-xl border border-black shrink-0">
+            <Receipt className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <h4 className="font-extrabold text-black text-xs">{bomProfile.sectionTitle}</h4>
+            <p className="text-[11px] text-black/75">
+              Service-led category — no merchant Bill of Materials required unless optional consumables apply.
+            </p>
+          </div>
+        </div>
+        {!readOnly && (
+          <button
+            type="button"
+            onClick={() => setShowOptionalServiceExpenses(true)}
+            className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-black font-black text-xs rounded-xl border border-black transition cursor-pointer"
+          >
+            + Add Optional Consumable / Expense
+          </button>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="p-5 bg-white rounded-3xl border border-black shadow-sm space-y-4">
       <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -212,12 +266,15 @@ export function MaterialsTracker({
             <ShoppingBag className="w-5 h-5" />
           </div>
           <div>
-            <h4 className="font-extrabold text-black text-sm">Materials & Procurement Tracker</h4>
-            <p className="text-xs text-black/75">Track job materials, supplier costs, and fulfillment status</p>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h4 className="font-extrabold text-black text-sm">{bomProfile.sectionTitle}</h4>
+              <span className="text-[10px] font-bold text-black/70">· {bomProfile.shortLabel}</span>
+            </div>
+            <p className="text-xs text-black/75">{bomProfile.sectionSubtitle}</p>
           </div>
         </div>
 
-        {!readOnly && (
+        {!readOnly && bomProfile.showBomTab && (
           <button
             type="button"
             onClick={handleAISourceMaterials}
@@ -248,8 +305,8 @@ export function MaterialsTracker({
         </div>
       </div>
 
-      {/* Merchant Partner Procurement Card */}
-      {!readOnly && (
+      {/* Merchant Partner Procurement Card (hidden on pure service-only categories) */}
+      {!readOnly && bomProfile.showBomTab && (
         <div className="p-4 bg-gradient-to-r from-amber-50 via-amber-100/50 to-orange-50 border border-black rounded-2xl space-y-3 shadow-sm">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -310,8 +367,10 @@ export function MaterialsTracker({
             <Sparkles className="w-4 h-4 text-black" />
             <span>
               {activeBomOrder
-                ? "View Active Merchant Order & Barcode"
-                : "Open 1-Click Merchant BOM Ordering"}
+                ? jobOrders.length > 1
+                  ? `View ${jobOrders.length} Split Merchant Orders & Passes`
+                  : "View Active Merchant Order & Barcode"
+                : bomProfile.actionButtonLabel}
             </span>
           </button>
 

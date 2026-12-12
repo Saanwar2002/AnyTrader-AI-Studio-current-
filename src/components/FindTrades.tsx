@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from "react";
-import { Search, Filter, Star, MapPin, CheckCircle, ChevronRight, X, SlidersHorizontal, Award, ShieldCheck, Clock, Briefcase, Users, FileText, Shield, Heart, Zap, MessageSquare, AlertTriangle, Info, Plus, Building, Mic, History, Trash2, Tag, ArrowRightLeft, CheckSquare, Square, Scale, Sparkles, Check, Map, List, Compass, GripHorizontal, GripVertical, ChevronDown, Trophy, Play, Pause, Share2, Loader2 } from "lucide-react";
+import { Search, Filter, Star, MapPin, CheckCircle, ChevronRight, X, SlidersHorizontal, Award, ShieldCheck, Clock, Briefcase, Users, FileText, Shield, Heart, Zap, MessageSquare, AlertTriangle, Info, Plus, Building, Mic, History, Trash2, Tag, ArrowRightLeft, CheckSquare, Square, Scale, Sparkles, Check, Map, List, Compass, GripHorizontal, GripVertical, ChevronDown, Trophy, Play, Pause, Share2, Loader2, Camera } from "lucide-react";
 import { GoogleMap, useJsApiLoader, MarkerF, InfoWindowF, CircleF } from "@react-google-maps/api";
 import { getGoogleMapsApiKey, triggerHaptic } from "@/src/lib/capacitor";
 import { db, auth, collection, query, where, orderBy, onSnapshot, setDoc, updateDoc, doc, handleFirestoreError, OperationType, increment } from "@/src/firebase";
@@ -18,6 +18,7 @@ import { TRADE_CATEGORIES, PROFESSIONAL_BADGES } from "@/src/constants";
 import { getTraderBadges, BadgeOverlay, resolveBadgeChipForCard } from "@/src/lib/badges";
 import { getTraderUnifiedTrustBadges } from "@/src/lib/trustBadges";
 import {
+  extractCanonicalPortfolioMedia,
   getCanonicalCompletedJobsCount,
   getCanonicalRating,
   getCanonicalResponseRate,
@@ -35,6 +36,7 @@ import {
 } from "@/src/lib/ratesAndFaqsHelpers";
 import { TraderDocumentViewerModal } from "./TraderDocumentViewerModal";
 import { SlowTrustBadgesCarousel } from "./SlowTrustBadgesCarousel";
+import PortfolioShowcaseCarousel, { PortfolioLightboxModal } from "./profile/PortfolioShowcaseCarousel";
 import { SEO } from "./SEO";
 import PartnerAdvertisement from "./shared/PartnerAdvertisement";
 
@@ -451,6 +453,61 @@ export default function FindTrades() {
   const [previewReviews, setPreviewReviews] = useState<any[]>([]);
   const [loadingPreviewReviews, setLoadingPreviewReviews] = useState<boolean>(false);
   const [previewPortfolioItems, setPreviewPortfolioItems] = useState<any[]>([]);
+  const [lightboxTraderId, setLightboxTraderId] = useState<string | null>(null);
+  const [lightboxPortfolioItems, setLightboxPortfolioItems] = useState<any[]>([]);
+
+  // Live-synced selected trader so Midi Card (Option A) updates immediately on any change
+  const liveSelectedTrader = useMemo(() => {
+    if (!selectedTraderPreview) return null;
+    return tradespeople.find((t) => t.uid === selectedTraderPreview.uid) || selectedTraderPreview;
+  }, [selectedTraderPreview, tradespeople]);
+
+  const livePreviewPortfolioMedia = useMemo(() => {
+    if (!liveSelectedTrader) return [];
+    return extractCanonicalPortfolioMedia(
+      liveSelectedTrader,
+      previewPortfolioItems,
+      liveSelectedTrader.name
+    );
+  }, [liveSelectedTrader, previewPortfolioItems]);
+
+  // Live-synced Search Feed Mini Card Lightbox (Option C) — exact same canonical media as Option A
+  const liveLightboxTrader = useMemo(() => {
+    if (!lightboxTraderId) return null;
+    return tradespeople.find((t) => t.uid === lightboxTraderId) || null;
+  }, [lightboxTraderId, tradespeople]);
+
+  const liveLightboxMedia = useMemo(() => {
+    if (!liveLightboxTrader) return [];
+    return extractCanonicalPortfolioMedia(
+      liveLightboxTrader,
+      lightboxPortfolioItems,
+      liveLightboxTrader.name
+    );
+  }, [liveLightboxTrader, lightboxPortfolioItems]);
+
+  useEffect(() => {
+    if (!lightboxTraderId) {
+      setLightboxPortfolioItems([]);
+      return;
+    }
+    const portfolioQ = query(
+      collection(db, "portfolioItems"),
+      where("consultantId", "==", lightboxTraderId),
+      orderBy("createdAt", "desc"),
+      limit(30)
+    );
+    const unsub = onSnapshot(
+      portfolioQ,
+      (snapshot) => {
+        setLightboxPortfolioItems(snapshot.docs.map((d) => ({ id: d.id, ...d.data() })));
+      },
+      () => {
+        setLightboxPortfolioItems([]);
+      }
+    );
+    return () => unsub();
+  }, [lightboxTraderId]);
 
   useEffect(() => {
     if (!selectedTraderPreview) {
@@ -490,7 +547,7 @@ export default function FindTrades() {
       setLoadingPreviewReviews(false);
     });
 
-    // 2. Fetch real portfolio items from Firestore
+    // 2. Subscribe live to structured portfolioItems docs (merged with live public_profiles.portfolio via extractCanonicalPortfolioMedia)
     const portfolioQ = query(
       collection(db, "portfolioItems"),
       where("consultantId", "==", traderId),
@@ -500,16 +557,10 @@ export default function FindTrades() {
 
     const unsubPortfolio = onSnapshot(portfolioQ, (snapshot) => {
       const fetchedPortfolio = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      const existingArray = (selectedTraderPreview as any).portfolio || (selectedTraderPreview as any).portfolioImages || (selectedTraderPreview as any).workPhotos || [];
-      const formattedArray = Array.isArray(existingArray) ? existingArray.map((img: any, i: number) => typeof img === "string" ? { id: `arr-${i}`, imageUrl: img } : img) : [];
-      
-      const combined = [...fetchedPortfolio, ...formattedArray];
-      setPreviewPortfolioItems(combined);
+      setPreviewPortfolioItems(fetchedPortfolio);
     }, (error) => {
       console.warn("Error fetching preview portfolio:", error);
-      const existingArray = (selectedTraderPreview as any).portfolio || (selectedTraderPreview as any).portfolioImages || (selectedTraderPreview as any).workPhotos || [];
-      const formattedArray = Array.isArray(existingArray) ? existingArray.map((img: any, i: number) => typeof img === "string" ? { id: `arr-${i}`, imageUrl: img } : img) : [];
-      setPreviewPortfolioItems(formattedArray);
+      setPreviewPortfolioItems([]);
     });
 
     return () => {
@@ -3073,33 +3124,57 @@ export default function FindTrades() {
                       />
                     </div>
 
-                    {/* Click Affordance & Compare Toggle */}
-                    <div className="mt-1.5 pt-1 border-t border-black flex items-center justify-between">
-                      <button
-                        type="button"
-                        onClick={(e) => toggleCompareTrader(tp.uid, e)}
-                        className={cn(
-                          "px-1.5 py-0 h-3.5 text-[8px] font-bold rounded border flex items-center gap-0.5 transition-all cursor-pointer z-10 shrink-0 leading-none",
-                          selectedCompareIds.includes(tp.uid)
-                            ? "bg-blue-600 text-white border-black shadow-2xs"
-                            : "bg-slate-100 text-slate-800 border-black hover:bg-slate-200"
-                        )}
-                      >
-                        {selectedCompareIds.includes(tp.uid) ? (
-                          <>
-                            <CheckSquare className="w-2.5 h-2.5 text-white shrink-0" /> Comparing
-                          </>
-                        ) : (
-                          <>
-                            <Square className="w-2.5 h-2.5 text-slate-500 shrink-0" /> Compare
-                          </>
-                        )}
-                      </button>
+                    {/* Click Affordance, Option C Work Media Button & Compare Toggle */}
+                    {(() => {
+                      const cardPortfolioMedia = extractCanonicalPortfolioMedia(tp);
+                      return (
+                        <div className="mt-1.5 pt-1.5 border-t border-black flex items-center justify-between gap-1.5 flex-wrap">
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={(e) => toggleCompareTrader(tp.uid, e)}
+                              className={cn(
+                                "min-h-0 min-w-0 px-1.5 py-0 h-6 text-[9px] font-bold rounded-md border flex items-center gap-1 transition-all cursor-pointer z-10 shrink-0 leading-none",
+                                selectedCompareIds.includes(tp.uid)
+                                  ? "bg-blue-600 text-white border-black shadow-2xs"
+                                  : "bg-slate-100 text-black border-black hover:bg-slate-200"
+                              )}
+                            >
+                              {selectedCompareIds.includes(tp.uid) ? (
+                                <>
+                                  <CheckSquare className="w-3 h-3 text-white shrink-0" /> Comparing
+                                </>
+                              ) : (
+                                <>
+                                  <Square className="w-3 h-3 text-slate-600 shrink-0" /> Compare
+                                </>
+                              )}
+                            </button>
 
-                      <span className="text-[10.5px] font-black text-blue-600 flex items-center gap-1 group-hover:translate-x-1 transition-transform">
-                        View Profile & Quotes <ChevronRight className="w-3 h-3" />
-                      </span>
-                    </div>
+                            {cardPortfolioMedia.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  triggerHaptic();
+                                  setLightboxTraderId(tp.uid);
+                                }}
+                                title={`View ${tp.name}'s ${cardPortfolioMedia.length} work photo${cardPortfolioMedia.length === 1 ? "" : "s"}`}
+                                aria-label={`View ${cardPortfolioMedia.length} work photos for ${tp.name}`}
+                                className="min-h-0 min-w-0 px-2 h-6 rounded-md border border-black bg-orange-50 hover:bg-orange-100 text-black text-[10px] font-black inline-flex items-center gap-1 shadow-2xs transition-all cursor-pointer active:scale-95 shrink-0 z-10 leading-none"
+                              >
+                                <Camera className="w-3.5 h-3.5 text-orange-600 shrink-0 stroke-[2.5]" />
+                                <span>Photos ({cardPortfolioMedia.length})</span>
+                              </button>
+                            )}
+                          </div>
+
+                          <span className="text-[10.5px] font-black text-blue-600 flex items-center gap-0.5 group-hover:translate-x-1 transition-transform ml-auto">
+                            View Profile & Quotes <ChevronRight className="w-3 h-3" />
+                          </span>
+                        </div>
+                      );
+                    })()}
                   </div>
                 </motion.div>
               )}
@@ -3302,29 +3377,25 @@ export default function FindTrades() {
                   </div>
                 )}
 
-                {/* Portfolio Preview Horizontal Scroll */}
+                {/* Portfolio Showcase Carousel (Option A — live-synced with Main Profile & Option C) */}
                 <div className="mb-6">
-                  <h4 className="text-xs font-black text-slate-900 uppercase tracking-widest mb-3 flex items-center gap-2">
-                    <Briefcase className="w-3.5 h-3.5 text-slate-400" /> Recent Work {previewPortfolioItems.length > 0 && `(${previewPortfolioItems.length})`}
-                  </h4>
-                  {previewPortfolioItems.length > 0 ? (
-                    <div className="flex gap-3 overflow-x-auto pb-4 no-scrollbar">
-                      {previewPortfolioItems.map((item: any, idx: number) => {
-                        const imgUrl = item.imageUrl || item.url || item.photoUrl || (typeof item === 'string' ? item : null);
-                        if (!imgUrl) return null;
-                        return (
-                          <div key={item.id || idx} className="w-28 h-28 shrink-0 rounded-2xl bg-slate-100 border-2 border-black overflow-hidden relative group">
-                            <img src={imgUrl} alt={item.title || "Portfolio Work"} className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-500" referrerPolicy="no-referrer" />
-                            <div className="absolute inset-0 bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                              <Search className="w-6 h-6 text-white" />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                  <div className="flex items-center justify-between gap-2 mb-2.5">
+                    <h4 className="text-xs font-black text-black uppercase tracking-widest flex items-center gap-1.5">
+                      <Camera className="w-3.5 h-3.5 text-orange-600" /> Recent Work {livePreviewPortfolioMedia.length > 0 && `(${livePreviewPortfolioMedia.length})`}
+                    </h4>
+                    {livePreviewPortfolioMedia.length > 0 && (
+                      <span className="text-[10px] font-bold text-black/70">Swipe or tap to expand</span>
+                    )}
+                  </div>
+                  {livePreviewPortfolioMedia.length > 0 ? (
+                    <PortfolioShowcaseCarousel
+                      items={livePreviewPortfolioMedia}
+                      traderName={liveSelectedTrader?.name || selectedTraderPreview.name}
+                      variant="midi"
+                    />
                   ) : (
-                    <div className="bg-slate-50 rounded-2xl p-4 border border-dashed border-black/20 text-center">
-                      <p className="text-xs text-slate-500 font-medium">No portfolio photos uploaded yet.</p>
+                    <div className="bg-slate-50 rounded-2xl p-4 border border-dashed border-black/30 text-center">
+                      <p className="text-xs text-black/70 font-semibold">No portfolio photos uploaded yet.</p>
                     </div>
                   )}
                 </div>
@@ -3918,6 +3989,15 @@ export default function FindTrades() {
         onClose={() => setDocumentViewerTrader(null)}
         trader={documentViewerTrader}
         initialBadgeId={documentViewerInitialBadge}
+      />
+
+      {/* Option C Shared Fullscreen Swipeable Work Gallery Lightbox (Live-Synced) */}
+      <PortfolioLightboxModal
+        isOpen={Boolean(lightboxTraderId && liveLightboxMedia.length > 0)}
+        items={liveLightboxMedia}
+        initialIndex={0}
+        traderName={liveLightboxTrader?.name}
+        onClose={() => setLightboxTraderId(null)}
       />
     </div>
   );

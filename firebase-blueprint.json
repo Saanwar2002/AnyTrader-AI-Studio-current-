@@ -4067,6 +4067,180 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["alertId", "reporterId", "reporterRole", "status", "createdAt"]
+    },
+    "BomLineDispute": {
+      "title": "BomLineDispute",
+      "description": "Fair line-item partial hold and micro-dispute record scoped to a specific TradeOS BOM order.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "orderId": { "type": "string" },
+        "jobId": { "type": "string" },
+        "homeownerId": { "type": "string" },
+        "tradespersonId": { "type": "string" },
+        "merchantName": { "type": "string" },
+        "raisedByUid": { "type": "string" },
+        "itemId": { "type": "string" },
+        "itemName": { "type": "string" },
+        "affectedQuantity": { "type": "integer" },
+        "reason": {
+          "type": "string",
+          "enum": ["wrong_item", "damaged", "missing_qty", "not_delivered", "catastrophic_defect"]
+        },
+        "description": { "type": "string" },
+        "photoProofUrl": { "type": "string", "format": "uri" },
+        "holdType": { "type": "string", "enum": ["line_item_partial", "full_order"] },
+        "disputedAmountGbp": { "type": "number" },
+        "isMicroDispute": { "type": "boolean" },
+        "microDisputeThresholdGbp": { "type": "number" },
+        "status": { "type": "string", "enum": ["open", "resolved"] },
+        "resolution": {
+          "type": "string",
+          "enum": ["refund_without_return", "free_replacement", "dismiss_and_release"]
+        },
+        "resolutionNote": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderId", "raisedByUid", "itemName", "reason", "holdType", "disputedAmountGbp", "status", "createdAt"]
+    },
+    "TradeMerchant": {
+      "title": "TradeMerchant",
+      "description": "Verified local partner merchant in the AnyTrader Supply Network with postcode/GPS coordinates, domain tags, prep SLA, urgent prep flag, commission rate, Stripe Connect payout link, and order accuracy score.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "businessName": { "type": "string" },
+        "brand": { "type": "string" },
+        "branchName": { "type": "string" },
+        "address": { "type": "string" },
+        "postcode": { "type": "string" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "merchantTypes": { "type": "array", "items": { "type": "string" } },
+        "supportedBomProfiles": { "type": "array", "items": { "type": "string" } },
+        "prepWindowMinMinutes": { "type": "integer" },
+        "prepWindowMaxMinutes": { "type": "integer" },
+        "supportsUrgentPrep": { "type": "boolean" },
+        "urgentPrepMaxMinutes": { "type": "integer" },
+        "commissionRate": { "type": "number" },
+        "contactEmail": { "type": "string" },
+        "contactPhone": { "type": "string" },
+        "openHours": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "staffUids": { "type": "array", "items": { "type": "string" } },
+        "status": { "type": "string", "enum": ["pending_verification", "active", "suspended"] },
+        "stripeConnectAccountId": { "type": "string" },
+        "payoutsEnabled": { "type": "boolean" },
+        "totalOrders": { "type": "integer" },
+        "completedOrders": { "type": "integer" },
+        "disputedOrders": { "type": "integer" },
+        "accuracyScore": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessName", "branchName", "address", "postcode", "merchantTypes", "status", "createdAt"]
+    },
+    "MerchantMagicLink": {
+      "title": "MerchantMagicLink",
+      "description": "Server-only single-order merchant fulfillment magic link storing only HMAC-SHA256 digests and expiry metadata (never plaintext tokens).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "tokenHash": { "type": "string" },
+        "orderId": { "type": "string" },
+        "merchantId": { "type": "string" },
+        "merchantName": { "type": "string" },
+        "revoked": { "type": "boolean" },
+        "usedCount": { "type": "integer" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "tokenHash", "orderId", "merchantId", "revoked", "expiresAt", "createdAt"]
+    },
+    "MerchantPayout": {
+      "title": "MerchantPayout",
+      "description": "Idempotent partner merchant payout ledger record tracking gross escrow release, supplier commission deduction (3%-5%), net payout, and Stripe Connect transfer ID.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "orderId": { "type": "string" },
+        "jobId": { "type": "string" },
+        "merchantId": { "type": "string" },
+        "merchantOwnerUid": { "type": "string" },
+        "merchantName": { "type": "string" },
+        "grossReleasedGbp": { "type": "number" },
+        "commissionRate": { "type": "number" },
+        "platformCommissionGbp": { "type": "number" },
+        "netPayoutGbp": { "type": "number" },
+        "stripeTransferId": { "type": "string" },
+        "payoutStatus": { "type": "string", "enum": ["transferred", "pending_connect_onboarding", "recorded_manual"] },
+        "idempotencyKey": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderId", "merchantId", "grossReleasedGbp", "platformCommissionGbp", "netPayoutGbp", "payoutStatus", "idempotencyKey", "createdAt"]
+    },
+    "BomRfq": {
+      "title": "BomRfq",
+      "description": "1-Tap Local Auto-RFQ broadcast sent to the top 3 nearby domain-matched partner merchants with a 15-minute live quote window.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "jobId": { "type": "string" },
+        "jobTitle": { "type": "string" },
+        "homeownerId": { "type": "string" },
+        "tradespersonId": { "type": "string" },
+        "postcode": { "type": "string" },
+        "category": { "type": "string" },
+        "prepUrgency": { "type": "string", "enum": ["standard", "urgent"] },
+        "fulfillmentType": { "type": "string" },
+        "invitedMerchantIds": { "type": "array", "items": { "type": "string" } },
+        "quoteCount": { "type": "integer" },
+        "status": { "type": "string", "enum": ["open", "quoted", "awarded", "expired", "cancelled"] },
+        "selectedQuoteId": { "type": "string" },
+        "awardedOrderId": { "type": "string" },
+        "quoteWindowEndsAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "jobId", "invitedMerchantIds", "status", "quoteWindowEndsAt", "createdAt"]
+    },
+    "BomRfqQuote": {
+      "title": "BomRfqQuote",
+      "description": "Live local partner merchant quote response to a BOM Auto-RFQ with confirmed basket total, stock status, prep ETA, and priceValidUntil expiry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "rfqId": { "type": "string" },
+        "jobId": { "type": "string" },
+        "homeownerId": { "type": "string" },
+        "tradespersonId": { "type": "string" },
+        "merchantId": { "type": "string" },
+        "merchantOwnerUid": { "type": "string" },
+        "merchantName": { "type": "string" },
+        "confirmedBasketTotalGbp": { "type": "number" },
+        "stockStatus": { "type": "string", "enum": ["all_in_stock", "partial_stock", "substitutes_proposed"] },
+        "prepEtaMinutes": { "type": "integer" },
+        "priceValidUntil": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["active", "selected", "superseded", "expired", "refresh_requested"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "rfqId", "jobId", "merchantId", "confirmedBasketTotalGbp", "stockStatus", "prepEtaMinutes", "priceValidUntil", "status", "createdAt"]
+    },
+    "BomRfqMagicLink": {
+      "title": "BomRfqMagicLink",
+      "description": "Server-only HMAC-SHA256 digest for single-RFQ zero-login merchant live quote submission (raw token never persisted).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "tokenHash": { "type": "string" },
+        "rfqId": { "type": "string" },
+        "jobId": { "type": "string" },
+        "merchantId": { "type": "string" },
+        "revoked": { "type": "boolean" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "tokenHash", "rfqId", "merchantId", "revoked", "expiresAt", "createdAt"]
     }
   },
   "firestore": {
@@ -4645,6 +4819,48 @@
         "$ref": "#/entities/Job"
       },
       "description": "Server-authoritative TradeOS bill-of-materials merchant orders linked to parent jobs, readable only by assigned tradesperson, homeowner, or admin."
+    },
+    "/bom_line_disputes/{disputeId}": {
+      "schema": {
+        "$ref": "#/entities/BomLineDispute"
+      },
+      "description": "Server-authoritative fair line-item partial holds and micro-dispute resolutions for BOM orders, readable only by order participants (homeowner/tradesperson) or admin."
+    },
+    "/trade_merchants/{merchantId}": {
+      "schema": {
+        "$ref": "#/entities/TradeMerchant"
+      },
+      "description": "Admin-managed partner merchant directory records; private merchant contact and Connect metadata readable only by owner/staff/admin while sanitized ranking is served via /api/bom/partner-merchants."
+    },
+    "/merchant_magic_links/{tokenId}": {
+      "schema": {
+        "$ref": "#/entities/MerchantMagicLink"
+      },
+      "description": "Server-only HMAC-SHA256 digests for single-order zero-friction merchant fulfillment magic links (client access denied)."
+    },
+    "/merchant_payouts/{payoutId}": {
+      "schema": {
+        "$ref": "#/entities/MerchantPayout"
+      },
+      "description": "Server-authoritative partner merchant Stripe Connect payout records readable only by the merchant owner or platform admin."
+    },
+    "/bom_rfqs/{rfqId}": {
+      "schema": {
+        "$ref": "#/entities/BomRfq"
+      },
+      "description": "Server-authoritative 1-Tap Local Auto-RFQ broadcasts readable by job homeowner, assigned tradesperson, or platform admin (merchants read sanitized RFQ payloads via /api/merchant/portal or /api/merchant/rfq-magic/:token)."
+    },
+    "/bom_rfq_quotes/{quoteId}": {
+      "schema": {
+        "$ref": "#/entities/BomRfqQuote"
+      },
+      "description": "Server-authoritative live partner merchant BOM quotes with priceValidUntil expiry, readable only by job participants, the quoting merchant owner, or platform admin."
+    },
+    "/bom_rfq_magic_links/{tokenId}": {
+      "schema": {
+        "$ref": "#/entities/BomRfqMagicLink"
+      },
+      "description": "Server-only HMAC-SHA256 digests for zero-login merchant RFQ quote submission links (client access strictly denied)."
     },
     "/site_visit_team_members/{membershipId}": {
       "schema": {

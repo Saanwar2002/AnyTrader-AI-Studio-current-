@@ -240,7 +240,9 @@ export default function EmergencyJobWizard() {
     }
 
     setError("");
-    toast.success("Emergency details filled from voice! Add a photo and confirm your location.");
+    toast.success(
+      `Emergency ${extracted.category || "job"} details filled! Add a photo and confirm your location.`
+    );
     setStep(2);
   };
 
