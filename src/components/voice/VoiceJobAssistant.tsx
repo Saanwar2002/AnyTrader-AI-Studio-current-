@@ -9,6 +9,7 @@ import { toast } from "sonner";
 import { processVoiceTranscript, processVoiceAudio } from "@/src/services/gemini";
 import {
   type ExtractedVoiceJob,
+  type QuickFillPillsPayload,
   type QuickJobPrompt,
   combineLiveTranscript,
   stripAudioMimeCodec,
@@ -22,6 +23,36 @@ import {
 } from "@/src/lib/voiceDictation";
 
 export type { ExtractedVoiceJob };
+
+const QUICK_PILLS_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedQuickPillsPayload: QuickFillPillsPayload | null = null;
+let cachedQuickPillsFetchedAt = 0;
+
+async function fetchLiveQuickFillPills(): Promise<QuickFillPillsPayload | null> {
+  const now = Date.now();
+  if (cachedQuickPillsPayload && now - cachedQuickPillsFetchedAt < QUICK_PILLS_CACHE_TTL_MS) {
+    return cachedQuickPillsPayload;
+  }
+  try {
+    const res = await fetch("/api/quick-fill-pills");
+    if (!res.ok) return cachedQuickPillsPayload;
+    const data = await res.json();
+    if (Array.isArray(data?.normal) || Array.isArray(data?.emergency)) {
+      cachedQuickPillsPayload = {
+        mode: data.mode === "manual" ? "manual" : "auto",
+        normal: Array.isArray(data.normal) ? data.normal : [],
+        emergency: Array.isArray(data.emergency) ? data.emergency : [],
+        updatedAt: data.updatedAt,
+        lastAutoRefreshedAt: data.lastAutoRefreshedAt,
+      };
+      cachedQuickPillsFetchedAt = now;
+      return cachedQuickPillsPayload;
+    }
+  } catch {
+    // Graceful fallback to built-in quick prompts
+  }
+  return cachedQuickPillsPayload;
+}
 
 interface VoiceJobAssistantProps {
   categories: any[];
@@ -43,10 +74,29 @@ export default function VoiceJobAssistant({
   className
 }: VoiceJobAssistantProps) {
   const isEmergencyMode = mode === "emergency";
-  const quickPrompts = useMemo(
-    () => resolveQuickJobPrompts(categories, mode),
-    [categories, mode]
+  const [livePillsPayload, setLivePillsPayload] = useState<QuickFillPillsPayload | null>(
+    () => cachedQuickPillsPayload
   );
+
+  useEffect(() => {
+    if (targetTradespersonName) return;
+    let active = true;
+    void fetchLiveQuickFillPills().then((payload) => {
+      if (active && payload) setLivePillsPayload(payload);
+    });
+    return () => {
+      active = false;
+    };
+  }, [targetTradespersonName]);
+
+  const quickPrompts = useMemo(() => {
+    const dynamicOverrides = targetTradespersonName
+      ? null
+      : mode === "emergency"
+        ? livePillsPayload?.emergency
+        : livePillsPayload?.normal;
+    return resolveQuickJobPrompts(categories, mode, dynamicOverrides);
+  }, [categories, mode, targetTradespersonName, livePillsPayload]);
 
   const [isRecording, setIsRecording] = useState(false);
   const [recordingDuration, setRecordingDuration] = useState(0);

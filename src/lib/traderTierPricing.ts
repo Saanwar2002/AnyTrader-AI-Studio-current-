@@ -4,6 +4,8 @@
  * exact pricing logic without initializing the browser Firebase SDK in Node.js.
  */
 
+import { resolveEffectiveMonetizationPolicy } from './monetizationMode';
+
 export type NormalizedTraderTier = 'payg' | 'pro' | 'premium' | 'platinum';
 
 export const DEFAULT_ANYTRADER_COMMISSIONS: Record<NormalizedTraderTier, number> = {
@@ -62,22 +64,32 @@ export function resolveClientCommissionConfig(
   tier: string = 'payg',
   globalTiers?: any,
   platformConfig?: any
-): { normalizedTier: NormalizedTraderTier; commissionRate: number; commissionCapGbp: number } {
+): {
+  normalizedTier: NormalizedTraderTier;
+  commissionRate: number;
+  standardCommissionRate: number;
+  commissionCapGbp: number;
+  isCommissionWaived: boolean;
+} {
   const normalizedTier = normalizeTraderTier(tier);
-  let commissionRate = DEFAULT_ANYTRADER_COMMISSIONS[normalizedTier];
+  let standardCommissionRate = DEFAULT_ANYTRADER_COMMISSIONS[normalizedTier];
 
   const tierEntry = globalTiers?.providerModels?.one_off_trades?.tiers?.[normalizedTier];
   if (tierEntry && typeof tierEntry.commission === 'number' && Number.isFinite(tierEntry.commission) && tierEntry.commission >= 0) {
-    commissionRate = tierEntry.commission > 1 ? tierEntry.commission / 100 : tierEntry.commission;
+    standardCommissionRate = tierEntry.commission > 1 ? tierEntry.commission / 100 : tierEntry.commission;
   } else if (Array.isArray(platformConfig?.feeTiers)) {
     const matched = platformConfig.feeTiers.find(
       (ft: any) => normalizeTraderTier(ft?.name) === normalizedTier
     );
     if (matched && typeof matched.commission === 'number' && Number.isFinite(matched.commission) && matched.commission >= 0) {
       // platform_config/global.feeTiers always stores percentage (e.g. 5, 3.5, 1, 0.5)
-      commissionRate = Math.round((matched.commission / 100) * 1000000) / 1000000;
+      standardCommissionRate = Math.round((matched.commission / 100) * 1000000) / 1000000;
     }
   }
+
+  const monetizationPolicy = resolveEffectiveMonetizationPolicy(platformConfig);
+  const isCommissionWaived = monetizationPolicy.waivePlatformCommissions;
+  const commissionRate = isCommissionWaived ? 0 : standardCommissionRate;
 
   const rawCap =
     globalTiers?.providerModels?.one_off_trades?.commissionCapGbp ??
@@ -89,7 +101,13 @@ export function resolveClientCommissionConfig(
       ? parsedCap
       : DEFAULT_ANYTRADER_COMMISSION_CAP_GBP;
 
-  return { normalizedTier, commissionRate, commissionCapGbp };
+  return {
+    normalizedTier,
+    commissionRate,
+    standardCommissionRate,
+    commissionCapGbp,
+    isCommissionWaived,
+  };
 }
 
 /**

@@ -15,7 +15,13 @@ import { ownsStripeWebhookClaim } from "./src/server/stripeWebhookIdempotency.ts
 import { claimStripeEventLease, markStripeEventCompleted, markStripeEventFailed } from "./src/server/stripeWebhookHandler.ts";
 import { generateFinancialReconciliationReport, executeReconciliationOperatorAction } from "./src/server/reconciliationReport.ts";
 import { suspendOrDeleteAccount, reinstateSuspendedAccount, verifyTraderAccountWithProjection, reviewTraderVerificationDocument, saveTraderDocumentAiAnalysis } from "./src/server/accountLifecycle.ts";
-import { assertAiBudgetAvailable, recordAiSpendIncrement, invalidateAiBudgetCache } from "./src/server/aiBudgetGuard.ts";
+import {
+  assertAiBudgetAvailable,
+  recordAiSpendIncrement,
+  invalidateAiBudgetCache,
+  resetMonthlyAiSpendCommand,
+} from "./src/server/aiBudgetGuard.ts";
+import { resolveEffectiveMonetizationPolicy } from "./src/lib/monetizationMode.ts";
 import { publishPlatformPricingConfigAtomic } from "./src/server/pricingConfigPublish.ts";
 import { createMediationStakePaymentIntent, confirmMediationStakePayment, recordMediationStakePaymentFailure } from "./src/server/mediationStake.ts";
 import { getRefundEventReconciliationStatus, recordConfirmedRefund, reconcilePaymentRefundAggregates } from "./src/server/refundReconciliation.ts";
@@ -104,7 +110,7 @@ import {
   lookupVerifiedMerchantPrices,
   getAgentRoiAndGuardrailSummaryServer,
 } from "./src/server/aiAgentOperations.ts";
-import { sendHttpError, BadRequestError, UnauthorizedError, ForbiddenError, NotFoundError, ConflictError, InternalServerError, ServiceUnavailableError } from "./src/server/httpErrors.ts";
+import { sendHttpError, BadRequestError, UnauthorizedError, ForbiddenError, NotFoundError, ConflictError, InternalServerError, ServiceUnavailableError, TooManyRequestsError } from "./src/server/httpErrors.ts";
 import { runProductionChecks } from "./src/server/productionChecks.ts";
 import { isMaintenanceModeActive, invalidateMaintenanceCache, createMaintenanceEmergencyStopMiddleware } from "./src/server/maintenanceGate.ts";
 import { createAppCheckMiddleware } from "./src/server/appCheckMiddleware.ts";
@@ -328,6 +334,7 @@ import {
   executeResolveBomLineDisputeCommand,
   executeConfirmBomInspectionCommand,
   runBomEscrowAutoReleaseCron,
+  listAdminBomLineDisputesCommand,
 } from "./src/server/bomSettlementEngine.ts";
 import {
   upsertTradeMerchantCommand,
@@ -340,7 +347,15 @@ import {
   executeRespondToSubstituteProposalCommand,
   createMerchantStripeConnectLinkCommand,
   listMerchantPortalOrdersCommand,
+  listAdminMerchantPayoutsCommand,
+  listAdminBomRfqsCommand,
 } from "./src/server/merchantPartnerEngine.ts";
+import {
+  getActiveQuickFillPillsForClient,
+  getQuickFillPillsConfig,
+  refreshDailyQuickFillPillsCommand,
+  saveQuickFillPillsAdminConfigCommand,
+} from "./src/server/quickFillPillsEngine.ts";
 import {
   executeBroadcastBomRfqCommand,
   listJobBomRfqsCommand,
@@ -1483,6 +1498,13 @@ const startBackgroundSchedulers = () => {
   cron.schedule("35 * * * *", async () => {
     await runWithSchedulerLease("bom_escrow_auto_release", 120000, async () =>
       runBomEscrowAutoReleaseCron(db, new Date(), process.env.STRIPE_SECRET_KEY ? getStripe() : null)
+    );
+  });
+
+  // 19. Daily 04:15 UTC: Refresh Top-6 Quick-Fill Job Pills from real platform searches & jobs (£0 LLM cost)
+  cron.schedule("15 4 * * *", async () => {
+    await runWithSchedulerLease("refresh_quick_fill_pills", 120000, async () =>
+      refreshDailyQuickFillPillsCommand(db, { triggeredBy: "daily_cron" })
     );
   });
 };
@@ -5881,7 +5903,12 @@ async function startServerInternal() {
     async (req, res) => {
       try {
         if (!db) return res.status(503).json({ error: "Database service unavailable" });
-        await assertAiBudgetAvailable(db, { operationName: "scanBookkeepingReceipt" });
+        const caller = (req as any).user;
+        await assertAiBudgetAvailable(db, {
+          operationName: "scanBookkeepingReceipt",
+          userId: caller?.uid || null,
+          isAdmin: Boolean(caller?.isAdmin || caller?.admin),
+        });
         const { businessId, ...body } = req.body || {};
         const result = await scanBookkeepingReceiptWithAiCommand({
           db,
@@ -5889,7 +5916,7 @@ async function startServerInternal() {
           businessId: typeof businessId === "string" ? businessId : undefined,
           rawBody: body,
         });
-        void recordAiSpendIncrement(db, "scanBookkeepingReceipt");
+        void recordAiSpendIncrement(db, "scanBookkeepingReceipt", undefined, caller?.uid || null);
         return res.json(result);
       } catch (err: any) {
         return sendHttpError(res, err, req);
@@ -10355,6 +10382,38 @@ async function startServerInternal() {
     }
   });
 
+  // Admin Supply Network Operations Feed (Line Disputes, Merchant Payouts, Live 15m RFQs)
+  app.get("/api/admin/bom/operations", requireAdmin, generalLimiter, async (req, res) => {
+    try {
+      if (!db) throw new ServiceUnavailableError("Database service is not initialized");
+      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+        const profileSnap = await db!.collection("users").doc(uid).get();
+        return profileSnap.exists ? (profileSnap.data() || null) : null;
+      });
+      const [disputes, payouts, rfqs] = await Promise.all([
+        listAdminBomLineDisputesCommand({ db, identity, limitCount: 60 }),
+        listAdminMerchantPayoutsCommand({ db, identity, limitCount: 60 }),
+        listAdminBomRfqsCommand({ db, identity, limitCount: 40 }),
+      ]);
+      const openDisputesCount = disputes.filter((d: any) => d.status === "open").length;
+      const openRfqsCount = rfqs.filter((r: any) => r.status === "open").length;
+      res.status(200).json({
+        success: true,
+        disputes,
+        payouts,
+        rfqs,
+        summary: {
+          openDisputesCount,
+          openRfqsCount,
+          totalPayoutsCount: payouts.length,
+        },
+      });
+    } catch (error: any) {
+      console.error("Admin BOM Operations Feed Error:", error);
+      sendHttpError(res, error, req);
+    }
+  });
+
   // ============================================================================
   // Supply Network Phase 4: 1-Tap Local Auto-RFQ, Urgent Variations & Leftovers
   // ============================================================================
@@ -10686,8 +10745,36 @@ async function startServerInternal() {
       const platformConfig = await getCachedConfig("global");
       const globalTiers = await getCachedConfig("global_tiers");
       
-      if (platformConfig?.paywallEnabled === false) {
-        return res.json({ allowed: true, count: 0, limit: Infinity, betaMode: true });
+      const monetizationPolicy = resolveEffectiveMonetizationPolicy(platformConfig);
+      if (monetizationPolicy.isPaused) {
+        const fairUseLimit = monetizationPolicy.fairUseMonthlyJobLimit;
+        if (fairUseLimit <= 0) {
+          return res.json({
+            allowed: true,
+            count: 0,
+            limit: Infinity,
+            betaMode: true,
+            monetizationMode: monetizationPolicy.mode,
+          });
+        }
+        const startOfMonth = new Date();
+        startOfMonth.setUTCDate(1);
+        startOfMonth.setUTCHours(0, 0, 0, 0);
+        const monthlyJobsSnap = await db
+          .collection("jobs")
+          .where("homeownerId", "==", userId)
+          .where("urgency", "!=", "emergency")
+          .where("createdAt", ">=", admin.firestore.Timestamp.fromDate(startOfMonth))
+          .get();
+        const monthlyCount = monthlyJobsSnap.size;
+        return res.json({
+          allowed: monthlyCount + requestedCount <= fairUseLimit,
+          count: monthlyCount,
+          limit: fairUseLimit,
+          betaMode: true,
+          monetizationMode: monetizationPolicy.mode,
+          fairUseEnforced: true,
+        });
       }
 
       let tier;
@@ -10876,12 +10963,38 @@ async function startServerInternal() {
       }
 
       // 2. Determine Tier and Limit
-      if (platformConfig?.paywallEnabled === false) {
+      const quoteMonetizationPolicy = resolveEffectiveMonetizationPolicy(platformConfig);
+      if (quoteMonetizationPolicy.isPaused) {
+        const fairUseQuoteLimit = quoteMonetizationPolicy.fairUseMonthlyQuoteLimit;
+        if (fairUseQuoteLimit <= 0) {
+          return res.json({
+            allowed: true,
+            count: 0,
+            limit: Infinity,
+            betaMode: true,
+            monetizationMode: quoteMonetizationPolicy.mode,
+            isJobExclusive,
+            exclusiveUntil: exclusiveUntilIso,
+            exclusiveSlotsUsedToday,
+            exclusiveSlotsLimit: 3,
+          });
+        }
+        const startOfMonth = new Date();
+        startOfMonth.setUTCDate(1);
+        startOfMonth.setUTCHours(0, 0, 0, 0);
+        const monthlyQuotesSnap = await db
+          .collectionGroup("quotes")
+          .where("tradespersonId", "==", userId)
+          .where("createdAt", ">=", admin.firestore.Timestamp.fromDate(startOfMonth))
+          .get();
+        const monthlyQuoteCount = monthlyQuotesSnap.size;
         return res.json({
-          allowed: true,
-          count: 0,
-          limit: Infinity,
+          allowed: monthlyQuoteCount < fairUseQuoteLimit,
+          count: monthlyQuoteCount,
+          limit: fairUseQuoteLimit,
           betaMode: true,
+          monetizationMode: quoteMonetizationPolicy.mode,
+          fairUseEnforced: true,
           isJobExclusive,
           exclusiveUntil: exclusiveUntilIso,
           exclusiveSlotsUsedToday,
@@ -11233,8 +11346,13 @@ Return a JSON object with an 'items' array:
   ]
 }`;
 
-      // Enforce Admin Monthly AI Budget Cap and global AI model selection
-      await assertAiBudgetAvailable(db, { operationName: "extractBom" });
+      // Enforce Admin Monthly AI Budget Cap and Launch Fair-Use Daily AI Cap
+      const bomCaller = (req as any).user;
+      await assertAiBudgetAvailable(db, {
+        operationName: "extractBom",
+        userId: bomCaller?.uid || null,
+        isAdmin: Boolean(bomCaller?.isAdmin || bomCaller?.admin),
+      });
       const activeBomModel = await geminiServer.getGlobalAiModel();
 
       const result = await client.models.generateContent({
@@ -11242,7 +11360,7 @@ Return a JSON object with an 'items' array:
         contents: [{ role: "user", parts: [{ text: prompt }] }],
         config: { responseMimeType: "application/json" }
       });
-      void recordAiSpendIncrement(db, "extractBom");
+      void recordAiSpendIncrement(db, "extractBom", undefined, bomCaller?.uid || null);
 
       let parsedResult: { items: any[] } = { items: [] };
       if (result.text && result.text !== "undefined") {
@@ -11253,7 +11371,7 @@ Return a JSON object with an 'items' array:
       }
       res.json(parsedResult);
     } catch (error: any) {
-      if (error instanceof ServiceUnavailableError) {
+      if (error instanceof ServiceUnavailableError || error instanceof TooManyRequestsError) {
         return sendHttpError(res, error, req);
       }
       console.error("AI BOM Extraction error:", error);
@@ -11425,23 +11543,28 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         }
       }
 
-      // Phase 6 (P6-01): Enforce Admin Monthly AI Budget Cap before executing Gemini calls
-      await assertAiBudgetAvailable(db, { operationName: functionName });
+      // Phase 6 (P6-01): Enforce Admin Monthly AI Budget Cap + Launch Fair-Use Daily AI Cap
+      const geminiCaller = (req as any).user;
+      await assertAiBudgetAvailable(db, {
+        operationName: functionName,
+        userId: geminiCaller?.uid || null,
+        isAdmin: Boolean(geminiCaller?.isAdmin || geminiCaller?.admin),
+      });
 
       if (functionName === "callTradeBot") {
         const [userMessage, history, userContext] = Array.isArray(args) ? args : [];
         const authUser = (req as any).user;
         const authoritativeRole = authUser?.isAdmin ? "admin" : (authUser?.role || "homeowner");
         const result = await geminiServer.callTradeBot(userMessage, history, userContext, { authoritativeRole });
-        void recordAiSpendIncrement(db, "callTradeBot");
+        void recordAiSpendIncrement(db, "callTradeBot", undefined, geminiCaller?.uid || null);
         return res.json(result);
       }
 
       const result = await targetFunc(...(args || []));
-      void recordAiSpendIncrement(db, functionName);
+      void recordAiSpendIncrement(db, functionName, undefined, geminiCaller?.uid || null);
       res.json(result);
     } catch (error: any) {
-      if (error instanceof ServiceUnavailableError) {
+      if (error instanceof ServiceUnavailableError || error instanceof TooManyRequestsError) {
         return sendHttpError(res, error, req);
       }
       const upstreamStatus = geminiServer.extractUpstreamApiStatus(error);
@@ -11475,8 +11598,13 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       }
     }
 
+    const streamCaller = (req as any).user;
     try {
-      await assertAiBudgetAvailable(db, { operationName: task });
+      await assertAiBudgetAvailable(db, {
+        operationName: task,
+        userId: streamCaller?.uid || null,
+        isAdmin: Boolean(streamCaller?.isAdmin || streamCaller?.admin),
+      });
     } catch (budgetErr: any) {
       return sendHttpError(res, budgetErr, req);
     }
@@ -11487,7 +11615,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
     res.setHeader("Connection", "keep-alive");
     res.setHeader("X-Accel-Buffering", "no");
     if (res.flushHeaders) res.flushHeaders();
-    void recordAiSpendIncrement(db, task);
+    void recordAiSpendIncrement(db, task, undefined, streamCaller?.uid || null);
 
     const abortController = new AbortController();
     const handleClientClose = () => {
@@ -12743,6 +12871,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         "platform-diagnostics-daily",
         "bom-site-readiness",
         "bom-escrow-release",
+        "refresh-quick-fill-pills",
       ];
       if (!db) {
         return res.json({
@@ -14284,6 +14413,198 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       sendHttpError(res, err, req);
     }
   });
+
+  // Daily Auto-Updating Top-6 Quick-Fill Job Pills (Public Read, Admin Controls & Cron Trigger)
+  app.get("/api/quick-fill-pills", generalLimiter, async (req, res) => {
+    try {
+      const payload = await getActiveQuickFillPillsForClient(db);
+      res.setHeader("Cache-Control", "public, max-age=300");
+      res.json({ success: true, ...payload });
+    } catch (err: any) {
+      sendHttpError(res, err, req);
+    }
+  });
+
+  app.get("/api/admin/quick-fill-pills", requireAdmin, async (req, res) => {
+    try {
+      const config = await getQuickFillPillsConfig(db);
+      res.json({ success: true, config });
+    } catch (err: any) {
+      sendHttpError(res, err, req);
+    }
+  });
+
+  app.post(
+    "/api/admin/quick-fill-pills",
+    requireAdmin,
+    requireAdminTier("financial_operator", "updating quick-fill job pills"),
+    async (req, res) => {
+      try {
+        const actor: AdminActor = (req as any).adminActor;
+        const config = await saveQuickFillPillsAdminConfigCommand(db, actor, req.body || {});
+        res.json({ success: true, config });
+      } catch (err: any) {
+        sendHttpError(res, err, req);
+      }
+    }
+  );
+
+  app.post(
+    "/api/admin/quick-fill-pills/refresh",
+    requireAdmin,
+    requireAdminTier("financial_operator", "refreshing daily quick-fill job pills"),
+    async (req, res) => {
+      try {
+        const actor: AdminActor = (req as any).adminActor;
+        const windowDays =
+          typeof req.body?.windowDays === "number" ? req.body.windowDays : undefined;
+        const config = await refreshDailyQuickFillPillsCommand(db, {
+          windowDays,
+          triggeredBy: `admin:${actor.email || actor.uid}`,
+        });
+        res.json({ success: true, config });
+      } catch (err: any) {
+        sendHttpError(res, err, req);
+      }
+    }
+  );
+
+  app.post("/api/cron/refresh-quick-fill-pills", requireCronOrAdmin, async (req, res) => {
+    try {
+      const result = await runWithSchedulerLease("refresh_quick_fill_pills", 120000, async () =>
+        refreshDailyQuickFillPillsCommand(db, { triggeredBy: "cron_http" })
+      );
+      res.json({
+        success: true,
+        executed: Boolean(result),
+        job: "refresh_quick_fill_pills",
+        result,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err: any) {
+      sendHttpError(res, err, req);
+    }
+  });
+
+  // Super-Admin 1-Click Monthly AI Spend Reset
+  app.post(
+    "/api/admin/ai-budget/reset-spend",
+    requireAdmin,
+    requireAdminTier("super_admin", "resetting monthly AI spend"),
+    async (req, res) => {
+      try {
+        const actor: AdminActor = (req as any).adminActor;
+        const reason = typeof req.body?.reason === "string" ? req.body.reason : undefined;
+        const result = await resetMonthlyAiSpendCommand(db, actor, reason);
+        res.json({ success: true, ...result });
+      } catch (err: any) {
+        sendHttpError(res, err, req);
+      }
+    }
+  );
+
+  // Admin Trader Portfolio Photo Moderation (removes image across users + public_profiles + subcollection)
+  app.post(
+    "/api/admin/users/:userId/portfolio/remove",
+    requireAdmin,
+    requireAdminTier("financial_operator", "moderating trader portfolio media"),
+    async (req, res) => {
+      try {
+        if (!db) throw new ServiceUnavailableError("Database unavailable.");
+        const actor: AdminActor = (req as any).adminActor;
+        const userId = String(req.params.userId || "").trim();
+        const imageUrl = typeof req.body?.imageUrl === "string" ? req.body.imageUrl.trim() : "";
+        const reason =
+          typeof req.body?.reason === "string" && req.body.reason.trim()
+            ? req.body.reason.trim().slice(0, 300)
+            : "Removed by platform administrator during portfolio moderation";
+
+        if (!userId || !imageUrl) {
+          throw new BadRequestError("userId and imageUrl are required.");
+        }
+
+        const userRef = db.collection("users").doc(userId);
+        const userSnap = await userRef.get();
+        if (!userSnap.exists) {
+          throw new NotFoundError(`User '${userId}' not found.`);
+        }
+
+        const userData = userSnap.data() || {};
+        const filterArray = (arr: any): any[] => {
+          if (!Array.isArray(arr)) return [];
+          return arr.filter((entry) => {
+            if (typeof entry === "string") return entry.trim() !== imageUrl;
+            if (entry && typeof entry === "object") {
+              const candidate = String(entry.url || entry.imageUrl || entry.src || "").trim();
+              return candidate !== imageUrl;
+            }
+            return true;
+          });
+        };
+
+        const nextPortfolioImages = filterArray(userData.portfolioImages);
+        const nextPortfolio = filterArray(userData.portfolio);
+        const nextGallery = filterArray(userData.gallery);
+        const nextWorkPhotos = filterArray(userData.workPhotos);
+        const nextPortfolioItems = filterArray(userData.portfolioItems);
+        const nowIso = new Date().toISOString();
+
+        const patch: Record<string, any> = {
+          portfolioImages: nextPortfolioImages,
+          portfolio: nextPortfolio,
+          gallery: nextGallery,
+          workPhotos: nextWorkPhotos,
+          portfolioItems: nextPortfolioItems,
+          updatedAt: nowIso,
+        };
+
+        await userRef.set(patch, { merge: true });
+
+        try {
+          const publicRef = db.collection("public_profiles").doc(userId);
+          const publicSnap = await publicRef.get();
+          if (publicSnap.exists) {
+            await publicRef.set(patch, { merge: true });
+          }
+        } catch (pubErr) {
+          console.warn("[Admin Portfolio Moderation] public_profiles sync warning:", pubErr);
+        }
+
+        try {
+          const itemsSnap = await userRef.collection("portfolioItems").limit(50).get();
+          for (const d of itemsSnap.docs || []) {
+            const dData = d.data() || {};
+            const candidate = String(dData.url || dData.imageUrl || dData.src || "").trim();
+            if (candidate === imageUrl) {
+              await d.ref.delete();
+            }
+          }
+        } catch (subErr) {
+          console.warn("[Admin Portfolio Moderation] portfolioItems subcollection cleanup warning:", subErr);
+        }
+
+        await db.collection("admin_audit_logs").add({
+          action: "TRADER_PORTFOLIO_PHOTO_REMOVED",
+          adminUid: actor.uid,
+          adminEmail: actor.email || "",
+          adminTier: actor.tier,
+          targetUserId: userId,
+          removedImageUrl: imageUrl,
+          reason,
+          timestamp: nowIso,
+        });
+
+        res.json({
+          success: true,
+          userId,
+          removedImageUrl: imageUrl,
+          remainingCount: nextPortfolioImages.length,
+        });
+      } catch (err: any) {
+        sendHttpError(res, err, req);
+      }
+    }
+  );
 
   // AT-CJ-CHAT-03: In-context Chat Report / Block Participant APIs
   app.get("/api/chat/blocks", requireAuth, generalLimiter, async (req, res) => {

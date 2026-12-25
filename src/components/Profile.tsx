@@ -32,6 +32,10 @@ import { AiDataConsentCard } from "./profile/AiDataConsentCard";
 import { getApiUrl } from "@/src/lib/apiUrl";
 import { useDialogA11y } from "@/src/lib/useDialogA11y";
 import {
+  getPromoCountdownInfo,
+  resolveEffectiveMonetizationPolicy,
+} from "@/src/lib/monetizationMode";
+import {
   hasPasswordAuthProvider,
   normalizeUiMode,
   readSafeLocalStorage,
@@ -3831,17 +3835,51 @@ export default function Profile() {
 
       {isBusinessProfile && (platformConfig || globalTiers) && (
         <div className="bg-white rounded-2xl border border-black shadow-[0_8px_30px_rgb(0,0,0,0.08)] overflow-hidden p-5 mb-8">
-          {platformConfig?.paywallEnabled === false && (
-            <div className="mb-6 p-4 bg-amber-50 rounded-2xl border border-black flex items-center gap-4">
-              <div className="w-10 h-10 rounded-xl bg-amber-100 border border-black flex items-center justify-center text-amber-800 shrink-0">
-                <Sparkles className="w-5 h-5" />
+          {(() => {
+            const launchPolicy = resolveEffectiveMonetizationPolicy(platformConfig);
+            if (launchPolicy.mode === "live") return null;
+            const countdown = getPromoCountdownInfo(launchPolicy.promoEndDate);
+            const isLaunchGrowth = launchPolicy.mode === "launch_growth";
+            return (
+              <div className="mb-6 p-4 bg-amber-50 rounded-2xl border border-black flex items-start gap-3.5">
+                <div className="w-10 h-10 rounded-xl bg-amber-100 border border-black flex items-center justify-center text-amber-800 shrink-0">
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-sm font-black text-black leading-none uppercase tracking-tight">
+                      {isLaunchGrowth ? "Launch Growth Offer Active" : "Full Free Beta Active"}
+                    </p>
+                    {launchPolicy.waivePlatformCommissions && (
+                      <span className="px-2 py-0.5 rounded-md bg-emerald-100 border border-black text-[10px] font-black text-black uppercase">
+                        0% Commission
+                      </span>
+                    )}
+                    {countdown && !countdown.isExpired && (
+                      <span
+                        className={`px-2 py-0.5 rounded-md border border-black text-[10px] font-black uppercase ${
+                          countdown.isEndingSoon ? "bg-rose-100 text-black" : "bg-white text-black"
+                        }`}
+                      >
+                        {countdown.isEndingSoon
+                          ? `14-Day Notice: ${countdown.daysRemaining}d left`
+                          : `${countdown.daysRemaining}d remaining`}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-black font-medium leading-snug">
+                    {launchPolicy.promoBannerText ||
+                      "Subscription fees and core job commissions are currently £0 during our launch phase."}
+                  </p>
+                  <p className="text-[11px] text-black font-bold">
+                    {launchPolicy.fairUseMonthlyQuoteLimit > 0
+                      ? `Fair-use allowance: up to ${launchPolicy.fairUseMonthlyQuoteLimit} free quotes/month • Silver perks unlocked`
+                      : "Unlimited monthly quotes unlocked during beta"}
+                  </p>
+                </div>
               </div>
-              <div>
-                <p className="text-sm font-black text-black leading-none mb-1 uppercase tracking-tight">Beta Mode Active</p>
-                <p className="text-xs text-black font-medium">Subscription fees and limits are currently waived. Enjoy unlimited access!</p>
-              </div>
-            </div>
-          )}
+            );
+          })()}
           <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-xl bg-blue-50 border border-black flex items-center justify-center text-blue-700">

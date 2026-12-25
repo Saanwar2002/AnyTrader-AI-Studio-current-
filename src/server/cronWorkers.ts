@@ -9,6 +9,7 @@
  */
 
 import * as admin from "firebase-admin";
+import { resolveEffectiveMonetizationPolicy } from "../lib/monetizationMode.ts";
 
 export interface CronWorkerRunSummary {
   worker: string;
@@ -118,6 +119,19 @@ export async function processSmsQueueCommand(
       };
     }
 
+    // Launch Mode Cost Shield: read global monetization policy once per batch
+    let suppressFreeSmsAlerts = false;
+    try {
+      const globalSnap = await db.collection("platform_config").doc("global").get();
+      const hasGlobal = typeof globalSnap?.exists === "function" ? globalSnap.exists() : Boolean(globalSnap?.exists);
+      const globalData = hasGlobal
+        ? (typeof globalSnap.data === "function" ? globalSnap.data() : globalSnap.data) || {}
+        : {};
+      suppressFreeSmsAlerts = resolveEffectiveMonetizationPolicy(globalData).suppressFreeSmsAlerts;
+    } catch {
+      suppressFreeSmsAlerts = false;
+    }
+
     for (const docSnap of docs) {
       const data = (typeof docSnap.data === "function" ? docSnap.data() : docSnap.data) || {};
       if (!data.to || !data.body) {
@@ -128,6 +142,23 @@ export async function processSmsQueueCommand(
         });
         failedCount++;
         errors.push(`sms:${docSnap.id}: missing to or body`);
+        continue;
+      }
+
+      const isPaidOrEmergencySms = Boolean(
+        data.isPaidBoost ||
+          data.isEmergency ||
+          String(data.priority || "").toLowerCase() === "emergency" ||
+          String(data.category || "").toLowerCase() === "emergency_boost" ||
+          String(data.eventType || "").toLowerCase().includes("emergency")
+      );
+      if (suppressFreeSmsAlerts && !isPaidOrEmergencySms) {
+        await docSnap.ref.update({
+          status: "skipped_launch_cost_shield",
+          providerStatus: "suppressed_free_sms",
+          processedAt: serverTimestampOrIso(),
+        });
+        skippedCount++;
         continue;
       }
 

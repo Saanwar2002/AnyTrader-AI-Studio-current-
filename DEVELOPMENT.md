@@ -1,5 +1,41 @@
 # AnyTrader Platform Maintenance & Multi-Portal Development Guide
 
+## 🛠️ AnyTrader Admin Console Walkthrough Upgrades & Daily Auto-Updating Top-6 Quick-Fill Job Pills (`quickFillPillsEngine.ts`, `AdminSupplyNetworkTab.tsx`, `AdminQuickFillPillsCard.tsx`, `AdminOperationalHealthTab.tsx`, `aiBudgetGuard.ts`, `adminGovernance.ts`, `AnyTraderAdmin.tsx`, `VoiceJobAssistant.tsx`, `server.ts`) (December 25, 2026)
+- **Scope:** **AnyTrader ONLY** (zero AnyRoller changes; locked `aiRecommendationService.ts`, `TradeBot.tsx`, and `#2563EB` Driver HUD untouched).
+- **1. Dedicated Supply Network Admin Workspace (`supply_network` tab):**
+  - Promoted Supply Network out of **Configs** into a first-class sidebar tab under *Commerce & Growth* with live action badge (`pending merchants + open BOM line disputes`).
+  - Added inline **Edit** + status filter chips (`All`, `Pending`, `Active`, `Suspended`) in `AdminPartnerMerchantsTab.tsx`, editable **Default Supplier Comm (%)** (`1%–15%`) in `AdminBomSettlementPolicyCard.tsx`, and live **BOM Line Disputes**, **Merchant Payouts**, and **Live 15m RFQs** operational feeds backed by `GET /api/admin/bom/operations`.
+- **2. Operational Health Launch Mode, Cost-Shield & AI Monthly Spend Rollover/Reset:**
+  - Enriched `getOperationalHealthSnapshot` (`adminGovernance.ts`) & `AdminOperationalHealthTab.tsx` to surface 3-Mode Monetization status (`launch_growth` / `full_beta` / `live`), Cost-Shield suppressed SMS counts (`smsSuppressedCostShield`), fair-use daily AI cap, and monthly AI spend progress.
+  - Added automatic 1st-of-UTC-month AI spend rollover (`aiSpendMonthKey`) in `aiBudgetGuard.ts` plus a Super-Admin 1-click **Reset Monthly Spend (£0)** endpoint (`POST /api/admin/ai-budget/reset-spend`) and UI control in Configs (removing stale demo hint).
+- **3. Trader Portfolio Photo Moderation (`Users` Tab):**
+  - Added a Camera/count button and moderation modal for service providers backed by `POST /api/admin/users/:userId/portfolio/remove` (`financial_operator`+), atomically removing offending photos across `users`, `public_profiles`, `portfolioImages`, `portfolio`, `portfolioItems`, `gallery`, `workPhotos`, and logging to `admin_audit_logs`.
+- **4. Quick-Search (`Ctrl/Cmd + K`) & Stale Anchor Fixes:**
+  - Fixed `Subscription Tiers & Pricing` shortcut (`tab: "monetization"`), added missing `id="scheduled-maintenance"` scroll anchor, and indexed Supply Network, Daily Top-6 Quick-Fill Pills, and AI Monthly Spend Reset.
+- **5. Daily Auto-Updating Top-6 Quick-Fill Job Pills (£0 LLM Cost):**
+  - Created `src/server/quickFillPillsEngine.ts` + daily cron #19 (`15 4 * * *` -> `refresh_quick_fill_pills`, registered in `/api/cron/status` and `/api/cron/refresh-quick-fill-pills`) to deterministically rank Top-6 Normal and Top-6 Emergency pills from recent `search_logs` and `jobs`, stripping UK postcodes/emails/phones and enforcing ≤15-char labels.
+  - Persisted to `platform_config/quick_fill_pills` (already covered by `firestore.rules`), managed via `AdminQuickFillPillsCard.tsx` (**Auto Daily Top-6** vs **Manual Seasonal Override** + 1-click **Refresh Top 6 Now**), and consumed by `VoiceJobAssistant.tsx` via a 5-minute client cache (`GET /api/quick-fill-pills`) while keeping 1-to-1 targeted trader quotes strictly scoped to that trader's own categories.
+- **Verification:** Covered by `tests/unit/adminEnhancementsAndQuickPills.test.ts` (7/7 passing) alongside `monetizationLaunchMode.test.ts` and `phase6AdminSyncCronSmoke.test.ts`.
+
+## 🚀 3-Mode Launch & Monetization Control with Cost-Shield Guardrails (`monetizationMode.ts`, `pricingCatalog.ts`, `pricingConfigPublish.ts`, `aiBudgetGuard.ts`, `cronWorkers.ts`, `createJobCommand.ts`, `server.ts`, `useEntitlements.ts`, `AnyTraderAdmin.tsx`, `BillingManager.tsx`, `Profile.tsx`, `JobDetails.tsx`, `QuickQuoteModal.tsx`) (December 25, 2026)
+- **Scope:** **AnyTrader ONLY** (zero AnyRoller changes; locked `aiRecommendationService.ts`, `TradeBot.tsx`, and `#2563EB` Driver HUD untouched).
+- **Single Canonical Policy Resolver (`src/lib/monetizationMode.ts`):**
+  - Replaced the incomplete binary `paywallEnabled` toggle with a 3-mode policy (`launch_growth` / `full_beta` / `live`) stored on `platform_config/global` while preserving full backward compatibility with legacy `{ paywallEnabled: false }` configs.
+  - Default `launch_growth` policy activates **0% core job commission** (`waivePlatformCommissions: true`) and **£0 subscriptions** (`waiveSubscriptions: true`) with automatic cost-shield guardrails: **fair-use monthly job cap** (`fairUseMonthlyJobLimit: 15`), **fair-use monthly quote cap** (`fairUseMonthlyQuoteLimit: 30`), **per-user daily free AI cap** (`fairUseDailyAiCallsPerUser: 5/day`), **paid cost-recovery add-ons** (`keepCostRecoveryAddonsPaid: true` for Emergency Boost, Urgent AI Match, Priority Featured, DBS/Credit check), and **free non-emergency Twilio SMS suppression** (`suppressFreeSmsAlerts: true`).
+  - Supports optional `promoEndDate` + `promoBannerText` with automatic **14-day advance notice** helper (`getPromoCountdownInfo`).
+- **End-to-End Server Authority & Cost Shield:**
+  - `resolveAnyTraderCommission` (`src/server/pricingCatalog.ts`) and `resolveClientCommissionConfig` (`src/lib/traderTierPricing.ts`) enforce `0%` commission when `waivePlatformCommissions === true` and expose `standardCommissionRate` + `isCommissionWaived` for price-anchored UI.
+  - `resolveAuthoritativeLineItem` (`src/server/pricingCatalog.ts`) blocks waived subscription checkout sessions on the server while always allowing `milestone_funding` escrow and keeping cost-recovery add-ons paid when `keepCostRecoveryAddonsPaid === true`.
+  - `createJobCommand.ts` and `/api/check-job-limit` + `/api/check-quote-limit` (`server.ts`) enforce fair-use monthly caps (preserving unlimited behavior for legacy `{ paywallEnabled: false }`).
+  - `aiBudgetGuard.ts` + all 4 AI routes in `server.ts` enforce per-user UTC-day free AI limits (HTTP 429 `TooManyRequestsError`, admins exempt).
+  - `processSmsQueueCommand` (`src/server/cronWorkers.ts`) suppresses free non-emergency Twilio SMS (`skipped_launch_cost_shield`) while keeping paid Emergency Boost / paid-tier SMS active.
+  - `pricingConfigPublish.ts` validates/clamps all monetization fields atomically and calls `invalidateAiBudgetCache()`.
+- **Admin Command Center, Live Entitlements & Price Anchoring:**
+  - `AnyTraderAdmin.tsx` (**Tiers & Fees** tab, `#monetization-control`) renders 3-Mode selector cards, granular Cost-Shield & Fair-Use guardrails, Promo End Date & Banner controls, Super Admin guard (`canSuperAdmin`), confirmation modal, and fixes the broken `tab: "platform_config"` shortcut to `tab: "monetization"`.
+  - `useEntitlements.ts` subscribes live to `platform_config/global` and promotes `PAYG` traders to **Silver Professional** perks during waived-subscription launch phases.
+  - `BillingManager.tsx`, `Profile.tsx`, `JobDetails.tsx`, and `QuickQuoteModal.tsx` show crossed-out standard pricing/commissions (`0% Launch Offer`), countdown / 14-day notice badges, and disabled waived subscription upgrade buttons.
+- **Verification:** Covered by `tests/unit/monetizationLaunchMode.test.ts` plus existing financial, entitlement, and job-creation suites.
+
 ## 📸 Live 20-Photo Work Portfolio Showcase — Option A Carousel & Option C Mini-Card Media Viewer (`PortfolioShowcaseCarousel.tsx`, `PublicProfile.tsx`, `FindTrades.tsx`, `Profile.tsx`, `BioOfferingsCard.tsx`, `profileOfferingsAndBadges.ts`) (December 12, 2026)
 - **Scope:** **AnyTrader ONLY** (zero AnyRoller changes; `MAX_PORTFOLIO_IMAGES` kept strictly at **20**).
 - **Single Canonical Media Source & Live Synchronization (`src/lib/profileOfferingsAndBadges.ts`, `src/components/profile/PortfolioShowcaseCarousel.tsx`):**

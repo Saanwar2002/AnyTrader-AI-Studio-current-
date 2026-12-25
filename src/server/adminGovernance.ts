@@ -19,6 +19,8 @@ import {
   UnauthorizedError,
 } from "./httpErrors.ts";
 import { PAYOUT_LEASE_DURATION_MS } from "./driverPayoutOrchestration.ts";
+import { resolveEffectiveMonetizationPolicy, type MonetizationMode } from "../lib/monetizationMode.ts";
+import { getUtcMonthKey } from "./aiBudgetGuard.ts";
 
 export type AdminCapabilityTier =
   | "support_readonly"
@@ -885,6 +887,7 @@ export interface OperationalHealthSnapshot {
   queueBacklogs: {
     smsPending: number;
     smsUnconfigured: number;
+    smsSuppressedCostShield: number;
     outreachQueued: number;
     outreachSkippedNoProvider: number;
     broadcastPartialFailures: number;
@@ -894,8 +897,20 @@ export interface OperationalHealthSnapshot {
   killSwitches: {
     maintenanceMode: boolean;
     paywallEnabled: boolean;
+    monetizationMode: MonetizationMode;
+    waivePlatformCommissions: boolean;
+    waiveSubscriptions: boolean;
+    suppressFreeSmsAlerts: boolean;
+    fairUseDailyAiCallsPerUser: number;
     autoDispatchEnabled: boolean;
     surgeEnabled: boolean;
+  };
+  aiBudget: {
+    enabled: boolean;
+    limitGbp: number;
+    currentSpendGbp: number;
+    spendMonthKey: string;
+    utilizationPct: number;
   };
   activeCronLocks: Array<{
     jobName: string;
@@ -940,6 +955,7 @@ export async function getOperationalHealthSnapshot(
     processingRideDocs,
     smsPendingDocs,
     smsUnconfiguredDocs,
+    smsSuppressedDocs,
     outreachQueuedDocs,
     outreachSkippedDocs,
     broadcastPartialDocs,
@@ -954,6 +970,7 @@ export async function getOperationalHealthSnapshot(
     safeQueryDocs(db.collection("ride_requests").where("payoutStatus", "==", "processing").limit(50)),
     safeQueryDocs(db.collection("sms_queue").where("status", "==", "pending").limit(100)),
     safeQueryDocs(db.collection("sms_queue").where("status", "==", "failed_unconfigured").limit(100)),
+    safeQueryDocs(db.collection("sms_queue").where("status", "==", "skipped_launch_cost_shield").limit(100)),
     safeQueryDocs(db.collection("outreach_outbound_queue").where("status", "==", "queued").limit(100)),
     safeQueryDocs(db.collection("outreach_outbound_queue").where("status", "==", "skipped_no_provider").limit(100)),
     safeQueryDocs(db.collection("broadcast_fanout_jobs").where("status", "==", "partial_failure").limit(50)),
@@ -1004,9 +1021,32 @@ export async function getOperationalHealthSnapshot(
     };
   });
 
+  const monetizationPolicy = resolveEffectiveMonetizationPolicy(globalConfig);
+  const aiLimitGbp = Number.isFinite(Number(globalConfig.aiBudgetLimit))
+    ? Math.max(0, Number(globalConfig.aiBudgetLimit))
+    : 0;
+  const aiCurrentSpendGbp = Number.isFinite(Number(globalConfig.aiCurrentSpend))
+    ? Math.max(0, Number(globalConfig.aiCurrentSpend))
+    : 0;
+  const aiBudget = {
+    enabled: globalConfig.aiBudgetEnabled === true,
+    limitGbp: aiLimitGbp,
+    currentSpendGbp: Number(aiCurrentSpendGbp.toFixed(4)),
+    spendMonthKey:
+      typeof globalConfig.aiSpendMonthKey === "string" && globalConfig.aiSpendMonthKey.trim()
+        ? globalConfig.aiSpendMonthKey.trim()
+        : getUtcMonthKey(nowMs),
+    utilizationPct: aiLimitGbp > 0 ? Math.min(999, Math.round((aiCurrentSpendGbp / aiLimitGbp) * 1000) / 10) : 0,
+  };
+
   const killSwitches = {
     maintenanceMode: globalConfig.maintenanceMode === true,
-    paywallEnabled: globalConfig.paywallEnabled !== false,
+    paywallEnabled: !monetizationPolicy.isPaused,
+    monetizationMode: monetizationPolicy.mode,
+    waivePlatformCommissions: monetizationPolicy.waivePlatformCommissions,
+    waiveSubscriptions: monetizationPolicy.waiveSubscriptions,
+    suppressFreeSmsAlerts: monetizationPolicy.suppressFreeSmsAlerts,
+    fairUseDailyAiCallsPerUser: monetizationPolicy.fairUseDailyAiCallsPerUser,
     autoDispatchEnabled: ridesConfig.autoDispatchEnabled !== false,
     surgeEnabled: ridesConfig.surgeEnabled !== false,
   };
@@ -1014,6 +1054,7 @@ export async function getOperationalHealthSnapshot(
   const queueBacklogs = {
     smsPending: smsPendingDocs.length,
     smsUnconfigured: smsUnconfiguredDocs.length,
+    smsSuppressedCostShield: smsSuppressedDocs.length,
     outreachQueued: outreachQueuedDocs.length,
     outreachSkippedNoProvider: outreachSkippedDocs.length,
     broadcastPartialFailures: broadcastPartialDocs.length,
@@ -1095,6 +1136,7 @@ export async function getOperationalHealthSnapshot(
     },
     queueBacklogs,
     killSwitches,
+    aiBudget,
     activeCronLocks,
     pendingApprovalsCount: pendingApprovalDocs.length,
     incidents,

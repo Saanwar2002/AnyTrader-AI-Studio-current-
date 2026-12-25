@@ -18,7 +18,7 @@ import {
   AlertCircle, Zap, Sparkles, ShieldAlert, ShieldCheck, RefreshCw, Medal,
   Plus, Edit2, Calendar, Award, Info, Key, Building2, Globe, Database, Download,
   Command, ChevronRightSquare, MousePointer2, Ghost, ArrowRight, ShoppingBag, Car, Cpu, Link as LinkIcon, Bot,
-  Video, Menu, Scale, FileCheck2
+  Video, Menu, Scale, FileCheck2, Camera, Store
 } from "lucide-react";
 import { CURRENT_APP_VERSION } from "@/src/lib/version";
 import { AppUpdateModal } from "./common/AppUpdateModal";
@@ -38,8 +38,9 @@ import AdminIntelligenceApiTab from "./admin/AdminIntelligenceApiTab";
 import AdminAlertToastContainer from "./AdminAlertToastContainer";
 import AdminAlertThresholdsModal from "./AdminAlertThresholdsModal";
 import { SiteVisitAdminAnalyticsCard } from "./SiteVisitAdminAnalyticsCard";
-import { AdminBomSettlementPolicyCard } from "./admin/AdminBomSettlementPolicyCard";
-import { AdminPartnerMerchantsTab } from "./admin/AdminPartnerMerchantsTab";
+import { AdminSupplyNetworkTab } from "./admin/AdminSupplyNetworkTab";
+import { AdminQuickFillPillsCard } from "./admin/AdminQuickFillPillsCard";
+import { extractCanonicalPortfolioMedia } from "@/src/lib/profileOfferingsAndBadges";
 import { startAdminThresholdBreachListener, ActiveBreachAlert } from "../services/adminAlertThresholdService";
 import {  
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, 
@@ -57,6 +58,14 @@ import {
 import { isServiceProviderProfile } from "@/src/lib/accountRoles";
 import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 import {
+  DEFAULT_FULL_BETA_CONFIG,
+  DEFAULT_LAUNCH_GROWTH_CONFIG,
+  getPromoCountdownInfo,
+  resolveEffectiveMonetizationPolicy,
+  sanitizeLaunchGrowthConfig,
+  type MonetizationMode,
+} from "@/src/lib/monetizationMode";
+import {
   BOM_PROFILE_CONFIGS,
   type BomProfileType,
   resolveCategoryBomProfile,
@@ -67,7 +76,7 @@ const VALID_ADMIN_TABS = [
   "settings", "verifications", "insights", "risk", "trends", "categories",
   "security", "guest_jobs", "monetization", "advertising", "affiliates",
   "ai_agents", "ai_intelligence", "sentinel_analytics", "subscriptions", "reconciliation",
-  "ops_health", "reviews", "gdpr"
+  "ops_health", "reviews", "gdpr", "supply_network"
 ] as const;
 
 type AdminTabId = (typeof VALID_ADMIN_TABS)[number];
@@ -157,6 +166,11 @@ export default function AnyTraderAdmin() {
   const [deleteTierConfirm, setDeleteTierConfirm] = useState<number | null>(null);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [showPaywallConfirm, setShowPaywallConfirm] = useState(false);
+  const [pendingMonetizationMode, setPendingMonetizationMode] = useState<MonetizationMode | null>(null);
+  const [supplyNetworkBadgeCount, setSupplyNetworkBadgeCount] = useState(0);
+  const [portfolioModerationUser, setPortfolioModerationUser] = useState<any | null>(null);
+  const [removingPortfolioUrl, setRemovingPortfolioUrl] = useState<string | null>(null);
+  const [isResettingAiSpend, setIsResettingAiSpend] = useState(false);
 
   // Broadcast Form State
   const [showBroadcastModal, setShowBroadcastModal] = useState(false);
@@ -248,10 +262,13 @@ export default function AnyTraderAdmin() {
     { title: "Security & API Keys", tab: "security", keywords: ["gemini", "stripe", "secrets", "env"], icon: <Key className="w-4 h-4" /> },
     { title: "Growth Stats", tab: "analytics", keywords: ["data", "report", "revenue", "charts"], icon: <BarChart3 className="w-4 h-4" /> },
     { title: "Financial Reconciliation (FIN-05)", tab: "reconciliation", keywords: ["reconcile", "ledger", "stripe", "escrow", "payout", "dispute", "audit"], icon: <ShieldCheck className="w-4 h-4" /> },
-    { title: "Monetization Mode", tab: "settings", elementId: "monetization-control", keywords: ["paywall", "beta", "free", "charging"], icon: <DollarSign className="w-4 h-4" /> },
+    { title: "Monetization Mode & Launch Shield", tab: "monetization", elementId: "monetization-control", keywords: ["paywall", "beta", "free", "charging", "launch", "growth", "cost shield", "0%"], icon: <DollarSign className="w-4 h-4" /> },
+    { title: "Supply Network & Partner Merchants", tab: "supply_network", keywords: ["bom", "merchants", "suppliers", "rfq", "payouts", "disputes", "commission"], icon: <Store className="w-4 h-4" /> },
+    { title: "Daily Top-6 Quick-Fill Job Pills", tab: "settings", elementId: "quick-fill-pills-control", keywords: ["pills", "quick fill", "trending", "voice", "post job", "emergency", "seasonal"], icon: <Sparkles className="w-4 h-4" /> },
     { title: "Maintenance Mode", tab: "settings", elementId: "maintenance-control", keywords: ["offline", "killswitch", "update"], icon: <Lock className="w-4 h-4" /> },
     { title: "Scheduled Maintenance", tab: "settings", elementId: "scheduled-maintenance", keywords: ["banner", "warning", "timer"], icon: <Calendar className="w-4 h-4" /> },
-    { title: "Subscription Tiers", tab: "settings", elementId: "fee-tiers", keywords: ["pricing", "fees", "silver", "gold"], icon: <CreditCard className="w-4 h-4" /> },
+    { title: "Subscription Tiers & Pricing", tab: "monetization", keywords: ["pricing", "fees", "silver", "gold", "tiers"], icon: <CreditCard className="w-4 h-4" /> },
+    { title: "AI Monthly Spend & Reset", tab: "settings", elementId: "ai-budget-control", keywords: ["ai budget", "gemini spend", "reset spend", "monthly cap"], icon: <Cpu className="w-4 h-4" /> },
     { title: "Trust & Fairness Engine", tab: "settings", elementId: "fairness-engine", keywords: ["complainer", "newcomer", "boost"], icon: <ShieldCheck className="w-4 h-4" /> },
     { title: "Export All Users", tab: "settings", elementId: "quick-actions", keywords: ["csv", "download", "backup"], icon: <FileText className="w-4 h-4" /> },
     { title: "Flush Audit Logs", tab: "settings", elementId: "quick-actions", keywords: ["delete logs", "purge", "clear history"], icon: <Trash2 className="w-4 h-4" /> },
@@ -713,21 +730,85 @@ export default function AnyTraderAdmin() {
     }
   };
 
-  const handleTogglePaywall = () => {
+  const handleRequestMonetizationMode = (targetMode: MonetizationMode) => {
+    if (!canSuperAdmin) {
+      showToast("Permission Required", "Super Admin permissions are required to change platform monetization mode.", "error");
+      return;
+    }
+    setPendingMonetizationMode(targetMode);
     setShowPaywallConfirm(true);
   };
 
+  const updateLaunchGrowthField = (field: string, value: any) => {
+    const activePolicy = resolveEffectiveMonetizationPolicy(tempConfig);
+    setTempConfig((prev: any) => ({
+      ...prev,
+      launchGrowthConfig: {
+        ...activePolicy.launchConfig,
+        ...(prev?.launchGrowthConfig || {}),
+        [field]: value,
+      },
+    }));
+    setHasUnsavedChanges(true);
+  };
+
   const confirmTogglePaywall = async () => {
-    const newStatus = tempConfig.paywallEnabled === false ? true : false;
+    const currentPolicy = resolveEffectiveMonetizationPolicy(tempConfig);
+    const targetMode: MonetizationMode =
+      pendingMonetizationMode ||
+      (currentPolicy.mode === "live" ? "launch_growth" : "live");
+    const newPaywallEnabled = targetMode === "live";
+    const modeDefaults =
+      targetMode === "full_beta" ? DEFAULT_FULL_BETA_CONFIG : DEFAULT_LAUNCH_GROWTH_CONFIG;
+    const nextLaunchConfig =
+      targetMode === "full_beta"
+        ? sanitizeLaunchGrowthConfig(
+            {
+              ...(tempConfig?.launchGrowthConfig || {}),
+              keepCostRecoveryAddonsPaid: false,
+            },
+            modeDefaults
+          )
+        : targetMode === "launch_growth"
+          ? sanitizeLaunchGrowthConfig(
+              {
+                ...(tempConfig?.launchGrowthConfig || {}),
+                keepCostRecoveryAddonsPaid:
+                  tempConfig?.launchGrowthConfig?.keepCostRecoveryAddonsPaid ?? true,
+                waivePlatformCommissions:
+                  tempConfig?.launchGrowthConfig?.waivePlatformCommissions ?? true,
+                waiveSubscriptions:
+                  tempConfig?.launchGrowthConfig?.waiveSubscriptions ?? true,
+                suppressFreeSmsAlerts:
+                  tempConfig?.launchGrowthConfig?.suppressFreeSmsAlerts ?? true,
+                fairUseMonthlyJobLimit:
+                  tempConfig?.launchGrowthConfig?.fairUseMonthlyJobLimit &&
+                  tempConfig.launchGrowthConfig.fairUseMonthlyJobLimit > 0
+                    ? tempConfig.launchGrowthConfig.fairUseMonthlyJobLimit
+                    : DEFAULT_LAUNCH_GROWTH_CONFIG.fairUseMonthlyJobLimit,
+                fairUseMonthlyQuoteLimit:
+                  tempConfig?.launchGrowthConfig?.fairUseMonthlyQuoteLimit &&
+                  tempConfig.launchGrowthConfig.fairUseMonthlyQuoteLimit > 0
+                    ? tempConfig.launchGrowthConfig.fairUseMonthlyQuoteLimit
+                    : DEFAULT_LAUNCH_GROWTH_CONFIG.fairUseMonthlyQuoteLimit,
+              },
+              modeDefaults
+            )
+          : sanitizeLaunchGrowthConfig(tempConfig?.launchGrowthConfig, DEFAULT_LAUNCH_GROWTH_CONFIG);
+
+    const prevConfigSnapshot = tempConfig;
     const updatedConfig = {
       ...tempConfig,
-      paywallEnabled: newStatus,
-      paywallStatusUpdatedBy: profile?.name || user?.email || "Admin"
+      monetizationMode: targetMode,
+      paywallEnabled: newPaywallEnabled,
+      launchGrowthConfig: nextLaunchConfig,
+      paywallStatusUpdatedBy: profile?.name || user?.email || "Admin",
     };
-    
+
     setTempConfig(updatedConfig);
     setShowPaywallConfirm(false);
-    
+    setPendingMonetizationMode(null);
+
     try {
       const idToken = user ? await user.getIdToken() : "";
       const paidAddons = updatedConfig.paidAddons || {
@@ -765,17 +846,30 @@ export default function AnyTraderAdmin() {
         throw new Error(errPayload?.error || `Failed to publish monetization mode (${res.status})`);
       }
 
-      await createAuditLog("toggle_paywall", "global", "config", `Turned monetization ${newStatus ? "ON" : "OFF (BETA MODE)"}`);
+      const modeLabel =
+        targetMode === "launch_growth"
+          ? "LAUNCH GROWTH MODE (0% core fees + cost shield)"
+          : targetMode === "full_beta"
+            ? "FULL FREE BETA MODE"
+            : "MONETIZATION LIVE";
+      await createAuditLog("toggle_paywall", "global", "config", `Switched monetization mode to ${modeLabel}`);
+      setHasUnsavedChanges(false);
       showToast(
-        newStatus ? "Monetization Live" : "Beta Mode Active",
-        newStatus
-          ? "Free Explorer (5% PAYG), paid tiers, and add-on paywalls are live immediately."
-          : "Free Beta Mode active. Paid tier paywalls are relaxed while full trade onboarding remains enabled.",
+        targetMode === "launch_growth"
+          ? "Launch Growth Mode Active"
+          : targetMode === "full_beta"
+            ? "Full Free Beta Active"
+            : "Monetization Live",
+        targetMode === "launch_growth"
+          ? "0% platform commission & £0 subscriptions are live with fair-use AI/SMS/job cost shields enabled."
+          : targetMode === "full_beta"
+            ? "All platform paywalls and paid add-ons are paused for open beta testing."
+            : "Standard commission rates, paid tiers, and Stripe Checkout are now live.",
         "success"
       );
     } catch (err: any) {
       console.error("Error saving paywall status:", err);
-      setTempConfig((prev: any) => ({ ...prev, paywallEnabled: !newStatus }));
+      setTempConfig(prevConfigSnapshot);
       showToast("Error", err?.message || "Failed to update monetization status", "error");
     }
   };
@@ -1808,6 +1902,100 @@ export default function AnyTraderAdmin() {
     showToast("Ecosystem Stats Ready", "Referral and growth data downloaded.", "success");
   };
 
+  const handleRemoveTraderPortfolioPhoto = async (targetUser: any, imageUrl: string) => {
+    if (!user || !canMutateAdmin) {
+      toast.error("Mutating admin permissions required to moderate trader photos.");
+      return;
+    }
+    setRemovingPortfolioUrl(imageUrl);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch(
+        `/api/admin/users/${encodeURIComponent(targetUser.id)}/portfolio/remove`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            imageUrl,
+            reason: "Removed during AnyTrader Admin portfolio moderation",
+          }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || "Failed to remove portfolio image");
+
+      const stripUrl = (arr: any) =>
+        Array.isArray(arr)
+          ? arr.filter((entry) => {
+              if (typeof entry === "string") return entry.trim() !== imageUrl;
+              if (entry && typeof entry === "object") {
+                return String(entry.url || entry.imageUrl || entry.src || "").trim() !== imageUrl;
+              }
+              return true;
+            })
+          : [];
+
+      const applyPatch = (u: any) => ({
+        ...u,
+        portfolioImages: stripUrl(u.portfolioImages),
+        portfolio: stripUrl(u.portfolio),
+        gallery: stripUrl(u.gallery),
+        workPhotos: stripUrl(u.workPhotos),
+        portfolioItems: stripUrl(u.portfolioItems),
+      });
+
+      setUsers((prev) => prev.map((u) => (u.id === targetUser.id ? applyPatch(u) : u)));
+      setPortfolioModerationUser((prev: any) =>
+        prev && prev.id === targetUser.id ? applyPatch(prev) : prev
+      );
+      toast.success("Portfolio photo removed across profile & search feed.");
+    } catch (err: any) {
+      toast.error(err?.message || "Could not remove portfolio photo.");
+    } finally {
+      setRemovingPortfolioUrl(null);
+    }
+  };
+
+  const handleResetMonthlyAiSpend = async () => {
+    if (!user || !canSuperAdmin) {
+      toast.error("Super Admin privileges required to reset monthly AI spend.");
+      return;
+    }
+    setIsResettingAiSpend(true);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch("/api/admin/ai-budget/reset-spend", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ reason: "Manual Super-Admin monthly AI spend reset" }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || "Failed to reset monthly AI spend");
+      setTempConfig((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              aiCurrentSpend: 0,
+              aiSpendMonthKey: data.spendMonthKey,
+            }
+          : prev
+      );
+      toast.success(
+        `Monthly AI spend reset to £0.00 (previous: £${Number(data.previousSpendGbp || 0).toFixed(2)}).`
+      );
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to reset monthly AI spend.");
+    } finally {
+      setIsResettingAiSpend(false);
+    }
+  };
+
   const handleDeleteUser = async (userId: string) => {
     const u = users.find(userObj => userObj.id === userId);
     
@@ -2177,39 +2365,57 @@ export default function AnyTraderAdmin() {
           </motion.div>
         )}
 
-        {/* Marketplace Beta Mode Banner (Paywall Off) */}
-        {platformConfig?.paywallEnabled === false && (
-          <motion.div 
-            initial={{ opacity: 0, scale: 0.98 }}
-            animate={{ opacity: 1, scale: 1 }}
-            className="bg-amber-500 text-white p-4 rounded-[2rem] flex flex-col sm:flex-row items-center justify-between gap-4 shadow-xl shadow-amber-200"
-          >
-            <div className="flex items-center gap-4">
-              <div className="w-12 h-12 rounded-2xl bg-white/20 flex items-center justify-center shrink-0">
-                <Sparkles className="w-6 h-6" />
-              </div>
-              <div className="text-center sm:text-left">
-                <p className="font-black text-lg">Marketplace Beta Mode Active</p>
-                <p className="text-xs opacity-90 font-medium">
-                  The paywall is currently DISABLED. All users have free, unlimited access to post and quote.
-                </p>
-              </div>
-            </div>
-            <button 
-              onClick={() => {
-                setActiveTab("settings");
-                // Smooth scroll to monetization section
-                setTimeout(() => {
-                  const el = document.getElementById('monetization-control');
-                  el?.scrollIntoView({ behavior: 'smooth' });
-                }, 100);
-              }}
-              className="px-6 py-3 rounded-2xl bg-white text-amber-600 font-black text-sm hover:bg-amber-50 transition-colors shadow-lg"
+        {/* Marketplace Launch / Beta Mode Banner (Monetization Paused) */}
+        {(() => {
+          const livePolicy = resolveEffectiveMonetizationPolicy(platformConfig);
+          if (!livePolicy.isPaused) return null;
+          const promoCountdown = getPromoCountdownInfo(livePolicy.promoEndDate);
+          const isLaunchGrowth = livePolicy.mode === "launch_growth";
+          return (
+            <motion.div
+              initial={{ opacity: 0, scale: 0.98 }}
+              animate={{ opacity: 1, scale: 1 }}
+              className={cn(
+                "p-4 rounded-2xl border border-black flex flex-col sm:flex-row items-center justify-between gap-4 shadow-sm",
+                isLaunchGrowth ? "bg-emerald-50 text-black" : "bg-amber-50 text-black"
+              )}
             >
-              Configure Monetization
-            </button>
-          </motion.div>
-        )}
+              <div className="flex items-center gap-3">
+                <div className={cn(
+                  "w-11 h-11 rounded-xl border border-black flex items-center justify-center shrink-0",
+                  isLaunchGrowth ? "bg-emerald-500 text-white" : "bg-amber-400 text-black"
+                )}>
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <div className="text-center sm:text-left">
+                  <p className="font-black text-base text-black">
+                    {isLaunchGrowth ? "Launch Growth Mode Active (0% Fees + Cost Shield)" : "Full Free Beta Mode Active"}
+                  </p>
+                  <p className="text-xs text-black font-medium">
+                    {isLaunchGrowth
+                      ? `0% commission & £0 subscriptions active · Fair-use caps (${livePolicy.fairUseMonthlyJobLimit || "∞"} jobs, ${livePolicy.fairUseMonthlyQuoteLimit || "∞"} quotes, ${livePolicy.fairUseDailyAiCallsPerUser || "∞"} AI/day) · Cost-recovery add-ons ${livePolicy.keepCostRecoveryAddonsPaid ? "paid" : "free"}.`
+                      : "All platform paywalls are currently paused for beta testing."}
+                    {promoCountdown && !promoCountdown.isExpired
+                      ? ` Offer ends ${promoCountdown.formattedEndDate} (${promoCountdown.daysRemaining}d left).`
+                      : ""}
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => {
+                  handleTabChange("monetization");
+                  setTimeout(() => {
+                    const el = document.getElementById("monetization-control");
+                    el?.scrollIntoView({ behavior: "smooth" });
+                  }, 120);
+                }}
+                className="px-5 py-2.5 rounded-xl bg-white border border-black text-black font-black text-xs hover:bg-slate-100 transition-colors shrink-0 min-h-0"
+              >
+                Configure Monetization
+              </button>
+            </motion.div>
+          );
+        })()}
 
         {/* Maintenance Banner */}
         {platformConfig?.maintenanceMode && (
@@ -2434,6 +2640,7 @@ export default function AnyTraderAdmin() {
               title: "Commerce & Growth",
               items: [
                 { id: "monetization", label: "Tiers & Fees", icon: <DollarSign className="w-4 h-4" /> },
+                { id: "supply_network", label: "Supply Network", icon: <Store className="w-4 h-4" />, badge: supplyNetworkBadgeCount },
                 { id: "subscriptions", label: "Subscriptions", icon: <CreditCard className="w-4 h-4" /> },
                 { id: "advertising", label: "Banner Ads", icon: <Tag className="w-4 h-4" /> },
                 { id: "affiliates", label: "Affiliates", icon: <LinkIcon className="w-4 h-4" /> },
@@ -2533,6 +2740,7 @@ export default function AnyTraderAdmin() {
                 title: "Commerce & Growth",
                 items: [
                   { id: "monetization" as AdminTabId, label: "Tiers & Fees", icon: <DollarSign className="w-4 h-4" /> },
+                  { id: "supply_network" as AdminTabId, label: "Supply Network", icon: <Store className="w-4 h-4" />, badge: supplyNetworkBadgeCount },
                   { id: "subscriptions" as AdminTabId, label: "Subscriptions", icon: <CreditCard className="w-4 h-4" /> },
                   { id: "advertising" as AdminTabId, label: "Banner Ads", icon: <Tag className="w-4 h-4" /> },
                   { id: "affiliates" as AdminTabId, label: "Affiliates", icon: <LinkIcon className="w-4 h-4" /> },
@@ -2988,6 +3196,23 @@ export default function AnyTraderAdmin() {
                             >
                               <BarChart3 className="w-4 h-4" />
                             </button>
+
+                            {isServiceProviderProfile(u) && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPortfolioModerationUser(u);
+                                }}
+                                className="px-2 py-1.5 text-black bg-slate-50 hover:bg-slate-200 border border-black rounded-xl transition-all shadow-sm inline-flex items-center gap-1 text-[11px] font-black min-h-0"
+                                title="Moderate Trader Portfolio Photos"
+                              >
+                                <Camera className="w-3.5 h-3.5" />
+                                <span className="tabular-nums">
+                                  {extractCanonicalPortfolioMedia(u).length}
+                                </span>
+                              </button>
+                            )}
 
                             <button 
                               onClick={(e) => { e.stopPropagation(); handleToggleStaffStatus(u.id, u.isDisabled || false); }}
@@ -4534,46 +4759,279 @@ export default function AnyTraderAdmin() {
               </div>
             </div>
 
-            {/* Comparison Grid */}
-            <section className="space-y-6">
-              <div className="flex items-center justify-between">
+            {/* 3-Mode Launch & Monetization Control + Cost Shield */}
+            <section id="monetization-control" className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-blue-50 flex items-center justify-center">
-                    <DollarSign className="w-5 h-5 text-blue-600" />
-                  </div>
-                  <h4 className="text-sm font-black text-slate-900 uppercase tracking-widest">Global Paywall Control</h4>
-                </div>
-              </div>
-              
-              <div className="bg-white p-6 rounded-[32px] border border-black shadow-sm flex flex-col md:flex-row items-center justify-between gap-6">
-                <div className="flex items-center gap-4">
-                  <div className={cn(
-                    "w-12 h-12 rounded-2xl flex items-center justify-center", 
-                    tempConfig.paywallEnabled === false ? "bg-amber-50 text-amber-600" : "bg-blue-50 text-blue-600"
-                  )}>
-                    {tempConfig.paywallEnabled === false ? <Sparkles className="w-6 h-6" /> : <DollarSign className="w-6 h-6" />}
+                  <div className="w-10 h-10 rounded-xl bg-blue-50 border border-black flex items-center justify-center">
+                    <DollarSign className="w-5 h-5 text-blue-700" />
                   </div>
                   <div>
-                    <p className="text-base font-bold text-black">Platform Monetization Mode</p>
-                    <p className="text-xs text-slate-600">
-                      {tempConfig.paywallEnabled === false 
-                        ? "Free Beta Mode active: Paid tier paywalls are relaxed while full trade & verification onboarding stays enabled." 
-                        : "Monetization live: Traders start on Free Explorer (5% PAYG) and can upgrade to paid tiers or add-ons via Stripe."}
+                    <h4 className="text-sm font-black text-black uppercase tracking-widest">
+                      Platform Monetization &amp; Launch Cost-Shield Control
+                    </h4>
+                    <p className="text-xs text-black">
+                      Attract early users with 0% core fees while protecting AI, SMS, and hosting costs.
                     </p>
                   </div>
                 </div>
-                <button 
-                  onClick={handleTogglePaywall}
-                  className={cn(
-                    "px-8 py-3 rounded-2xl font-black text-sm transition-all shadow-lg active:scale-95",
-                    tempConfig.paywallEnabled === false 
-                      ? "bg-amber-500 text-white hover:bg-amber-600 shadow-amber-200" 
-                      : "bg-blue-600 text-white hover:bg-blue-700 shadow-blue-200"
-                  )}
-                >
-                  {tempConfig.paywallEnabled === false ? "Switch to Monetized Mode" : "Return to Beta Mode"}
-                </button>
+                {(() => {
+                  const aiBudgetEnabled = tempConfig?.aiBudgetEnabled === true;
+                  const aiSpend = Number(tempConfig?.aiCurrentSpend || 0);
+                  const aiLimit = Number(tempConfig?.aiBudgetLimit || 0);
+                  return (
+                    <div className="px-3 py-1.5 rounded-xl border border-black bg-slate-50 text-xs font-bold text-black flex items-center gap-2">
+                      <Cpu className="w-3.5 h-3.5 text-blue-700" />
+                      <span>
+                        AI Spend Guard:{" "}
+                        {aiBudgetEnabled
+                          ? `£${aiSpend.toFixed(2)} / £${aiLimit.toFixed(2)}`
+                          : `Uncapped (£${aiSpend.toFixed(2)} spent)`}
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
+
+              {(() => {
+                const policy = resolveEffectiveMonetizationPolicy(tempConfig);
+                const promoCountdown = getPromoCountdownInfo(policy.promoEndDate);
+                const modeCards: Array<{
+                  id: MonetizationMode;
+                  title: string;
+                  badge: string;
+                  desc: string;
+                  accent: string;
+                }> = [
+                  {
+                    id: "launch_growth",
+                    title: "Launch Growth",
+                    badge: "Recommended",
+                    desc: "0% commission & £0 subscriptions with fair-use caps, AI/SMS cost shield, and cost-recovery add-ons staying paid.",
+                    accent: "bg-emerald-50",
+                  },
+                  {
+                    id: "full_beta",
+                    title: "Full Free Beta",
+                    badge: "Open Testing",
+                    desc: "All subscriptions, commissions, and paid add-ons paused. Best for closed beta testing with trusted early users.",
+                    accent: "bg-amber-50",
+                  },
+                  {
+                    id: "live",
+                    title: "Monetization Live",
+                    badge: "Full Revenue",
+                    desc: "Standard commissions, paid trader/landlord tiers, and Stripe Checkout enforced across the platform.",
+                    accent: "bg-blue-50",
+                  },
+                ];
+
+                return (
+                  <div className="bg-white p-5 rounded-2xl border border-black shadow-sm space-y-5">
+                    {/* 3 Mode Selector Cards */}
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      {modeCards.map((card) => {
+                        const isActive = policy.mode === card.id;
+                        return (
+                          <div
+                            key={card.id}
+                            className={cn(
+                              "p-4 rounded-xl border border-black flex flex-col justify-between gap-3 transition-all",
+                              isActive ? `${card.accent} ring-2 ring-black` : "bg-white hover:bg-slate-50"
+                            )}
+                          >
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="text-sm font-black text-black">{card.title}</p>
+                                <span
+                                  className={cn(
+                                    "px-2 py-0.5 rounded-md border border-black text-[10px] font-black uppercase",
+                                    isActive ? "bg-black text-white" : "bg-white text-black"
+                                  )}
+                                >
+                                  {isActive ? "Active" : card.badge}
+                                </span>
+                              </div>
+                              <p className="text-xs text-black leading-snug">{card.desc}</p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={isActive || !canSuperAdmin}
+                              title={!canSuperAdmin ? "Super Admin permissions required" : undefined}
+                              onClick={() => handleRequestMonetizationMode(card.id)}
+                              className={cn(
+                                "w-full py-2 px-3 rounded-xl border border-black text-xs font-black transition-colors min-h-0",
+                                isActive
+                                  ? "bg-slate-200 text-black cursor-default"
+                                  : "bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50"
+                              )}
+                            >
+                              {isActive ? "Currently Active" : `Switch to ${card.title}`}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Granular Launch Cost-Shield & Fair-Use Guardrails */}
+                    {policy.isPaused && (
+                      <div className="p-4 rounded-xl border border-black bg-slate-50 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-black text-black uppercase tracking-wider">
+                              Launch Cost-Shield &amp; Fair-Use Guardrails
+                            </p>
+                            <p className="text-[11px] text-black">
+                              Adjust limits below and click <strong>Save Changes</strong> above to publish atomically.
+                            </p>
+                          </div>
+                          {promoCountdown && !promoCountdown.isExpired && (
+                            <span className="px-2.5 py-1 rounded-lg border border-black bg-amber-100 text-[11px] font-black text-black">
+                              Offer ends {promoCountdown.formattedEndDate} ({promoCountdown.daysRemaining}d left)
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <label className="flex items-start justify-between gap-3 p-3 rounded-xl bg-white border border-black cursor-pointer">
+                            <div>
+                              <p className="text-xs font-black text-black">0% Core Platform Commissions</p>
+                              <p className="text-[11px] text-black">Waives AnyTrader commission on quotes &amp; escrow releases (shows crossed-out standard rate).</p>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={policy.launchConfig.waivePlatformCommissions}
+                              disabled={!canSuperAdmin}
+                              onChange={(e) => updateLaunchGrowthField("waivePlatformCommissions", e.target.checked)}
+                              className="mt-0.5 h-4 w-4 accent-black"
+                            />
+                          </label>
+
+                          <label className="flex items-start justify-between gap-3 p-3 rounded-xl bg-white border border-black cursor-pointer">
+                            <div>
+                              <p className="text-xs font-black text-black">£0 Core Subscriptions (Free Silver Perks)</p>
+                              <p className="text-[11px] text-black">Unlocks Silver Professional perks for free and blocks unnecessary paid subscription checkouts.</p>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={policy.launchConfig.waiveSubscriptions}
+                              disabled={!canSuperAdmin}
+                              onChange={(e) => updateLaunchGrowthField("waiveSubscriptions", e.target.checked)}
+                              className="mt-0.5 h-4 w-4 accent-black"
+                            />
+                          </label>
+
+                          <label className="flex items-start justify-between gap-3 p-3 rounded-xl bg-white border border-black cursor-pointer">
+                            <div>
+                              <p className="text-xs font-black text-black">Keep Cost-Recovery Add-ons Paid</p>
+                              <p className="text-[11px] text-black">Keeps Emergency Boost (£5 SMS), Mediation Stake (£25), Ads, Video Pro &amp; Gotham B2B paid to cover costs.</p>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={policy.launchConfig.keepCostRecoveryAddonsPaid}
+                              disabled={!canSuperAdmin}
+                              onChange={(e) => updateLaunchGrowthField("keepCostRecoveryAddonsPaid", e.target.checked)}
+                              className="mt-0.5 h-4 w-4 accent-black"
+                            />
+                          </label>
+
+                          <label className="flex items-start justify-between gap-3 p-3 rounded-xl bg-white border border-black cursor-pointer">
+                            <div>
+                              <p className="text-xs font-black text-black">Suppress Free Non-Emergency SMS</p>
+                              <p className="text-[11px] text-black">Routes routine alerts to free in-app/push notifications; only paid Emergency Boosts send Twilio SMS.</p>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={policy.launchConfig.suppressFreeSmsAlerts}
+                              disabled={!canSuperAdmin}
+                              onChange={(e) => updateLaunchGrowthField("suppressFreeSmsAlerts", e.target.checked)}
+                              className="mt-0.5 h-4 w-4 accent-black"
+                            />
+                          </label>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                          <div className="p-3 rounded-xl bg-white border border-black space-y-1">
+                            <label className="block text-[11px] font-black text-black">
+                              Monthly Free Jobs / User
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={500}
+                              disabled={!canSuperAdmin}
+                              value={policy.launchConfig.fairUseMonthlyJobLimit}
+                              onChange={(e) => updateLaunchGrowthField("fairUseMonthlyJobLimit", Math.max(0, parseInt(e.target.value || "0", 10) || 0))}
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-black bg-slate-50 text-xs font-black text-black"
+                            />
+                            <p className="text-[10px] text-black">0 = unlimited (recommended: 15)</p>
+                          </div>
+
+                          <div className="p-3 rounded-xl bg-white border border-black space-y-1">
+                            <label className="block text-[11px] font-black text-black">
+                              Monthly Free Quotes / Trader
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={500}
+                              disabled={!canSuperAdmin}
+                              value={policy.launchConfig.fairUseMonthlyQuoteLimit}
+                              onChange={(e) => updateLaunchGrowthField("fairUseMonthlyQuoteLimit", Math.max(0, parseInt(e.target.value || "0", 10) || 0))}
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-black bg-slate-50 text-xs font-black text-black"
+                            />
+                            <p className="text-[10px] text-black">0 = unlimited (recommended: 30)</p>
+                          </div>
+
+                          <div className="p-3 rounded-xl bg-white border border-black space-y-1">
+                            <label className="block text-[11px] font-black text-black">
+                              Daily Free AI Assists / User
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={200}
+                              disabled={!canSuperAdmin}
+                              value={policy.launchConfig.fairUseDailyAiCallsPerUser}
+                              onChange={(e) => updateLaunchGrowthField("fairUseDailyAiCallsPerUser", Math.max(0, parseInt(e.target.value || "0", 10) || 0))}
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-black bg-slate-50 text-xs font-black text-black"
+                            />
+                            <p className="text-[10px] text-black">0 = uncapped (recommended: 5/day)</p>
+                          </div>
+
+                          <div className="p-3 rounded-xl bg-white border border-black space-y-1">
+                            <label className="block text-[11px] font-black text-black">
+                              Launch Offer End Date (Optional)
+                            </label>
+                            <input
+                              type="date"
+                              disabled={!canSuperAdmin}
+                              value={policy.launchConfig.promoEndDate || ""}
+                              onChange={(e) => updateLaunchGrowthField("promoEndDate", e.target.value || null)}
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-black bg-slate-50 text-xs font-black text-black"
+                            />
+                            <p className="text-[10px] text-black">Auto-shows 14-day advance notice</p>
+                          </div>
+                        </div>
+
+                        <div className="p-3 rounded-xl bg-white border border-black space-y-1">
+                          <label className="block text-[11px] font-black text-black">
+                            User-Facing Launch Banner Message
+                          </label>
+                          <input
+                            type="text"
+                            maxLength={220}
+                            disabled={!canSuperAdmin}
+                            value={policy.launchConfig.promoBannerText}
+                            onChange={(e) => updateLaunchGrowthField("promoBannerText", e.target.value)}
+                            className="w-full px-3 py-1.5 rounded-lg border border-black bg-slate-50 text-xs font-bold text-black"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="bg-white p-6 rounded-2xl border border-black shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
                 <div>
@@ -6299,6 +6757,13 @@ export default function AnyTraderAdmin() {
 
           {activeTab === "ops_health" && <AdminOperationalHealthTab />}
 
+          {activeTab === "supply_network" && (
+            <AdminSupplyNetworkTab
+              canMutate={canMutateAdmin}
+              onBadgeCountChange={setSupplyNetworkBadgeCount}
+            />
+          )}
+
           {activeTab === "reviews" && (
             <AdminReviewsModerationTab reviews={reviews} users={users} />
           )}
@@ -6386,14 +6851,34 @@ export default function AnyTraderAdmin() {
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-start">
-                  {/* Supply Network Phase 2: BOM Settlement & Micro-Dispute Policy */}
-                  <div className="md:col-span-2">
-                    <AdminBomSettlementPolicyCard canMutate={canMutateAdmin} />
+                  {/* Promoted Supply Network Jump Banner */}
+                  <div className="md:col-span-2 bg-slate-50 p-5 rounded-2xl border border-black flex flex-wrap items-center justify-between gap-4">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl border border-black bg-white flex items-center justify-center">
+                        <Store className="w-5 h-5 text-black" />
+                      </div>
+                      <div>
+                        <h4 className="text-sm font-black text-black">
+                          AnyTrader Supply Network Moved to Dedicated Workspace
+                        </h4>
+                        <p className="text-xs text-black/75">
+                          Manage Partner Merchants, BOM Settlement Policy &amp; Commission %, Line Disputes, Payouts, and Live 15m RFQs in one place.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleTabChange("supply_network")}
+                      className="inline-flex items-center gap-2 bg-black text-white px-4 py-2.5 rounded-xl border border-black font-black text-xs hover:bg-slate-800 cursor-pointer min-h-0"
+                    >
+                      Open Supply Network
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
                   </div>
 
-                  {/* Supply Network Phase 3: Admin Partner Merchant Directory */}
+                  {/* Daily Auto-Updating Top-6 Quick-Fill Job Pills */}
                   <div className="md:col-span-2">
-                    <AdminPartnerMerchantsTab canMutate={canMutateAdmin} />
+                    <AdminQuickFillPillsCard canMutate={canMutateAdmin} />
                   </div>
 
                   {/* Referral Program */}
@@ -7170,7 +7655,7 @@ export default function AnyTraderAdmin() {
                       </div>
 
                       {/* Scheduled Maintenance Toggle */}
-                      <div className="flex items-center justify-between p-4 bg-slate-50 rounded-2xl border border-black/50">
+                      <div id="scheduled-maintenance" className="flex items-center justify-between p-4 bg-slate-50 rounded-2xl border border-black/50 scroll-mt-20">
                         <div className="flex items-center gap-3">
                           <div className={cn("w-10 h-10 rounded-xl flex items-center justify-center", tempConfig.scheduledMaintenance?.enabled ? "bg-amber-50 text-amber-600" : "bg-slate-100 text-slate-400")}>
                             <Calendar className="w-5 h-5" />
@@ -7482,33 +7967,54 @@ export default function AnyTraderAdmin() {
                         </div>
 
                         {tempConfig.aiBudgetEnabled && (
-                          <div className="grid grid-cols-2 gap-3 pt-2 border-t border-black/50">
-                            <div>
-                              <label className="text-xs font-bold text-slate-700 block mb-1">Monthly Limit (£)</label>
-                              <div className="relative">
-                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400">£</span>
-                                <input 
-                                  type="number"
-                                  placeholder="200"
-                                  value={tempConfig.aiBudgetLimit || ""}
-                                  onChange={(e) => setTempConfig({...tempConfig, aiBudgetLimit: Number(e.target.value)})}
-                                  className="w-full bg-white border-2 border-black rounded-xl py-2 pl-7 pr-3 text-sm focus:border-blue-500 outline-none transition-colors"
-                                />
+                          <div id="ai-budget-control" className="space-y-3 pt-2 border-t border-black/50 scroll-mt-20">
+                            <div className="grid grid-cols-2 gap-3">
+                              <div>
+                                <label className="text-xs font-bold text-black block mb-1">Monthly Limit (£)</label>
+                                <div className="relative">
+                                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-black/60">£</span>
+                                  <input 
+                                    type="number"
+                                    placeholder="200"
+                                    value={tempConfig.aiBudgetLimit || ""}
+                                    onChange={(e) => setTempConfig({...tempConfig, aiBudgetLimit: Number(e.target.value)})}
+                                    className="w-full bg-white border-2 border-black rounded-xl py-2 pl-7 pr-3 text-sm text-black focus:border-blue-500 outline-none transition-colors tabular-nums"
+                                  />
+                                </div>
+                              </div>
+                              <div>
+                                <label className="text-xs font-bold text-black block mb-1">
+                                  Current Spend (£){tempConfig.aiSpendMonthKey ? ` · ${tempConfig.aiSpendMonthKey}` : ""}
+                                </label>
+                                <div className="relative">
+                                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-black/60">£</span>
+                                  <input 
+                                    type="number"
+                                    step="0.01"
+                                    placeholder="0"
+                                    value={tempConfig.aiCurrentSpend ?? 0}
+                                    onChange={(e) => setTempConfig({...tempConfig, aiCurrentSpend: Number(e.target.value)})}
+                                    className="w-full bg-white border-2 border-black rounded-xl py-2 pl-7 pr-3 text-sm text-black focus:border-blue-500 outline-none transition-colors tabular-nums"
+                                  />
+                                </div>
+                                <p className="text-[10px] text-black/70 mt-1 pl-1">
+                                  Auto-rolls over to £0.00 on the 1st of each UTC month.
+                                </p>
                               </div>
                             </div>
-                            <div>
-                              <label className="text-xs font-bold text-slate-700 block mb-1">Current Spend (£)</label>
-                              <div className="relative">
-                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400">£</span>
-                                <input 
-                                  type="number"
-                                  placeholder="0"
-                                  value={tempConfig.aiCurrentSpend || ""}
-                                  onChange={(e) => setTempConfig({...tempConfig, aiCurrentSpend: Number(e.target.value)})}
-                                  className="w-full bg-white border-2 border-black rounded-xl py-2 pl-7 pr-3 text-sm focus:border-blue-500 outline-none transition-colors"
-                                />
-                              </div>
-                              <p className="text-[9px] text-slate-400 mt-1 pl-1">For demo: Sync manual API billing here.</p>
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                              <span className="text-[11px] font-bold text-black/75">
+                                Super-Admin manual billing cycle reset (audited):
+                              </span>
+                              <button
+                                type="button"
+                                disabled={!canSuperAdmin || isResettingAiSpend}
+                                onClick={() => void handleResetMonthlyAiSpend()}
+                                className="px-3 py-1.5 rounded-lg border border-black bg-white hover:bg-slate-100 text-black text-xs font-black inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 min-h-0"
+                              >
+                                <RefreshCw className={`w-3.5 h-3.5 ${isResettingAiSpend ? "animate-spin" : ""}`} />
+                                {isResettingAiSpend ? "Resetting..." : "Reset Monthly Spend (£0)"}
+                              </button>
                             </div>
                           </div>
                         )}
@@ -8096,65 +8602,104 @@ export default function AnyTraderAdmin() {
               onClick={() => setShowPaywallConfirm(false)}
               className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
             />
-            <motion.div 
+            <motion.div
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="relative bg-white rounded-3xl p-8 max-w-md w-full shadow-2xl space-y-6"
+              className="relative bg-white rounded-2xl border border-black p-6 max-w-md w-full shadow-2xl space-y-5"
             >
-              <div className={cn(
-                "w-16 h-16 rounded-2xl flex items-center justify-center mx-auto",
-                tempConfig.paywallEnabled === false ? "bg-blue-50 text-blue-600" : "bg-amber-50 text-amber-600"
-              )}>
-                {tempConfig.paywallEnabled === false ? <DollarSign className="w-8 h-8" /> : <Sparkles className="w-8 h-8" />}
-              </div>
-              
-              <div className="text-center space-y-2">
-                <h3 className="text-xl font-bold text-black">
-                  {tempConfig.paywallEnabled === false ? "Enable Monetization?" : "Switch to BETA Mode?"}
-                </h3>
-                <p className="text-sm text-slate-600 leading-relaxed">
-                  {tempConfig.paywallEnabled === false 
-                    ? "Enabling monetization activates Free Explorer (5% PAYG), paid subscription tiers, and Stripe Checkout for upgrades & add-ons immediately." 
-                    : "Switching to Free BETA mode relaxes paid tier paywalls while still keeping full trade selection and certification onboarding active."}
-                </p>
-                <div className="mt-4 p-4 bg-slate-50 rounded-2xl border border-black">
-                  <p className="text-[10px] font-black text-black uppercase tracking-widest mb-1">Impact Analysis</p>
-                  <ul className="text-[11px] text-black text-left space-y-1 list-disc pl-4">
-                    {tempConfig.paywallEnabled === false ? (
-                      <>
-                        <li>Traders start on Free Explorer (5% PAYG) with optional paid tiers.</li>
-                        <li>Tier quote limits, commission rates, and paid add-ons are enforced via Stripe.</li>
-                        <li>Server pricing cache invalidates immediately upon publish.</li>
-                      </>
-                    ) : (
-                      <>
-                        <li>Paid tier paywalls are relaxed globally for beta testing.</li>
-                        <li>New tradespeople still complete full trade category & certification setup.</li>
-                        <li>Server pricing cache invalidates immediately upon publish.</li>
-                      </>
-                    )}
-                  </ul>
-                </div>
-              </div>
+              {(() => {
+                const currentPolicy = resolveEffectiveMonetizationPolicy(tempConfig);
+                const targetMode: MonetizationMode =
+                  pendingMonetizationMode ||
+                  (currentPolicy.mode === "live" ? "launch_growth" : "live");
+                const isTargetLive = targetMode === "live";
+                const isTargetLaunch = targetMode === "launch_growth";
+                return (
+                  <>
+                    <div className={cn(
+                      "w-14 h-14 rounded-2xl border border-black flex items-center justify-center mx-auto",
+                      isTargetLive
+                        ? "bg-blue-50 text-blue-700"
+                        : isTargetLaunch
+                          ? "bg-emerald-50 text-emerald-700"
+                          : "bg-amber-50 text-amber-700"
+                    )}>
+                      {isTargetLive ? <DollarSign className="w-7 h-7" /> : <Sparkles className="w-7 h-7" />}
+                    </div>
 
-              <div className="flex flex-col gap-3 pt-2">
-                <button 
-                  onClick={confirmTogglePaywall}
-                  className={cn(
-                    "w-full py-4 rounded-2xl font-black text-white transition-colors shadow-lg",
-                    tempConfig.paywallEnabled === false ? "bg-blue-600 hover:bg-blue-700 shadow-blue-200" : "bg-amber-500 hover:bg-amber-600 shadow-amber-200"
-                  )}
-                >
-                  {tempConfig.paywallEnabled === false ? "Enable Monetization Now" : "Switch to Free Beta Mode"}
-                </button>
-                <button 
-                  onClick={() => setShowPaywallConfirm(false)}
-                  className="w-full py-4 rounded-2xl font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 transition-colors"
-                >
-                  Cancel & Keep Current Mode
-                </button>
-              </div>
+                    <div className="text-center space-y-2">
+                      <h3 className="text-lg font-black text-black">
+                        {isTargetLive
+                          ? "Switch to Monetization Live?"
+                          : isTargetLaunch
+                            ? "Activate Launch Growth Mode?"
+                            : "Switch to Full Free Beta?"}
+                      </h3>
+                      <p className="text-xs text-black leading-relaxed">
+                        {isTargetLive
+                          ? "Standard platform commissions, paid subscription tiers, and full Stripe Checkout will take effect immediately."
+                          : isTargetLaunch
+                            ? "Waives core commissions (0%) and subscriptions (£0) to accelerate early signups while keeping AI, SMS, and add-on cost shields active."
+                            : "Pauses all subscriptions, commissions, and paid add-ons across AnyTrader for open beta testing."}
+                      </p>
+                      <div className="mt-3 p-3.5 bg-slate-50 rounded-xl border border-black">
+                        <p className="text-[10px] font-black text-black uppercase tracking-widest mb-1">Impact Analysis</p>
+                        <ul className="text-[11px] text-black text-left space-y-1 list-disc pl-4">
+                          {isTargetLive ? (
+                            <>
+                              <li>Standard PAYG (5%) and paid tier commissions apply immediately.</li>
+                              <li>Subscription checkouts and standard tier quote/job quotas resume.</li>
+                              <li>Server pricing and AI budget caches invalidate automatically.</li>
+                            </>
+                          ) : isTargetLaunch ? (
+                            <>
+                              <li>0% AnyTrader commission &amp; £0 subscriptions with crossed-out price anchoring.</li>
+                              <li>Fair-use monthly job/quote caps, daily AI user cap &amp; free SMS suppression active.</li>
+                              <li>Emergency Boost, Mediation Stake, Ads &amp; Video Pro stay paid to offset costs.</li>
+                            </>
+                          ) : (
+                            <>
+                              <li>All subscriptions, commissions, and paid add-ons are paused globally.</li>
+                              <li>Milestone escrow funding remains active at 0% platform commission.</li>
+                              <li>Server pricing and AI budget caches invalidate automatically.</li>
+                            </>
+                          )}
+                        </ul>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col gap-2.5 pt-1">
+                      <button
+                        onClick={confirmTogglePaywall}
+                        className={cn(
+                          "w-full py-3 rounded-xl border border-black font-black text-sm text-white transition-colors",
+                          isTargetLive
+                            ? "bg-blue-600 hover:bg-blue-700"
+                            : isTargetLaunch
+                              ? "bg-emerald-600 hover:bg-emerald-700"
+                              : "bg-amber-600 hover:bg-amber-700"
+                        )}
+                      >
+                        {isTargetLive
+                          ? "Enable Monetization Live"
+                          : isTargetLaunch
+                            ? "Activate Launch Growth Mode"
+                            : "Switch to Full Free Beta"}
+                      </button>
+                      <button
+                        onClick={() => {
+                          setShowPaywallConfirm(false);
+                          setPendingMonetizationMode(null);
+                        }}
+                        className="w-full py-3 rounded-xl border border-black font-bold text-xs text-black bg-slate-100 hover:bg-slate-200 transition-colors"
+                      >
+                        Cancel &amp; Keep Current Mode
+                      </button>
+                    </div>
+                  </>
+                );
+              })()}
             </motion.div>
           </div>
         )}
@@ -8626,6 +9171,93 @@ export default function AnyTraderAdmin() {
                   </p>
                 </div>
               </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Trader Portfolio Photo Moderation Modal */}
+      <AnimatePresence>
+        {portfolioModerationUser && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setPortfolioModerationUser(null)}
+              className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
+            />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 12 }}
+              className="relative w-full max-w-3xl max-h-[85vh] overflow-y-auto bg-white rounded-2xl border border-black p-6 shadow-2xl space-y-4 text-black"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl border border-black bg-slate-50 flex items-center justify-center">
+                    <Camera className="w-4 h-4 text-black" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-black text-black">
+                      Portfolio Photo Moderation · {portfolioModerationUser.businessName || portfolioModerationUser.name || "Trader"}
+                    </h3>
+                    <p className="text-xs text-black/75">
+                      {extractCanonicalPortfolioMedia(portfolioModerationUser).length} / 20 live photos synced across main profile &amp; search feed
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPortfolioModerationUser(null)}
+                  className="p-2 rounded-xl border border-black bg-slate-50 hover:bg-slate-200 text-black cursor-pointer min-h-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {extractCanonicalPortfolioMedia(portfolioModerationUser).length === 0 ? (
+                <div className="rounded-xl border border-black bg-slate-50 p-6 text-center text-xs font-bold text-black/75">
+                  This trader has no uploaded work portfolio photos.
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+                  {extractCanonicalPortfolioMedia(portfolioModerationUser).map((item, idx) => {
+                    const photoUrl = item.url;
+                    return (
+                      <div
+                        key={item.id || `${photoUrl}-${idx}`}
+                        className="rounded-xl border border-black bg-slate-50 overflow-hidden flex flex-col"
+                      >
+                        <div className="relative aspect-square bg-slate-200">
+                          <img
+                            src={photoUrl}
+                            alt={`Portfolio photo ${idx + 1}`}
+                            className="w-full h-full object-cover"
+                            referrerPolicy="no-referrer"
+                          />
+                          {idx === 0 && (
+                            <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black text-white text-[9px] font-black uppercase">
+                              Cover
+                            </span>
+                          )}
+                        </div>
+                        {canMutateAdmin && (
+                          <button
+                            type="button"
+                            disabled={removingPortfolioUrl === photoUrl}
+                            onClick={() => void handleRemoveTraderPortfolioPhoto(portfolioModerationUser, photoUrl)}
+                            className="w-full py-1.5 bg-red-600 hover:bg-red-700 text-white text-[11px] font-black flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 min-h-0"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            {removingPortfolioUrl === photoUrl ? "Removing..." : "Remove"}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </motion.div>
           </div>
         )}

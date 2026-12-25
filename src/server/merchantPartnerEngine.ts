@@ -1826,3 +1826,44 @@ export async function listMerchantPortalOrdersCommand(params: {
     openRfqs: openRfqs.slice(0, 20),
   };
 }
+
+export async function listAdminMerchantPayoutsCommand(params: {
+  db: any;
+  identity: CanonicalIdentity;
+  limitCount?: number;
+}): Promise<Array<Record<string, any>>> {
+  const { db, identity } = params;
+  if (!db) throw new BadRequestError("Database service is not initialized.");
+  if (!isAdminIdentity(identity)) {
+    throw new ForbiddenError("Only platform administrators can list merchant payouts.");
+  }
+  const maxItems = Math.max(1, Math.min(100, Number(params.limitCount) || 50));
+  const snap = await db.collection("merchant_payouts").limit(maxItems).get();
+  const rows = (snap?.docs || []).map((d: any) => ({
+    ...((typeof d.data === "function" ? d.data() : d.data) || {}),
+    id: d.id,
+  }));
+  rows.sort((a: any, b: any) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+  return rows;
+}
+
+export async function listAdminBomRfqsCommand(params: {
+  db: any;
+  identity: CanonicalIdentity;
+  limitCount?: number;
+}): Promise<Array<Record<string, any>>> {
+  const { db, identity } = params;
+  if (!db) throw new BadRequestError("Database service is not initialized.");
+  if (!isAdminIdentity(identity)) {
+    throw new ForbiddenError("Only platform administrators can list Supply Network RFQs.");
+  }
+  const maxItems = Math.max(1, Math.min(100, Number(params.limitCount) || 50));
+  const snap = await db.collection("bom_rfqs").limit(maxItems).get();
+  const rows = (snap?.docs || []).map((d: any) => ({
+    ...((typeof d.data === "function" ? d.data() : d.data) || {}),
+    id: d.id,
+  }));
+  rows.sort((a: any, b: any) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+  return rows;
+}
+

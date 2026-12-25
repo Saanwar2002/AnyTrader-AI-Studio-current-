@@ -19,6 +19,7 @@ import { sanitizeJobToPublicCard, isDirectJob } from "./projectionSync.ts";
 import { normalizeJobUrgency, normalizeQuoteScope } from "../lib/marketplaceContracts.ts";
 import { computeExclusiveUntilIso } from "../lib/unifiedJobMatching.ts";
 import { prepareFlashDealClaimInTx, PreparedFlashDealClaim } from "./flashDealsEngine.ts";
+import { resolveEffectiveMonetizationPolicy } from "../lib/monetizationMode.ts";
 
 /**
  * Server-owned & privileged fields that clients are strictly forbidden from supplying.
@@ -192,15 +193,28 @@ export function resolveCreateJobQuota(
   const utcMonthKey = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
   const utcMonthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
 
-  if (platformConfig?.paywallEnabled === false) {
+  const monetizationPolicy = resolveEffectiveMonetizationPolicy(platformConfig);
+  if (monetizationPolicy.isPaused) {
+    const fairUseLimit = monetizationPolicy.fairUseMonthlyJobLimit;
+    if (fairUseLimit <= 0) {
+      return {
+        enabled: false,
+        limit: Infinity,
+        periodKey: utcMonthKey,
+        periodStart: utcMonthStart,
+        tierId: "free",
+        isUnlimited: true,
+        monthlyLimit: Infinity,
+      };
+    }
     return {
-      enabled: false,
-      limit: Infinity,
+      enabled: true,
+      limit: fairUseLimit,
       periodKey: utcMonthKey,
       periodStart: utcMonthStart,
-      tierId: "free",
-      isUnlimited: true,
-      monthlyLimit: Infinity,
+      tierId: monetizationPolicy.mode,
+      isUnlimited: false,
+      monthlyLimit: fairUseLimit,
     };
   }
 

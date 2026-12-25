@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { ShieldCheck, Loader2, Save, Scale, Clock, BellRing } from "lucide-react";
+import { ShieldCheck, Loader2, Save, Scale, Clock, BellRing, Percent } from "lucide-react";
 import { toast } from "sonner";
 import {
   BomSettlementConfigClient,
@@ -54,10 +54,14 @@ export function AdminBomSettlementPolicyCard({
         inspectionWindowHours: Math.round(Number(config.inspectionWindowHours)),
         preStartReadinessHours: Math.round(Number(config.preStartReadinessHours)),
         autoReleaseEnabled: Boolean(config.autoReleaseEnabled),
+        defaultSupplierCommissionRate: Math.max(
+          0.01,
+          Math.min(0.15, Number(config.defaultSupplierCommissionRate || 0.04))
+        ),
       });
       setConfig(saved);
       toast.success(
-        `Supply Network settlement policy saved (Micro-dispute threshold: £${saved.microDisputeThresholdGbp.toFixed(2)}).`
+        `Supply Network settlement policy saved (Micro-dispute cap: £${saved.microDisputeThresholdGbp.toFixed(2)}, Default comm: ${(saved.defaultSupplierCommissionRate * 100).toFixed(1)}%).`
       );
     } catch (err: any) {
       toast.error(err?.message || "Failed to save Supply Network settlement policy.");
@@ -99,7 +103,7 @@ export function AdminBomSettlementPolicyCard({
         </div>
       ) : (
         <div className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="space-y-1.5">
               <label className="text-[10px] font-black text-black uppercase flex items-center gap-1">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />
@@ -172,6 +176,34 @@ export function AdminBomSettlementPolicyCard({
               />
               <p className="text-[10px] text-black/70">
                 Alerts both parties if materials are not on site ahead of start.
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-[10px] font-black text-black uppercase flex items-center gap-1">
+                <Percent className="w-3.5 h-3.5 text-purple-700" />
+                Default Supplier Comm (%)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={15}
+                step={0.5}
+                disabled={!canMutate}
+                value={Number(((config.defaultSupplierCommissionRate || 0.04) * 100).toFixed(2))}
+                onChange={(e) =>
+                  setConfig((prev) => ({
+                    ...prev,
+                    defaultSupplierCommissionRate: Math.max(
+                      0.01,
+                      Math.min(0.15, (Number(e.target.value) || 4) / 100)
+                    ),
+                  }))
+                }
+                className="w-full px-3 py-2.5 rounded-xl border border-black bg-slate-50 focus:bg-white font-bold font-mono text-sm text-black tabular-nums"
+              />
+              <p className="text-[10px] text-black/70">
+                Default commission applied to newly onboarded partner merchants (1%–15%).
               </p>
             </div>
           </div>

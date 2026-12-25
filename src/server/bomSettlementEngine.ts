@@ -1686,3 +1686,29 @@ export function startInspectionWindowPatch(
     ...(isPaid ? { escrowStatus: "inspection_window" } : {}),
   };
 }
+
+export async function listAdminBomLineDisputesCommand(params: {
+  db: any;
+  identity: CanonicalIdentity;
+  limitCount?: number;
+}): Promise<Array<Record<string, any>>> {
+  const { db, identity } = params;
+  if (!db) throw new BadRequestError("Database service is not initialized.");
+  if (!isAdminIdentity(identity)) {
+    throw new ForbiddenError("Only platform administrators can list Supply Network line disputes.");
+  }
+  const maxItems = Math.max(1, Math.min(100, Number(params.limitCount) || 50));
+  const snap = await db.collection("bom_line_disputes").limit(maxItems).get();
+  const rows = (snap?.docs || []).map((d: any) => ({
+    ...((typeof d.data === "function" ? d.data() : d.data) || {}),
+    id: d.id,
+  }));
+  rows.sort((a: any, b: any) => {
+    const aOpen = a.status === "open" ? 0 : 1;
+    const bOpen = b.status === "open" ? 0 : 1;
+    if (aOpen !== bOpen) return aOpen - bOpen;
+    return String(b.createdAt || "").localeCompare(String(a.createdAt || ""));
+  });
+  return rows;
+}
+

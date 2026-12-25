@@ -28,6 +28,7 @@ interface OperationalHealthData {
   queueBacklogs: {
     smsPending: number;
     smsUnconfigured: number;
+    smsSuppressedCostShield?: number;
     outreachQueued: number;
     outreachSkippedNoProvider: number;
     broadcastPartialFailures: number;
@@ -37,8 +38,20 @@ interface OperationalHealthData {
   killSwitches: {
     maintenanceMode: boolean;
     paywallEnabled: boolean;
+    monetizationMode?: "launch_growth" | "full_beta" | "live";
+    waivePlatformCommissions?: boolean;
+    waiveSubscriptions?: boolean;
+    suppressFreeSmsAlerts?: boolean;
+    fairUseDailyAiCallsPerUser?: number;
     autoDispatchEnabled: boolean;
     surgeEnabled: boolean;
+  };
+  aiBudget?: {
+    enabled: boolean;
+    limitGbp: number;
+    currentSpendGbp: number;
+    spendMonthKey: string;
+    utilizationPct: number;
   };
   activeCronLocks: Array<{
     jobName: string;
@@ -301,12 +314,42 @@ export default function AdminOperationalHealthTab() {
                 {health.killSwitches.maintenanceMode ? "ACTIVE" : "OFF"}
               </div>
               <div className="p-2.5 rounded-lg border border-black bg-slate-50">
-                <span className="font-bold">Paywall:</span>{" "}
-                {health.killSwitches.paywallEnabled ? "ON" : "OFF"}
+                <span className="font-bold">Monetization Mode:</span>{" "}
+                {health.killSwitches.monetizationMode === "launch_growth"
+                  ? "LAUNCH GROWTH (0%)"
+                  : health.killSwitches.monetizationMode === "full_beta"
+                  ? "FULL BETA (0%)"
+                  : health.killSwitches.paywallEnabled
+                  ? "LIVE COMMERCIAL"
+                  : "PAUSED"}
               </div>
               <div className="p-2.5 rounded-lg border border-black bg-slate-50">
                 <span className="font-bold">SMS Pending / Blocked:</span>{" "}
                 {health.queueBacklogs.smsPending} / {health.queueBacklogs.smsUnconfigured}
+              </div>
+              <div className="p-2.5 rounded-lg border border-black bg-slate-50">
+                <span className="font-bold">SMS Cost-Shield Suppressed:</span>{" "}
+                <span className="font-black tabular-nums">
+                  {health.queueBacklogs.smsSuppressedCostShield ?? 0}
+                </span>
+                {health.killSwitches.suppressFreeSmsAlerts ? " (Shield ON)" : " (Shield OFF)"}
+              </div>
+              <div className="p-2.5 rounded-lg border border-black bg-slate-50">
+                <span className="font-bold">AI Monthly Spend:</span>{" "}
+                {health.aiBudget ? (
+                  <span className="font-black tabular-nums">
+                    £{Number(health.aiBudget.currentSpendGbp || 0).toFixed(2)} / £
+                    {Number(health.aiBudget.limitGbp || 0).toFixed(0)} ({health.aiBudget.spendMonthKey})
+                  </span>
+                ) : (
+                  "Unconfigured"
+                )}
+              </div>
+              <div className="p-2.5 rounded-lg border border-black bg-slate-50">
+                <span className="font-bold">Fair-Use AI Cap:</span>{" "}
+                {health.killSwitches.fairUseDailyAiCallsPerUser
+                  ? `${health.killSwitches.fairUseDailyAiCallsPerUser} calls/user/day`
+                  : "Standard"}
               </div>
               <div className="p-2.5 rounded-lg border border-black bg-slate-50">
                 <span className="font-bold">Outreach Queued / No-Provider:</span>{" "}
@@ -315,10 +358,6 @@ export default function AdminOperationalHealthTab() {
               <div className="p-2.5 rounded-lg border border-black bg-slate-50">
                 <span className="font-bold">Intelligence Pending / Failed:</span>{" "}
                 {health.queueBacklogs.intelligencePending} / {health.queueBacklogs.intelligenceFailed}
-              </div>
-              <div className="p-2.5 rounded-lg border border-black bg-slate-50">
-                <span className="font-bold">Broadcast Partial Failures:</span>{" "}
-                {health.queueBacklogs.broadcastPartialFailures}
               </div>
             </div>
           </div>

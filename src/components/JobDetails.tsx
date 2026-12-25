@@ -1587,7 +1587,9 @@ const libraries: any[] = ['places', 'geometry'];
     sms: false
   });
   const [payoutSummary, setPayoutSummary] = useState<PayoutBreakdown | null>(null);
-  const [resolvedCommissionRate, setResolvedCommissionRate] = useState<number>(12);
+  const [resolvedCommissionRate, setResolvedCommissionRate] = useState<number>(0.05);
+  const [resolvedStandardCommissionRate, setResolvedStandardCommissionRate] = useState<number>(0.05);
+  const [isCommissionWaived, setIsCommissionWaived] = useState<boolean>(false);
   const [priorityQuotaInfo, setPriorityQuotaInfo] = useState<any>(null);
   const [exclusiveClockMs, setExclusiveClockMs] = useState<number>(() => Date.now());
   const [livePricingConfig, setLivePricingConfig] = useState<{ globalTiers: any; globalConfig: any }>({
@@ -1621,6 +1623,8 @@ const libraries: any[] = ['places', 'geometry'];
       livePricingConfig.globalConfig
     );
     setResolvedCommissionRate(resolvedComm.commissionRate);
+    setResolvedStandardCommissionRate(resolvedComm.standardCommissionRate);
+    setIsCommissionWaived(resolvedComm.isCommissionWaived);
     if (!isNaN(amount) && amount > 0) {
       const summary = calculatePayoutBreakdown(
         amount,
@@ -6058,9 +6062,25 @@ const libraries: any[] = ['places', 'geometry'];
                       animate={{ opacity: 1, y: 0 }}
                       className="p-3 bg-white rounded-xl border border-slate-200 flex flex-col gap-1.5"
                     >
-                      <div className="flex items-center justify-between text-[11px] font-medium text-slate-500">
-                        <span>Platform Fee ({resolvedCommissionRate}%)</span>
-                        <span>-£{payoutSummary.platformCommission.toFixed(2)}</span>
+                      <div className="flex items-center justify-between text-[11px] font-medium text-black">
+                        {isCommissionWaived ? (
+                          <span className="flex items-center gap-1.5 flex-wrap">
+                            <span>Platform Fee</span>
+                            <span className="line-through text-slate-500 font-semibold">
+                              {Number(((resolvedStandardCommissionRate <= 1 ? resolvedStandardCommissionRate * 100 : resolvedStandardCommissionRate)).toFixed(2))}%
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-100 border border-black text-[9px] font-black text-black uppercase">
+                              0% Launch Offer
+                            </span>
+                          </span>
+                        ) : (
+                          <span>
+                            Platform Fee ({Number(((resolvedCommissionRate <= 1 ? resolvedCommissionRate * 100 : resolvedCommissionRate)).toFixed(2))}%)
+                          </span>
+                        )}
+                        <span className={isCommissionWaived ? "font-black text-emerald-700" : ""}>
+                          {isCommissionWaived ? "£0.00" : `-£${payoutSummary.platformCommission.toFixed(2)}`}
+                        </span>
                       </div>
                       <div className="flex items-center justify-between text-[11px] font-medium text-slate-500">
                         <span>Stripe Fee ({payoutSummary.paymentRail === 'bank_transfer' ? 'Open Banking' : 'Card Rail'})</span>

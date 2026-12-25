@@ -16,6 +16,10 @@ import {
   type NormalizedTraderTier,
 } from "../lib/traderTierPricing.ts";
 import {
+  evaluateCheckoutMonetizationGate,
+  resolveEffectiveMonetizationPolicy,
+} from "../lib/monetizationMode.ts";
+import {
   BANNER_AD_DAILY_RATE_GBP,
   calculateBannerAdCostPence,
   sanitizeAdWalletTopupGbp,
@@ -373,6 +377,8 @@ export interface ResolveAnyTraderCommissionInput {
 export interface ResolvedAnyTraderCommission {
   normalizedTier: NormalizedTraderTier;
   commissionRate: number;
+  standardCommissionRate: number;
+  isCommissionWaived: boolean;
   commissionCapGbp: number;
   platformFeePence: number;
   netPayoutPence: number;
@@ -451,6 +457,18 @@ export async function resolveAnyTraderCommission(
     }
   }
 
+  const standardCommissionRate = commissionRate;
+  const monetizationPolicy = resolveEffectiveMonetizationPolicy(globalConfig);
+  const hasExplicitRateOverride =
+    typeof input.explicitCommissionRate === "number" &&
+    Number.isFinite(input.explicitCommissionRate) &&
+    input.explicitCommissionRate >= 0;
+  const isCommissionWaived =
+    !hasExplicitRateOverride && monetizationPolicy.waivePlatformCommissions;
+  if (isCommissionWaived) {
+    commissionRate = 0;
+  }
+
   const commissionCapGbp =
     typeof input.explicitCapGbp === "number" &&
     Number.isFinite(input.explicitCapGbp) &&
@@ -467,6 +485,8 @@ export async function resolveAnyTraderCommission(
   return {
     normalizedTier,
     commissionRate,
+    standardCommissionRate,
+    isCommissionWaived,
     commissionCapGbp,
     platformFeePence,
     netPayoutPence,
@@ -503,12 +523,43 @@ export async function resolveAuthoritativeLineItem(
   authUid: string,
   firestoreDb: any
 ): Promise<AuthoritativeLineItemResult> {
+  const { globalTiers, globalConfig, ridesConfig } = await getDynamicFirestoreConfigs(firestoreDb);
+  const resolved = await resolveAuthoritativeLineItemInternal(
+    body,
+    authUid,
+    firestoreDb,
+    globalTiers,
+    globalConfig,
+    ridesConfig
+  );
+
+  const checkoutType = String(
+    resolved?.metadata?.type ||
+      resolved?.metadata?.subscriptionType ||
+      body?.metadata?.type ||
+      (resolved?.mode === "subscription" ? "subscription" : "")
+  ).trim();
+  const gate = evaluateCheckoutMonetizationGate(checkoutType, globalConfig);
+  if (!gate.allowed) {
+    throw new BadRequestError(
+      gate.reason || "This paid checkout is currently paused while Launch / Free Beta mode is active."
+    );
+  }
+
+  return resolved;
+}
+
+async function resolveAuthoritativeLineItemInternal(
+  body: any,
+  authUid: string,
+  firestoreDb: any,
+  globalTiers: any,
+  globalConfig: any,
+  ridesConfig: any
+): Promise<AuthoritativeLineItemResult> {
   const metadata = body.metadata || {};
   const hasExplicitMembershipPriceId =
     ["price_payg", "price_pro", "price_premium", "price_platinum", "price_landlord", "price_driver_gold", "price_driver_bookkeeping"].includes(String(body.priceId || ""));
-
-  // Load dynamic admin-managed configs from Firestore (falls back gracefully to SERVER_PRICING_CATALOG if unset)
-  const { globalTiers, globalConfig, ridesConfig } = await getDynamicFirestoreConfigs(firestoreDb);
 
   // =========================================================================
   // 1. CLIENT MONEY: Tradesperson Milestone Escrow Funding

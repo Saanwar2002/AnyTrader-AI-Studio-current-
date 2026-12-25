@@ -827,7 +827,7 @@ export const EMERGENCY_QUICK_JOB_PROMPTS: QuickJobPrompt[] = [
   },
 ];
 
-function compactQuickPillLabel(text: string): string {
+export function compactQuickPillLabel(text: string): string {
   const cleaned = text
     .replace(/\([^)]*\)/g, "")
     .replace(/\s+/g, " ")
@@ -845,6 +845,17 @@ function compactQuickPillLabel(text: string): string {
   }
 
   return `${twoWords.slice(0, MAX_QUICK_PILL_LABEL_LENGTH - 1).trim()}…`;
+}
+
+export interface QuickFillPillsPayload {
+  mode: "auto" | "manual";
+  normal: QuickJobPrompt[];
+  emergency: QuickJobPrompt[];
+  updatedAt?: string;
+  lastAutoRefreshedAt?: string;
+  sourceWindowDays?: number;
+  analyzedSearches?: number;
+  analyzedJobs?: number;
 }
 
 function buildDynamicPromptForCategory(
@@ -894,9 +905,31 @@ function buildDynamicPromptForCategory(
 
 export function resolveQuickJobPrompts(
   categories: QuickJobCategoryLike[],
-  mode: "normal" | "emergency" = "normal"
+  mode: "normal" | "emergency" = "normal",
+  dynamicOverrides?: QuickJobPrompt[] | null
 ): QuickJobPrompt[] {
-  const basePrompts = mode === "emergency" ? EMERGENCY_QUICK_JOB_PROMPTS : NORMAL_QUICK_JOB_PROMPTS;
+  const defaultBase = mode === "emergency" ? EMERGENCY_QUICK_JOB_PROMPTS : NORMAL_QUICK_JOB_PROMPTS;
+  const sanitizedOverrides = Array.isArray(dynamicOverrides)
+    ? dynamicOverrides
+        .filter((p) => p && typeof p.label === "string" && p.label.trim() && typeof p.category === "string" && p.category.trim())
+        .map((p) => ({
+          ...p,
+          label: compactQuickPillLabel(p.label),
+          urgency: mode === "emergency" ? ("emergency" as const) : p.urgency || "asap",
+        }))
+    : [];
+
+  const basePrompts: QuickJobPrompt[] = [];
+  const seenBaseIds = new Set<string>();
+  const seenBaseLabels = new Set<string>();
+  for (const item of [...sanitizedOverrides, ...defaultBase]) {
+    const idKey = String(item.id || "").toLowerCase();
+    const labelKey = item.label.toLowerCase();
+    if (seenBaseLabels.has(labelKey) || (idKey && seenBaseIds.has(idKey))) continue;
+    if (idKey) seenBaseIds.add(idKey);
+    seenBaseLabels.add(labelKey);
+    basePrompts.push(item);
+  }
 
   if (!Array.isArray(categories) || categories.length === 0) {
     return basePrompts.slice(0, MAX_QUICK_JOB_PILLS);

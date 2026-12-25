@@ -516,9 +516,46 @@ export const QuickQuoteModal: React.FC<QuickQuoteModalProps> = ({
 
               {/* Net Payout Calculator Info */}
               {numAmount > 0 && (
-                <div className="flex items-center justify-between text-xs font-bold text-black bg-slate-50 px-3.5 py-2 rounded-xl border border-black">
-                  <span>Estimated Net Take-Home:</span>
-                  <span className="text-emerald-700 font-black text-sm">£{payout.netPayout.toFixed(2)}</span>
+                <div className="bg-slate-50 px-3.5 py-2 rounded-xl border border-black space-y-1">
+                  <div className="flex items-center justify-between text-xs font-bold text-black">
+                    <span>Estimated Net Take-Home:</span>
+                    <span className="text-emerald-700 font-black text-sm">£{payout.netPayout.toFixed(2)}</span>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-black">
+                    {resolvedCommission.isCommissionWaived ? (
+                      <span className="flex items-center gap-1.5 flex-wrap">
+                        <span>Platform Fee:</span>
+                        <span className="line-through text-slate-500">
+                          {Number(
+                            (
+                              resolvedCommission.standardCommissionRate <= 1
+                                ? resolvedCommission.standardCommissionRate * 100
+                                : resolvedCommission.standardCommissionRate
+                            ).toFixed(2)
+                          )}
+                          %
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-100 border border-black text-[9px] font-black text-black uppercase">
+                          0% Launch Offer
+                        </span>
+                      </span>
+                    ) : (
+                      <span>
+                        Platform Fee (
+                        {Number(
+                          (
+                            resolvedCommission.commissionRate <= 1
+                              ? resolvedCommission.commissionRate * 100
+                              : resolvedCommission.commissionRate
+                          ).toFixed(2)
+                        )}
+                        %):
+                      </span>
+                    )}
+                    <span className={resolvedCommission.isCommissionWaived ? "font-black text-emerald-700" : "font-bold text-black"}>
+                      {resolvedCommission.isCommissionWaived ? "£0.00" : `-£${payout.platformCommission.toFixed(2)}`}
+                    </span>
+                  </div>
                 </div>
               )}
             </div>

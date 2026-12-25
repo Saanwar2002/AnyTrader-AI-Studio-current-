@@ -9,6 +9,7 @@ import {
   Clock,
   Loader2,
   RefreshCw,
+  Edit2,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -32,10 +33,18 @@ const MERCHANT_DOMAINS: Array<{ id: string; label: string }> = [
   { id: "general_hardware", label: "Hardware" },
 ];
 
-export function AdminPartnerMerchantsTab({ canMutate }: { canMutate: boolean }) {
+export function AdminPartnerMerchantsTab({
+  canMutate,
+  onMerchantsLoaded,
+}: {
+  canMutate: boolean;
+  onMerchantsLoaded?: (merchants: TradeMerchantClientRecord[]) => void;
+}) {
   const [loading, setLoading] = useState(true);
   const [merchants, setMerchants] = useState<TradeMerchantClientRecord[]>([]);
+  const [statusFilter, setStatusFilter] = useState<"all" | "pending_verification" | "active" | "suspended">("all");
   const [showAddForm, setShowAddForm] = useState(false);
+  const [editingMerchantId, setEditingMerchantId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
 
@@ -51,17 +60,53 @@ export function AdminPartnerMerchantsTab({ canMutate }: { canMutate: boolean }) 
   const [supportsUrgent, setSupportsUrgent] = useState(true);
   const [merchantTypes, setMerchantTypes] = useState<string[]>(["builders_merchant"]);
 
+  const resetForm = () => {
+    setEditingMerchantId(null);
+    setBusinessName("");
+    setBranchName("");
+    setAddress("");
+    setPostcode("");
+    setContactEmail("");
+    setContactPhone("");
+    setCommissionPct("4");
+    setPrepMin("120");
+    setPrepMax("180");
+    setSupportsUrgent(true);
+    setMerchantTypes(["builders_merchant"]);
+  };
+
+  const openEditMerchant = (m: TradeMerchantClientRecord) => {
+    setEditingMerchantId(m.id);
+    setBusinessName(m.businessName || "");
+    setBranchName(m.branchName || "");
+    setAddress(m.address || "");
+    setPostcode(m.postcode || "");
+    setContactEmail(m.contactEmail || "");
+    setContactPhone(m.contactPhone || "");
+    setCommissionPct(String(Number(((m.commissionRate || 0.04) * 100).toFixed(2))));
+    setPrepMin(String(m.prepWindowMinMinutes || 120));
+    setPrepMax(String(m.prepWindowMaxMinutes || 180));
+    setSupportsUrgent(Boolean(m.supportsUrgentPrep));
+    setMerchantTypes(
+      Array.isArray(m.merchantTypes) && m.merchantTypes.length > 0
+        ? m.merchantTypes
+        : ["builders_merchant"]
+    );
+    setShowAddForm(true);
+  };
+
   const loadMerchants = useCallback(async () => {
     setLoading(true);
     try {
       const list = await fetchAdminTradeMerchants();
       setMerchants(list);
+      onMerchantsLoaded?.(list);
     } catch (err: any) {
       toast.error(err?.message || "Failed to load partner merchants.");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onMerchantsLoaded]);
 
   useEffect(() => {
     void loadMerchants();
@@ -70,7 +115,7 @@ export function AdminPartnerMerchantsTab({ canMutate }: { canMutate: boolean }) 
   const handleAddMerchant = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canMutate) {
-      toast.error("Read-only admin session cannot onboard merchants.");
+      toast.error("Read-only admin session cannot onboard or edit merchants.");
       return;
     }
     if (merchantTypes.length === 0) {
@@ -79,8 +124,12 @@ export function AdminPartnerMerchantsTab({ canMutate }: { canMutate: boolean }) 
     }
     setSaving(true);
     try {
-      const commRate = Math.max(0.01, Math.min(0.12, (Number(commissionPct) || 4) / 100));
+      const commRate = Math.max(0.01, Math.min(0.15, (Number(commissionPct) || 4) / 100));
+      const existing = editingMerchantId
+        ? merchants.find((item) => item.id === editingMerchantId)
+        : null;
       await saveAdminTradeMerchant({
+        ...(editingMerchantId ? { id: editingMerchantId } : {}),
         businessName: businessName.trim(),
         branchName: branchName.trim(),
         address: address.trim(),
@@ -93,19 +142,18 @@ export function AdminPartnerMerchantsTab({ canMutate }: { canMutate: boolean }) 
         supportsUrgentPrep: supportsUrgent,
         urgentPrepMaxMinutes: 60,
         commissionRate: commRate,
-        status: "active",
+        status: existing ? existing.status : "active",
       });
-      toast.success("Partner merchant added and activated.");
-      setBusinessName("");
-      setBranchName("");
-      setAddress("");
-      setPostcode("");
-      setContactEmail("");
-      setContactPhone("");
+      toast.success(
+        editingMerchantId
+          ? "Partner merchant details updated."
+          : "Partner merchant added and activated."
+      );
+      resetForm();
       setShowAddForm(false);
       await loadMerchants();
     } catch (err: any) {
-      toast.error(err?.message || "Failed to add merchant.");
+      toast.error(err?.message || "Failed to save merchant.");
     } finally {
       setSaving(false);
     }
@@ -159,7 +207,15 @@ export function AdminPartnerMerchantsTab({ canMutate }: { canMutate: boolean }) 
           {canMutate && (
             <button
               type="button"
-              onClick={() => setShowAddForm((prev) => !prev)}
+              onClick={() => {
+                if (showAddForm) {
+                  resetForm();
+                  setShowAddForm(false);
+                } else {
+                  resetForm();
+                  setShowAddForm(true);
+                }
+              }}
               className="px-3.5 py-2 rounded-lg border border-black bg-black text-white text-xs font-black hover:bg-slate-800 flex items-center gap-1.5 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -169,13 +225,47 @@ export function AdminPartnerMerchantsTab({ canMutate }: { canMutate: boolean }) 
         </div>
       </div>
 
+      {/* Status Filter Bar */}
+      <div className="flex flex-wrap items-center gap-2">
+        {(
+          [
+            { id: "all", label: `All (${merchants.length})` },
+            {
+              id: "pending_verification",
+              label: `Pending (${merchants.filter((m) => m.status === "pending_verification").length})`,
+            },
+            {
+              id: "active",
+              label: `Active (${merchants.filter((m) => m.status === "active").length})`,
+            },
+            {
+              id: "suspended",
+              label: `Suspended (${merchants.filter((m) => m.status === "suspended").length})`,
+            },
+          ] as const
+        ).map((chip) => (
+          <button
+            key={chip.id}
+            type="button"
+            onClick={() => setStatusFilter(chip.id)}
+            className={`px-3 py-1 rounded-lg border border-black text-xs font-black cursor-pointer min-h-0 ${
+              statusFilter === chip.id
+                ? "bg-black text-white"
+                : "bg-slate-50 text-black hover:bg-slate-100"
+            }`}
+          >
+            {chip.label}
+          </button>
+        ))}
+      </div>
+
       {showAddForm && canMutate && (
         <form
           onSubmit={handleAddMerchant}
           className="rounded-xl border border-black bg-slate-50 p-4 space-y-4"
         >
           <p className="text-xs font-black uppercase tracking-wider text-black">
-            Add Verified Local Supplier Branch
+            {editingMerchantId ? "Edit Local Supplier Branch" : "Add Verified Local Supplier Branch"}
           </p>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <input
@@ -227,7 +317,7 @@ export function AdminPartnerMerchantsTab({ canMutate }: { canMutate: boolean }) 
                 type="number"
                 step="0.5"
                 min="1"
-                max="12"
+                max="15"
                 value={commissionPct}
                 onChange={(e) => setCommissionPct(e.target.value)}
                 className="w-full px-2.5 py-2 rounded-lg border border-black bg-white text-xs text-black tabular-nums"
@@ -293,7 +383,7 @@ export function AdminPartnerMerchantsTab({ canMutate }: { canMutate: boolean }) 
               disabled={saving}
               className="px-4 py-2 rounded-lg border border-black bg-black text-white text-xs font-black hover:bg-slate-800 cursor-pointer disabled:opacity-50"
             >
-              {saving ? "Saving..." : "Save & Activate Partner Merchant"}
+              {saving ? "Saving..." : editingMerchantId ? "Update Partner Merchant" : "Save & Activate Partner Merchant"}
             </button>
           </div>
         </form>
@@ -303,13 +393,17 @@ export function AdminPartnerMerchantsTab({ canMutate }: { canMutate: boolean }) 
         <div className="py-8 flex justify-center">
           <Loader2 className="w-5 h-5 animate-spin text-black" />
         </div>
-      ) : merchants.length === 0 ? (
+      ) : merchants.filter((m) => statusFilter === "all" || m.status === statusFilter).length === 0 ? (
         <div className="rounded-xl border border-black bg-slate-50 p-5 text-xs font-bold text-black/75">
-          No local partner merchants onboarded yet. Add your first verified local supplier above; national chains automatically remain labeled as Self-Purchase Assist until integrated.
+          {merchants.length === 0
+            ? "No local partner merchants onboarded yet. Add your first verified local supplier above; national chains automatically remain labeled as Self-Purchase Assist until integrated."
+            : `No partner merchants match the '${statusFilter.replace(/_/g, " ")}' filter.`}
         </div>
       ) : (
         <div className="space-y-2.5">
-          {merchants.map((m) => (
+          {merchants
+            .filter((m) => statusFilter === "all" || m.status === statusFilter)
+            .map((m) => (
             <div
               key={m.id}
               className="rounded-xl border border-black bg-white p-4 flex flex-wrap items-center justify-between gap-3"
@@ -353,12 +447,20 @@ export function AdminPartnerMerchantsTab({ canMutate }: { canMutate: boolean }) 
 
               {canMutate && (
                 <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => openEditMerchant(m)}
+                    className="px-3 py-1.5 rounded-lg border border-black bg-slate-50 text-black text-xs font-black hover:bg-slate-200 flex items-center gap-1 cursor-pointer min-h-0"
+                  >
+                    <Edit2 className="w-3.5 h-3.5" />
+                    Edit
+                  </button>
                   {m.status !== "active" ? (
                     <button
                       type="button"
                       disabled={updatingId === m.id}
                       onClick={() => void handleStatusChange(m.id, "active")}
-                      className="px-3 py-1.5 rounded-lg border border-black bg-emerald-600 text-white text-xs font-black hover:bg-emerald-700 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      className="px-3 py-1.5 rounded-lg border border-black bg-emerald-600 text-white text-xs font-black hover:bg-emerald-700 flex items-center gap-1 cursor-pointer disabled:opacity-50 min-h-0"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       Approve &amp; Activate
@@ -368,7 +470,7 @@ export function AdminPartnerMerchantsTab({ canMutate }: { canMutate: boolean }) 
                       type="button"
                       disabled={updatingId === m.id}
                       onClick={() => void handleStatusChange(m.id, "suspended")}
-                      className="px-3 py-1.5 rounded-lg border border-black bg-white text-black text-xs font-black hover:bg-red-50 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      className="px-3 py-1.5 rounded-lg border border-black bg-white text-black text-xs font-black hover:bg-red-50 flex items-center gap-1 cursor-pointer disabled:opacity-50 min-h-0"
                     >
                       <PauseCircle className="w-3.5 h-3.5" />
                       Suspend

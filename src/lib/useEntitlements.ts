@@ -1,6 +1,12 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { doc, onSnapshot } from "firebase/firestore";
+import { db } from "../firebase";
 import { useAuth } from "../components/AuthProvider";
 import { usePortal } from "./PortalContext";
+import {
+  resolveEffectiveMonetizationPolicy,
+  type ResolvedMonetizationPolicy,
+} from "./monetizationMode";
 
 // Tier Configurations based on Super App Blueprint Phase 2
 // These should ideally sync from platform_config/global but we define the schema here
@@ -112,8 +118,19 @@ export const PROVIDER_TIERS: Record<ProviderTierName, ProviderTierEntitlements> 
   }
 };
 
-export const resolveTier = (profile: any): ProviderTierName => {
-  if (!profile) return 'PAYG';
+export const resolveTier = (
+  profile: any,
+  platformConfig?: Record<string, any> | null
+): ProviderTierName => {
+  const policy = resolveEffectiveMonetizationPolicy(platformConfig);
+  const promotePaygIfWaived = (resolved: ProviderTierName): ProviderTierName => {
+    if (resolved === 'PAYG' && policy.waiveSubscriptions) {
+      return 'Silver Professional';
+    }
+    return resolved;
+  };
+
+  if (!profile) return promotePaygIfWaived('PAYG');
   
   const rawTier = String(profile.tierId || profile.tier || profile.subscriptionType || '');
   const lower = rawTier.toLowerCase();
@@ -121,7 +138,7 @@ export const resolveTier = (profile: any): ProviderTierName => {
   const isTerminalInactive = ['canceled', 'cancelled', 'unpaid', 'incomplete_expired', 'free'].includes(status);
 
   if (isTerminalInactive) {
-    return 'PAYG';
+    return promotePaygIfWaived('PAYG');
   }
 
   // Founding member reward maps to Silver Professional during initial free trial
@@ -139,19 +156,45 @@ export const resolveTier = (profile: any): ProviderTierName => {
     return 'Silver Professional';
   }
   
-  return 'PAYG';
+  return promotePaygIfWaived('PAYG');
 };
 
 export function useEntitlements() {
   const { profile } = useAuth();
   const { activeRole } = usePortal();
+  const [platformConfig, setPlatformConfig] = useState<Record<string, any> | null>(null);
+
+  useEffect(() => {
+    try {
+      const unsub = onSnapshot(
+        doc(db, "platform_config", "global"),
+        (snap) => {
+          setPlatformConfig(snap.exists() ? (snap.data() as Record<string, any>) : null);
+        },
+        () => {}
+      );
+      return () => unsub();
+    } catch {
+      return undefined;
+    }
+  }, []);
 
   return useMemo(() => {
-    const currentTierName = resolveTier(profile);
-    const entitlements = PROVIDER_TIERS[currentTierName];
+    const monetizationPolicy: ResolvedMonetizationPolicy =
+      resolveEffectiveMonetizationPolicy(platformConfig);
+    const currentTierName = resolveTier(profile, platformConfig);
+    const baseEntitlements = PROVIDER_TIERS[currentTierName];
+    const entitlements: ProviderTierEntitlements =
+      monetizationPolicy.isPaused && monetizationPolicy.fairUseMonthlyQuoteLimit > 0
+        ? {
+            ...baseEntitlements,
+            quotesPerMonth: monetizationPolicy.fairUseMonthlyQuoteLimit,
+          }
+        : baseEntitlements;
 
     // Computed Helpers
     const getCalculatedLeadFee = (baseFeeInPence: number) => {
+      if (monetizationPolicy.waivePlatformCommissions) return 0;
       const discountMult = 1 - (entitlements.leadFeeDiscountPerc / 100);
       return Math.round(baseFeeInPence * discountMult);
     };
@@ -175,11 +218,13 @@ export function useEntitlements() {
     return {
       tierName: currentTierName,
       entitlements,
+      monetizationPolicy,
+      isLaunchModeActive: monetizationPolicy.isPaused,
       // Helper methods for easy UI blocking & calculations
       getCalculatedLeadFee,
       getCalculatedCommission,
       canBypassLeadDelay,
       canSendQuote,
     };
-  }, [profile, activeRole]);
+  }, [profile, activeRole, platformConfig]);
 }

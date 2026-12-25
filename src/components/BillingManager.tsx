@@ -31,6 +31,10 @@ import {
 import { getApiUrl } from "@/src/lib/apiUrl";
 import { useDialogA11y } from "@/src/lib/useDialogA11y";
 import { useEntitlements } from "@/src/lib/useEntitlements";
+import {
+  getPromoCountdownInfo,
+  resolveEffectiveMonetizationPolicy,
+} from "@/src/lib/monetizationMode";
 import { formatPhantomFeesSaved } from "@/src/lib/profileUtilitiesHelpers";
 import { SiteVisitBillingCard } from "./SiteVisitBillingCard";
 import { resolveSiteVisitAdminConfig } from "@/src/lib/siteVisitEntitlements";
@@ -1507,12 +1511,49 @@ export default function BillingManager() {
                 </p>
               </div>
             </div>
-            {platformConfig?.paywallEnabled === false && (
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-100 border border-black text-[10px] font-black uppercase tracking-wider text-black">
-                <Sparkles className="w-3 h-3" /> Beta Mode: Fees &amp; Limits Waived
-              </span>
-            )}
+            {(() => {
+              const launchPolicy = resolveEffectiveMonetizationPolicy(platformConfig);
+              if (!launchPolicy.isPaused) return null;
+              const countdown = getPromoCountdownInfo(launchPolicy.promoEndDate);
+              return (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-100 border border-black text-[10px] font-black uppercase tracking-wider text-black">
+                    <Sparkles className="w-3 h-3" />{" "}
+                    {launchPolicy.mode === "launch_growth"
+                      ? "Launch Offer: 0% Commission & £0 Subs"
+                      : "Beta Mode: Fees & Limits Waived"}
+                  </span>
+                  {countdown && !countdown.isExpired && (
+                    <span
+                      className={cn(
+                        "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-black text-[10px] font-black text-black",
+                        countdown.isEndingSoon ? "bg-amber-200" : "bg-slate-100"
+                      )}
+                    >
+                      <Clock className="w-3 h-3" />
+                      {countdown.isEndingSoon
+                        ? `14-Day Notice: Standard rates resume ${countdown.formattedEndDate} (${countdown.daysRemaining}d)`
+                        : `Ends ${countdown.formattedEndDate}`}
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
           </div>
+          {(() => {
+            const launchPolicy = resolveEffectiveMonetizationPolicy(platformConfig);
+            if (!launchPolicy.isPaused) return null;
+            return (
+              <div className="mb-4 p-3 rounded-xl bg-emerald-50 border border-black text-xs font-bold text-black flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span>{launchPolicy.promoBannerText}</span>
+                {launchPolicy.fairUseMonthlyQuoteLimit > 0 && (
+                  <span className="text-[11px] font-black text-black shrink-0">
+                    Fair-use: {launchPolicy.fairUseMonthlyQuoteLimit} quotes/mo · {launchPolicy.fairUseDailyAiCallsPerUser || "∞"} AI assists/day
+                  </span>
+                )}
+              </div>
+            );
+          })()}
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {/* Quotes Sent Quota */}
@@ -1569,7 +1610,14 @@ export default function BillingManager() {
             <div className="bg-slate-50 rounded-xl border border-black p-4 flex flex-col justify-between gap-2">
               <div className="flex items-center justify-between text-xs font-black text-black">
                 <span>Active Platform Fee</span>
-                <span className="text-blue-700">{currentTierModel?.commission ?? 5}%</span>
+                {resolveEffectiveMonetizationPolicy(platformConfig).waivePlatformCommissions ? (
+                  <span className="flex items-center gap-1.5">
+                    <span className="line-through text-black/50">{currentTierModel?.commission ?? 5}%</span>
+                    <span className="text-emerald-700 font-black">0% Launch Offer</span>
+                  </span>
+                ) : (
+                  <span className="text-blue-700">{currentTierModel?.commission ?? 5}%</span>
+                )}
               </div>
               <div className="text-[11px] font-medium text-black space-y-1">
                 <p>
@@ -1623,33 +1671,63 @@ export default function BillingManager() {
                     <p className="text-xs text-black mt-1 font-medium min-h-[32px]">{tier.description}</p>
                   </div>
 
-                  <div className="flex items-baseline gap-1">
-                    <span className="text-3xl font-black text-black tracking-tight">
-                      {tier.price === 0 ? "Free" : `£${tier.price}`}
-                    </span>
-                    {tier.price > 0 && <span className="text-black font-bold text-xs">/mo</span>}
-                  </div>
+                  {(() => {
+                    const launchPolicy = resolveEffectiveMonetizationPolicy(platformConfig);
+                    const subWaived = launchPolicy.waiveSubscriptions && tier.price > 0;
+                    const commWaived = launchPolicy.waivePlatformCommissions;
+                    return (
+                      <>
+                        <div className="flex items-baseline gap-2">
+                          {subWaived ? (
+                            <>
+                              <span className="text-base font-bold text-black/50 line-through">£{tier.price}</span>
+                              <span className="text-3xl font-black text-emerald-700 tracking-tight">£0</span>
+                              <span className="text-black font-black text-[10px] uppercase bg-emerald-100 border border-black px-1.5 py-0.5 rounded-md">
+                                Launch Offer
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="text-3xl font-black text-black tracking-tight">
+                                {tier.price === 0 ? "Free" : `£${tier.price}`}
+                              </span>
+                              {tier.price > 0 && <span className="text-black font-bold text-xs">/mo</span>}
+                            </>
+                          )}
+                        </div>
 
-                  <div className="bg-slate-50 p-3 rounded-xl border border-black">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-black text-black uppercase tracking-widest">Platform Fee</span>
-                      <span className="text-sm font-black text-blue-700">{tier.commission}%</span>
-                    </div>
-                    <div className="w-full h-1.5 bg-slate-200 rounded-full mt-2 overflow-hidden">
-                      <div className="h-full bg-blue-600 rounded-full" style={{ width: `${Math.max(5, 100 - (tier.commission * 5))}%` }} />
-                    </div>
-                    <p className="text-[10px] font-bold text-black mt-1.5">
-                      {activeCommissionCapGbp > 0
-                        ? `Capped at £${activeCommissionCapGbp.toFixed(0)} max per job`
-                        : "No maximum commission cap"}
-                    </p>
-                    <p className="text-[10px] font-bold text-black mt-1">
-                      Quota:{" "}
-                      {tier.maxQuotes === null
-                        ? "Unlimited quotes"
-                        : `${tier.maxQuotes} quotes / ${tier.limitPeriod === "lifetime" ? "lifetime" : "mo"}`}
-                    </p>
-                  </div>
+                        <div className="bg-slate-50 p-3 rounded-xl border border-black">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[10px] font-black text-black uppercase tracking-widest">Platform Fee</span>
+                            {commWaived ? (
+                              <span className="flex items-center gap-1.5 text-sm font-black">
+                                <span className="line-through text-black/50 text-xs">{tier.commission}%</span>
+                                <span className="text-emerald-700">0%</span>
+                              </span>
+                            ) : (
+                              <span className="text-sm font-black text-blue-700">{tier.commission}%</span>
+                            )}
+                          </div>
+                          <div className="w-full h-1.5 bg-slate-200 rounded-full mt-2 overflow-hidden">
+                            <div className="h-full bg-blue-600 rounded-full" style={{ width: `${Math.max(5, 100 - ((commWaived ? 0 : tier.commission) * 5))}%` }} />
+                          </div>
+                          <p className="text-[10px] font-bold text-black mt-1.5">
+                            {commWaived
+                              ? `0% during Launch Offer (standard ${tier.commission}% capped at £${activeCommissionCapGbp.toFixed(0)} later)`
+                              : activeCommissionCapGbp > 0
+                                ? `Capped at £${activeCommissionCapGbp.toFixed(0)} max per job`
+                                : "No maximum commission cap"}
+                          </p>
+                          <p className="text-[10px] font-bold text-black mt-1">
+                            Quota:{" "}
+                            {tier.maxQuotes === null
+                              ? "Unlimited quotes"
+                              : `${tier.maxQuotes} quotes / ${tier.limitPeriod === "lifetime" ? "lifetime" : "mo"}`}
+                          </p>
+                        </div>
+                      </>
+                    );
+                  })()}
 
                   <div className="space-y-3 pt-3 border-t border-black/15">
                     <p className="text-[9px] font-black text-black uppercase tracking-widest">Included Features</p>
@@ -1666,27 +1744,35 @@ export default function BillingManager() {
                   </div>
                 </div>
 
-                <button 
-                  type="button"
-                  onClick={() => handleSelectPlan(tier)}
-                  disabled={isProcessing || currentPlan}
-                  className={cn(
-                    "w-full py-3.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all duration-300 flex items-center justify-center gap-2 mt-6 border border-black shadow-md",
-                    currentPlan 
-                      ? "bg-slate-100 text-black cursor-not-allowed shadow-none" 
-                      : tier.isPopular 
-                        ? "bg-blue-600 text-white hover:bg-blue-700 shadow-blue-200 active:scale-[0.98] cursor-pointer" 
-                        : "bg-slate-900 text-white hover:bg-slate-800 active:scale-[0.98] cursor-pointer"
-                  )}
-                >
-                  {isProcessing ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : currentPlan ? (
-                    "Current Plan"
-                  ) : (
-                    <>Select {tier.name} <ArrowRight className="w-3.5 h-3.5" /></>
-                  )}
-                </button>
+                {(() => {
+                  const launchPolicy = resolveEffectiveMonetizationPolicy(platformConfig);
+                  const isSubscriptionWaived = launchPolicy.waiveSubscriptions && tier.price > 0;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => handleSelectPlan(tier)}
+                      disabled={isProcessing || currentPlan || isSubscriptionWaived}
+                      className={cn(
+                        "w-full py-3.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all duration-300 flex items-center justify-center gap-2 mt-6 border border-black shadow-md",
+                        currentPlan || isSubscriptionWaived
+                          ? "bg-slate-100 text-black cursor-not-allowed shadow-none"
+                          : tier.isPopular
+                            ? "bg-blue-600 text-white hover:bg-blue-700 shadow-blue-200 active:scale-[0.98] cursor-pointer"
+                            : "bg-slate-900 text-white hover:bg-slate-800 active:scale-[0.98] cursor-pointer"
+                      )}
+                    >
+                      {isProcessing ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : currentPlan ? (
+                        "Current Plan"
+                      ) : isSubscriptionWaived ? (
+                        "Included Free in Launch"
+                      ) : (
+                        <>Select {tier.name} <ArrowRight className="w-3.5 h-3.5" /></>
+                      )}
+                    </button>
+                  );
+                })()}
               </motion.div>
             );
           })}
@@ -1702,9 +1788,17 @@ export default function BillingManager() {
               </div>
               <p className="text-xs text-slate-500">Live platform add-ons and monetization controls synchronized with admin control settings.</p>
             </div>
-            <span className="text-[11px] font-black uppercase tracking-wider px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-              Admin Synced
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {resolveEffectiveMonetizationPolicy(platformConfig).mode === "launch_growth" &&
+                resolveEffectiveMonetizationPolicy(platformConfig).keepCostRecoveryAddonsPaid && (
+                  <span className="text-[11px] font-black uppercase tracking-wider px-3 py-1 rounded-full bg-amber-100 text-black border border-black">
+                    Cost-Recovery Add-ons Active
+                  </span>
+                )}
+              <span className="text-[11px] font-black uppercase tracking-wider px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                Admin Synced
+              </span>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">

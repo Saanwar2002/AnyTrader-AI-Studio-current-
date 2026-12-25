@@ -11,11 +11,20 @@ import {
   DEFAULT_ANYTRADER_COMMISSION_CAP_GBP,
   invalidateDynamicConfigCache,
 } from "./pricingCatalog.ts";
+import { invalidateAiBudgetCache } from "./aiBudgetGuard.ts";
 import { resolveFlexiPayMode, type FlexiPayMode } from "../lib/marketplaceContracts.ts";
 import {
   extractTransportTier,
   resolveLiveDriverPricingConfig,
 } from "../lib/driverPricingAndBookkeeping.ts";
+import {
+  normalizeMonetizationMode,
+  sanitizeLaunchGrowthConfig,
+  DEFAULT_FULL_BETA_CONFIG,
+  DEFAULT_LAUNCH_GROWTH_CONFIG,
+  type MonetizationMode,
+  type LaunchGrowthConfig,
+} from "../lib/monetizationMode.ts";
 
 export interface PublishPricingConfigInput {
   db: any;
@@ -36,6 +45,9 @@ export interface PublishPricingConfigResult {
   publishedBy: string;
   commissionCapGbp: number;
   flexiPayMode: FlexiPayMode;
+  monetizationMode: MonetizationMode;
+  paywallEnabled: boolean;
+  launchGrowthConfig: LaunchGrowthConfig;
 }
 
 function normalizeTraderTierKey(name: unknown): string {
@@ -192,6 +204,9 @@ export async function publishPlatformPricingConfigAtomic(
   let publishedVersion = 1;
   let resolvedCommissionCapGbp = validatedExplicitCap ?? DEFAULT_ANYTRADER_COMMISSION_CAP_GBP;
   let resolvedFlexiPayMode: FlexiPayMode = "coming_soon";
+  let resolvedMonetizationMode: MonetizationMode = "live";
+  let resolvedPaywallEnabled = true;
+  let resolvedLaunchGrowthConfig: LaunchGrowthConfig = DEFAULT_LAUNCH_GROWTH_CONFIG;
 
   await db.runTransaction(async (tx: any) => {
     const globalRef = db.collection("platform_config").doc("global");
@@ -284,11 +299,56 @@ export async function publishPlatformPricingConfigAtomic(
         ? currentGlobal.paidAddons
         : {});
 
+    const rawMonetizationMode = tempConfig.monetizationMode;
+    if (
+      rawMonetizationMode !== undefined &&
+      rawMonetizationMode !== null &&
+      !["launch_growth", "full_beta", "live"].includes(String(rawMonetizationMode).trim().toLowerCase())
+    ) {
+      throw new BadRequestError(
+        "Invalid configuration value for 'monetizationMode': must be 'launch_growth', 'full_beta', or 'live'."
+      );
+    }
+    const candidatePaywallEnabled =
+      typeof tempConfig.paywallEnabled === "boolean"
+        ? tempConfig.paywallEnabled
+        : currentGlobal.paywallEnabled;
+    resolvedMonetizationMode = normalizeMonetizationMode(
+      rawMonetizationMode !== undefined && rawMonetizationMode !== null
+        ? rawMonetizationMode
+        : typeof tempConfig.paywallEnabled === "boolean"
+          ? tempConfig.paywallEnabled
+            ? "live"
+            : currentGlobal.monetizationMode === "launch_growth"
+              ? "launch_growth"
+              : "full_beta"
+          : currentGlobal.monetizationMode,
+      candidatePaywallEnabled
+    );
+    resolvedPaywallEnabled = resolvedMonetizationMode === "live";
+
+    const modeDefaults =
+      resolvedMonetizationMode === "full_beta"
+        ? DEFAULT_FULL_BETA_CONFIG
+        : DEFAULT_LAUNCH_GROWTH_CONFIG;
+    const mergedRawLaunchConfig = {
+      ...(currentGlobal.launchGrowthConfig && typeof currentGlobal.launchGrowthConfig === "object"
+        ? currentGlobal.launchGrowthConfig
+        : {}),
+      ...(tempConfig.launchGrowthConfig && typeof tempConfig.launchGrowthConfig === "object"
+        ? tempConfig.launchGrowthConfig
+        : {}),
+    };
+    resolvedLaunchGrowthConfig = sanitizeLaunchGrowthConfig(mergedRawLaunchConfig, modeDefaults);
+
     // Merge currentGlobal FIRST so partial publishes (e.g. Launch Controls or FlexiPay toggles)
     // NEVER wipe out existing maintenanceMode, taxiPortalMode, feeTiers, businessTiers, or paidAddons.
     const nextGlobalPayload = {
       ...currentGlobal,
       ...tempConfig,
+      monetizationMode: resolvedMonetizationMode,
+      paywallEnabled: resolvedPaywallEnabled,
+      launchGrowthConfig: resolvedLaunchGrowthConfig,
       feeTiers: finalFeeTiers,
       businessTiers: finalBusinessTiers,
       paidAddons: finalPaidAddons,
@@ -392,6 +452,7 @@ export async function publishPlatformPricingConfigAtomic(
   });
 
   invalidateDynamicConfigCache(db);
+  invalidateAiBudgetCache();
 
   return {
     success: true,
@@ -400,5 +461,8 @@ export async function publishPlatformPricingConfigAtomic(
     publishedBy: adminUid,
     commissionCapGbp: resolvedCommissionCapGbp,
     flexiPayMode: resolvedFlexiPayMode,
+    monetizationMode: resolvedMonetizationMode,
+    paywallEnabled: resolvedPaywallEnabled,
+    launchGrowthConfig: resolvedLaunchGrowthConfig,
   };
 }
