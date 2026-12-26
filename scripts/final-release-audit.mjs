@@ -1,19 +1,26 @@
 /**
  * Automated Release Candidate Audit Script for AnyTrader V8.0
- * Runs pre-flight verification across Environment, Security Rules, Invariants, and Build.
+ * Runs pre-flight static verification across Environment, Security Rules, Invariants, and Manifests.
+ *
+ * AT-07 Hardening:
+ * - Never substitutes a fake truthy database placeholder — explicitly marks live DB probe as UNTESTED
+ * - Non-production environments NEVER receive a "GO" or "GO WITH ACCEPTED RISKS" release decision
+ * - Production runs (`NODE_ENV=production`) fail closed (exit 1, NO-GO) unless all invariants pass
  */
 import fs from "fs";
 import path from "path";
 import { runProductionChecks } from "../src/server/productionChecks.ts";
 
+const isProd = process.env.NODE_ENV === "production";
+
 console.log("==========================================================");
 console.log("🛡️  ANYTRADER V8.0 — PRE-FLIGHT RELEASE CANDIDATE AUDIT");
+console.log(`    Mode: ${isProd ? "PRODUCTION" : `${process.env.NODE_ENV || "development"} (NON-PRODUCTION / OFFLINE)`}`);
 console.log("==========================================================\n");
 
 let criticalFailures = 0;
 let warnings = 0;
 
-// 1. Mandatory File Presence Checks
 console.log("1. Inspecting Mandatory Security & Configuration Assets...");
 const requiredFiles = [
   "firestore.rules",
@@ -45,7 +52,6 @@ for (const file of requiredFiles) {
   }
 }
 
-// 2. Storage Rules Check
 console.log("\n2. Auditing Firebase Storage Rules...");
 try {
   const storageContent = fs.readFileSync(path.join(process.cwd(), "storage.rules"), "utf8");
@@ -60,7 +66,6 @@ try {
   warnings++;
 }
 
-// 3. Firestore Rules Check
 console.log("\n3. Auditing Firestore Security Rules...");
 try {
   const firestoreContent = fs.readFileSync(path.join(process.cwd(), "firestore.rules"), "utf8");
@@ -75,7 +80,6 @@ try {
   warnings++;
 }
 
-// 3.5 Named Production Database & Composite Indexes Verification (AT-ADMIN-PROD-AUDIT-01)
 console.log("\n3.5. Auditing Named Firestore Database & Composite Indexes...");
 try {
   const appletConfigPath = path.join(process.cwd(), "firebase-applet-config.json");
@@ -129,7 +133,6 @@ try {
   criticalFailures++;
 }
 
-// 4. Runtime Invariants & Environment Audit
 console.log("\n4. Running Production Invariant Scanner...");
 const auditReport = runProductionChecks(process.env);
 for (const check of auditReport.checks) {
@@ -144,21 +147,27 @@ for (const check of auditReport.checks) {
   }
 }
 
-// 5. Final Determination
+console.log("\n5. Live Runtime Connectivity Boundary:");
+console.warn("  ⚠️ LIVE DATABASE PROBE: UNTESTED (offline static script — verify GET /api/ready against live Firestore before production release).");
+
 console.log("\n==========================================================");
 console.log(`AUDIT SUMMARY: ${criticalFailures} Critical Failure(s), ${warnings} Warning(s)`);
+console.log(`STATIC STATUS: ${auditReport.overallStatus} | PRODUCTION APPROVAL GRANTED: ${auditReport.productionApprovalGranted}`);
 console.log("==========================================================");
 
 if (criticalFailures > 0) {
   console.error("⛔ FINAL RELEASE DECISION: NO-GO");
-  console.error("The application cannot be released until all critical security gaps are resolved.");
+  console.error("The application cannot be released until all critical security, configuration, and connectivity gaps are resolved.");
   process.exit(1);
-} else if (warnings > 0) {
-  console.warn("⚠️  FINAL RELEASE DECISION: GO WITH EXPLICIT ACCEPTED RISKS");
-  console.warn("All critical invariants passed. Non-critical warnings detected.");
-  process.exit(0);
-} else {
-  console.log("🎉 FINAL RELEASE DECISION: GO");
-  console.log("All security, financial, and structural invariants passed cleanly!");
+}
+
+if (!isProd) {
+  console.warn("🚧 FINAL RELEASE DECISION: NON_PRODUCTION_NOT_APPROVED");
+  console.warn("Offline development/staging static checks completed without critical asset failures, but this is NOT a production GO decision.");
+  console.warn("Run with NODE_ENV=production and verify live GET /api/ready before production release.");
   process.exit(0);
 }
+
+console.error("⛔ FINAL RELEASE DECISION: NO-GO (LIVE DATABASE PROBE UNTESTED)");
+console.error("Offline config audit passed, but live Firestore readiness must be verified via GET /api/ready in the target production environment.");
+process.exit(1);

@@ -606,7 +606,108 @@ export async function fulfillSiteVisitInvoicePaymentCommand(options: {
 
 // ---------------------------------------------------------------------------
 // 4. Branded Email & UK GDPR Consent-Gated WhatsApp Delivery + Reminders
+//    (Audit AT-05: Canonical Consent Evaluator & Privacy-Preserving Audit)
 // ---------------------------------------------------------------------------
+
+export type SiteVisitWhatsAppPurpose = "invoice_delivery" | "invoice_reminder";
+
+export interface WhatsAppConsentEvaluationResult {
+  allowed: boolean;
+  reason:
+    | "active_consent"
+    | "invalid_phone"
+    | "withdrawn"
+    | "purpose_not_consented"
+    | "unresolved_legacy_conflict"
+    | "no_consent";
+  phoneHash: string | null;
+  consentDocId: string | null;
+}
+
+/**
+ * AT-05: Canonical UK GDPR WhatsApp consent evaluator keyed on (businessId, phoneE164, purpose).
+ * - Explicit withdrawal ALWAYS overrides stale legacy customer.whatsappOptIn: true
+ * - Stale legacy customer.whatsappOptIn: true without an authoritative whatsapp_consents doc
+ *   fails closed as `unresolved_legacy_conflict` (never silently dispatches)
+ * - Audit log entries strictly store phoneHash (never raw phone numbers or payment links/tokens)
+ */
+export async function evaluateSiteVisitWhatsAppConsent(options: {
+  db: any;
+  businessId: string;
+  phoneRaw: string;
+  customerId?: string | null;
+  purpose: SiteVisitWhatsAppPurpose;
+  invoiceId?: string | null;
+  nowMs?: number;
+}): Promise<WhatsAppConsentEvaluationResult> {
+  const { db, businessId, phoneRaw, customerId, purpose, invoiceId, nowMs = Date.now() } = options;
+  const phoneE164 = normalizeUkPhoneE164(phoneRaw || "");
+  if (!phoneE164 || !businessId) {
+    return {
+      allowed: false,
+      reason: "invalid_phone",
+      phoneHash: null,
+      consentDocId: null,
+    };
+  }
+
+  const phoneHash = hashKey(phoneE164);
+  const consentDocId = `${businessId}_${phoneHash}`;
+  const nowIso = new Date(nowMs).toISOString();
+
+  const [consentSnap, customerSnap] = await Promise.all([
+    db.collection("whatsapp_consents").doc(consentDocId).get(),
+    customerId
+      ? db.collection("site_visit_customers").doc(String(customerId)).get()
+      : Promise.resolve(null),
+  ]);
+
+  const hasConsentDoc = Boolean(consentSnap?.exists);
+  const consentData = hasConsentDoc ? extractDocData(consentSnap) : null;
+  const legacyFlag = Boolean(customerSnap?.exists && extractDocData(customerSnap).whatsappOptIn === true);
+
+  let result: WhatsAppConsentEvaluationResult;
+
+  if (hasConsentDoc && consentData) {
+    const status = String(consentData.status || "").toLowerCase();
+    if (status === "withdrawn" || status === "opted_out" || status === "revoked" || consentData.withdrawnAt) {
+      result = { allowed: false, reason: "withdrawn", phoneHash, consentDocId };
+    } else if (status === "opted_in" || status === "active") {
+      const purposes: string[] = Array.isArray(consentData.purposes) ? consentData.purposes : [];
+      if (purposes.length > 0 && !purposes.includes(purpose) && !purposes.includes("all")) {
+        result = { allowed: false, reason: "purpose_not_consented", phoneHash, consentDocId };
+      } else {
+        result = { allowed: true, reason: "active_consent", phoneHash, consentDocId };
+      }
+    } else {
+      result = { allowed: false, reason: "no_consent", phoneHash, consentDocId };
+    }
+  } else if (legacyFlag) {
+    result = { allowed: false, reason: "unresolved_legacy_conflict", phoneHash, consentDocId };
+  } else {
+    result = { allowed: false, reason: "no_consent", phoneHash, consentDocId };
+  }
+
+  // Privacy-preserving consent audit record (strictly hashed phone, zero raw phone/email/tokens)
+  try {
+    await db.collection("whatsapp_consent_audit").add({
+      businessId,
+      invoiceId: invoiceId || null,
+      customerId: customerId || null,
+      phoneHash,
+      consentDocId,
+      purpose,
+      allowed: result.allowed,
+      reason: result.reason,
+      legacyCustomerFlag: legacyFlag,
+      evaluatedAt: nowIso,
+    });
+  } catch {
+    // Non-fatal audit write
+  }
+
+  return result;
+}
 
 const SEND_INVOICE_SCHEMA = z
   .object({
@@ -686,19 +787,18 @@ export async function sendSiteVisitInvoiceCommand(options: {
     if (!targetPhoneE164) {
       throw new BadRequestError("A valid UK or E.164 mobile number is required for WhatsApp delivery.");
     }
-    // UK GDPR Consent Verification
-    const consentDocId = `${ctx.businessId}_${hashKey(targetPhoneE164)}`;
-    const [consentSnap, customerSnap] = await Promise.all([
-      options.db.collection("whatsapp_consents").doc(consentDocId).get(),
-      invoice.customerId
-        ? options.db.collection("site_visit_customers").doc(String(invoice.customerId)).get()
-        : Promise.resolve(null),
-    ]);
-    const hasConsentDoc = consentSnap.exists && extractDocData(consentSnap).status === "opted_in";
-    const hasCustomerFlag = Boolean(customerSnap?.exists && extractDocData(customerSnap).whatsappOptIn === true);
-    if (!hasConsentDoc && !hasCustomerFlag) {
+    // UK GDPR Consent Verification (AT-05: canonical evaluator with withdrawal precedence & legacy conflict blocking)
+    const consentDecision = await evaluateSiteVisitWhatsAppConsent({
+      db: options.db,
+      businessId: ctx.businessId,
+      phoneRaw: targetPhoneE164,
+      customerId: invoice.customerId ? String(invoice.customerId) : null,
+      purpose: input.isReminder ? "invoice_reminder" : "invoice_delivery",
+      invoiceId: cleanId,
+    });
+    if (!consentDecision.allowed) {
       throw new ForbiddenError(
-        "UK GDPR consent required: this customer has not opted in to WhatsApp updates. Send by Email or record explicit WhatsApp consent in the Customer Directory first."
+        `UK GDPR consent required — WhatsApp dispatch blocked (${consentDecision.reason}): Send by Email or record explicit active WhatsApp consent in the Customer Directory first.`
       );
     }
   }
@@ -944,7 +1044,8 @@ export async function syncSiteVisitToPropertyPassportCommand(options: {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Automated Overdue Invoice Reminders Cron Worker
+// 6. Automated Overdue Invoice Reminders Cron Worker & Outbox Consumer
+//    (Audit AT-05 + AT-06: Transactional Reminder Cooldown & Deterministic Outbox)
 // ---------------------------------------------------------------------------
 
 export async function runSiteVisitOverdueRemindersCron(options: {
@@ -988,144 +1089,353 @@ export async function runSiteVisitOverdueRemindersCron(options: {
   for (const docSnap of snap.docs || []) {
     try {
       const invoiceId = docSnap.id;
-      const inv = extractDocData(docSnap);
+      const preInv = extractDocData(docSnap);
 
       if (
-        isJobLinkedInvoice(inv, invoiceId) ||
-        inv.paid === true ||
-        ["paid", "void", "draft"].includes(String(inv.status || "").toLowerCase()) ||
-        inv.approvalStatus === "pending_approval" ||
-        inv.approvalStatus === "rejected"
+        isJobLinkedInvoice(preInv, invoiceId) ||
+        preInv.paid === true ||
+        ["paid", "void", "draft"].includes(String(preInv.status || "").toLowerCase()) ||
+        preInv.approvalStatus === "pending_approval" ||
+        preInv.approvalStatus === "rejected"
       ) {
         skippedCount += 1;
         continue;
       }
 
-      const dueDate = String(inv.dueDate || "").slice(0, 10);
-      if (!dueDate || dueDate >= todayIso) {
+      const preDueDate = String(preInv.dueDate || "").slice(0, 10);
+      if (!preDueDate || preDueDate >= todayIso) {
         skippedCount += 1;
         continue;
       }
 
-      const reminderCount = Number(inv.reminderCount || 0);
-      if (reminderCount >= maxAutoReminders) {
-        skippedCount += 1;
-        continue;
-      }
+      const businessId = String(preInv.businessId || preInv.traderId || "").trim();
+      const targetEmail = String(preInv.clientEmail || "").trim().toLowerCase();
+      const targetPhoneE164 = normalizeUkPhoneE164(preInv.clientPhone || "");
 
-      const lastSentMs = inv.lastSentAt ? Date.parse(String(inv.lastSentAt)) : 0;
-      if (Number.isFinite(lastSentMs) && lastSentMs > 0 && nowMs - lastSentMs < cooldownMs) {
-        skippedCount += 1;
-        continue;
-      }
-
-      const businessId = String(inv.businessId || inv.traderId || "").trim();
-      const targetEmail = String(inv.clientEmail || "").trim().toLowerCase();
-      const targetPhoneE164 = normalizeUkPhoneE164(inv.clientPhone || "");
-      const shareToken = String(inv.shareToken || "").trim();
-      const payPortalUrl = `${origin}/pay/invoice/${encodeURIComponent(invoiceId)}?token=${encodeURIComponent(shareToken)}`;
-      const totalDue = round2(
-        Math.max(0, Number(inv.totalAmount ?? inv.amount ?? 0) - Number(inv.amountPaid || 0))
-      );
-      if (totalDue <= 0) {
-        skippedCount += 1;
-        continue;
-      }
-
-      const dispatchedChannels: Array<"email" | "whatsapp"> = [];
-      const businessName = String(
-        inv.tradespersonBusinessName || inv.traderName || "AnyTrader Specialist"
-      );
-
-      if (targetEmail && targetEmail.includes("@")) {
-        const mailId = createId("sv_auto_rem_mail");
-        await db.collection("email_queue").doc(mailId).set({
-          id: mailId,
-          type: "site_visit_invoice_reminder",
-          automated: true,
-          businessId,
-          invoiceId,
-          invoiceNumber: inv.invoiceNumber || invoiceId,
-          to: targetEmail,
-          subject: `Overdue Payment Reminder: Invoice ${inv.invoiceNumber || invoiceId} (£${totalDue.toFixed(2)}) from ${businessName}`,
-          clientName: inv.clientName || "Customer",
-          amountDue: totalDue,
-          dueDate,
-          payPortalUrl,
-          status: "queued",
-          createdAt: nowIso,
-        });
-        dispatchedChannels.push("email");
-      }
-
+      let whatsappConsentAllowed = false;
       if (targetPhoneE164 && businessId) {
-        const consentDocId = `${businessId}_${hashKey(targetPhoneE164)}`;
-        const [consentSnap, customerSnap] = await Promise.all([
-          db.collection("whatsapp_consents").doc(consentDocId).get(),
-          inv.customerId
-            ? db.collection("site_visit_customers").doc(String(inv.customerId)).get()
-            : Promise.resolve(null),
-        ]);
-        const hasConsent =
-          (consentSnap.exists && extractDocData(consentSnap).status === "opted_in") ||
-          Boolean(customerSnap?.exists && extractDocData(customerSnap).whatsappOptIn === true);
-        if (hasConsent) {
-          const waId = createId("sv_auto_rem_wa");
-          await db.collection("whatsapp_fallback_queue").doc(waId).set({
-            id: waId,
-            type: "site_visit_invoice_reminder",
-            automated: true,
-            templateName: "anytrader_invoice_reminder",
-            businessId,
-            invoiceId,
-            invoiceNumber: inv.invoiceNumber || invoiceId,
-            toPhoneE164: targetPhoneE164,
-            clientName: inv.clientName || "Customer",
-            businessName,
-            amountDue: totalDue,
-            dueDate,
-            payPortalUrl,
-            status: "queued",
-            createdAt: nowIso,
-          });
+        const consentEval = await evaluateSiteVisitWhatsAppConsent({
+          db,
+          businessId,
+          phoneRaw: targetPhoneE164,
+          customerId: preInv.customerId ? String(preInv.customerId) : null,
+          purpose: "invoice_reminder",
+          invoiceId,
+          nowMs,
+        });
+        whatsappConsentAllowed = consentEval.allowed;
+      }
+
+      const invRef = db.collection("invoices").doc(invoiceId);
+      const txOutcome = await db.runTransaction(async (tx: any): Promise<"reminded" | "skipped"> => {
+        const freshSnap = await tx.get(invRef);
+        if (!freshSnap?.exists) return "skipped";
+        const inv = extractDocData(freshSnap);
+
+        if (
+          isJobLinkedInvoice(inv, invoiceId) ||
+          inv.paid === true ||
+          ["paid", "void", "draft"].includes(String(inv.status || "").toLowerCase()) ||
+          inv.approvalStatus === "pending_approval" ||
+          inv.approvalStatus === "rejected"
+        ) {
+          return "skipped";
+        }
+
+        const dueDate = String(inv.dueDate || "").slice(0, 10);
+        if (!dueDate || dueDate >= todayIso) {
+          return "skipped";
+        }
+
+        const reminderCount = Number(inv.reminderCount || 0);
+        if (reminderCount >= maxAutoReminders) {
+          return "skipped";
+        }
+
+        const lastSentMs = inv.lastSentAt ? Date.parse(String(inv.lastSentAt)) : 0;
+        if (Number.isFinite(lastSentMs) && lastSentMs > 0 && nowMs - lastSentMs < cooldownMs) {
+          return "skipped";
+        }
+
+        const totalDue = round2(
+          Math.max(0, Number(inv.totalAmount ?? inv.amount ?? 0) - Number(inv.amountPaid || 0))
+        );
+        if (totalDue <= 0) {
+          return "skipped";
+        }
+
+        const nextSeq = reminderCount + 1;
+        const shareToken = String(inv.shareToken || "").trim();
+        const payPortalUrl = `${origin}/pay/invoice/${encodeURIComponent(invoiceId)}?token=${encodeURIComponent(shareToken)}`;
+        const businessName = String(
+          inv.tradespersonBusinessName || inv.traderName || "AnyTrader Specialist"
+        );
+        const dispatchedChannels: Array<"email" | "whatsapp"> = [];
+
+        // AT-06: Deterministic outbox document IDs + providerDedupKey written atomically with invoice state
+        if (targetEmail && targetEmail.includes("@")) {
+          const mailId = `sv_rem_${invoiceId}_seq${nextSeq}_email`;
+          tx.set(
+            db.collection("email_queue").doc(mailId),
+            {
+              id: mailId,
+              providerDedupKey: mailId,
+              reminderSequence: nextSeq,
+              type: "site_visit_invoice_reminder",
+              automated: true,
+              businessId,
+              invoiceId,
+              invoiceNumber: inv.invoiceNumber || invoiceId,
+              to: targetEmail,
+              subject: `Overdue Payment Reminder: Invoice ${inv.invoiceNumber || invoiceId} (£${totalDue.toFixed(2)}) from ${businessName}`,
+              clientName: inv.clientName || "Customer",
+              amountDue: totalDue,
+              dueDate,
+              payPortalUrl,
+              status: "queued",
+              createdAt: nowIso,
+            },
+            { merge: true }
+          );
+          dispatchedChannels.push("email");
+        }
+
+        if (targetPhoneE164 && businessId && whatsappConsentAllowed) {
+          const waId = `sv_rem_${invoiceId}_seq${nextSeq}_whatsapp`;
+          tx.set(
+            db.collection("whatsapp_fallback_queue").doc(waId),
+            {
+              id: waId,
+              providerDedupKey: waId,
+              reminderSequence: nextSeq,
+              type: "site_visit_invoice_reminder",
+              automated: true,
+              templateName: "anytrader_invoice_reminder",
+              businessId,
+              invoiceId,
+              invoiceNumber: inv.invoiceNumber || invoiceId,
+              toPhoneE164: targetPhoneE164,
+              clientName: inv.clientName || "Customer",
+              businessName,
+              amountDue: totalDue,
+              dueDate,
+              payPortalUrl,
+              status: "queued",
+              createdAt: nowIso,
+            },
+            { merge: true }
+          );
           dispatchedChannels.push("whatsapp");
         }
-      }
 
-      if (dispatchedChannels.length === 0) {
+        if (dispatchedChannels.length === 0) {
+          return "skipped";
+        }
+
+        const prevHistory = Array.isArray(inv.deliveryHistory) ? inv.deliveryHistory : [];
+        tx.set(
+          invRef,
+          {
+            deliveryStatus: "reminded",
+            lastSentAt: nowIso,
+            reminderCount: nextSeq,
+            deliveryHistory: [
+              ...prevHistory.slice(-19),
+              {
+                id: `deliv_rem_${invoiceId}_seq${nextSeq}`,
+                channels: dispatchedChannels,
+                isReminder: true,
+                automated: true,
+                sentAt: nowIso,
+              },
+            ],
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+
+        return "reminded";
+      });
+
+      if (txOutcome === "reminded") {
+        executedCount += 1;
+        remindedInvoiceIds.push(invoiceId);
+      } else {
         skippedCount += 1;
-        continue;
       }
-
-      const prevHistory = Array.isArray(inv.deliveryHistory) ? inv.deliveryHistory : [];
-      await db.collection("invoices").doc(invoiceId).set(
-        {
-          deliveryStatus: "reminded",
-          lastSentAt: nowIso,
-          reminderCount: reminderCount + 1,
-          deliveryHistory: [
-            ...prevHistory.slice(-19),
-            {
-              id: createId("deliv"),
-              channels: dispatchedChannels,
-              isReminder: true,
-              automated: true,
-              sentAt: nowIso,
-            },
-          ],
-          updatedAt: nowIso,
-        },
-        { merge: true }
-      );
-
-      executedCount += 1;
-      remindedInvoiceIds.push(invoiceId);
     } catch {
       failedCount += 1;
     }
   }
 
   return { executedCount, skippedCount, failedCount, remindedInvoiceIds };
+}
+
+/**
+ * AT-06: Authoritative Site Visit outbox consumer.
+ * - Re-checks live invoice state before sending (suppresses paid/void invoices without calling provider)
+ * - Re-evaluates UK GDPR WhatsApp consent immediately prior to dispatch (suppresses post-queue withdrawals)
+ * - Handles uncertain transport failures cleanly and reconciles via `reconcileProviderStatus` without duplicate sends
+ */
+export async function dispatchSiteVisitOutboxItemCommand(options: {
+  db: any;
+  channel: "email" | "whatsapp";
+  outboxId: string;
+  sendAdapter: (item: Record<string, any>) => Promise<{
+    status: "sent" | "failed" | "uncertain";
+    providerMessageId?: string;
+    error?: string;
+  }>;
+  reconcileProviderStatus?: (providerDedupKey: string) => Promise<"sent" | "not_sent" | "unknown">;
+  nowMs?: number;
+}): Promise<{
+  outboxId: string;
+  channel: "email" | "whatsapp";
+  status:
+    | "sent"
+    | "failed"
+    | "uncertain"
+    | "suppressed_paid_or_void"
+    | "suppressed_consent_withdrawn"
+    | "already_terminal";
+  providerMessageId?: string;
+}> {
+  const { db, channel, outboxId, sendAdapter, reconcileProviderStatus, nowMs = Date.now() } = options;
+  const nowIso = new Date(nowMs).toISOString();
+  const collectionName = channel === "email" ? "email_queue" : "whatsapp_fallback_queue";
+  const outboxRef = db.collection(collectionName).doc(outboxId);
+
+  const outboxSnap = await outboxRef.get();
+  if (!outboxSnap?.exists) {
+    throw new NotFoundError(`Outbox item '${outboxId}' not found in '${collectionName}'.`);
+  }
+  const item = extractDocData(outboxSnap);
+  const currentStatus = String(item.status || "").toLowerCase();
+
+  if (["sent", "suppressed_paid_or_void", "suppressed_consent_withdrawn"].includes(currentStatus)) {
+    return { outboxId, channel, status: "already_terminal", providerMessageId: item.providerMessageId };
+  }
+
+  const dedupKey = String(item.providerDedupKey || outboxId);
+
+  // If previously uncertain, reconcile provider status FIRST without sending a duplicate!
+  if (currentStatus === "uncertain") {
+    if (reconcileProviderStatus) {
+      const reconciled = await reconcileProviderStatus(dedupKey);
+      if (reconciled === "sent") {
+        await outboxRef.set(
+          { status: "sent", reconciledAt: nowIso, updatedAt: nowIso },
+          { merge: true }
+        );
+        return { outboxId, channel, status: "sent" };
+      }
+      if (reconciled === "unknown") {
+        return { outboxId, channel, status: "uncertain" };
+      }
+    } else {
+      return { outboxId, channel, status: "uncertain" };
+    }
+  }
+
+  // Re-check live invoice state before sending
+  const invoiceId = String(item.invoiceId || "").trim();
+  let invoiceData: Record<string, any> | null = null;
+  if (invoiceId) {
+    const invSnap = await db.collection("invoices").doc(invoiceId).get();
+    if (invSnap?.exists) {
+      invoiceData = extractDocData(invSnap);
+      const invStatus = String(invoiceData.status || "").toLowerCase();
+      const remaining = round2(
+        Math.max(0, Number(invoiceData.totalAmount ?? invoiceData.amount ?? 0) - Number(invoiceData.amountPaid || 0))
+      );
+      if (
+        invoiceData.paid === true ||
+        ["paid", "void"].includes(invStatus) ||
+        (Number(invoiceData.totalAmount ?? invoiceData.amount ?? 0) > 0 && remaining <= 0)
+      ) {
+        await outboxRef.set(
+          { status: "suppressed_paid_or_void", suppressedAt: nowIso, updatedAt: nowIso },
+          { merge: true }
+        );
+        return { outboxId, channel, status: "suppressed_paid_or_void" };
+      }
+    }
+  }
+
+  // Re-evaluate UK GDPR WhatsApp consent immediately before WhatsApp delivery
+  if (channel === "whatsapp") {
+    const businessId = String(item.businessId || invoiceData?.businessId || "").trim();
+    const phoneRaw = String(item.toPhoneE164 || invoiceData?.clientPhone || "").trim();
+    const consentCheck = await evaluateSiteVisitWhatsAppConsent({
+      db,
+      businessId,
+      phoneRaw,
+      customerId: invoiceData?.customerId ? String(invoiceData.customerId) : null,
+      purpose: String(item.type || "").includes("reminder") ? "invoice_reminder" : "invoice_delivery",
+      invoiceId: invoiceId || null,
+      nowMs,
+    });
+    if (!consentCheck.allowed) {
+      await outboxRef.set(
+        {
+          status: "suppressed_consent_withdrawn",
+          suppressedReason: consentCheck.reason,
+          suppressedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+      return { outboxId, channel, status: "suppressed_consent_withdrawn" };
+    }
+  }
+
+  // Dispatch via isolated per-channel adapter
+  try {
+    const sendRes = await sendAdapter({ ...item, id: outboxId, providerDedupKey: dedupKey });
+    if (sendRes.status === "sent") {
+      await outboxRef.set(
+        {
+          status: "sent",
+          providerMessageId: sendRes.providerMessageId || null,
+          sentAt: nowIso,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+      return { outboxId, channel, status: "sent", providerMessageId: sendRes.providerMessageId };
+    }
+    if (sendRes.status === "uncertain") {
+      await outboxRef.set(
+        {
+          status: "uncertain",
+          lastError: sendRes.error || "Uncertain delivery state",
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+      return { outboxId, channel, status: "uncertain" };
+    }
+    await outboxRef.set(
+      {
+        status: "failed",
+        lastError: sendRes.error || "Delivery failed",
+        failedAt: nowIso,
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+    return { outboxId, channel, status: "failed" };
+  } catch (err: any) {
+    await outboxRef.set(
+      {
+        status: "uncertain",
+        lastError: err?.message || String(err),
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+    return { outboxId, channel, status: "uncertain" };
+  }
 }
 
 // ---------------------------------------------------------------------------

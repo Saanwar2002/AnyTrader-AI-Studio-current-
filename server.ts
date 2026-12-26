@@ -111,7 +111,12 @@ import {
   getAgentRoiAndGuardrailSummaryServer,
 } from "./src/server/aiAgentOperations.ts";
 import { sendHttpError, BadRequestError, UnauthorizedError, ForbiddenError, NotFoundError, ConflictError, InternalServerError, ServiceUnavailableError, TooManyRequestsError } from "./src/server/httpErrors.ts";
-import { runProductionChecks } from "./src/server/productionChecks.ts";
+import {
+  runProductionChecks,
+  runRuntimeReadinessCheck,
+  evaluateStartupPreflightPolicy,
+  createRuntimeReadinessGate,
+} from "./src/server/productionChecks.ts";
 import { isMaintenanceModeActive, invalidateMaintenanceCache, createMaintenanceEmergencyStopMiddleware } from "./src/server/maintenanceGate.ts";
 import { createAppCheckMiddleware } from "./src/server/appCheckMiddleware.ts";
 import { verifyFirebaseIdTokenWithRevocation } from "./src/server/tokenVerification.ts";
@@ -494,7 +499,10 @@ import {
   updateFlashDealCommand,
   deleteFlashDealCommand,
 } from "./src/server/flashDealsEngine.ts";
-import { executeProviderPayoutCommand } from "./src/server/providerPayoutCommand.ts";
+import {
+  executeProviderPayoutCommand,
+  reconcileStaleProviderPayoutsCommand,
+} from "./src/server/providerPayoutCommand.ts";
 
 dotenv.config();
 
@@ -1064,11 +1072,19 @@ async function acquireCronLock(jobName: string, lockDurationMs: number = 60000):
   return res.acquired;
 }
 
+// AT-07: Self-healing runtime readiness gate (fail-closed in production when preflight/DB probe fails)
+const runtimeReadinessGate = createRuntimeReadinessGate({
+  getDb: () => db,
+});
+
 async function runWithSchedulerLease<T>(
   jobName: string,
   lockDurationMs: number,
   work: (leaseCtx: { isFenced: () => boolean }) => Promise<T>
 ): Promise<{ acquired: boolean; fencedOut: boolean; reason?: string; result?: T }> {
+  if (runtimeReadinessGate.shouldPauseSchedulers()) {
+    return { acquired: false, fencedOut: false, reason: "runtime_readiness_not_ready" };
+  }
   const lease = await acquireSchedulerLock(db, jobName, lockDurationMs);
   if (!lease.acquired || !lease.leaseToken) {
     return { acquired: false, fencedOut: false, reason: lease.reason || "lock_unavailable" };
@@ -1505,6 +1521,16 @@ const startBackgroundSchedulers = () => {
   cron.schedule("15 4 * * *", async () => {
     await runWithSchedulerLease("refresh_quick_fill_pills", 120000, async () =>
       refreshDailyQuickFillPillsCommand(db, { triggeredBy: "daily_cron" })
+    );
+  });
+
+  // 20. Every 15 minutes: Reconcile stale/uncertain provider payout attempts against Stripe (AT-02)
+  cron.schedule("*/15 * * * *", async () => {
+    await runWithSchedulerLease("reconcile_stale_payouts", 120000, async () =>
+      reconcileStaleProviderPayoutsCommand({
+        db,
+        stripeClient: getOptionalStripeClient(),
+      })
     );
   });
 };
@@ -2213,9 +2239,9 @@ async function startServerInternal() {
       try {
         stripeClient = getStripe();
       } catch (e) {
-        // If Stripe is not configured, we ignore the webhook
-        console.warn("Stripe webhook received but Stripe is not configured.");
-        return res.status(200).send("Ignored");
+        // Return 503 so Stripe retries once Stripe configuration is restored (never 200 which drops live payments!)
+        console.error("Stripe webhook received while Stripe is not configured; returning 503 for retry.");
+        return res.status(503).send("Stripe payment processor unavailable");
       }
 
       const sig = req.headers['stripe-signature'];
@@ -3633,10 +3659,37 @@ async function startServerInternal() {
     res.json({ status: "ok", ready: true, bootstrapReady: true, message: "AnyTrader UK API is running and ready" });
   });
 
+  // AT-07: Live Runtime Readiness Probe (executes bounded Firestore read + invariant check)
+  app.get("/api/ready", async (req, res) => {
+    try {
+      const report = await runtimeReadinessGate.refreshReadiness(true);
+      const httpStatus = report.ready ? 200 : 503;
+      return res.status(httpStatus).json({
+        ready: report.ready,
+        overallStatus: report.overallStatus,
+        productionApprovalGranted: report.productionApprovalGranted,
+        databaseProbe: report.databaseProbe,
+        environment: report.environment,
+        timestamp: report.timestamp,
+      });
+    } catch (err: any) {
+      return res.status(503).json({
+        ready: false,
+        overallStatus: "NO_GO",
+        productionApprovalGranted: false,
+        error: "Runtime readiness probe failed",
+        timestamp: new Date().toISOString(),
+      });
+    }
+  });
+
   app.get("/api/maintenance/status", async (req, res) => {
     const maintenanceMode = await isMaintenanceModeActive({ db });
     res.json({ maintenanceMode });
   });
+
+  // AT-07: Self-healing production readiness gate protecting /api/* routes when preflight/DB probe fails
+  app.use(runtimeReadinessGate.middleware());
 
   app.post("/api/admin/maintenance", requireAdmin, requireAdminTier("super_admin", "toggling maintenance mode"), async (req, res) => {
     try {
@@ -5643,14 +5696,14 @@ async function startServerInternal() {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const { businessId } = req.body || {};
-      const originUrl = req.headers.origin || `${req.protocol}://${req.get("host")}`;
+      const originUrl = getAuthoritativeAppUrl();
       const result = await createSiteVisitPayLinkCommand({
         db,
         stripe: stripeClient,
         uid: (req as any).user.uid,
         businessId: typeof businessId === "string" ? businessId : undefined,
         invoiceId: req.params.invoiceId,
-        originUrl: String(originUrl),
+        originUrl,
       });
       return res.json(result);
     } catch (err: any) {
@@ -5662,14 +5715,14 @@ async function startServerInternal() {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const { businessId, ...body } = req.body || {};
-      const originUrl = req.headers.origin || `${req.protocol}://${req.get("host")}`;
+      const originUrl = getAuthoritativeAppUrl();
       const result = await sendSiteVisitInvoiceCommand({
         db,
         uid: (req as any).user.uid,
         businessId: typeof businessId === "string" ? businessId : undefined,
         invoiceId: req.params.invoiceId,
         rawBody: body,
-        originUrl: String(originUrl),
+        originUrl,
       });
       return res.json(result);
     } catch (err: any) {
@@ -5714,13 +5767,13 @@ async function startServerInternal() {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const token = String(req.body?.token || req.query.token || "").trim();
-      const originUrl = req.headers.origin || `${req.protocol}://${req.get("host")}`;
+      const originUrl = getAuthoritativeAppUrl();
       const result = await createPublicSiteVisitCheckoutCommand({
         db,
         stripe: stripeClient,
         invoiceId: req.params.invoiceId,
         token,
-        originUrl: String(originUrl),
+        originUrl,
       });
       return res.json(result);
     } catch (err: any) {
@@ -5764,13 +5817,20 @@ async function startServerInternal() {
   app.post("/api/site-visit/ai/draft-lines", requireAuth, aiLimiter, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const caller = (req as any).user;
+      await assertAiBudgetAvailable(db, {
+        operationName: "draftSiteVisitLines",
+        userId: caller?.uid || null,
+        isAdmin: Boolean(caller?.isAdmin || caller?.admin),
+      });
       const { businessId, ...body } = req.body || {};
       const result = await draftSiteVisitLinesWithAiCommand({
         db,
-        uid: (req as any).user.uid,
+        uid: caller.uid,
         businessId: typeof businessId === "string" ? businessId : undefined,
         rawBody: body,
       });
+      void recordAiSpendIncrement(db, "draftSiteVisitLines", undefined, caller?.uid || null);
       return res.json(result);
     } catch (err: any) {
       return handleSiteVisitError(res, err, req, "Site Visit AI draft lines error");
@@ -5952,12 +6012,12 @@ async function startServerInternal() {
   app.get("/api/site-visit/integrations/xero/status", requireAuth, generalLimiter, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
-      const originUrl = process.env.APP_URL || req.headers.origin || `${req.protocol}://${req.get("host")}`;
+      const originUrl = getAuthoritativeAppUrl();
       const result = await getXeroIntegrationStatusCommand({
         db,
         uid: (req as any).user.uid,
         businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
-        originUrl: String(originUrl),
+        originUrl,
       });
       return res.json(result);
     } catch (err: any) {
@@ -5968,12 +6028,12 @@ async function startServerInternal() {
   app.get("/api/site-visit/integrations/xero/auth-url", requireAuth, generalLimiter, async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
-      const originUrl = process.env.APP_URL || req.headers.origin || `${req.protocol}://${req.get("host")}`;
+      const originUrl = getAuthoritativeAppUrl();
       const result = await createXeroAuthUrlCommand({
         db,
         uid: (req as any).user.uid,
         businessId: typeof req.query.businessId === "string" ? req.query.businessId : undefined,
-        originUrl: String(originUrl),
+        originUrl,
       });
       return res.json(result);
     } catch (err: any) {
@@ -5985,6 +6045,20 @@ async function startServerInternal() {
     ["/api/site-visit/integrations/xero/callback", "/api/site-visit/integrations/xero/callback/"],
     generalLimiter,
     async (req, res) => {
+      const safeInlineJson = (val: unknown) =>
+        JSON.stringify(val)
+          .replace(/</g, "\\u003c")
+          .replace(/>/g, "\\u003e")
+          .replace(/&/g, "\\u0026")
+          .replace(/\u2028/g, "\\u2028")
+          .replace(/\u2029/g, "\\u2029");
+      let targetOrigin = "https://anytrader.app";
+      try {
+        targetOrigin = new URL(getAuthoritativeAppUrl()).origin;
+      } catch {
+        targetOrigin = "https://anytrader.app";
+      }
+
       try {
         if (!db) return res.status(503).send("<p>Database unavailable</p>");
         const code = typeof req.query.code === "string" ? req.query.code : "";
@@ -6002,7 +6076,7 @@ async function startServerInternal() {
     <p>You can close this window now.</p>
     <script>
       if (window.opener) {
-        window.opener.postMessage({ type: 'XERO_OAUTH_SUCCESS', tenantName: ${JSON.stringify(result.tenantName)} }, '*');
+        window.opener.postMessage({ type: 'XERO_OAUTH_SUCCESS', tenantName: ${safeInlineJson(String(result.tenantName || "Xero"))} }, ${safeInlineJson(targetOrigin)});
         window.close();
       } else {
         window.location.href = '/site-visits';
@@ -6014,7 +6088,8 @@ async function startServerInternal() {
         const safeMsg = String(err?.message || "Xero connection failed")
           .replace(/&/g, "&amp;")
           .replace(/</g, "&lt;")
-          .replace(/>/g, "&gt;");
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
         return res.status(400).type("html").send(`<!DOCTYPE html>
 <html>
   <body style="font-family:system-ui,sans-serif;padding:24px;color:#000;">
@@ -6022,7 +6097,7 @@ async function startServerInternal() {
     <p>${safeMsg}</p>
     <script>
       if (window.opener) {
-        window.opener.postMessage({ type: 'XERO_OAUTH_ERROR', error: ${JSON.stringify(String(err?.message || "Connection failed"))} }, '*');
+        window.opener.postMessage({ type: 'XERO_OAUTH_ERROR', error: ${safeInlineJson(String(err?.message || "Connection failed"))} }, ${safeInlineJson(targetOrigin)});
       }
     </script>
   </body>
@@ -10102,15 +10177,9 @@ async function startServerInternal() {
   });
 
   // Supply Network Phase 2: Admin BOM Settlement Policy (Micro-Dispute Threshold, 24h Inspection & Readiness Config)
-  app.get("/api/admin/bom/settlement-config", requireAuth, generalLimiter, async (req, res) => {
+  app.get("/api/admin/bom/settlement-config", requireAdmin, generalLimiter, async (req, res) => {
     try {
       if (!db) throw new BadRequestError("Database service is not initialized");
-      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
-        const profileSnap = await db!.collection("users").doc(uid).get();
-        return profileSnap.exists ? (profileSnap.data() || null) : null;
-      });
-      const isAdmin = identity.accountType === "admin" || (identity as any).isAdmin === true;
-      if (!isAdmin) throw new ForbiddenError("Admin access required.");
       const config = await getBomSettlementConfig(db);
       res.status(200).json({ success: true, config });
     } catch (error: any) {
@@ -10119,24 +10188,30 @@ async function startServerInternal() {
     }
   });
 
-  app.post("/api/admin/bom/settlement-config", requireAuth, generalLimiter, async (req, res) => {
-    try {
-      if (!db) throw new BadRequestError("Database service is not initialized");
-      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
-        const profileSnap = await db!.collection("users").doc(uid).get();
-        return profileSnap.exists ? (profileSnap.data() || null) : null;
-      });
-      const config = await saveBomSettlementConfigCommand({
-        db,
-        identity,
-        payload: req.body || {},
-      });
-      res.status(200).json({ success: true, config });
-    } catch (error: any) {
-      console.error("BOM Settlement Config Save Error:", error);
-      sendHttpError(res, error, req);
+  app.post(
+    "/api/admin/bom/settlement-config",
+    requireAdmin,
+    requireAdminTier("financial_operator", "updating BOM settlement policy"),
+    generalLimiter,
+    async (req, res) => {
+      try {
+        if (!db) throw new BadRequestError("Database service is not initialized");
+        const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+          const profileSnap = await db!.collection("users").doc(uid).get();
+          return profileSnap.exists ? (profileSnap.data() || null) : null;
+        });
+        const config = await saveBomSettlementConfigCommand({
+          db,
+          identity,
+          payload: req.body || {},
+        });
+        res.status(200).json({ success: true, config });
+      } catch (error: any) {
+        console.error("BOM Settlement Config Save Error:", error);
+        sendHttpError(res, error, req);
+      }
     }
-  });
+  );
 
   // ============================================================================
   // Supply Network Phase 3: Partner Merchant Directory, Ranking, Magic-Link & Portal
@@ -10327,7 +10402,7 @@ async function startServerInternal() {
   });
 
   // Admin Partner Merchant Directory CRUD & Verification
-  app.get("/api/admin/merchants", requireAuth, generalLimiter, async (req, res) => {
+  app.get("/api/admin/merchants", requireAdmin, generalLimiter, async (req, res) => {
     try {
       if (!db) throw new BadRequestError("Database service is not initialized");
       const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
@@ -10342,45 +10417,57 @@ async function startServerInternal() {
     }
   });
 
-  app.post("/api/admin/merchants", requireAuth, generalLimiter, async (req, res) => {
-    try {
-      if (!db) throw new BadRequestError("Database service is not initialized");
-      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
-        const profileSnap = await db!.collection("users").doc(uid).get();
-        return profileSnap.exists ? (profileSnap.data() || null) : null;
-      });
-      const merchant = await upsertTradeMerchantCommand({
-        db,
-        identity,
-        payload: req.body || {},
-        mode: "admin",
-      });
-      res.status(200).json({ success: true, merchant });
-    } catch (error: any) {
-      console.error("Admin Upsert Merchant Error:", error);
-      sendHttpError(res, error, req);
+  app.post(
+    "/api/admin/merchants",
+    requireAdmin,
+    requireAdminTier("financial_operator", "creating or updating partner merchants"),
+    generalLimiter,
+    async (req, res) => {
+      try {
+        if (!db) throw new BadRequestError("Database service is not initialized");
+        const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+          const profileSnap = await db!.collection("users").doc(uid).get();
+          return profileSnap.exists ? (profileSnap.data() || null) : null;
+        });
+        const merchant = await upsertTradeMerchantCommand({
+          db,
+          identity,
+          payload: req.body || {},
+          mode: "admin",
+        });
+        res.status(200).json({ success: true, merchant });
+      } catch (error: any) {
+        console.error("Admin Upsert Merchant Error:", error);
+        sendHttpError(res, error, req);
+      }
     }
-  });
+  );
 
-  app.patch("/api/admin/merchants/:merchantId/status", requireAuth, generalLimiter, async (req, res) => {
-    try {
-      if (!db) throw new BadRequestError("Database service is not initialized");
-      const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
-        const profileSnap = await db!.collection("users").doc(uid).get();
-        return profileSnap.exists ? (profileSnap.data() || null) : null;
-      });
-      const merchant = await setTradeMerchantStatusCommand({
-        db,
-        identity,
-        merchantId: req.params.merchantId,
-        payload: req.body || {},
-      });
-      res.status(200).json({ success: true, merchant });
-    } catch (error: any) {
-      console.error("Admin Merchant Status Error:", error);
-      sendHttpError(res, error, req);
+  app.patch(
+    "/api/admin/merchants/:merchantId/status",
+    requireAdmin,
+    requireAdminTier("financial_operator", "updating partner merchant status"),
+    generalLimiter,
+    async (req, res) => {
+      try {
+        if (!db) throw new BadRequestError("Database service is not initialized");
+        const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
+          const profileSnap = await db!.collection("users").doc(uid).get();
+          return profileSnap.exists ? (profileSnap.data() || null) : null;
+        });
+        const merchant = await setTradeMerchantStatusCommand({
+          db,
+          identity,
+          merchantId: req.params.merchantId,
+          payload: req.body || {},
+        });
+        res.status(200).json({ success: true, merchant });
+      } catch (error: any) {
+        console.error("Admin Merchant Status Error:", error);
+        sendHttpError(res, error, req);
+      }
     }
-  });
+  );
 
   // Admin Supply Network Operations Feed (Line Disputes, Merchant Payouts, Live 15m RFQs)
   app.get("/api/admin/bom/operations", requireAdmin, generalLimiter, async (req, res) => {
@@ -12826,6 +12913,28 @@ Limit your response to just the text of the tip. Do not use quotes.`;
             runBomEscrowAutoReleaseCron(db, new Date(), process.env.STRIPE_SECRET_KEY ? getStripe() : null)
           );
           break;
+        case "reconcile-stale-payouts":
+          canonicalJob = "reconcile_stale_payouts";
+          outcome = await runWithSchedulerLease("reconcile_stale_payouts", 120000, async () =>
+            reconcileStaleProviderPayoutsCommand({
+              db,
+              stripeClient: getOptionalStripeClient(),
+            })
+          );
+          break;
+        case "bot-auto-training":
+          canonicalJob = "bot_auto_training";
+          outcome = await runWithSchedulerLease("bot_auto_training", 180000, async () => {
+            botAutoTrainingEngine.setFirestoreDb(db);
+            return botAutoTrainingEngine.runAutoTrainingCycle("cron_http", false);
+          });
+          break;
+        case "refresh-quick-fill-pills":
+          canonicalJob = "refresh_quick_fill_pills";
+          outcome = await runWithSchedulerLease("refresh_quick_fill_pills", 120000, async () =>
+            refreshDailyQuickFillPillsCommand(db, { triggeredBy: "cron_http" })
+          );
+          break;
         default:
           return res.status(404).json({ error: `Unknown cron job '${jobName}'` });
       }
@@ -12872,6 +12981,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         "bom-site-readiness",
         "bom-escrow-release",
         "refresh-quick-fill-pills",
+        "reconcile-stale-payouts",
       ];
       if (!db) {
         return res.json({
@@ -12894,10 +13004,10 @@ Limit your response to just the text of the tip. Do not use quotes.`;
     }
   });
 
-  // V6 Pre-Flight Production Readiness & Invariant Audit Route
-  app.get("/api/admin/production-audit", requireAdmin, (req, res) => {
+  // V6 Pre-Flight Production Readiness & Live Firestore Probe Audit Route (AT-07)
+  app.get("/api/admin/production-audit", requireAdmin, async (req, res) => {
     try {
-      const auditReport = runProductionChecks(process.env, db);
+      const auditReport = await runRuntimeReadinessCheck(process.env, db);
       res.json({ success: true, ...auditReport });
     } catch (err: any) {
       sendHttpError(res, err, req);
@@ -14469,22 +14579,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
     }
   );
 
-  app.post("/api/cron/refresh-quick-fill-pills", requireCronOrAdmin, async (req, res) => {
-    try {
-      const result = await runWithSchedulerLease("refresh_quick_fill_pills", 120000, async () =>
-        refreshDailyQuickFillPillsCommand(db, { triggeredBy: "cron_http" })
-      );
-      res.json({
-        success: true,
-        executed: Boolean(result),
-        job: "refresh_quick_fill_pills",
-        result,
-        timestamp: new Date().toISOString(),
-      });
-    } catch (err: any) {
-      sendHttpError(res, err, req);
-    }
-  });
+  // Note: POST /api/cron/refresh-quick-fill-pills is dispatched via POST /api/cron/:jobName above.
 
   // Super-Admin 1-Click Monthly AI Spend Reset
   app.post(
@@ -14980,13 +15075,17 @@ Limit your response to just the text of the tip. Do not use quotes.`;
     const serverInstance = app.listen(PORT, "0.0.0.0", () => {
       console.log(`AnyTrader UK server running on http://localhost:${PORT}`);
       const preflight = runProductionChecks(process.env, db);
-      console.log(`[V6 Pre-Flight Gate] Overall Status: ${preflight.overallStatus} (${preflight.checks.filter(c => c.status === 'FAIL').length} fails, ${preflight.checks.filter(c => c.status === 'WARN').length} warns)`);
-      if (process.env.NODE_ENV === "production" && preflight.overallStatus === "NO_GO") {
+      const policy = evaluateStartupPreflightPolicy(preflight, process.env);
+      console.log(
+        `[V6 Pre-Flight Gate] Overall Status: ${preflight.overallStatus} (${preflight.checks.filter(c => c.status === "FAIL").length} fails, ${preflight.checks.filter(c => c.status === "WARN").length} warns)`
+      );
+      if (policy.blockProtectedTraffic) {
+        runtimeReadinessGate.setBlocked(true, policy.degradedReason);
         console.warn(
-          "[Pre-Flight] WARNING: Incomplete production configuration detected (missing optional secrets/origins). Server remains active for client & API ingress:",
-          preflight.checks.filter((c) => c.status === "FAIL").map((c) => c.name)
+          "[Pre-Flight] FAIL-CLOSED: Production readiness gate engaged (protected /api/* routes returning 503 & schedulers paused until live /api/ready succeeds):",
+          policy.failedChecks
         );
-        if (process.env.STRICT_PREFLIGHT_EXIT === "true") {
+        if (policy.shouldExitProcess) {
           console.error("[Pre-Flight] STRICT_PREFLIGHT_EXIT is enabled. Terminating process.");
           process.exit(1);
         }

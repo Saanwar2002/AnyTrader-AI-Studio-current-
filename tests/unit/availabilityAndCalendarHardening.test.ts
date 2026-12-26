@@ -58,6 +58,32 @@ function createInMemoryFirestore(initialDocs: Record<string, Record<string, any>
     },
   });
 
+  const makeQuery = (colPath: string, filters: Array<{ field: string; op: string; value: any }> = []): any => ({
+    where: (field: string, op: string, value: any) =>
+      makeQuery(colPath, [...filters, { field, op, value }]),
+    get: async () => {
+      const docs: any[] = [];
+      for (const [k, v] of store.entries()) {
+        if (!k.startsWith(`${colPath}/`)) continue;
+        const match = filters.every((f) => {
+          if (f.op === "==") return v?.[f.field] === f.value;
+          if (f.op === "in" && Array.isArray(f.value)) return f.value.includes(v?.[f.field]);
+          return true;
+        });
+        if (match) {
+          const id = k.slice(colPath.length + 1);
+          docs.push({
+            id,
+            exists: true,
+            ref: makeDocRef(k),
+            data: () => JSON.parse(JSON.stringify(v)),
+          });
+        }
+      }
+      return { docs, empty: docs.length === 0, size: docs.length };
+    },
+  });
+
   const makeCollectionRef = (colPath: string): any => ({
     doc: (id?: string) => makeDocRef(`${colPath}/${id || `auto_${++autoId}`}`),
     add: async (data: Record<string, any>) => {
@@ -66,6 +92,7 @@ function createInMemoryFirestore(initialDocs: Record<string, Record<string, any>
       store.set(docPath, JSON.parse(JSON.stringify({ id, ...data })));
       return makeDocRef(docPath);
     },
+    where: (field: string, op: string, value: any) => makeQuery(colPath, [{ field, op, value }]),
   });
 
   return {

@@ -158,49 +158,58 @@ export async function dispatchTransactionalEmail(
 
   try {
     let providerMessageId: string | undefined;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    if (typeof (timer as any)?.unref === "function") (timer as any).unref();
 
-    if (config.provider === 'sendgrid') {
-      const sgRes = await doFetch('https://api.sendgrid.com/v3/mail/send', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${config.apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          personalizations: [{ to: [{ email: recipient }] }],
-          from: { email: config.fromEmail, name: 'AnyTrader Security & Operations' },
-          subject,
-          content: [
-            ...(input.text ? [{ type: 'text/plain', value: input.text }] : []),
-            { type: 'text/html', value: html || `<p>${subject}</p>` },
-          ],
-        }),
-      });
-      if (!sgRes.ok) {
-        const errBody = await sgRes.text().catch(() => '');
-        throw new Error(`SendGrid HTTP ${sgRes.status}: ${errBody.slice(0, 200) || sgRes.statusText}`);
+    try {
+      if (config.provider === 'sendgrid') {
+        const sgRes = await doFetch('https://api.sendgrid.com/v3/mail/send', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${config.apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            personalizations: [{ to: [{ email: recipient }] }],
+            from: { email: config.fromEmail, name: 'AnyTrader Security & Operations' },
+            subject,
+            content: [
+              ...(input.text ? [{ type: 'text/plain', value: input.text }] : []),
+              { type: 'text/html', value: html || `<p>${subject}</p>` },
+            ],
+          }),
+          signal: controller.signal,
+        });
+        if (!sgRes.ok) {
+          const errBody = await sgRes.text().catch(() => '');
+          throw new Error(`SendGrid HTTP ${sgRes.status}: ${errBody.slice(0, 200) || sgRes.statusText}`);
+        }
+        providerMessageId = sgRes.headers?.get?.('x-message-id') || `sg_${Date.now()}`;
+      } else if (config.provider === 'resend') {
+        const rsRes = await doFetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${config.apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            from: config.fromEmail,
+            to: [recipient],
+            subject,
+            html: html || `<p>${subject}</p>`,
+            ...(input.text ? { text: input.text } : {}),
+          }),
+          signal: controller.signal,
+        });
+        const rsJson = await rsRes.json().catch(() => ({} as any));
+        if (!rsRes.ok) {
+          throw new Error(`Resend HTTP ${rsRes.status}: ${rsJson?.message || rsRes.statusText}`);
+        }
+        providerMessageId = rsJson?.id || `rs_${Date.now()}`;
       }
-      providerMessageId = sgRes.headers?.get?.('x-message-id') || `sg_${Date.now()}`;
-    } else if (config.provider === 'resend') {
-      const rsRes = await doFetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${config.apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          from: config.fromEmail,
-          to: [recipient],
-          subject,
-          html: html || `<p>${subject}</p>`,
-          ...(input.text ? { text: input.text } : {}),
-        }),
-      });
-      const rsJson = await rsRes.json().catch(() => ({} as any));
-      if (!rsRes.ok) {
-        throw new Error(`Resend HTTP ${rsRes.status}: ${rsJson?.message || rsRes.statusText}`);
-      }
-      providerMessageId = rsJson?.id || `rs_${Date.now()}`;
+    } finally {
+      clearTimeout(timer);
     }
 
     const deliveredAt = new Date().toISOString();

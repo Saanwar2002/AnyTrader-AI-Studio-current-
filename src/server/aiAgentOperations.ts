@@ -313,12 +313,16 @@ export async function fetchLiveUkRegionalWeather(
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4000);
-    const url = `https://api.open-meteo.com/v1/forecast?latitude=${coords.lat}&longitude=${coords.lon}&current=temperature_2m,precipitation,wind_gusts_10m&hourly=temperature_2m,precipitation,wind_gusts_10m&forecast_days=2&timezone=Europe%2FLondon`;
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timer);
-
-    if (!res.ok) throw new Error(`Open-Meteo HTTP ${res.status}`);
-    const data: any = await res.json();
+    if (typeof (timer as any)?.unref === "function") (timer as any).unref();
+    let data: any;
+    try {
+      const url = `https://api.open-meteo.com/v1/forecast?latitude=${coords.lat}&longitude=${coords.lon}&current=temperature_2m,precipitation,wind_gusts_10m&hourly=temperature_2m,precipitation,wind_gusts_10m&forecast_days=2&timezone=Europe%2FLondon`;
+      const res = await fetch(url, { signal: controller.signal });
+      if (!res.ok) throw new Error(`Open-Meteo HTTP ${res.status}`);
+      data = await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
     const currentTemp = Number(data?.current?.temperature_2m);
     const hourlyTemps: number[] = Array.isArray(data?.hourly?.temperature_2m)
       ? data.hourly.temperature_2m.slice(0, 24).map(Number).filter(Number.isFinite)

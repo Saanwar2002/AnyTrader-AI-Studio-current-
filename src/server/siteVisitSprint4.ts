@@ -46,6 +46,38 @@ function getServerTimestamp(): any {
   }
 }
 
+async function fetchJsonWithTimeout(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs = 10_000
+): Promise<{ ok: boolean; status: number; json: () => Promise<any> }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  if (typeof (timer as any)?.unref === "function") (timer as any).unref();
+  try {
+    const res = await fetchImpl(url, { ...init, signal: controller.signal });
+    const rawText = typeof res.text === "function" ? await res.text() : null;
+    const preParsed =
+      rawText !== null
+        ? (() => {
+            try {
+              return rawText ? JSON.parse(rawText) : {};
+            } catch {
+              return {};
+            }
+          })()
+        : await res.json();
+    return {
+      ok: res.ok,
+      status: res.status,
+      json: async () => preParsed,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // AES-256-GCM Token Encryption Helpers (Server-Side Only)
 // ---------------------------------------------------------------------------
@@ -493,13 +525,32 @@ export async function handleXeroOAuthCallbackCommand(options: {
   }
 
   const stateRef = db.collection("oauth_states").doc(`xero_${state}`);
-  const stateSnap = await stateRef.get();
-  if (!stateSnap.exists) {
-    throw new ForbiddenError("Invalid or expired Xero OAuth state.");
-  }
-  const stateData = extractDocData(stateSnap);
-  if (stateData.consumedAt || (stateData.expiresAt && Date.parse(stateData.expiresAt) < Date.now())) {
-    throw new ForbiddenError("Xero OAuth state has expired. Please try connecting again.");
+  const claimIso = new Date().toISOString();
+  let stateData: Record<string, any> = {};
+
+  if (typeof db.runTransaction === "function") {
+    stateData = await db.runTransaction(async (tx: any) => {
+      const snap = await tx.get(stateRef);
+      if (!snap.exists) {
+        throw new ForbiddenError("Invalid or expired Xero OAuth state.");
+      }
+      const data = extractDocData(snap);
+      if (data.consumedAt || (data.expiresAt && Date.parse(data.expiresAt) < Date.now())) {
+        throw new ForbiddenError("Xero OAuth state has expired. Please try connecting again.");
+      }
+      tx.set(stateRef, { consumedAt: claimIso }, { merge: true });
+      return data;
+    });
+  } else {
+    const stateSnap = await stateRef.get();
+    if (!stateSnap.exists) {
+      throw new ForbiddenError("Invalid or expired Xero OAuth state.");
+    }
+    stateData = extractDocData(stateSnap);
+    if (stateData.consumedAt || (stateData.expiresAt && Date.parse(stateData.expiresAt) < Date.now())) {
+      throw new ForbiddenError("Xero OAuth state has expired. Please try connecting again.");
+    }
+    await stateRef.set({ consumedAt: claimIso }, { merge: true });
   }
 
   const clientId = String(process.env.XERO_CLIENT_ID || "").trim();
@@ -509,7 +560,7 @@ export async function handleXeroOAuthCallbackCommand(options: {
   }
 
   const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
-  const tokenRes = await fetchImpl("https://identity.xero.com/connect/token", {
+  const tokenRes = await fetchJsonWithTimeout(fetchImpl, "https://identity.xero.com/connect/token", {
     method: "POST",
     headers: {
       Authorization: `Basic ${basicAuth}`,
@@ -533,7 +584,7 @@ export async function handleXeroOAuthCallbackCommand(options: {
   }
 
   // Fetch connected Xero organisation tenant
-  const connRes = await fetchImpl("https://api.xero.com/connections", {
+  const connRes = await fetchJsonWithTimeout(fetchImpl, "https://api.xero.com/connections", {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   const tenants: any[] = connRes.ok ? await connRes.json() : [];
@@ -564,8 +615,6 @@ export async function handleXeroOAuthCallbackCommand(options: {
     },
     { merge: true }
   );
-
-  await stateRef.set({ consumedAt: nowIso }, { merge: true });
 
   return {
     businessId: String(stateData.businessId),
@@ -718,7 +767,7 @@ export async function syncSiteVisitInvoiceToXeroCommand(options: {
       ],
     };
 
-    const pushRes = await fetchImpl("https://api.xero.com/api.xro/2.0/Invoices", {
+    const pushRes = await fetchJsonWithTimeout(fetchImpl, "https://api.xero.com/api.xro/2.0/Invoices", {
       method: "POST",
       headers: {
         Authorization: `Bearer ${accessToken}`,

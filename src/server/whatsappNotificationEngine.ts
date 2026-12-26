@@ -447,16 +447,25 @@ export async function sendMetaWhatsAppMessage(
 
   try {
     const endpoint = `https://graph.facebook.com/${encodeURIComponent(cfg.graphVersion)}/${encodeURIComponent(cfg.phoneNumberId)}/messages`;
-    const response = await fetchFn(endpoint, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${cfg.accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(bodyPayload),
-    });
-
-    const json = await response.json().catch(() => ({}));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    if (typeof (timer as any)?.unref === "function") (timer as any).unref();
+    let response: any;
+    let json: any;
+    try {
+      response = await fetchFn(endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cfg.accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(bodyPayload),
+        signal: controller.signal,
+      });
+      json = await response.json().catch(() => ({}));
+    } finally {
+      clearTimeout(timer);
+    }
     if (!response.ok) {
       const errMsg =
         json?.error?.message || `Meta Graph API returned HTTP ${response.status}`;
