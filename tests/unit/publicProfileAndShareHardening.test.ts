@@ -239,7 +239,7 @@ describe("Phase C16: Public Trader Profile (/profile/:id), SEO & Privacy Share H
       expect(src).toContain("You cannot message your own profile.");
       expect(src).toContain("You cannot request a quote from your own profile.");
       expect(src).toContain("Viewing Your Public Profile");
-      expect(src).toContain("selectedPortfolioPhoto");
+      expect(src).toContain("PortfolioShowcaseCarousel");
       expect(src).toContain("noindex");
       expect(src).not.toContain("Verified Trader");
       expect(src).not.toContain("🏢 Verified Trading Business");

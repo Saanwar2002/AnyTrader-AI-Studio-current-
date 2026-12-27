@@ -125,7 +125,7 @@ describe("Task 9 — Onboarding Flow Polish & Server/Client Sync", () => {
   });
 
   describe("Server Bootstrap Sync (memberId, memberSequence, deviceId, subscriptionType)", () => {
-    it("persists validated memberId, memberSequence, deviceId, and server-derived subscriptionType for Business", async () => {
+    it("allocates server-authoritative B-10001 memberId (ignoring client memberId), deviceId, and subscriptionType for Business", async () => {
       const mockDb = createMockFirestore();
       const result = await executeBootstrapProfileCommand(
         mockDb,
@@ -146,10 +146,13 @@ describe("Task 9 — Onboarding Flow Polish & Server/Client Sync", () => {
       );
 
       expect(result.success).toBe(true);
+      expect(result.memberId).toBe("B-10001");
+      expect(result.memberSequence).toBe(10001);
       const saved = mockDb._store["users/biz_sync_1"];
       expect(saved.subscriptionType).toBe("business");
-      expect(saved.memberId).toBe("BUS-00042");
-      expect(saved.memberSequence).toBe(42);
+      expect(saved.memberId).toBe("B-10001");
+      expect(saved.memberSequence).toBe(10001);
+      expect(saved.originalMemberId).toBe("B-10001");
       expect(saved.deviceId).toBe("ZGV2aWNlX2hhc2hfMTIz");
       expect(saved.ipAddress).toBe("198.51.100.10");
       expect(saved.category).toBe("Portfolio Landlord");
@@ -158,9 +161,9 @@ describe("Task 9 — Onboarding Flow Polish & Server/Client Sync", () => {
       expect(saved.subcategories).toEqual([]);
     });
 
-    it("derives fallback memberId and sets subscriptionType=null for Homeowner & Tradesperson", async () => {
+    it("allocates sequential T-10001 memberId, syncs it to public_profiles, and sets subscriptionType=null for Tradesperson", async () => {
       const mockDb = createMockFirestore();
-      await executeBootstrapProfileCommand(
+      const result = await executeBootstrapProfileCommand(
         mockDb,
         { uid: "trader_sync_99", email: "solo@example.com" },
         {
@@ -173,13 +176,15 @@ describe("Task 9 — Onboarding Flow Polish & Server/Client Sync", () => {
       );
 
       const saved = mockDb._store["users/trader_sync_99"];
+      expect(result.memberId).toBe("T-10001");
       expect(saved.subscriptionType).toBeNull();
-      expect(saved.memberId).toBe("AT-TRADER_S");
-      expect(saved.memberSequence).toBeNull();
+      expect(saved.memberId).toBe("T-10001");
+      expect(saved.memberSequence).toBe(10001);
       expect(saved.deviceId).toBeNull();
 
       const pub = mockDb._store["public_profiles/trader_sync_99"];
       expect(pub).toBeDefined();
+      expect(pub.memberId).toBe("T-10001");
       expect(pub.primaryTrade).toBe("Electrical");
       expect(pub.categories).toEqual(["Electrical"]);
     });
@@ -271,10 +276,8 @@ describe("Task 9 — Onboarding Flow Polish & Server/Client Sync", () => {
       }
     });
 
-    it("gates client-side platform_counters generateMemberId behind isAuthorizedAdmin so non-admin signups do not hit PERMISSION_DENIED", () => {
-      expect(onboardingSource).toMatch(
-        /if\s*\(isAuthorizedAdmin\)\s*\{[\s\S]{0,180}generateMemberId\(/
-      );
+    it("delegates profile memberId generation strictly to server bootstrap so client signups never touch admin-only platform_counters", () => {
+      expect(onboardingSource).not.toContain("generateMemberId(");
       expect(onboardingSource).not.toMatch(
         /const\s*\{\s*memberId,\s*memberSequence\s*\}\s*=\s*await\s+generateMemberId\(/
       );

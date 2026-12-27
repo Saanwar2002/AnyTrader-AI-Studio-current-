@@ -320,7 +320,8 @@ describe("Phase C14 — Bio, Professional Badges, Offerings, Portfolio & Cross-C
       expect(findTrades).toContain("searchCardBadgeChips");
 
       const profileCode = fs.readFileSync(path.join(ROOT, "src/components/Profile.tsx"), "utf8");
-      expect(profileCode).toContain("delete finalData.badges;");
+      expect(profileCode).toContain("sanitizeSelectableProfessionalBadges");
+      expect(profileCode).not.toMatch(/finalData\.badges\s*=/);
       expect(profileCode).not.toContain("placehold.co/600x400?text=Portfolio+Item");
 
       const quoteComparison = fs.readFileSync(path.join(ROOT, "src/components/QuoteComparisonModal.tsx"), "utf8");

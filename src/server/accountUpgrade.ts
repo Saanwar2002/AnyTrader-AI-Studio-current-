@@ -9,6 +9,7 @@ import {
   getRequiredCertificationsForTrades,
 } from "../lib/traderCompliance.ts";
 import { CURRENT_TERMS_VERSION } from "../constants/termsAndPrivacy.ts";
+import { computeUpgradedProfileId } from "./unifiedIdEngine.ts";
 
 /**
  * Normalizes UK & international phone strings to digits-only canonical form
@@ -89,6 +90,8 @@ export interface UpgradeToTraderResult {
   success: boolean;
   uid: string;
   role: "tradesperson";
+  memberId: string;
+  memberSequence: number | null;
   verificationStatus: "provisional" | "pending" | "unverified";
   requiresAdminVerification: boolean;
   duplicatePhoneFingerprintDetected: boolean;
@@ -190,13 +193,29 @@ export async function executeUpgradeHomeownerToTraderCommand(
       throw new ForbiddenError("Suspended or disabled accounts cannot upgrade to tradesperson.");
     }
 
-    if (existingRole === "tradesperson" || existingRole === "contractor") {
+    const existingCapabilitiesRaw: string[] = Array.isArray(existingUser.capabilities)
+      ? existingUser.capabilities.map((c: unknown) => String(c).trim().toLowerCase()).filter(Boolean)
+      : [];
+
+    if (
+      existingRole === "tradesperson" ||
+      existingRole === "contractor" ||
+      existingUser.isTradesperson === true ||
+      existingCapabilitiesRaw.includes("tradesperson") ||
+      existingCapabilitiesRaw.includes("contractor")
+    ) {
       throw new ConflictError("Your account already has an active Tradesperson profile.");
     }
 
-    if (existingRole !== "homeowner" && existingRole !== "customer") {
+    const isEligibleHomeowner = existingRole === "homeowner" || existingRole === "customer";
+    const isEligibleDriver =
+      existingRole === "fleet_driver" ||
+      existingRole === "driver" ||
+      existingRole === "taxi_driver";
+
+    if (!isEligibleHomeowner && !isEligibleDriver) {
       throw new ForbiddenError(
-        "Self-service Tradesperson activation is currently available for Homeowner accounts only."
+        "Self-service Tradesperson activation is currently available for Homeowner and Driver accounts only."
       );
     }
 
@@ -258,10 +277,19 @@ export async function executeUpgradeHomeownerToTraderCommand(
         ? "pending"
         : "provisional";
 
-    const existingCapabilities: string[] = Array.isArray(existingUser.capabilities)
-      ? existingUser.capabilities.map((c: unknown) => String(c).trim().toLowerCase()).filter(Boolean)
-      : [];
-    const nextCapabilities = Array.from(new Set([...existingCapabilities, "homeowner", "tradesperson"]));
+    const wasDriver =
+      isEligibleDriver ||
+      existingUser.isDriver === true ||
+      existingCapabilitiesRaw.includes("fleet_driver") ||
+      existingCapabilitiesRaw.includes("driver");
+    const nextCapabilities = Array.from(
+      new Set([
+        ...existingCapabilitiesRaw,
+        "homeowner",
+        "tradesperson",
+        ...(wasDriver ? ["fleet_driver"] : []),
+      ])
+    );
 
     const existingPublic =
       (typeof publicSnap?.exists === "function" ? publicSnap.exists() : Boolean(publicSnap?.exists))
@@ -276,11 +304,23 @@ export async function executeUpgradeHomeownerToTraderCommand(
       confirmsInsuranceAndHealthSafety: true,
     };
 
+    const upgradedMember = computeUpgradedProfileId({
+      uid: caller.uid,
+      existingUser,
+      newRole: "tradesperson",
+      newAccountType: "service_provider",
+    });
+
     const userUpdate: Record<string, any> = {
       role: "tradesperson",
       accountType: "service_provider",
       isTradesperson: true,
+      ...(wasDriver ? { isDriver: true } : {}),
       capabilities: nextCapabilities,
+      memberId: upgradedMember.memberId,
+      originalMemberId: upgradedMember.originalMemberId,
+      previousMemberIds: upgradedMember.previousMemberIds,
+      ...(upgradedMember.memberSequence !== null ? { memberSequence: upgradedMember.memberSequence } : {}),
       name: input.displayName,
       displayName: input.displayName,
       phone: input.phone,
@@ -334,6 +374,7 @@ export async function executeUpgradeHomeownerToTraderCommand(
       ...existingPublic,
       uid: caller.uid,
       id: caller.uid,
+      memberId: upgradedMember.memberId,
       name: input.displayName,
       displayName: input.displayName,
       bio: input.bio,
@@ -407,6 +448,8 @@ export async function executeUpgradeHomeownerToTraderCommand(
       success: true,
       uid: caller.uid,
       role: "tradesperson",
+      memberId: upgradedMember.memberId,
+      memberSequence: upgradedMember.memberSequence,
       verificationStatus: finalVerificationStatus,
       requiresAdminVerification,
       duplicatePhoneFingerprintDetected,

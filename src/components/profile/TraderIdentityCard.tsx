@@ -12,6 +12,7 @@ import {
   resolveTraderCardBadges,
 } from "@/src/lib/profileOfferingsAndBadges";
 import { cn } from "@/src/lib/utils";
+import { resolveRoleContextualMemberId } from "@/src/lib/unifiedProfileId";
 
 interface TraderIdentityCardProps {
   profile: any;
@@ -35,6 +36,10 @@ export const TraderIdentityCard: React.FC<TraderIdentityCardProps> = ({
   const responseRate = getCanonicalResponseRate(profile);
   const trustScore = getCanonicalTrustScore(profile);
   const memberSinceYear = getMemberSinceYear(profile.createdAt);
+  const traderMemberId = resolveRoleContextualMemberId(
+    profile,
+    profile?.role === "business" ? "business" : "tradesperson"
+  );
 
   return (
     <div className="bg-white rounded-[2rem] border border-black shadow-md bg-gradient-to-b from-white to-slate-50/50 overflow-hidden p-5 sm:p-7 relative">
@@ -94,9 +99,14 @@ export const TraderIdentityCard: React.FC<TraderIdentityCardProps> = ({
 
         {/* Location & Member Since */}
         <div className="flex flex-wrap items-center justify-center gap-2 text-xs font-bold text-black mb-4">
-          <span className="px-2.5 py-0.5 bg-slate-100 rounded-full border border-black text-black text-[11px] font-black">
-            Professional Tradesperson
+          <span className="px-2.5 py-0.5 bg-slate-100 rounded-lg border border-black text-black text-[11px] font-black">
+            {profile?.role === "business" ? "Business Provider" : "Professional Tradesperson"}
           </span>
+          {traderMemberId && (
+            <span className="px-2.5 py-0.5 bg-slate-50 rounded-lg border border-black text-black text-[11px] font-mono font-black">
+              ID: {traderMemberId}
+            </span>
+          )}
           <span className="text-black">•</span>
           <span className="flex items-center gap-1 text-black font-bold">
             <MapPin className="w-3.5 h-3.5 text-black" />

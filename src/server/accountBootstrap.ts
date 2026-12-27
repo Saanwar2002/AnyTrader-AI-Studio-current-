@@ -10,6 +10,13 @@ import {
 import { CURRENT_TERMS_VERSION } from "../constants/termsAndPrivacy.ts";
 import { computePhoneFingerprintHash } from "./accountUpgrade.ts";
 import { isIncompleteBusinessTeamStubProfile } from "../lib/invitationOnboarding.ts";
+import {
+  MEMBER_ID_COUNTER_DOC,
+  MEMBER_ID_START_SEQUENCE,
+  allocateUnifiedProfileIdFromHandle,
+  formatFallbackProfileId,
+  readCounterInTx,
+} from "./unifiedIdEngine.ts";
 
 function extractOutwardPostcode(rawPostcode?: string | null): string {
   const cleaned = String(rawPostcode || "").trim().toUpperCase().replace(/\s+/g, "");
@@ -120,7 +127,14 @@ export async function executeBootstrapProfileCommand(
   caller: { uid: string; email?: string | null; firebase?: any },
   rawInput: unknown,
   clientIp?: string
-): Promise<{ success: boolean; uid: string }> {
+): Promise<{
+  success: boolean;
+  uid: string;
+  memberId?: string;
+  memberSequence?: number | null;
+  fallbackToClient?: boolean;
+  profileData?: Record<string, any>;
+}> {
   if (!firestoreDb) {
     throw new BadRequestError("Database not initialized on server");
   }
@@ -154,8 +168,10 @@ export async function executeBootstrapProfileCommand(
 
   // Server-authoritative subscriptionType derived strictly from role (never client-supplied)
   const subscriptionType = input.role === "business" ? "business" : null;
-  const resolvedMemberId = input.memberId || `AT-${caller.uid.slice(0, 8).toUpperCase()}`;
-  const resolvedMemberSequence = typeof input.memberSequence === "number" ? input.memberSequence : null;
+  // Never trust client-supplied memberId / memberSequence (prevents spoofing T-001 or role prefix mismatch).
+  // Authoritative sequential ID is allocated inside the Firestore transaction below via platform_counters/member_id.
+  let resolvedMemberId = formatFallbackProfileId(caller.uid, input.role, canonicalAccountType);
+  let resolvedMemberSequence: number | null = null;
 
   // AT-REF-02: Server-authoritative referral & affiliate attribution lookup.
   // Never trust arbitrary client-supplied referrerUid; resolve and verify against active DB records.
@@ -350,6 +366,14 @@ export async function executeBootstrapProfileCommand(
         throw new ConflictError("Profile already exists.");
       }
 
+      // Read atomic profile ID counter in the transaction read phase (before any writes)
+      const memberCounterHandle = await readCounterInTx(
+        transaction,
+        firestoreDb,
+        MEMBER_ID_COUNTER_DOC,
+        MEMBER_ID_START_SEQUENCE
+      );
+
       let finalVerificationStatus: "provisional" | "pending" | "unverified" = baseVerificationStatus;
       let requiresAdminVerification = certInfo.hasRegulatedCategory;
       let duplicatePhoneFingerprintDetected = false;
@@ -471,6 +495,21 @@ export async function executeBootstrapProfileCommand(
         }
       }
 
+      const allocatedId = allocateUnifiedProfileIdFromHandle({
+        tx: transaction,
+        counterHandle: memberCounterHandle,
+        uid: caller.uid,
+        role: input.role,
+        accountType: canonicalAccountType,
+        nowIso,
+      });
+      resolvedMemberId = allocatedId.memberId;
+      resolvedMemberSequence = allocatedId.memberSequence;
+      userProfileData.memberId = allocatedId.memberId;
+      userProfileData.memberSequence = allocatedId.memberSequence;
+      userProfileData.originalMemberId = allocatedId.originalMemberId;
+      userProfileData.previousMemberIds = allocatedId.previousMemberIds;
+
       transaction.set(userRef, userProfileData, { merge: true });
 
       // Slice 1 P0 #6: Server-authoritative affiliate referral attribution increment
@@ -496,6 +535,7 @@ export async function executeBootstrapProfileCommand(
           {
             uid: caller.uid,
             id: caller.uid,
+            memberId: allocatedId.memberId,
             name: input.name,
             displayName: input.name,
             role: input.role,
@@ -531,7 +571,12 @@ export async function executeBootstrapProfileCommand(
       }
     });
 
-    return { success: true, uid: caller.uid };
+    return {
+      success: true,
+      uid: caller.uid,
+      memberId: resolvedMemberId,
+      memberSequence: resolvedMemberSequence,
+    } as any;
   } catch (err: any) {
     if (err instanceof ConflictError || err instanceof BadRequestError) {
       throw err;

@@ -33,6 +33,7 @@ import { normalizeQuoteScope } from "../lib/marketplaceContracts.ts";
 import { dispatchAuthoritativeFcmPush } from "./notificationEngine.ts";
 import { enqueueWhatsAppFallback } from "./whatsappNotificationEngine.ts";
 import { syncCourierJobLifecycleToBomOrder } from "./bomSettlementEngine.ts";
+import { resolveRoleContextualMemberId } from "./unifiedIdEngine.ts";
 
 const INHERITED_SERVER_OWNED_KEYS = new Set(SERVER_OWNED_PROTECTED_KEYS);
 INHERITED_SERVER_OWNED_KEYS.delete("amount");
@@ -76,6 +77,9 @@ export const QUOTE_MUTATION_PROTECTED_KEYS = new Set([
   "isVerified",
   "verified",
   "verifiedBadges",
+  "unifiedJobId",
+  "traderMemberId",
+  "homeownerMemberId",
   "exclusiveSlotsUsedToday",
   "exclusiveCooldownUntil",
   "lastExclusiveQuoteDate",
@@ -949,12 +953,21 @@ export async function executeQuoteCommand(
           id: resultingQuoteId,
           jobId,
           jobNo: jobData.jobNo ?? null,
+          unifiedJobId: jobData.unifiedJobId ?? jobData.jobNo ?? null,
           jobTitle: jobData.title ?? null,
           jobCategory: jobData.category ?? null,
           tradespersonId: identity.uid,
           traderId: identity.uid,
           proId: identity.uid,
+          traderMemberId: resolveRoleContextualMemberId(
+            quotingTraderData,
+            quotingTraderData?.role === "business" ? "business" : "tradesperson"
+          ),
           homeownerId,
+          homeownerMemberId:
+            typeof jobData.homeownerMemberId === "string" && jobData.homeownerMemberId.trim()
+              ? jobData.homeownerMemberId.trim()
+              : null,
           amount: numAmount,
           totalAmount: numAmount,
           platformFee,
@@ -1697,11 +1710,19 @@ export async function executeQuoteCommand(
         }
 
         // 10. Atomic Write: Update Job Record (AT-CJ-SEC-START-01: keep plaintext PIN out of trader-readable job doc)
+        const resolvedAcceptedTraderMemberId =
+          resolveRoleContextualMemberId(
+            quotingTraderData,
+            quotingTraderData?.role === "business" ? "business" : "tradesperson"
+          ) ||
+          (typeof existingQuoteData?.traderMemberId === "string" && existingQuoteData.traderMemberId.trim()) ||
+          null;
         transaction.update(jobRef, {
           status: "accepted",
           acceptedQuoteId: quoteId,
           acceptedTradespersonId: quotingTrader,
           acceptedTraderId: quotingTrader,
+          acceptedTraderMemberId: resolvedAcceptedTraderMemberId,
           tradespersonId: quotingTrader,
           agreedAmount: numAmount,
           originalAgreedAmount: numAmount,
@@ -1716,6 +1737,7 @@ export async function executeQuoteCommand(
         const arrivalPinRef = db.collection("job_arrival_pins").doc(jobId);
         transaction.set(arrivalPinRef, {
           jobId,
+          unifiedJobId: jobData.unifiedJobId ?? jobData.jobNo ?? null,
           homeownerId,
           verificationPin: pin,
           createdAt: nowIso,

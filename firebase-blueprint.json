@@ -1246,6 +1246,25 @@
         "createdAt"
       ]
     },
+    "AdminAccount": {
+      "title": "AdminAccount",
+      "description": "Server-authoritative admin staff authorization record with portal isolation, granular permissions, and regional hub tag.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "role": { "type": "string", "enum": ["admin", "super_admin", "ecosystem_manager"] },
+        "adminTier": { "type": "string", "enum": ["support_readonly", "financial_operator", "super_admin"] },
+        "isSuperAdmin": { "type": "boolean" },
+        "allowedPortals": { "type": "array", "items": { "type": "string" } },
+        "assignedLocation": { "type": "string", "maxLength": 80 },
+        "permissions": { "type": "array", "items": { "type": "string" } },
+        "grantedBy": { "type": "string" },
+        "grantedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "adminTier", "allowedPortals", "permissions"]
+    },
     "Invitation": {
       "title": "Invitation",
       "description": "An invitation for a new staff member or admin.",
@@ -1259,7 +1278,22 @@
           "format": "email"
         },
         "role": {
-          "type": "string"
+          "type": "string",
+          "enum": ["admin", "ecosystem_manager"]
+        },
+        "adminTier": {
+          "type": "string",
+          "enum": ["support_readonly", "financial_operator", "super_admin"]
+        },
+        "allowedPortals": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "assignedLocation": {
+          "type": "string",
+          "maxLength": 80
         },
         "permissions": {
           "type": "array",
@@ -1272,7 +1306,8 @@
           "enum": [
             "pending",
             "accepted",
-            "expired"
+            "expired",
+            "delivery_failed"
           ]
         },
         "invitedBy": {
@@ -4283,6 +4318,10 @@
     "/audit_logs/{logId}": {
       "schema": "AuditLog",
       "description": "Administrative audit logs."
+    },
+    "/admins/{adminId}": {
+      "schema": "AdminAccount",
+      "description": "Server-authoritative admin and ecosystem manager staff access scopes."
     },
     "/invitations/{invitationId}": {
       "schema": "Invitation",

@@ -87,18 +87,33 @@ describe("Phase 1 Remediation — Auth, Onboarding, Roles, Suspended Gate & Glob
   });
 
   describe("P1-03: Onboarding Client Fallback Firestore Rules Compliance (Create vs Update)", () => {
-    const rulesLines = readSource("firestore.rules").split("\n");
+    const rulesText = readSource("firestore.rules");
 
-    const extractQuotedKeys = (startLine: number, endLine: number) =>
-      new Set(
-        [...rulesLines.slice(startLine - 1, endLine).join("\n").matchAll(/'([a-zA-Z0-9_]+)'/g)].map(
-          (m) => m[1]
-        )
-      );
+    const extractQuotedKeysFromText = (snippet: string) =>
+      new Set([...snippet.matchAll(/'([a-zA-Z0-9_]+)'/g)].map((m) => m[1]));
 
-    // Users create (lines 421-447) and update (lines 522-554)
-    const usersCreateAllowed = extractQuotedKeys(421, 448);
-    const usersUpdateAllowed = extractQuotedKeys(522, 555);
+    const extractArrayAfter = (section: string, anchorRegex: RegExp): Set<string> => {
+      const m = section.match(anchorRegex);
+      if (!m || m.index === undefined) return new Set();
+      const bracketStart = section.indexOf("[", m.index);
+      const bracketEnd = section.indexOf("]", bracketStart);
+      if (bracketStart === -1 || bracketEnd === -1) return new Set();
+      return extractQuotedKeysFromText(section.slice(bracketStart, bracketEnd + 1));
+    };
+
+    const ppStart = rulesText.indexOf("match /public_profiles/{userId}");
+    const usersStart = rulesText.indexOf("match /users/{userId}");
+    const nextMatchAfterUsers = rulesText.indexOf("\n    match /", usersStart + 30);
+    const ppBlock = rulesText.slice(ppStart, usersStart);
+    const usersBlock = rulesText.slice(usersStart, nextMatchAfterUsers > usersStart ? nextMatchAfterUsers : usersStart + 9000);
+
+    const ppCreateBlock = ppBlock.slice(ppBlock.indexOf("allow create:"), ppBlock.indexOf("allow update:"));
+    const ppUpdateBlock = ppBlock.slice(ppBlock.indexOf("allow update:"));
+    const usersCreateBlock = usersBlock.slice(usersBlock.indexOf("allow create:"), usersBlock.indexOf("allow update:"));
+    const usersUpdateBlock = usersBlock.slice(usersBlock.indexOf("allow update:"));
+
+    const usersCreateAllowed = extractArrayAfter(usersCreateBlock, /request\.resource\.data\.keys\(\)\.hasOnly\(/);
+    const usersUpdateAllowed = extractArrayAfter(usersUpdateBlock, /request\.resource\.data\.diff\(resource\.data\)\.affectedKeys\(\)\.hasOnly\(/);
     [
       "verificationDocs",
       "verificationStatus",
@@ -108,10 +123,9 @@ describe("Phase 1 Remediation — Auth, Onboarding, Roles, Suspended Gate & Glob
       "videoVerificationStatus",
     ].forEach((k) => usersUpdateAllowed.delete(k));
 
-    // Public profiles create (lines 294-310) and update (lines 337-359 minus 360-370)
-    const ppCreateAllowed = extractQuotedKeys(294, 311);
-    const ppUpdateAllowed = extractQuotedKeys(337, 360);
-    for (const denied of extractQuotedKeys(360, 371)) {
+    const ppCreateAllowed = extractArrayAfter(ppCreateBlock, /request\.resource\.data\.keys\(\)\.hasOnly\(/);
+    const ppUpdateAllowed = extractArrayAfter(ppUpdateBlock, /request\.resource\.data\.keys\(\)\.hasOnly\(/);
+    for (const denied of extractArrayAfter(ppUpdateBlock, /!request\.resource\.data\.diff\(resource\.data\)\.affectedKeys\(\)\.hasAny\(/)) {
       ppUpdateAllowed.delete(denied);
     }
 

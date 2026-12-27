@@ -43,6 +43,10 @@ import {
 } from "../lib/rideAccountGuards.ts";
 import { computeLiveDemandZonesAndSurge } from "./anyrollerTerminalSync.ts";
 import {
+  allocateUnifiedJobIdStandalone,
+  resolveRoleContextualMemberId,
+} from "./unifiedIdEngine.ts";
+import {
   DEFAULT_MAX_DAILY_DRIVER_HOURS as SHARED_DEFAULT_MAX_DAILY_DRIVER_HOURS,
   estimateRealisticDurationFloorMinutes,
   estimateRoadAdjustedPickupEtaMins,
@@ -2720,6 +2724,11 @@ export async function executeCreateRideBookingCommand(params: {
 }): Promise<{
   success: true;
   rideId: string;
+  jobNo: string;
+  rideNo: string;
+  unifiedJobId: string;
+  jobSequence: number;
+  jobPlatform: "anyroller";
   status: string;
   fareEstimate: number;
   baseCalc: number;
@@ -2851,10 +2860,19 @@ export async function executeCreateRideBookingCommand(params: {
       ? phoneDigits.slice(-4)
       : Math.floor(1000 + Math.random() * 9000).toString();
 
+  const allocatedRide = await allocateUnifiedJobIdStandalone(db, "anyroller");
+  const passengerMemberId = resolveRoleContextualMemberId(userData, "homeowner");
+
   const rideRef = db.collection("ride_requests").doc();
   const rideDoc = {
+    jobNo: allocatedRide.jobNo,
+    rideNo: allocatedRide.jobNo,
+    unifiedJobId: allocatedRide.unifiedJobId,
+    jobSequence: allocatedRide.jobSequence,
+    jobPlatform: allocatedRide.jobPlatform,
     riderId: caller.uid,
     passengerId: caller.uid,
+    passengerMemberId,
     passengerName: String(userData.firstName || userData.name || body.passengerName || "Passenger").slice(0, 80),
     passengerPhone: String(userData.phone || userData.phoneNumber || body.passengerPhone || "").slice(0, 32),
     pickup,
@@ -2909,6 +2927,11 @@ export async function executeCreateRideBookingCommand(params: {
   return {
     success: true,
     rideId: rideRef.id,
+    jobNo: allocatedRide.jobNo,
+    rideNo: allocatedRide.jobNo,
+    unifiedJobId: allocatedRide.unifiedJobId,
+    jobSequence: allocatedRide.jobSequence ?? 0,
+    jobPlatform: "anyroller" as const,
     status: "pending",
     fareEstimate,
     baseCalc,

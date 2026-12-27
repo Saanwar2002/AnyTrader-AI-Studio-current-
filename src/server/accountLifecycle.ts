@@ -19,6 +19,11 @@ import {
   getEffectiveDocumentStatus,
   isDocumentExpired,
 } from "../lib/verificationComplianceHelpers.ts";
+import {
+  FOUNDING_TRADER_COUNTER_DOC,
+  applyFoundingTraderIdFromHandle,
+  readCounterInTx,
+} from "./unifiedIdEngine.ts";
 
 export function buildSanitizedPublicProfileProjection(uid: string, userData: Record<string, any>): Record<string, any> | null {
   if (!uid || !userData) return null;
@@ -32,6 +37,7 @@ export function buildSanitizedPublicProfileProjection(uid: string, userData: Rec
 
   const rawProjection = {
     uid,
+    memberId: typeof userData.memberId === "string" && userData.memberId.trim() ? userData.memberId.trim() : undefined,
     name: userData.businessName || userData.name || userData.displayName || "Verified Tradesperson",
     businessName: userData.businessName || undefined,
     role: userData.role || "tradesperson",
@@ -240,16 +246,20 @@ export async function suspendOrDeleteAccount(options: SuspendAccountOptions): Pr
   }
 
   const targetUserRef = db.collection("users").doc(targetUid);
-  const targetUserSnap = await docExistsAndData(targetUserRef);
+  const targetAdminRef = db.collection("admins").doc(targetUid);
+  const [targetUserSnap, targetAdminSnap] = await Promise.all([
+    docExistsAndData(targetUserRef),
+    docExistsAndData(targetAdminRef),
+  ]);
 
-  if (mode === "delete" && targetUserSnap.exists) {
-    const targetRole = String(targetUserSnap.data.role || "").toLowerCase();
-    if (targetRole === "admin" || targetRole === "ecosystem_manager") {
-      throw new ForbiddenError("Staff administrator accounts cannot be deleted directly.");
+  if (mode === "delete") {
+    const targetRole = String(targetUserSnap.data.role || targetAdminSnap.data.role || "").toLowerCase();
+    if (targetAdminSnap.exists || targetRole === "admin" || targetRole === "ecosystem_manager") {
+      throw new ForbiddenError("Staff administrator accounts cannot be deleted directly. Revoke staff access instead.");
     }
   }
 
-  if (mode === "suspend" && !targetUserSnap.exists) {
+  if (mode === "suspend" && !targetUserSnap.exists && !targetAdminSnap.exists) {
     throw new NotFoundError(`User account '${targetUid}' was not found.`);
   }
 
@@ -308,6 +318,7 @@ export async function suspendOrDeleteAccount(options: SuspendAccountOptions): Pr
   // 3. Execute atomic Firestore transaction for user state, public profile retraction, ads pause, & job safety freeze
   await db.runTransaction(async (tx: any) => {
     const freshUserSnap = await tx.get(targetUserRef);
+    const freshAdminSnap = await tx.get(targetAdminRef);
     const publicProfileRef = db.collection("public_profiles").doc(targetUid);
     const freshPublicSnap = await tx.get(publicProfileRef);
 
@@ -353,6 +364,23 @@ export async function suspendOrDeleteAccount(options: SuspendAccountOptions): Pr
           updatedAt: nowIso,
         });
       }
+    }
+
+    const freshAdminExists = typeof freshAdminSnap?.exists === "function" ? freshAdminSnap.exists() : Boolean(freshAdminSnap?.exists);
+    if (mode === "suspend" && freshAdminExists) {
+      tx.set(
+        targetAdminRef,
+        {
+          isDisabled: true,
+          isSuspended: true,
+          status: "suspended",
+          suspendedAt: nowIso,
+          suspendedReason: reason,
+          suspendedBy: adminUid,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
     }
 
     const freshPublicExists = typeof freshPublicSnap?.exists === "function" ? freshPublicSnap.exists() : Boolean(freshPublicSnap?.exists);
@@ -514,8 +542,12 @@ export async function reinstateSuspendedAccount(options: ReinstateAccountOptions
   }
 
   const userRef = db.collection("users").doc(targetUid);
-  const userSnap = await docExistsAndData(userRef);
-  if (!userSnap.exists) {
+  const adminRef = db.collection("admins").doc(targetUid);
+  const [userSnap, adminSnap] = await Promise.all([
+    docExistsAndData(userRef),
+    docExistsAndData(adminRef),
+  ]);
+  if (!userSnap.exists && !adminSnap.exists) {
     throw new NotFoundError(`User account '${targetUid}' was not found.`);
   }
   const userData = userSnap.data;
@@ -540,22 +572,44 @@ export async function reinstateSuspendedAccount(options: ReinstateAccountOptions
 
   await db.runTransaction(async (tx: any) => {
     const freshSnap = await tx.get(userRef);
+    const freshAdminSnap = await tx.get(adminRef);
     const freshExists = typeof freshSnap?.exists === "function" ? freshSnap.exists() : Boolean(freshSnap?.exists);
-    if (!freshExists) {
+    const freshAdminExists = typeof freshAdminSnap?.exists === "function" ? freshAdminSnap.exists() : Boolean(freshAdminSnap?.exists);
+    if (!freshExists && !freshAdminExists) {
       throw new NotFoundError(`User account '${targetUid}' was not found.`);
     }
-    const freshData = (typeof freshSnap.data === "function" ? freshSnap.data() : freshSnap.data) || {};
+    const freshData = freshExists
+      ? ((typeof freshSnap.data === "function" ? freshSnap.data() : freshSnap.data) || {})
+      : {};
 
-    tx.update(userRef, {
-      isDisabled: false,
-      isSuspended: false,
-      disabled: false,
-      status: "active",
-      reinstatedAt: nowIso,
-      reinstatedBy: adminUid,
-      reinstateReason: reason,
-      updatedAt: nowIso,
-    });
+    if (freshExists) {
+      tx.update(userRef, {
+        isDisabled: false,
+        isSuspended: false,
+        disabled: false,
+        status: "active",
+        reinstatedAt: nowIso,
+        reinstatedBy: adminUid,
+        reinstateReason: reason,
+        updatedAt: nowIso,
+      });
+    }
+
+    if (freshAdminExists) {
+      tx.set(
+        adminRef,
+        {
+          isDisabled: false,
+          isSuspended: false,
+          status: "active",
+          reinstatedAt: nowIso,
+          reinstatedBy: adminUid,
+          reinstateReason: reason,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+    }
 
     const isTrader =
       freshData.role === "tradesperson" ||
@@ -642,6 +696,7 @@ export async function verifyTraderAccountWithProjection(options: VerifyTraderAcc
   referrerUid: string | null;
   referralBoostUntil: string | null;
   referralBoostDays: number | null;
+  foundingMemberId?: string | null;
 }> {
   const { db, adminUid, adminEmail, targetUid, verificationStatus, reason } = options;
   if (!db) throw new BadRequestError("Database service unavailable");
@@ -665,6 +720,7 @@ export async function verifyTraderAccountWithProjection(options: VerifyTraderAcc
   let grantedBoostUntil: string | null = null;
   let grantedBoostDays: number | null = null;
   let verifiedTraderDisplayName = "Your referred tradesperson";
+  let assignedFoundingMemberId: string | null = null;
 
   await db.runTransaction(async (tx: any) => {
     const [userSnap, publicSnap] = await Promise.all([tx.get(userRef), tx.get(publicRef)]);
@@ -719,6 +775,11 @@ export async function verifyTraderAccountWithProjection(options: VerifyTraderAcc
       referrerPublicSnap = refPubSnap;
     }
 
+    const shouldCheckFoundingCounter = isApproved && isTradeAccount && userData.isFoundingMember !== true;
+    const foundingHandle = shouldCheckFoundingCounter
+      ? await readCounterInTx(tx, db, FOUNDING_TRADER_COUNTER_DOC, 1)
+      : null;
+
     const userUpdate: Record<string, any> = {
       verificationStatus,
       isVerified: isApproved,
@@ -729,6 +790,19 @@ export async function verifyTraderAccountWithProjection(options: VerifyTraderAcc
       verificationRevokedAt: !isApproved ? nowIso : null,
       updatedAt: nowIso,
     };
+
+    if (foundingHandle) {
+      const foundingOutcome = applyFoundingTraderIdFromHandle({
+        tx,
+        foundingHandle,
+        existingUser: userData,
+        nowIso,
+      });
+      if (foundingOutcome.assigned && foundingOutcome.memberId) {
+        Object.assign(userUpdate, foundingOutcome.userPatch);
+        assignedFoundingMemberId = foundingOutcome.memberId;
+      }
+    }
 
     const referrerExists = Boolean(
       referrerSnap && (typeof referrerSnap.exists === "function" ? referrerSnap.exists() : referrerSnap.exists)
@@ -838,7 +912,7 @@ export async function verifyTraderAccountWithProjection(options: VerifyTraderAcc
       action: isApproved ? "verify_trader" : "revoke_trader_verification",
       targetId: targetUid,
       targetType: "user",
-      details: `Updated verificationStatus to '${verificationStatus}' (isVerified=${isApproved}, publicProfileSynced=${publicProfileSynced}, publicProfileRetracted=${publicProfileRetracted}, referralRewardGranted=${referralRewardGranted}).${reason ? ` Reason: ${reason}` : ""}`,
+      details: `Updated verificationStatus to '${verificationStatus}' (isVerified=${isApproved}, publicProfileSynced=${publicProfileSynced}, publicProfileRetracted=${publicProfileRetracted}, referralRewardGranted=${referralRewardGranted}${assignedFoundingMemberId ? `, foundingMemberId=${assignedFoundingMemberId}` : ""}).${reason ? ` Reason: ${reason}` : ""}`,
       adminId: adminUid,
       adminEmail: adminEmail || null,
       timestamp: nowIso,
@@ -858,6 +932,7 @@ export async function verifyTraderAccountWithProjection(options: VerifyTraderAcc
     referrerUid: grantedReferrerUid,
     referralBoostUntil: grantedBoostUntil,
     referralBoostDays: grantedBoostDays,
+    foundingMemberId: assignedFoundingMemberId,
   };
 }
 

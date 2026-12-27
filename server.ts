@@ -16,6 +16,16 @@ import { claimStripeEventLease, markStripeEventCompleted, markStripeEventFailed 
 import { generateFinancialReconciliationReport, executeReconciliationOperatorAction } from "./src/server/reconciliationReport.ts";
 import { suspendOrDeleteAccount, reinstateSuspendedAccount, verifyTraderAccountWithProjection, reviewTraderVerificationDocument, saveTraderDocumentAiAnalysis } from "./src/server/accountLifecycle.ts";
 import {
+  FOUNDING_TRADER_COUNTER_DOC,
+  applyFoundingTraderIdFromHandle,
+  buildFoundingRevocationPatch,
+  readCounterInTx,
+} from "./src/server/unifiedIdEngine.ts";
+import {
+  lookupAdminEntities,
+  getAdminEntityTree,
+} from "./src/server/adminEntityTree.ts";
+import {
   assertAiBudgetAvailable,
   recordAiSpendIncrement,
   invalidateAiBudgetCache,
@@ -212,7 +222,9 @@ import {
 import { assertCanReadJobIntelligence } from "./src/server/intelligence/jobIntelligenceAccess.ts";
 import {
   resolveAdminCapabilityTier,
+  resolveAdminActorContext,
   assertAdminCapability,
+  assertAdminScope,
   createDualControlApprovalRequest,
   reviewDualControlApprovalRequest,
   consumeDualControlApproval,
@@ -223,7 +235,9 @@ import {
   DUAL_CONTROL_THRESHOLD_GBP,
   type AdminCapabilityTier,
   type AdminActor,
+  type AdminScopeRequirement,
 } from "./src/server/adminGovernance.ts";
+import { buildCompactAdminClaims } from "./src/lib/adminRbacPolicy.ts";
 import {
   executeAdminResolveDisputeCommand,
   executeAdminVideoVerificationCommand,
@@ -451,6 +465,8 @@ import { dispatchTransactionalEmail } from "./src/server/emailTransport.ts";
 import {
   createAndDispatchStaffInvitation,
   acceptStaffInvitationToken,
+  updateStaffAdminAccessCommand,
+  revokeStaffAdminAccessCommand,
   StaffInvitationError,
 } from "./src/server/staffInvitations.ts";
 import {
@@ -1746,17 +1762,20 @@ async function verifyTokenSafely(token: string) {
 export async function checkIsAdmin(user: any): Promise<boolean> {
   if (!user || !user.uid) return false;
 
-  // 1. Primary check: Firebase Custom User Claims (server-minted only)
-  if (user.admin === true || user.isAdmin === true) {
-    return true;
-  }
-
-  // 2. Secondary check: Server-authoritative admins collection
+  // Check Firestore admins/{uid} suspension state whenever database is available
+  let adminDocData: Record<string, any> | null = null;
   if (db) {
     try {
       const adminDoc = await db.collection("admins").doc(user.uid).get();
       if (adminDoc.exists) {
-        return true;
+        adminDocData = adminDoc.data() || {};
+        if (
+          adminDocData.isDisabled === true ||
+          adminDocData.isSuspended === true ||
+          String(adminDocData.status || "").trim().toLowerCase() === "suspended"
+        ) {
+          return false;
+        }
       }
     } catch (dbErr: any) {
       const msg = dbErr?.message || String(dbErr);
@@ -1771,6 +1790,46 @@ export async function checkIsAdmin(user: any): Promise<boolean> {
     }
   }
 
+  // 1. Primary check: Firebase Custom User Claims (server-minted only)
+  if (user.admin === true || user.isAdmin === true) {
+    return true;
+  }
+
+  // 2. Secondary check: Server-authoritative admins collection (strictly excluding ecosystem_manager)
+  if (adminDocData) {
+    if (String(adminDocData.role || "").trim().toLowerCase() === "ecosystem_manager") {
+      return false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+export async function checkIsEcosystemManager(user: any): Promise<boolean> {
+  if (!user || !user.uid) return false;
+  let adminDocData: Record<string, any> | null = null;
+  if (db) {
+    try {
+      const adminDoc = await db.collection("admins").doc(user.uid).get();
+      if (adminDoc.exists) {
+        adminDocData = adminDoc.data() || {};
+        if (
+          adminDocData.isDisabled === true ||
+          adminDocData.isSuspended === true ||
+          String(adminDocData.status || "").trim().toLowerCase() === "suspended"
+        ) {
+          return false;
+        }
+      }
+    } catch {
+      // Fall through fail-closed
+    }
+  }
+  if (user.ecosystemManager === true) return true;
+  if (adminDocData && String(adminDocData.role || "").trim().toLowerCase() === "ecosystem_manager") {
+    return true;
+  }
   return false;
 }
 
@@ -1788,6 +1847,47 @@ const requireAuth = async (req: express.Request, res: express.Response, next: ex
     console.error("Token err:", error); return res.status(401).json({ error: "Unauthorized: invalid or revoked token" });
   }
 };
+
+async function hydrateAdminActorOnRequest(req: express.Request, decodedToken: any): Promise<AdminActor> {
+  let userDocData: Record<string, any> | null = null;
+  let adminDocData: Record<string, any> | null = null;
+  if (db && decodedToken?.uid) {
+    try {
+      const [userSnap, adminSnap] = await Promise.all([
+        db.collection("users").doc(decodedToken.uid).get(),
+        db.collection("admins").doc(decodedToken.uid).get(),
+      ]);
+      if (userSnap.exists) userDocData = userSnap.data() || null;
+      if (adminSnap.exists) adminDocData = adminSnap.data() || null;
+    } catch {
+      // Non-blocking fallback to token claims
+    }
+  }
+  const resolved = resolveAdminActorContext(decodedToken, userDocData, adminDocData);
+  const isSuspendedActor = Boolean(
+    adminDocData?.isDisabled === true ||
+      adminDocData?.isSuspended === true ||
+      String(adminDocData?.status || "").trim().toLowerCase() === "suspended" ||
+      userDocData?.isDisabled === true ||
+      userDocData?.isSuspended === true ||
+      String(userDocData?.status || "").trim().toLowerCase() === "suspended"
+  );
+  const actor: AdminActor = {
+    uid: decodedToken.uid,
+    email: decodedToken.email || userDocData?.email || "",
+    tier: resolved.tier,
+    allowedPortals: resolved.allowedPortals,
+    permissions: resolved.permissions,
+    hasUnrestrictedPermissions: resolved.hasUnrestrictedPermissions,
+    isSuperAdmin: resolved.isSuperAdmin,
+    isEcosystemManagerOnly: resolved.isEcosystemManagerOnly,
+    assignedLocation: resolved.assignedLocation,
+  };
+  (req as any).adminTier = resolved.tier;
+  (req as any).adminActor = actor;
+  (req as any).adminActorSuspended = isSuspendedActor;
+  return actor;
+}
 
 const requireAdmin = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
   let decodedToken = (req as any).user;
@@ -1812,45 +1912,35 @@ const requireAdmin = async (req: express.Request, res: express.Response, next: e
       return res.status(403).json({ error: "Forbidden: requires admin privileges" });
     }
 
-    // AT-ADMIN-AUTH-01: Resolve explicit admin capability tier (support_readonly | financial_operator | super_admin)
-    let userDocData: Record<string, any> | null = null;
-    let adminDocData: Record<string, any> | null = null;
-    if (db && decodedToken?.uid) {
-      try {
-        const [userSnap, adminSnap] = await Promise.all([
-          db.collection("users").doc(decodedToken.uid).get(),
-          db.collection("admins").doc(decodedToken.uid).get(),
-        ]);
-        if (userSnap.exists) {
-          userDocData = userSnap.data() || null;
-        }
-        if (adminSnap.exists) {
-          adminDocData = adminSnap.data() || null;
-        }
-      } catch {
-        // Non-blocking fallback to token claims
-      }
+    const actor = await hydrateAdminActorOnRequest(req, decodedToken);
+    if ((req as any).adminActorSuspended) {
+      return res.status(403).json({ error: "Forbidden: administrator account is suspended" });
     }
-    const adminTier = resolveAdminCapabilityTier(decodedToken, userDocData, adminDocData);
-    (req as any).adminTier = adminTier;
-    (req as any).adminActor = {
-      uid: decodedToken.uid,
-      email: decodedToken.email || userDocData?.email || "",
-      tier: adminTier,
-    } as AdminActor;
 
-    // Auto-migrate verified admin by applying custom claim (including explicit adminTier) if missing or drifted
-    if (decodedToken.admin !== true || decodedToken.isAdmin !== true || decodedToken.adminTier !== adminTier) {
+    // Auto-migrate verified admin by applying compact claims (tier + allowedPortals) if missing or drifted
+    const currentPortals = Array.isArray(decodedToken.allowedPortals)
+      ? decodedToken.allowedPortals.join(",")
+      : "";
+    const desiredPortals = (actor.allowedPortals || []).join(",");
+    if (
+      decodedToken.admin !== true ||
+      decodedToken.isAdmin !== true ||
+      decodedToken.adminTier !== actor.tier ||
+      currentPortals !== desiredPortals
+    ) {
       try {
         const userRecord = await admin.auth().getUser(decodedToken.uid);
         const currentClaims = userRecord.customClaims || {};
+        const compact = buildCompactAdminClaims({
+          role: actor.isSuperAdmin ? "super_admin" : "admin",
+          tier: actor.tier,
+          allowedPortals: actor.allowedPortals || ["anytrader", "anyroller", "ecosystem"],
+        });
         await admin.auth().setCustomUserClaims(decodedToken.uid, {
           ...currentClaims,
-          admin: true,
-          isAdmin: true,
-          adminTier,
+          ...compact,
         });
-      } catch (claimErr) {
+      } catch {
         // Non-blocking if identity toolkit is disabled
       }
     }
@@ -1859,6 +1949,41 @@ const requireAdmin = async (req: express.Request, res: express.Response, next: e
   } catch (error) {
     console.error("Admin check err:", error);
     return res.status(500).json({ error: "Internal server error during admin validation" });
+  }
+};
+
+const requireEcosystemAccess = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  let decodedToken = (req as any).user;
+  if (!decodedToken) {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ error: "Unauthorized: missing token" });
+    }
+    const token = authHeader.split("Bearer ")[1];
+    try {
+      decodedToken = await verifyTokenSafely(token);
+      (req as any).user = decodedToken;
+    } catch {
+      return res.status(401).json({ error: "Unauthorized: invalid or revoked token" });
+    }
+  }
+
+  try {
+    const [isAdmin, isEco] = await Promise.all([
+      checkIsAdmin(decodedToken),
+      checkIsEcosystemManager(decodedToken),
+    ]);
+    if (!isAdmin && !isEco) {
+      return res.status(403).json({ error: "Forbidden: requires ecosystem portal authorization" });
+    }
+    const actor = await hydrateAdminActorOnRequest(req, decodedToken);
+    assertAdminScope(actor, {
+      portal: "ecosystem",
+      actionLabel: "accessing Ecosystem portal",
+    });
+    next();
+  } catch (err: any) {
+    sendHttpError(res, err, req);
   }
 };
 
@@ -1871,6 +1996,22 @@ const requireAdminTier = (requiredTier: AdminCapabilityTier, actionLabel?: strin
         tier: (req as any).adminTier || "support_readonly",
       };
       assertAdminCapability(actor, requiredTier, actionLabel);
+      next();
+    } catch (err: any) {
+      sendHttpError(res, err, req);
+    }
+  };
+};
+
+const requireAdminScope = (requirement: AdminScopeRequirement) => {
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    try {
+      const actor: AdminActor = (req as any).adminActor || {
+        uid: (req as any).user?.uid,
+        email: (req as any).user?.email,
+        tier: (req as any).adminTier || "support_readonly",
+      };
+      assertAdminScope(actor, requirement);
       next();
     } catch (err: any) {
       sendHttpError(res, err, req);
@@ -4483,7 +4624,7 @@ async function startServerInternal() {
       res.json({ url: session.url });
     } catch (error: any) {
       console.error("Stripe Setup Error:", error);
-      res.status(500).json({ error: error.message || "Failed to create setup session" });
+      return sendHttpError(res, error, req);
     }
   });
 
@@ -5139,7 +5280,7 @@ async function startServerInternal() {
   });
 
   // Admin Moderation Endpoint for Advertisements (Approve / Reject)
-  app.post("/api/ads/:id/moderate", requireAdmin, requireAdminTier("financial_operator", "moderating advertisements"), async (req, res) => {
+  app.post("/api/ads/:id/moderate", requireAdmin, requireAdminTier("financial_operator", "moderating advertisements"), requireAdminScope({ portal: "anytrader", permissions: ["manage_adverts"], actionLabel: "moderating advertisements" }), async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const { id } = req.params;
@@ -6163,7 +6304,7 @@ async function startServerInternal() {
           viewerUid = null;
         }
       }
-      const rawIp = String(req.headers["x-forwarded-for"] || req.ip || "unknown").split(",")[0].trim();
+      const rawIp = normalizeIpForRateLimiting(req.ip || req.socket.remoteAddress);
       const rawUa = String(req.headers["user-agent"] || "unknown").slice(0, 120);
       const viewerFingerprint = crypto.createHash("sha256").update(`${rawIp}|${rawUa}`).digest("hex").slice(0, 24);
       const result = await trackSponsoredAdEventCommand({
@@ -6676,7 +6817,13 @@ async function startServerInternal() {
   });
 
   // Server-Authoritative Admin Account Suspension / Reactivation (Immediate lock + pre-pickup cleanup + safe in-progress grace)
-  app.post("/api/admin/users/:uid/suspension", requireAppCheck, requireAuth, requireAdmin, async (req, res) => {
+  app.post(
+    "/api/admin/users/:uid/suspension",
+    requireAppCheck,
+    requireAuth,
+    requireAdmin,
+    requireAdminScope({ portal: "anyroller", minTier: "financial_operator", permissions: ["manage_drivers", "manage_users"], actionLabel: "suspending AnyRoller accounts" }),
+    async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -6696,7 +6843,13 @@ async function startServerInternal() {
   });
 
   // Server-Authoritative Admin Manual Ride Dispatch
-  app.post("/api/admin/rides/:rideId/manual-dispatch", requireAppCheck, requireAuth, requireAdmin, async (req, res) => {
+  app.post(
+    "/api/admin/rides/:rideId/manual-dispatch",
+    requireAppCheck,
+    requireAuth,
+    requireAdmin,
+    requireAdminScope({ portal: "anyroller", minTier: "financial_operator", permissions: ["manage_rides"], actionLabel: "manually dispatching rides" }),
+    async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -6715,7 +6868,12 @@ async function startServerInternal() {
   });
 
   // Server-Authoritative Role-Filtered Admin AnyRoller Roster API (eliminates 100-user mixed truncation)
-  app.get("/api/admin/anyroller/users", requireAuth, requireAdmin, async (req, res) => {
+  app.get(
+    "/api/admin/anyroller/users",
+    requireAuth,
+    requireAdmin,
+    requireAdminScope({ portal: "anyroller", actionLabel: "listing AnyRoller users" }),
+    async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database backend unavailable" });
       const caller = (req as any).user;
@@ -6742,6 +6900,7 @@ async function startServerInternal() {
     requireAuth,
     requireAdmin,
     requireAdminTier("super_admin", "deleting AnyRoller user accounts"),
+    requireAdminScope({ portal: "anyroller", minTier: "super_admin", actionLabel: "deleting AnyRoller user accounts" }),
     async (req, res) => {
       try {
         if (!db) return res.status(503).json({ error: "Database backend unavailable" });
@@ -7092,6 +7251,7 @@ async function startServerInternal() {
     "/api/admin/rides/:rideId/refund",
     requireAdmin,
     requireAdminTier("financial_operator", "issuing taxi ride refunds"),
+    requireAdminScope({ portal: "anyroller", permissions: ["manage_payouts", "manage_rides"], actionLabel: "issuing taxi ride refunds" }),
     paymentLimiter,
     async (req, res) => {
     try {
@@ -7212,6 +7372,7 @@ async function startServerInternal() {
     "/api/admin/driver-documents/review",
     requireAdmin,
     requireAdminTier("financial_operator", "reviewing driver compliance documents"),
+    requireAdminScope({ portal: "anyroller", permissions: ["manage_drivers"], actionLabel: "reviewing driver compliance documents" }),
     generalLimiter,
     async (req, res) => {
       try {
@@ -8031,7 +8192,7 @@ async function startServerInternal() {
   });
 
   // AT-ACCOUNT-03: Atomic Admin Trader Verification & Public Discovery Sync
-  app.post("/api/admin/traders/:uid/verify", requireAdmin, requireAdminTier("financial_operator", "verifying trader accounts"), async (req, res) => {
+  app.post("/api/admin/traders/:uid/verify", requireAdmin, requireAdminTier("financial_operator", "verifying trader accounts"), requireAdminScope({ portal: "anytrader", permissions: ["manage_users"], actionLabel: "verifying trader accounts" }), async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const targetUid = String(req.params.uid || "").trim();
@@ -8053,7 +8214,12 @@ async function startServerInternal() {
   });
 
   // AT-ACCOUNT-04: Atomic Admin Verification Document Review & Public Discovery Sync
-  app.post("/api/admin/traders/:uid/documents/review", requireAdmin, requireAdminTier("financial_operator", "reviewing trader verification documents"), async (req, res) => {
+  app.post(
+    "/api/admin/traders/:uid/documents/review",
+    requireAdmin,
+    requireAdminTier("financial_operator", "reviewing trader verification documents"),
+    requireAdminScope({ portal: "anytrader", permissions: ["manage_users"], actionLabel: "reviewing trader verification documents" }),
+    async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const targetUid = String(req.params.uid || "").trim();
@@ -8080,6 +8246,7 @@ async function startServerInternal() {
     "/api/admin/traders/:uid/documents/ai-analysis",
     requireAdmin,
     requireAdminTier("financial_operator", "saving AI KYC document analysis"),
+    requireAdminScope({ portal: "anytrader", permissions: ["manage_users"], actionLabel: "saving AI KYC document analysis" }),
     async (req, res) => {
       try {
         if (!db) return res.status(503).json({ error: "Database service unavailable" });
@@ -8107,6 +8274,7 @@ async function startServerInternal() {
     "/api/admin/disputes/:jobId/resolve",
     requireAdmin,
     requireAdminTier("financial_operator", "resolving disputes"),
+    requireAdminScope({ portal: "anytrader", permissions: ["manage_disputes"], actionLabel: "resolving disputes" }),
     async (req, res) => {
       try {
         if (!db) return res.status(503).json({ error: "Database service unavailable" });
@@ -8130,7 +8298,12 @@ async function startServerInternal() {
   );
 
   // AT-ADMIN-VIDEO-KYC-01: Authoritative Admin Video Credential Verification Review
-  app.post("/api/admin/traders/:uid/video-verification", requireAdmin, requireAdminTier("financial_operator", "reviewing trader video credentials"), async (req, res) => {
+  app.post(
+    "/api/admin/traders/:uid/video-verification",
+    requireAdmin,
+    requireAdminTier("financial_operator", "reviewing trader video credentials"),
+    requireAdminScope({ portal: "anytrader", permissions: ["manage_users"], actionLabel: "reviewing trader video credentials" }),
+    async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const targetUid = String(req.params.uid || "").trim();
@@ -8155,6 +8328,7 @@ async function startServerInternal() {
     "/api/admin/traders/:uid/provisional-override",
     requireAdmin,
     requireAdminTier("super_admin", "overriding provisional trader status"),
+    requireAdminScope({ portal: "anytrader", minTier: "super_admin", actionLabel: "overriding provisional trader status" }),
     async (req, res) => {
       try {
         if (!db) return res.status(503).json({ error: "Database service unavailable" });
@@ -8178,7 +8352,7 @@ async function startServerInternal() {
   );
 
   // AT-ADMIN-REVIEW-01: Authoritative Review Moderation & Atomic Rating Recalculation
-  app.post("/api/admin/reviews/:reviewId/moderate", requireAdmin, requireAdminTier("financial_operator", "moderating reviews"), async (req, res) => {
+  app.post("/api/admin/reviews/:reviewId/moderate", requireAdmin, requireAdminTier("financial_operator", "moderating reviews"), requireAdminScope({ portal: "anytrader", permissions: ["manage_jobs", "manage_support"], actionLabel: "moderating reviews" }), async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const reviewId = String(req.params.reviewId || "").trim();
@@ -8500,7 +8674,12 @@ async function startServerInternal() {
   });
 
   // Manual Driver Payouts Trigger (Admin: financial_operator+ with audit context & optional dual-control gate)
-  app.post("/api/admin/trigger-payouts", requireAdmin, requireAdminTier("financial_operator", "triggering driver payouts"), async (req, res) => {
+  app.post(
+    "/api/admin/trigger-payouts",
+    requireAdmin,
+    requireAdminTier("financial_operator", "triggering driver payouts"),
+    requireAdminScope({ portal: "anyroller", permissions: ["manage_payouts"], actionLabel: "triggering driver payouts" }),
+    async (req, res) => {
     try {
       const actor: AdminActor = (req as any).adminActor;
       const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "Manual admin driver payout batch";
@@ -9260,12 +9439,7 @@ async function startServerInternal() {
           fallbackToClient: true,
         });
       }
-      const forwarded = req.headers["x-forwarded-for"];
-      const clientIp = Array.isArray(forwarded)
-        ? forwarded[0]
-        : typeof forwarded === "string"
-        ? forwarded.split(",")[0].trim()
-        : req.ip || "unknown";
+      const clientIp = normalizeIpForRateLimiting(req.ip || req.socket.remoteAddress);
       const result = await executeAcceptTermsCommand({
         db,
         caller,
@@ -10192,6 +10366,7 @@ async function startServerInternal() {
     "/api/admin/bom/settlement-config",
     requireAdmin,
     requireAdminTier("financial_operator", "updating BOM settlement policy"),
+    requireAdminScope({ portal: "anytrader", permissions: ["manage_supply_network", "manage_billing"], actionLabel: "updating BOM settlement policy" }),
     generalLimiter,
     async (req, res) => {
       try {
@@ -10421,6 +10596,7 @@ async function startServerInternal() {
     "/api/admin/merchants",
     requireAdmin,
     requireAdminTier("financial_operator", "creating or updating partner merchants"),
+    requireAdminScope({ portal: "anytrader", permissions: ["manage_supply_network"], actionLabel: "creating or updating partner merchants" }),
     generalLimiter,
     async (req, res) => {
       try {
@@ -10447,6 +10623,7 @@ async function startServerInternal() {
     "/api/admin/merchants/:merchantId/status",
     requireAdmin,
     requireAdminTier("financial_operator", "updating partner merchant status"),
+    requireAdminScope({ portal: "anytrader", permissions: ["manage_supply_network"], actionLabel: "updating partner merchant status" }),
     generalLimiter,
     async (req, res) => {
       try {
@@ -10949,7 +11126,7 @@ async function startServerInternal() {
       });
     } catch (error: any) {
       console.error("Job Limit Check Error:", error);
-      res.status(500).json({ error: error.message || "Failed to check job limit" });
+      return sendHttpError(res, error, req);
     }
   });
 
@@ -11151,7 +11328,7 @@ async function startServerInternal() {
       res.json({ allowed: count < limitValue, count, limit: limitValue, tier: normalizedTier, isJobExclusive });
     } catch (error: any) {
       console.error("Quote Limit Check Error:", error);
-      res.status(500).json({ error: error.message || "Failed to check quote limit" });
+      return sendHttpError(res, error, req);
     }
   });
 
@@ -11755,7 +11932,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       const stats = geminiServer.getSemanticCacheTelemetry();
       res.json(stats);
     } catch (e: any) {
-      res.status(500).json({ error: e.message || "Failed to retrieve cache stats" });
+      return sendHttpError(res, e, req);
     }
   });
 
@@ -11764,7 +11941,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       geminiServer.clearSemanticCache();
       res.json({ success: true, message: "Semantic cache successfully purged" });
     } catch (e: any) {
-      res.status(500).json({ error: e.message || "Failed to clear cache" });
+      return sendHttpError(res, e, req);
     }
   });
 
@@ -11776,7 +11953,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       res.json(syncResult);
     } catch (e: any) {
       console.error("Failed to sync category registry to Gemini server layer:", e);
-      res.status(500).json({ error: e.message || "Failed to sync categories" });
+      return sendHttpError(res, e, req);
     }
   });
 
@@ -11969,7 +12146,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       res.json({ success: true, id: docRef.id });
     } catch (error: any) {
       console.error("Error writing audit log:", error);
-      res.status(500).json({ error: error.message });
+      return sendHttpError(res, error, req);
     }
   });
 
@@ -12104,18 +12281,21 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       });
     } catch (error: any) {
       console.error("Error in /api/admin/send-email-alert:", error);
-      res.status(500).json({ success: false, delivered: false, error: error.message || "Failed to dispatch email alert" });
+      return res.status(500).json({ success: false, delivered: false, error: "Failed to dispatch email alert" });
     }
   });
 
-  // Durable Staff Invitations (Expiring SHA-256 Token + Real Email Dispatch)
-  app.post("/api/admin/invitations", requireAdmin, requireAdminTier("super_admin", "inviting admin staff"), async (req, res) => {
+  // Durable Staff Invitations (Expiring SHA-256 Token + Portal Scope + Regional Hub + Real Email Dispatch)
+  app.post("/api/admin/invitations", requireAdmin, requireAdminTier("super_admin", "inviting admin staff"), requireAdminScope({ minTier: "super_admin", permissions: ["manage_team"], actionLabel: "inviting admin staff" }), async (req, res) => {
     try {
       const caller = (req as any).user || {};
       const result = await createAndDispatchStaffInvitation({
         db,
         email: req.body?.email,
         permissions: req.body?.permissions,
+        allowedPortals: req.body?.allowedPortals,
+        assignedLocation: req.body?.assignedLocation,
+        role: req.body?.role,
         invitedByUid: caller.uid,
         invitedByEmail: caller.email,
         appOrigin: getAuthoritativeAppUrl(),
@@ -12126,7 +12306,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
           action: "send_invitation",
           targetId: result.invitationId,
           targetType: "invitation",
-          details: `Staff invitation for ${result.email} (${result.status} / ${result.deliveryStatus})`,
+          details: `Staff invitation for ${result.email} (${result.status} / ${result.deliveryStatus}, portals: ${result.allowedPortals.join(",")}${result.assignedLocation ? `, hub: ${result.assignedLocation}` : ""})`,
           adminId: caller.uid,
           adminEmail: caller.email || null,
           timestamp: admin.firestore.FieldValue.serverTimestamp(),
@@ -12146,6 +12326,61 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       sendHttpError(res, err, req);
     }
   });
+
+  // Live Super Admin Staff Portal Scope, Granular Permissions & Regional Location Hub Editor
+  app.patch(
+    "/api/admin/staff/:uid/access",
+    requireAdmin,
+    requireAdminTier("super_admin", "updating admin staff access scope"),
+    requireAdminScope({ minTier: "super_admin", permissions: ["manage_team"], actionLabel: "updating admin staff access scope" }),
+    async (req, res) => {
+      try {
+        const caller = (req as any).user || {};
+        const result = await updateStaffAdminAccessCommand({
+          db,
+          targetUid: String(req.params.uid || "").trim(),
+          actorUid: caller.uid,
+          actorEmail: caller.email,
+          permissions: req.body?.permissions,
+          allowedPortals: req.body?.allowedPortals,
+          assignedLocation: req.body?.assignedLocation,
+          role: req.body?.role,
+        });
+        res.json(result);
+      } catch (err: any) {
+        if (err instanceof StaffInvitationError) {
+          return res.status(err.statusCode).json({ success: false, error: err.message });
+        }
+        sendHttpError(res, err, req);
+      }
+    }
+  );
+
+  // Permanently revoke administrative privileges for a staff member (removes admins/{uid}, clears claims, revokes tokens)
+  app.delete(
+    "/api/admin/staff/:uid/access",
+    requireAdmin,
+    requireAdminTier("super_admin", "revoking admin staff access"),
+    requireAdminScope({ minTier: "super_admin", permissions: ["manage_team"], actionLabel: "revoking admin staff access" }),
+    async (req, res) => {
+      try {
+        const caller = (req as any).user || {};
+        const result = await revokeStaffAdminAccessCommand({
+          db,
+          targetUid: String(req.params.uid || "").trim(),
+          actorUid: caller.uid,
+          actorEmail: caller.email,
+          reason: typeof req.body?.reason === "string" ? req.body.reason : undefined,
+        });
+        res.json(result);
+      } catch (err: any) {
+        if (err instanceof StaffInvitationError) {
+          return res.status(err.statusCode).json({ success: false, error: err.message });
+        }
+        sendHttpError(res, err, req);
+      }
+    }
+  );
 
   app.delete("/api/admin/invitations/:invitationId", requireAdmin, requireAdminTier("super_admin", "cancelling staff invitations"), async (req, res) => {
     try {
@@ -12188,27 +12423,16 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         token: req.body?.token,
         callerUid: caller.uid,
         callerEmail: caller.email,
+        callerName: typeof caller.name === "string" ? caller.name : undefined,
         emailVerified: caller.email_verified === true,
       });
-
-      try {
-        const userRecord = await admin.auth().getUser(caller.uid);
-        await admin.auth().setCustomUserClaims(caller.uid, {
-          ...(userRecord.customClaims || {}),
-          admin: true,
-          isAdmin: true,
-          adminTier: accepted.adminTier,
-        });
-      } catch {
-        // Non-blocking if Identity Toolkit unavailable in local tests
-      }
 
       if (db) {
         await db.collection("admin_audit_logs").add({
           action: "accept_invitation",
           targetId: accepted.invitationId,
           targetType: "invitation",
-          details: `Staff invitation accepted by ${caller.email} (tier: ${accepted.adminTier})`,
+          details: `Staff invitation accepted by ${caller.email} (${accepted.memberId}, role: ${accepted.role}, tier: ${accepted.adminTier}, portals: ${accepted.allowedPortals.join(",")})`,
           adminId: caller.uid,
           adminEmail: caller.email || null,
           timestamp: admin.firestore.FieldValue.serverTimestamp(),
@@ -12926,7 +13150,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
           canonicalJob = "bot_auto_training";
           outcome = await runWithSchedulerLease("bot_auto_training", 180000, async () => {
             botAutoTrainingEngine.setFirestoreDb(db);
-            return botAutoTrainingEngine.runAutoTrainingCycle("cron_http", false);
+            return botAutoTrainingEngine.runAutoTrainingCycle("scheduled_cron", false);
           });
           break;
         case "refresh-quick-fill-pills":
@@ -13075,7 +13299,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
   });
 
   // AT-ADMIN-CTRL-01, AT-ACCOUNT-01, AT-VER-09: Unified Account Suspension, Deletion & Reinstatement
-  app.post("/api/admin/users/:userId/suspend", requireAdmin, requireAdminTier("financial_operator", "suspending user accounts"), async (req, res) => {
+  app.post("/api/admin/users/:userId/suspend", requireAdmin, requireAdminTier("financial_operator", "suspending user accounts"), requireAdminScope({ portal: "anytrader", permissions: ["manage_users"], actionLabel: "suspending user accounts" }), async (req, res) => {
     try {
       const caller = (req as any).user;
       const result = await suspendOrDeleteAccount({
@@ -13093,7 +13317,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
     }
   });
 
-  app.post("/api/admin/users/:userId/reinstate", requireAdmin, requireAdminTier("financial_operator", "reinstating user accounts"), async (req, res) => {
+  app.post("/api/admin/users/:userId/reinstate", requireAdmin, requireAdminTier("financial_operator", "reinstating user accounts"), requireAdminScope({ portal: "anytrader", permissions: ["manage_users"], actionLabel: "reinstating user accounts" }), async (req, res) => {
     try {
       const caller = (req as any).user;
       const result = await reinstateSuspendedAccount({
@@ -13127,11 +13351,11 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       sendHttpError(res, err, req);
     }
   };
-  app.delete("/api/admin/users/:userId", requireAdmin, requireAdminTier("super_admin", "deleting user accounts"), handleAdminDeleteUser);
-  app.post("/api/admin/users/:userId/delete", requireAdmin, requireAdminTier("super_admin", "deleting user accounts"), handleAdminDeleteUser);
+  app.delete("/api/admin/users/:userId", requireAdmin, requireAdminTier("super_admin", "deleting user accounts"), requireAdminScope({ portal: "anytrader", minTier: "super_admin", actionLabel: "deleting user accounts" }), handleAdminDeleteUser);
+  app.post("/api/admin/users/:userId/delete", requireAdmin, requireAdminTier("super_admin", "deleting user accounts"), requireAdminScope({ portal: "anytrader", minTier: "super_admin", actionLabel: "deleting user accounts" }), handleAdminDeleteUser);
 
   // Server-Authoritative User Tier, Founding Member & Recommended Categories Update (syncs users + public_profiles + audit)
-  app.post("/api/admin/users/:userId/attributes", requireAdmin, requireAdminTier("financial_operator", "updating user attributes"), async (req, res) => {
+  app.post("/api/admin/users/:userId/attributes", requireAdmin, requireAdminTier("financial_operator", "updating user attributes"), requireAdminScope({ portal: "anytrader", permissions: ["manage_users"], actionLabel: "updating user attributes" }), async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const targetUid = String(req.params.userId || "").trim();
@@ -13139,29 +13363,23 @@ Limit your response to just the text of the tip. Do not use quotes.`;
       const caller = (req as any).user || {};
       const { tierId, isFoundingMember, recommendedCategories, reason } = req.body || {};
 
-      const userRef = db.collection("users").doc(targetUid);
-      const userSnap = await userRef.get();
-      if (!userSnap.exists) {
-        throw new NotFoundError("Target user not found.");
-      }
-
       const nowIso = new Date().toISOString();
-      const userPatch: Record<string, any> = { updatedAt: nowIso };
-      const publicPatch: Record<string, any> = { updatedAt: nowIso };
+      const baseUserPatch: Record<string, any> = { updatedAt: nowIso };
+      const basePublicPatch: Record<string, any> = { updatedAt: nowIso };
       const changes: string[] = [];
 
       if (tierId !== undefined) {
         const cleanTier = String(tierId || "").trim().slice(0, 64);
         if (!cleanTier) throw new BadRequestError("Valid tierId string is required.");
-        userPatch.tierId = cleanTier;
-        userPatch.tier = cleanTier;
-        publicPatch.tierId = cleanTier;
-        publicPatch.tier = cleanTier;
+        baseUserPatch.tierId = cleanTier;
+        baseUserPatch.tier = cleanTier;
+        basePublicPatch.tierId = cleanTier;
+        basePublicPatch.tier = cleanTier;
         changes.push(`tierId=${cleanTier}`);
       }
       if (typeof isFoundingMember === "boolean") {
-        userPatch.isFoundingMember = isFoundingMember;
-        publicPatch.isFoundingMember = isFoundingMember;
+        baseUserPatch.isFoundingMember = isFoundingMember;
+        basePublicPatch.isFoundingMember = isFoundingMember;
         changes.push(`isFoundingMember=${isFoundingMember}`);
       }
       if (recommendedCategories !== undefined) {
@@ -13176,8 +13394,8 @@ Limit your response to just the text of the tip. Do not use quotes.`;
               .slice(0, 20)
           )
         );
-        userPatch.recommendedCategories = cleaned;
-        publicPatch.recommendedCategories = cleaned;
+        baseUserPatch.recommendedCategories = cleaned;
+        basePublicPatch.recommendedCategories = cleaned;
         changes.push(`recommendedCategories(${cleaned.length})`);
       }
 
@@ -13185,14 +13403,48 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         throw new BadRequestError("No supported attributes provided (tierId, isFoundingMember, recommendedCategories).");
       }
 
-      const batch = db.batch();
-      batch.set(userRef, userPatch, { merge: true });
+      const userRef = db.collection("users").doc(targetUid);
       const publicRef = db.collection("public_profiles").doc(targetUid);
-      const publicSnap = await publicRef.get();
-      if (publicSnap.exists) {
-        batch.set(publicRef, publicPatch, { merge: true });
-      }
-      await batch.commit();
+      let finalUserPatch: Record<string, any> = { ...baseUserPatch };
+
+      await db.runTransaction(async (tx: any) => {
+        const [userSnap, publicSnap] = await Promise.all([tx.get(userRef), tx.get(publicRef)]);
+        if (!userSnap.exists) {
+          throw new NotFoundError("Target user not found.");
+        }
+        const existingUser = userSnap.data() || {};
+        const userPatch: Record<string, any> = { ...baseUserPatch };
+        const publicPatch: Record<string, any> = { ...basePublicPatch };
+
+        if (isFoundingMember === true && existingUser.isFoundingMember !== true) {
+          const foundingHandle = await readCounterInTx(tx, db, FOUNDING_TRADER_COUNTER_DOC, 1);
+          const foundingOutcome = applyFoundingTraderIdFromHandle({
+            tx,
+            foundingHandle,
+            existingUser,
+            nowIso,
+          });
+          if (foundingOutcome.assigned && foundingOutcome.memberId) {
+            Object.assign(userPatch, foundingOutcome.userPatch);
+            publicPatch.memberId = foundingOutcome.memberId;
+            changes.push(`memberId=${foundingOutcome.memberId}`);
+          }
+        } else if (isFoundingMember === false && existingUser.isFoundingMember === true) {
+          const revokeOutcome = buildFoundingRevocationPatch({
+            uid: targetUid,
+            existingUser,
+          });
+          Object.assign(userPatch, revokeOutcome.userPatch);
+          Object.assign(publicPatch, revokeOutcome.publicPatch);
+          changes.push(`memberId=${revokeOutcome.restoredMemberId}`);
+        }
+
+        tx.set(userRef, userPatch, { merge: true });
+        if (publicSnap.exists) {
+          tx.set(publicRef, publicPatch, { merge: true });
+        }
+        finalUserPatch = userPatch;
+      });
 
       await db.collection("admin_audit_logs").add({
         action: "update_user_attributes",
@@ -13204,14 +13456,51 @@ Limit your response to just the text of the tip. Do not use quotes.`;
         timestamp: admin.firestore.FieldValue.serverTimestamp(),
       }).catch(() => {});
 
-      res.json({ success: true, userId: targetUid, updated: userPatch });
+      res.json({ success: true, userId: targetUid, updated: finalUserPatch });
+    } catch (err: any) {
+      sendHttpError(res, err, req);
+    }
+  });
+
+  // Server-Authoritative Unified ID Lookup across Profiles (T-/B-/H-/D-/A-), AnyTrader Jobs (AT-), and AnyRoller Rides (AR-)
+  app.get("/api/admin/entity-lookup", requireAdmin, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const q = String(req.query.q || "").trim();
+      if (!q) {
+        throw new BadRequestError("Query parameter 'q' is required.");
+      }
+      const result = await lookupAdminEntities(db, q);
+      res.json(result);
+    } catch (err: any) {
+      sendHttpError(res, err, req);
+    }
+  });
+
+  // Server-Authoritative Full Entity Relationship Tree (Profile / AnyTrader Job / AnyRoller Ride)
+  app.get("/api/admin/entity-tree/:entityType/:entityId", requireAdmin, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const rawType = String(req.params.entityType || "").trim().toLowerCase();
+      if (rawType !== "profile" && rawType !== "job" && rawType !== "ride") {
+        throw new BadRequestError("entityType must be one of: profile, job, ride.");
+      }
+      const entityId = String(req.params.entityId || "").trim();
+      if (!entityId) {
+        throw new BadRequestError("entityId is required.");
+      }
+      const tree = await getAdminEntityTree(db, rawType, entityId);
+      if (!tree) {
+        throw new NotFoundError(`Entity '${entityId}' (${rawType}) was not found.`);
+      }
+      res.json(tree);
     } catch (err: any) {
       sendHttpError(res, err, req);
     }
   });
 
   // Server-Authoritative Admin Job Deletion (blocks deleting funded/assigned/disputed jobs, removes public_job_cards projection)
-  app.delete("/api/admin/jobs/:jobId", requireAdmin, requireAdminTier("financial_operator", "deleting jobs"), async (req, res) => {
+  app.delete("/api/admin/jobs/:jobId", requireAdmin, requireAdminTier("financial_operator", "deleting jobs"), requireAdminScope({ portal: "anytrader", permissions: ["manage_jobs"], actionLabel: "deleting jobs" }), async (req, res) => {
     try {
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
       const jobId = String(req.params.jobId || "").trim();
@@ -14392,7 +14681,7 @@ Limit your response to just the text of the tip. Do not use quotes.`;
   });
 
   // AT-ECOSYSTEM-01: Real aggregated Firestore platform metrics for Ecosystem AI Strategist
-  app.get("/api/admin/ecosystem/stats", requireAdmin, async (req, res) => {
+  app.get("/api/admin/ecosystem/stats", requireEcosystemAccess, async (req, res) => {
     try {
       if (!db) {
         return res.status(503).json({ error: "Service Unavailable: database not initialized." });

@@ -32,7 +32,7 @@ export function GoogleDocsContractModal({
   if (!isOpen || !job) return null;
 
   const jobTitle = job.title || "Trade Service Job";
-  const jobRef = job.id ? `JOB-${job.id.substring(0, 8).toUpperCase()}` : "JOB-REF";
+  const jobRef = job.jobNo || job.unifiedJobId || (job.id ? `AT-${job.id.substring(0, 8).toUpperCase()}` : "AT-REF");
   const amount = quote?.amount || job.estimatedBudget || job.price || 0;
 
   const handleGenerate = async () => {

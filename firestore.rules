@@ -7,16 +7,28 @@ service cloud.firestore {
     function isRegistered() { return isSignedIn() && !isAnonymousAuth(); }
     function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
     function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
-    function isAdmin() { 
+    function hasAdminDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+    function adminDocData() {
+      return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
+    }
+    function isEcosystemManager() {
+      return isSignedIn() && (
+        ('ecosystemManager' in request.auth.token && request.auth.token.ecosystemManager == true) ||
+        (hasAdminDoc() && adminDocData().get('role', '') == 'ecosystem_manager')
+      );
+    }
+    function isAdmin() {
       return isSignedIn() && (
         ('admin' in request.auth.token && request.auth.token.admin == true) ||
         ('isAdmin' in request.auth.token && request.auth.token.isAdmin == true) ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      ); 
+        (hasAdminDoc() && adminDocData().get('role', '') != 'ecosystem_manager')
+      );
     }
     function isReadOnlyAdminDoc() {
-      return exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('adminTier', '') == 'support_readonly';
+      return hasAdminDoc() &&
+        adminDocData().get('adminTier', '') == 'support_readonly';
     }
     function isMutatingAdmin() {
       return isAdmin() &&
@@ -27,9 +39,60 @@ service cloud.firestore {
       return isAdmin() &&
         !(request.auth.token.get('adminTier', '') in ['support_readonly', 'financial_operator']) &&
         !(
-          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('adminTier', '') in ['support_readonly', 'financial_operator']
+          hasAdminDoc() &&
+          adminDocData().get('adminTier', '') in ['support_readonly', 'financial_operator']
         );
+    }
+    function hasTokenPortals() {
+      return ('allowedPortals' in request.auth.token) &&
+        request.auth.token.allowedPortals is list &&
+        request.auth.token.allowedPortals.size() > 0;
+    }
+    function hasDocPortals() {
+      return hasAdminDoc() &&
+        ('allowedPortals' in adminDocData()) &&
+        adminDocData().allowedPortals is list &&
+        adminDocData().allowedPortals.size() > 0;
+    }
+    function hasPortalAccess(portal) {
+      return isSuperAdmin() || (
+        isAdmin() && (
+          (!hasDocPortals() && !hasTokenPortals()) ||
+          (hasDocPortals() && portal in adminDocData().allowedPortals) ||
+          (!hasDocPortals() && hasTokenPortals() && portal in request.auth.token.allowedPortals)
+        )
+      );
+    }
+    function hasRestrictedDocPermissions() {
+      return hasAdminDoc() &&
+        ('permissions' in adminDocData()) &&
+        adminDocData().permissions is list &&
+        adminDocData().permissions.size() > 0;
+    }
+    function hasAdminPermission(perm) {
+      return isSuperAdmin() || (
+        isMutatingAdmin() && (
+          !hasRestrictedDocPermissions() ||
+          perm in adminDocData().permissions
+        )
+      );
+    }
+    function isPortalAdmin(portal) {
+      return isAdmin() && hasPortalAccess(portal);
+    }
+    function isPortalMutatingAdmin(portal, perm) {
+      return isMutatingAdmin() && hasPortalAccess(portal) && hasAdminPermission(perm);
+    }
+    function isEcosystemPortalReader() {
+      return isPortalAdmin('ecosystem') || isEcosystemManager();
+    }
+    function isEcosystemPortalWriter() {
+      return isPortalMutatingAdmin('ecosystem', 'manage_ecosystem') || (
+        isEcosystemManager() && (
+          !hasRestrictedDocPermissions() ||
+          'manage_ecosystem' in adminDocData().permissions
+        )
+      );
     }
 
     function isJobOwner(jobData) {
@@ -128,7 +191,7 @@ service cloud.firestore {
     }
 
     match /admins/{adminId} {
-      allow read: if isAdmin();
+      allow read: if isOwner(adminId) || isAdmin();
       allow write: if isSuperAdmin();
     }
 
@@ -154,6 +217,10 @@ service cloud.firestore {
     }
     match /platform_config/secrets {
       allow read, write: if false;
+    }
+    match /platform_config/rides {
+      allow read: if true;
+      allow write: if isSuperAdmin() || isPortalMutatingAdmin('anyroller', 'manage_rides');
     }
     match /platform_config/{doc} {
       allow read: if doc != 'secrets';
@@ -227,34 +294,34 @@ service cloud.firestore {
     }
     match /platform_categories/{document=**} {
       allow read: if true;
-      allow write: if isMutatingAdmin();
+      allow write: if isPortalMutatingAdmin('anytrader', 'manage_categories');
     }
     match /dynamic_search_synonyms/{synonymId} {
-      allow read: if isSignedIn() || isAdmin();
-      allow write: if isMutatingAdmin();
+      allow read: if isSignedIn() || isPortalAdmin('anytrader');
+      allow write: if isPortalMutatingAdmin('anytrader', 'manage_categories');
     }
     match /unmatched_search_telemetry/{telemetryId} {
-      allow read: if isAdmin();
+      allow read: if isPortalAdmin('anytrader');
       allow create: if isSignedIn() && request.resource.data.query is string && request.resource.data.query.size() <= 200;
-      allow update: if isMutatingAdmin() || (
+      allow update: if isPortalMutatingAdmin('anytrader', 'manage_categories') || (
         isSignedIn() &&
         request.resource.data.query == resource.data.query &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['count', 'lastSearchedAt', 'postcode', 'updatedAt']) &&
         request.resource.data.get('count', 1) == resource.data.get('count', 0) + 1
       );
-      allow delete: if isMutatingAdmin();
+      allow delete: if isPortalMutatingAdmin('anytrader', 'manage_categories');
     }
 
     // --- Advertisements (Private Billing & Campaign Source of Truth — Owner & Admin Only, AT-ADS-11, AT-ADS-13) ---
     match /advertisements/{adId} {
-      allow get, list: if isAdmin() || (
+      allow get, list: if isPortalAdmin('anytrader') || (
         isSignedIn() && (
           resource.data.get('advertiserUid', '') == request.auth.uid ||
           resource.data.get('advertiserId', '') == request.auth.uid
         )
       );
-      allow create: if isMutatingAdmin();
-      allow update: if isMutatingAdmin() || (
+      allow create: if isPortalMutatingAdmin('anytrader', 'manage_adverts');
+      allow update: if isPortalMutatingAdmin('anytrader', 'manage_adverts') || (
         isSignedIn() && (
           // Ad Owner Non-Creative Metadata Updates ONLY while unapproved (creative edits on approved ads must go through /api/ads/:id/edit for re-moderation)
           (resource.data.advertiserUid == request.auth.uid || resource.data.get('advertiserId', '') == request.auth.uid) &&
@@ -672,24 +739,24 @@ service cloud.firestore {
 
     match /ride_requests/{rideId} {
       // Server-authoritative ride creation only via POST /api/rides/create (Admin SDK)
-      allow create: if isAdmin();
+      allow create: if isPortalMutatingAdmin('anyroller', 'manage_rides');
       allow read: if isSignedIn() && (
         resource == null || 
         resource.data.get('passengerId', '') == request.auth.uid || 
         resource.data.get('riderId', '') == request.auth.uid || 
         resource.data.get('driverId', '') == request.auth.uid || 
         resource.data.get('assignedDriverId', '') == request.auth.uid || 
-        isAdmin() || 
+        isPortalAdmin('anyroller') || 
         (isAnyRollerDriver() && resource.data.status in ["pending", "searching", "offered"])
       );
-      allow update: if isAdmin() || (
+      allow update: if isPortalMutatingAdmin('anyroller', 'manage_rides') || (
         isSignedIn() &&
         (resource.data.get('passengerId', '') == request.auth.uid || resource.data.get('riderId', '') == request.auth.uid) &&
         // Passenger direct client updates strictly limited to non-financial UI dismissal/soft-delete flags
         // (All lifecycle, destination, cancellation, tip, and fare mutations flow through /api/rides/*)
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['passengerDeleted', 'stackedDriverDelay'])
       );
-      allow delete: if isAdmin();
+      allow delete: if isPortalMutatingAdmin('anyroller', 'manage_rides');
 
       function isUserBlockedBy(ownerUid, targetUid) {
         return ownerUid != '' && targetUid != '' &&
@@ -875,8 +942,8 @@ service cloud.firestore {
     }
 
     match /driver_status/{driverId} {
-      allow read: if isOwner(driverId) || isAdmin();
-      allow write: if isOwner(driverId) || isAdmin();
+      allow read: if isOwner(driverId) || isPortalAdmin('anyroller');
+      allow write: if isOwner(driverId) || isPortalMutatingAdmin('anyroller', 'manage_drivers');
     }
 
     // --- Notifications (User-scoped read/update; strictly server/admin created to prevent spoofing/spam) ---
@@ -1047,7 +1114,7 @@ service cloud.firestore {
     }
 
     match /driver_metrics/{driverId} {
-      allow read, list: if isSignedIn() && (driverId == request.auth.uid || isAdmin());
+      allow read, list: if isSignedIn() && (driverId == request.auth.uid || isPortalAdmin('anyroller'));
       allow write: if false; // Server-authoritative only via Admin SDK (rideLifecycleCommands & /api/driver/metrics/heartbeat)
     }
 
@@ -1192,21 +1259,21 @@ service cloud.firestore {
     }
 
     match /partners/{partnerId} {
-      allow read: if isSignedIn() && (resource == null || isConsultancyResourceOwner() || isAdmin() || resource.data.get('status', '') == 'active');
-      allow write: if isAdmin();
+      allow read: if isSignedIn() && (resource == null || isConsultancyResourceOwner() || isEcosystemPortalReader() || resource.data.get('status', '') == 'active');
+      allow write: if isEcosystemPortalWriter();
     }
 
-    // AT-LEAD-02: Lock campaign clicks/leads mutations to server-verified attribution endpoints or admins
+    // AT-LEAD-02: Lock campaign clicks/leads mutations to server-verified attribution endpoints or Ecosystem writers
     match /campaigns/{campaignId} {
-      allow read: if isSignedIn() && (resource == null || isConsultancyResourceOwner() || isAdmin() || resource.data.get('status', '') == 'active');
-      allow create, update, delete: if isAdmin();
+      allow read: if isSignedIn() && (resource == null || isConsultancyResourceOwner() || isEcosystemPortalReader() || resource.data.get('status', '') == 'active');
+      allow create, update, delete: if isEcosystemPortalWriter();
     }
 
     // AT-LEAD-02: Lock partner lead creation strictly to server-verified campaign attribution endpoints
     match /leads/{leadId} {
-      allow read: if isAdmin();
+      allow read: if isEcosystemPortalReader();
       allow create: if false;
-      allow update, delete: if isAdmin();
+      allow update, delete: if isEcosystemPortalWriter();
     }
 
     match /admin_alert_rules/{ruleId} {
@@ -1822,10 +1889,12 @@ service cloud.firestore {
       );
       allow create: if isSignedIn() && (
         request.resource.data.get('userId', '') == request.auth.uid || 
-        isAdmin()
+        isPortalMutatingAdmin('anytrader', 'manage_support') ||
+        isPortalMutatingAdmin('anyroller', 'manage_support')
       );
       allow update: if isSignedIn() && (
-        isAdmin() || 
+        isPortalMutatingAdmin('anytrader', 'manage_support') ||
+        isPortalMutatingAdmin('anyroller', 'manage_support') ||
         (
           resource.data.get('userId', '') == request.auth.uid &&
           !request.resource.data.diff(resource.data).affectedKeys().hasAny([
@@ -1833,7 +1902,7 @@ service cloud.firestore {
           ])
         )
       );
-      allow delete: if isAdmin();
+      allow delete: if isSuperAdmin();
     }
     match /bidding_jobs/{jobId} {
       allow get, list: if isSignedIn() && (
@@ -2472,20 +2541,20 @@ service cloud.firestore {
         (
           resource.data.get('reporterId', '') == request.auth.uid ||
           resource.data.get('counterpartyId', '') == request.auth.uid ||
-          isAdmin()
+          isPortalAdmin('anyroller')
         );
       allow list: if isSignedIn() && (
         resource.data.get('reporterId', '') == request.auth.uid ||
-        isAdmin()
+        isPortalAdmin('anyroller')
       );
-      allow create, update, delete: if isAdmin();
+      allow create, update, delete: if isPortalMutatingAdmin('anyroller', 'manage_sos');
     }
 
     // =========================================================================
     // AnyRoller Launch Waitlist (Server-Authoritative Writes via POST /api/anyroller/waitlist)
     // =========================================================================
     match /anyroller_waitlist/{entryId} {
-      allow get, list: if isAdmin();
+      allow get, list: if isPortalAdmin('anyroller');
       allow create, update, delete: if false;
     }
   }

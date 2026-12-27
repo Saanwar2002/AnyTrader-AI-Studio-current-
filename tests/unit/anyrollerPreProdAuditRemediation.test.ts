@@ -403,9 +403,9 @@ describe("AnyRoller Pre-Production Audit Remediation Suite", () => {
     expect(rules).not.toContain("'insuranceExpiry',");
     expect(rules).toContain("!request.resource.data.diff(resource.data).affectedKeys().hasAny(['verificationDocs', 'verificationStatus', 'insuranceExpiry'])");
     expect(rules).toMatch(/match \/driver_reviews\/\{reviewId\}[\s\S]*?allow create: if false;/);
-    expect(rules).toMatch(/match \/ride_requests\/\{rideId\}[\s\S]*?allow create: if isAdmin\(\);/);
+    expect(rules).toMatch(/match \/ride_requests\/\{rideId\}[\s\S]*?allow create: if isPortalMutatingAdmin\('anyroller', 'manage_rides'\);/);
     expect(rules).toContain("affectedKeys().hasOnly(['passengerDeleted', 'stackedDriverDelay'])");
-    expect(rules).toMatch(/match \/driver_status\/\{driverId\}[\s\S]*?allow read: if isOwner\(driverId\) \|\| isAdmin\(\);/);
+    expect(rules).toMatch(/match \/driver_status\/\{driverId\}[\s\S]*?allow read: if isOwner\(driverId\) \|\| isPortalAdmin\('anyroller'\);/);
 
     const syncEngineSrc = fs.readFileSync(path.resolve("src/server/anyrollerTerminalSync.ts"), "utf8");
 

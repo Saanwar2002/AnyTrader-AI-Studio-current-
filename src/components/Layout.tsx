@@ -33,6 +33,7 @@ import {
 } from "@/src/lib/accountRoles";
 import { resolveBookkeepingRoleGroup } from "@/src/lib/bookkeepingCore";
 import { sanitizeNotificationTargetRoute } from "@/src/lib/notificationPreferencesHelpers";
+import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
 
 const getIconComponent = (iconName: string) => {
   const icons: any = { Wrench, Hammer, HardHat, Shield, Zap, Droplets, Paintbrush, Truck, Scissors, Wind, Thermometer, Briefcase, PenTool, Box };
@@ -43,6 +44,7 @@ export default function Layout() {
   const location = useLocation();
   const navigate = useNavigate();
   const { user, profile, isAnonymous, isTradeBotOpen, setIsTradeBotOpen } = useAuth();
+  const adminCaps = useAdminCapabilities();
   const { activeTab, activeSubTab } = useBusinessTab();
   const [unreadCount, setUnreadCount] = useState(0);
   const [unreadTypes, setUnreadTypes] = useState<Set<string>>(new Set());
@@ -444,10 +446,21 @@ export default function Layout() {
 
   const adminNav = [
     { name: "Dashboard", path: "/admin", icon: Shield, isCta: false },
-    { name: "Users", path: "/admin?tab=users", icon: Users, isCta: false },
-    { name: "Jobs", path: "/admin?tab=jobs", icon: Briefcase, isCta: false },
-    { name: "Disputes", path: "/admin?tab=disputes", icon: AlertTriangle, isCta: false },
-    { name: "Ecosystem", path: "/ecosystem", icon: Zap, isCta: false },
+    ...(adminCaps.canAccessPortal("anytrader") && adminCaps.canViewAnyTraderTab("users")
+      ? [{ name: "Users", path: "/admin?tab=users", icon: Users, isCta: false }]
+      : []),
+    ...(adminCaps.canAccessPortal("anytrader") && adminCaps.canViewAnyTraderTab("jobs")
+      ? [{ name: "Jobs", path: "/admin?tab=jobs", icon: Briefcase, isCta: false }]
+      : []),
+    ...(adminCaps.canAccessPortal("anytrader") && adminCaps.canViewAnyTraderTab("disputes")
+      ? [{ name: "Disputes", path: "/admin?tab=disputes", icon: AlertTriangle, isCta: false }]
+      : []),
+    ...(adminCaps.canAccessPortal("anyroller") && !adminCaps.canAccessPortal("anytrader")
+      ? [{ name: "AnyRoller", path: "/admin", icon: Car, isCta: false }]
+      : []),
+    ...(adminCaps.canAccessPortal("ecosystem")
+      ? [{ name: "Ecosystem", path: "/ecosystem", icon: Zap, isCta: false }]
+      : []),
   ];
 
   const ecosystemNav = [

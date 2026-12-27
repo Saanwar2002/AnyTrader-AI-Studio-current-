@@ -1,6 +1,7 @@
 import React from "react";
 import { Camera, Star, Pencil, Calendar, Mail, MapPin } from "lucide-react";
 import { resolveProfileRoleView } from "@/src/lib/accountRoles";
+import { resolveRoleContextualMemberId } from "@/src/lib/unifiedProfileId";
 
 interface HomeownerIdentityCardProps {
   profile: any;
@@ -17,6 +18,8 @@ export const HomeownerIdentityCard: React.FC<HomeownerIdentityCardProps> = ({
   isUploading,
   activePortal,
 }) => {
+  const homeownerMemberId = resolveRoleContextualMemberId(profile, "homeowner");
+
   return (
     <div className="bg-white rounded-[2rem] border border-black shadow-md bg-gradient-to-b from-white to-slate-50/50 overflow-hidden p-5 sm:p-7 relative">
       <button 
@@ -44,12 +47,18 @@ export const HomeownerIdentityCard: React.FC<HomeownerIdentityCardProps> = ({
         </div>
 
         {/* Name */}
-        <h2 className="text-2xl font-black text-slate-900 mb-1">
+        <h2 className="text-2xl font-black text-black mb-1">
           {profile.name || "Homeowner"}
         </h2>
 
+        {homeownerMemberId && (
+          <div className="inline-flex items-center px-2.5 py-0.5 rounded-lg bg-slate-50 border border-black text-[11px] font-mono font-black text-black mb-2">
+            ID: {homeownerMemberId}
+          </div>
+        )}
+
         {/* Email & Rating */}
-        <p className="text-slate-500 text-xs font-medium mb-3 flex items-center gap-1.5 justify-center">
+        <p className="text-black text-xs font-medium mb-3 flex items-center gap-1.5 justify-center">
           <Mail className="w-3.5 h-3.5" />
           {profile.email}
         </p>

@@ -38,7 +38,14 @@ type Tab = "partners" | "campaigns" | "watchdog" | "insights" | "leads";
 
 export default function EcosystemAdmin() {
   const { user, profile } = useAuth();
-  const { canMutate, isReadOnly } = useAdminCapabilities();
+  const {
+    canMutate,
+    isReadOnly,
+    canAccessPortal,
+    hasPermission,
+    assignedLocation,
+  } = useAdminCapabilities();
+  const canMutateEcosystem = canMutate && hasPermission("manage_ecosystem");
   const [activeTab, setActiveTab] = useState<Tab>("watchdog");
   const [partners, setPartners] = useState<any[]>([]);
   const [campaigns, setCampaigns] = useState<any[]>([]);
@@ -60,8 +67,8 @@ export default function EcosystemAdmin() {
 
   const confirmDeleteTarget = async () => {
     if (!pendingDeleteTarget) return;
-    if (!canMutate) {
-      toast.error("Read-only admins cannot delete ecosystem records.");
+    if (!canMutateEcosystem) {
+      toast.error("You need Ecosystem write permission (manage_ecosystem) to delete records.");
       return;
     }
     setIsDeletingTarget(true);
@@ -77,7 +84,11 @@ export default function EcosystemAdmin() {
     }
   };
 
-  const isAuthorized = Boolean(user && (profile?.role === "admin" || profile?.role === "ecosystem_manager"));
+  const isAuthorized = Boolean(
+    user &&
+      (profile?.role === "admin" || profile?.role === "ecosystem_manager") &&
+      canAccessPortal("ecosystem")
+  );
 
   useEffect(() => {
     if (!isAuthorized) {
@@ -138,8 +149,8 @@ export default function EcosystemAdmin() {
 
   const handleSavePartner = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!canMutate) {
-      toast.error("Read-only admins cannot modify partners.");
+    if (!canMutateEcosystem) {
+      toast.error("You need Ecosystem write permission (manage_ecosystem) to modify partners.");
       return;
     }
     const formData = new FormData(e.currentTarget);
@@ -178,8 +189,8 @@ export default function EcosystemAdmin() {
 
   const handleSaveCampaign = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!canMutate) {
-      toast.error("Read-only admins cannot modify campaigns.");
+    if (!canMutateEcosystem) {
+      toast.error("You need Ecosystem write permission (manage_ecosystem) to modify campaigns.");
       return;
     }
     const formData = new FormData(e.currentTarget);

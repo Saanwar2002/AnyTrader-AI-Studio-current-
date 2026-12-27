@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect } from "react";
 import { useAuth } from "../components/AuthProvider";
+import { isAnyRollerDriverAccount, isTradeProviderAccount } from "./accountRoles";
 
 type PortalType = "anytrader" | "anyroller";
 type ActiveRoleType = "customer" | "trader" | "business" | "admin" | "driver" | "ecosystem_manager";
@@ -22,10 +23,17 @@ const PortalContext = createContext<PortalContextType | undefined>(undefined);
 export function PortalProvider({ children }: { children: React.ReactNode }) {
   const { user, profile } = useAuth();
   const prevUidRef = React.useRef<string | null>(user?.uid ?? null);
-  
-  // Default to anyroller if fleet_driver, otherwise anytrader
-  const defaultPortal = profile?.role === "fleet_driver" ? "anyroller" : "anytrader";
-  
+
+  const isDriverCapability = isAnyRollerDriverAccount(profile);
+  const isBusinessAccount = Boolean(
+    profile && (profile.role === "business" || profile.subscriptionType === "business")
+  );
+  const isTraderCapability = Boolean(profile && !isBusinessAccount && isTradeProviderAccount(profile));
+
+  // Default to anyroller only for pure drivers; dual-role driver+traders default to anytrader unless saved
+  const defaultPortal: PortalType =
+    isDriverCapability && !isTraderCapability && !isBusinessAccount ? "anyroller" : "anytrader";
+
   const [activePortal, setActivePortal] = useState<PortalType>(() => {
     const saved = localStorage.getItem("anytrader_active_portal");
     if (saved === "anytrader" || saved === "anyroller") {
@@ -53,18 +61,18 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
     if (theme === "anyroller") document.body.classList.add("theme-anyroller");
   }, [theme]);
 
-  // Calculate user's available roles based on profile
+  // Calculate user's available roles based on primary role + capabilities[]
   const availableRoles: ActiveRoleType[] = [];
   if (profile) {
     if (profile.role === "admin") availableRoles.push("admin");
     else if (profile.role === "ecosystem_manager") availableRoles.push("ecosystem_manager");
     else {
       availableRoles.push("customer"); // Everyone can be a customer / rider
-      if (profile.role === "fleet_driver" || profile.role === "driver") availableRoles.push("driver");
-      if (profile.role === "tradesperson") {
-        availableRoles.push("trader");
-      } else if (profile.role === "business" || profile.subscriptionType === "business") {
+      if (isDriverCapability) availableRoles.push("driver");
+      if (isBusinessAccount) {
         availableRoles.push("business");
+      } else if (isTraderCapability) {
+        availableRoles.push("trader");
       }
     }
   }
@@ -72,8 +80,8 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
   const getPrimaryAnyTraderRole = (): ActiveRoleType => {
     if (profile?.role === "admin") return "admin";
     if (profile?.role === "ecosystem_manager") return "ecosystem_manager";
-    if (profile?.role === "tradesperson") return "trader";
-    if (profile?.role === "business" || profile?.subscriptionType === "business") return "business";
+    if (isBusinessAccount) return "business";
+    if (isTraderCapability) return "trader";
     return "customer";
   };
 
@@ -84,7 +92,7 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
 
     if (profile?.role === "admin") return "admin";
     if (profile?.role === "ecosystem_manager") return "ecosystem_manager";
-    if ((profile?.role === "fleet_driver" || profile?.role === "driver") && activePortal === "anyroller") return "driver";
+    if (isDriverCapability && activePortal === "anyroller") return "driver";
     return getPrimaryAnyTraderRole();
   };
 
@@ -108,7 +116,9 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
         setActiveRoleState("customer");
         return;
       }
-      setActivePortal(profile?.role === "fleet_driver" ? "anyroller" : "anytrader");
+      setActivePortal(
+        isDriverCapability && !isTraderCapability && !isBusinessAccount ? "anyroller" : "anytrader"
+      );
       setActiveRoleState(determineInitialRole());
     }
   }, [user?.uid]);
@@ -126,11 +136,10 @@ export function PortalProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    const isDriverProfile = profile.role === "fleet_driver" || profile.role === "driver";
     const primaryAnyTraderRole = getPrimaryAnyTraderRole();
 
     if (activePortal === "anyroller") {
-      const targetRole: ActiveRoleType = isDriverProfile ? "driver" : "customer";
+      const targetRole: ActiveRoleType = isDriverCapability ? "driver" : "customer";
       if (activeRole !== targetRole) setActiveRoleState(targetRole);
       return;
     }

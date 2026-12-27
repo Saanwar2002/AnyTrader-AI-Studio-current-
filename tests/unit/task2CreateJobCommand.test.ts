@@ -430,13 +430,16 @@ describe("Task 2: Canonical CreateJob Command Test Suite", () => {
       expect(result.job.createdByUid).toBe(homeownerIdentity.uid);
       expect(result.job.status).toBe("open");
       expect(result.job.quoteCount).toBe(0);
-      expect(result.job.jobNo).toMatch(/^JOB-\d{6}$/);
+      expect(result.job.jobNo).toMatch(/^AT-\d{6,}$/);
+      expect(result.job.unifiedJobId).toBe(result.job.jobNo);
+      expect(result.job.jobPlatform).toBe("anytrader");
 
       // Verify public projection was created
       const publicCard = store.get(`public_job_cards/${result.jobId}`);
       expect(publicCard).toBeDefined();
       expect(publicCard.title).toBe(validJobPayload.title);
       expect(publicCard.category).toBe(validJobPayload.category);
+      expect(publicCard.unifiedJobId).toBe(result.job.jobNo);
 
       // Verify exactly one JOB_CREATED domain event was dispatched
       expect(dispatchSpy).toHaveBeenCalledTimes(1);

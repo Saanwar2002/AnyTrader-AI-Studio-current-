@@ -1,110 +1,46 @@
 import { useEffect, useState } from "react";
-import { doc, getDoc } from "firebase/firestore";
+import { doc, onSnapshot } from "firebase/firestore";
 import { db } from "../firebase";
 import { useAuth } from "../components/AuthProvider";
+import {
+  type AdminCapabilityTier,
+  type AdminPermissionKey,
+  type AdminPortalScope,
+  type ResolvedAdminAccess,
+  resolveAdminAccess,
+  canAccessPortalScope,
+  hasGranularAdminPermission,
+  canAccessAnyTraderTab,
+  canAccessAnyRollerScreen,
+} from "./adminRbacPolicy";
 
-export type ClientAdminCapabilityTier =
-  | "support_readonly"
-  | "financial_operator"
-  | "super_admin";
+export type ClientAdminCapabilityTier = AdminCapabilityTier;
 
-export interface ClientAdminCapabilities {
-  tier: ClientAdminCapabilityTier;
-  isReadOnly: boolean;
-  canMutate: boolean;
-  canSuperAdmin: boolean;
-  label: string;
+export interface ClientAdminCapabilities extends ResolvedAdminAccess {
   loading: boolean;
+  canAccessPortal: (portal: AdminPortalScope) => boolean;
+  hasPermission: (required: AdminPermissionKey | readonly AdminPermissionKey[]) => boolean;
+  canViewAnyTraderTab: (tabId: string) => boolean;
+  canViewAnyRollerScreen: (screenId: string) => boolean;
 }
 
 /**
- * Mirrors server `resolveAdminCapabilityTier` (`src/server/adminGovernance.ts`) and
- * `firestore.rules` (`isMutatingAdmin` / `isSuperAdmin`) so read-only and financial-operator
- * admins see clear UI guards instead of hitting silent Firestore `PERMISSION_DENIED` errors.
+ * Unified client resolver backed by `src/lib/adminRbacPolicy.ts`.
+ * Guaranteed zero drift with server `resolveAdminCapabilityTier` / `resolveAdminActorContext`
+ * (`src/server/adminGovernance.ts`) and `firestore.rules`.
  */
 export function resolveClientAdminCapabilities(
   claims?: Record<string, any> | null,
   profile?: Record<string, any> | null,
   adminDoc?: Record<string, any> | null
 ): Omit<ClientAdminCapabilities, "loading"> {
-  const explicit =
-    claims?.adminTier ||
-    claims?.capabilityTier ||
-    adminDoc?.adminTier ||
-    adminDoc?.capabilityTier ||
-    profile?.adminTier ||
-    profile?.capabilityTier;
-
-  let tier: ClientAdminCapabilityTier = "super_admin";
-
-  if (
-    explicit === "support_readonly" ||
-    explicit === "financial_operator" ||
-    explicit === "super_admin"
-  ) {
-    tier = explicit;
-  } else if (
-    claims?.isSuperAdmin === true ||
-    adminDoc?.isSuperAdmin === true ||
-    profile?.isSuperAdmin === true ||
-    profile?.role === "super_admin"
-  ) {
-    tier = "super_admin";
-  } else {
-    const rawPermissions =
-      (Array.isArray(adminDoc?.permissions) && adminDoc.permissions.length > 0
-        ? adminDoc.permissions
-        : null) ||
-      (Array.isArray(profile?.permissions) && profile.permissions.length > 0
-        ? profile.permissions
-        : null) ||
-      (Array.isArray(profile?.adminPermissions) && profile.adminPermissions.length > 0
-        ? profile.adminPermissions
-        : null);
-
-    if (rawPermissions && rawPermissions.length > 0) {
-      const permSet = new Set(
-        rawPermissions.map((p: any) => String(p || "").trim().toLowerCase()).filter(Boolean)
-      );
-      if (
-        permSet.has("manage_team") ||
-        permSet.has("manage_settings") ||
-        permSet.has("super_admin") ||
-        permSet.has("all")
-      ) {
-        tier = "super_admin";
-      } else if (
-        permSet.has("manage_payouts") ||
-        permSet.has("manage_billing") ||
-        permSet.has("manage_finance") ||
-        permSet.has("financial_operator") ||
-        permSet.has("manage_users") ||
-        permSet.has("manage_jobs") ||
-        permSet.has("manage_disputes")
-      ) {
-        tier = "financial_operator";
-      } else {
-        tier = "support_readonly";
-      }
-    }
-  }
-
-  const isReadOnly = tier === "support_readonly";
-  const canMutate = tier !== "support_readonly";
-  const canSuperAdmin = tier === "super_admin";
-  const label =
-    tier === "super_admin"
-      ? "Super Admin"
-      : tier === "financial_operator"
-        ? "Financial Operator"
-        : "Support (Read-Only)";
-
+  const access = resolveAdminAccess(claims, profile, adminDoc);
   return {
-    tier,
-    isReadOnly,
-    canMutate,
-    canSuperAdmin,
-    label,
+    ...access,
+    canAccessPortal: (portal) => canAccessPortalScope(access, portal),
+    hasPermission: (required) => hasGranularAdminPermission(access, required),
+    canViewAnyTraderTab: (tabId) => canAccessAnyTraderTab(access, tabId),
+    canViewAnyRollerScreen: (screenId) => canAccessAnyRollerScreen(access, screenId),
   };
 }
 
@@ -114,6 +50,18 @@ export function useAdminCapabilities(): ClientAdminCapabilities {
     ...resolveClientAdminCapabilities(null, profile as any, null),
     loading: Boolean(user),
   }));
+
+  const profileRole = (profile as any)?.role;
+  const profileAdminTier = (profile as any)?.adminTier;
+  const profileAssignedLocation = (profile as any)?.assignedLocation;
+  const profileIsSuperAdmin = Boolean((profile as any)?.isSuperAdmin);
+  const profilePortalsKey = Array.isArray((profile as any)?.allowedPortals)
+    ? (profile as any).allowedPortals.join(",")
+    : "";
+  const profilePermsKey = Array.isArray((profile as any)?.permissions)
+    ? (profile as any).permissions.join(",")
+    : "";
+  const profileSuspended = Boolean((profile as any)?.isDisabled || (profile as any)?.isSuspended);
 
   useEffect(() => {
     let active = true;
@@ -125,31 +73,96 @@ export function useAdminCapabilities(): ClientAdminCapabilities {
       return;
     }
 
-    (async () => {
-      try {
-        const [tokenRes, adminSnap] = await Promise.all([
-          user.getIdTokenResult().catch(() => null),
-          getDoc(doc(db, "admins", user.uid)).catch(() => null),
-        ]);
-        if (!active) return;
-        const adminData = adminSnap?.exists() ? adminSnap.data() : null;
+    let latestClaims: Record<string, any> | null = null;
+    let latestAdminData: Record<string, any> | null = null;
+    let lastAdminUpdatedAt: string | null = null;
+
+    const recompute = () => {
+      if (!active) return;
+      const isSuspended =
+        profileSuspended ||
+        latestAdminData?.isDisabled === true ||
+        latestAdminData?.isSuspended === true ||
+        String(latestAdminData?.status || "").toLowerCase() === "suspended";
+
+      if (isSuspended) {
         setState({
-          ...resolveClientAdminCapabilities(tokenRes?.claims as any, profile as any, adminData),
+          ...resolveClientAdminCapabilities(null, null, null),
           loading: false,
         });
-      } catch {
-        if (!active) return;
-        setState({
-          ...resolveClientAdminCapabilities(null, profile as any, null),
-          loading: false,
-        });
+        return;
       }
-    })();
+
+      setState({
+        ...resolveClientAdminCapabilities(latestClaims, profile as any, latestAdminData),
+        loading: false,
+      });
+    };
+
+    // Initial claims fetch
+    user
+      .getIdTokenResult()
+      .then((tokenRes) => {
+        if (!active) return;
+        latestClaims = (tokenRes?.claims as any) || null;
+        recompute();
+      })
+      .catch(() => {
+        if (!active) return;
+        recompute();
+      });
+
+    // Live single-document listener on `admins/{uid}` so Super Admin edits or revocations
+    // immediately update the remote staff session's UI scope and trigger a fresh ID token pull.
+    const unsubAdmin = onSnapshot(
+      doc(db, "admins", user.uid),
+      (adminSnap) => {
+        if (!active) return;
+        const nextData = adminSnap.exists() ? (adminSnap.data() as Record<string, any>) : null;
+        const nextUpdatedAt = nextData?.updatedAt ? String(nextData.updatedAt) : null;
+        const adminChangedAfterMount =
+          lastAdminUpdatedAt !== null && nextUpdatedAt !== lastAdminUpdatedAt;
+        const adminDeletedAfterMount = lastAdminUpdatedAt !== null && nextData === null;
+        lastAdminUpdatedAt = nextUpdatedAt ?? (nextData ? "loaded" : "missing");
+        latestAdminData = nextData;
+
+        if (adminChangedAfterMount || adminDeletedAfterMount) {
+          // Force-refresh Firebase ID token so updated/revoked custom claims apply immediately
+          user
+            .getIdTokenResult(true)
+            .then((freshToken) => {
+              if (!active) return;
+              latestClaims = (freshToken?.claims as any) || null;
+              recompute();
+            })
+            .catch(() => {
+              recompute();
+            });
+        } else {
+          recompute();
+        }
+      },
+      () => {
+        if (!active) return;
+        latestAdminData = null;
+        recompute();
+      }
+    );
 
     return () => {
       active = false;
+      unsubAdmin();
     };
-  }, [user?.uid, (profile as any)?.adminTier, (profile as any)?.role]);
+  }, [
+    user?.uid,
+    profileRole,
+    profileAdminTier,
+    profileAssignedLocation,
+    profileIsSuperAdmin,
+    profilePortalsKey,
+    profilePermsKey,
+    profileSuspended,
+  ]);
 
   return state;
 }

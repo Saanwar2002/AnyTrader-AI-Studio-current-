@@ -7,7 +7,6 @@ import { useAuth } from "./AuthProvider";
 import { useCategories } from "../lib/CategoryProvider";
 import { TRADE_CATEGORIES } from "@/src/constants";
 import { motion, AnimatePresence } from "motion/react";
-import { assignFoundingId } from "../services/memberIdService";
 import { 
   Users, Briefcase, AlertTriangle, Shield, Search, Filter, 
   CheckCircle2, XCircle, MoreVertical, Trash2, Eye, 
@@ -18,7 +17,7 @@ import {
   AlertCircle, Zap, Sparkles, ShieldAlert, ShieldCheck, RefreshCw, Medal,
   Plus, Edit2, Calendar, Award, Info, Key, Building2, Globe, Database, Download,
   Command, ChevronRightSquare, MousePointer2, Ghost, ArrowRight, ShoppingBag, Car, Cpu, Link as LinkIcon, Bot,
-  Video, Menu, Scale, FileCheck2, Camera, Store
+  Video, Menu, Scale, FileCheck2, Camera, Store, GitBranch
 } from "lucide-react";
 import { CURRENT_APP_VERSION } from "@/src/lib/version";
 import { AppUpdateModal } from "./common/AppUpdateModal";
@@ -40,6 +39,7 @@ import AdminAlertThresholdsModal from "./AdminAlertThresholdsModal";
 import { SiteVisitAdminAnalyticsCard } from "./SiteVisitAdminAnalyticsCard";
 import { AdminSupplyNetworkTab } from "./admin/AdminSupplyNetworkTab";
 import { AdminQuickFillPillsCard } from "./admin/AdminQuickFillPillsCard";
+import { AdminEntityTreeModal, type AdminTreeTarget } from "./admin/AdminEntityTreeModal";
 import { extractCanonicalPortfolioMedia } from "@/src/lib/profileOfferingsAndBadges";
 import { startAdminThresholdBreachListener, ActiveBreachAlert } from "../services/adminAlertThresholdService";
 import {  
@@ -57,6 +57,12 @@ import {
 } from "@/src/lib/traderCompliance";
 import { isServiceProviderProfile } from "@/src/lib/accountRoles";
 import { useAdminCapabilities } from "@/src/lib/adminCapabilities";
+import {
+  ADMIN_PERMISSION_CATALOG,
+  ALL_ADMIN_PORTALS,
+  STAFF_ROLE_PRESETS,
+  type AdminPortalScope,
+} from "@/src/lib/adminRbacPolicy";
 import {
   DEFAULT_FULL_BETA_CONFIG,
   DEFAULT_LAUNCH_GROWTH_CONFIG,
@@ -89,26 +95,46 @@ export default function AnyTraderAdmin() {
     canMutate: canMutateAdmin,
     canSuperAdmin,
     label: adminTierLabel,
+    assignedLocation,
+    canAccessPortal,
+    canViewAnyTraderTab,
   } = useAdminCapabilities();
   const { categories } = useCategories();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  
+
+  const permittedAdminTabs = VALID_ADMIN_TABS.filter((t) => canViewAnyTraderTab(t));
+  const fallbackPermittedTab: AdminTabId = permittedAdminTabs[0] || "users";
+
   const tabFromUrl = searchParams.get("tab") as AdminTabId | null;
-  const initialTab: AdminTabId = tabFromUrl && (VALID_ADMIN_TABS as readonly string[]).includes(tabFromUrl) ? tabFromUrl : "users";
-  
+  const initialTab: AdminTabId =
+    tabFromUrl &&
+    (VALID_ADMIN_TABS as readonly string[]).includes(tabFromUrl) &&
+    canViewAnyTraderTab(tabFromUrl)
+      ? tabFromUrl
+      : fallbackPermittedTab;
+
   const [activeTab, setActiveTab] = useState<AdminTabId>(initialTab);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  
+
   useEffect(() => {
-    const validTab: AdminTabId = tabFromUrl && (VALID_ADMIN_TABS as readonly string[]).includes(tabFromUrl) ? tabFromUrl : "users";
+    const validTab: AdminTabId =
+      tabFromUrl &&
+      (VALID_ADMIN_TABS as readonly string[]).includes(tabFromUrl) &&
+      canViewAnyTraderTab(tabFromUrl)
+        ? tabFromUrl
+        : fallbackPermittedTab;
     if (validTab !== activeTab) {
       setActiveTab(validTab);
       setFilter(validTab === "jobs" ? "emergency" : "all");
     }
-  }, [tabFromUrl]);
+  }, [tabFromUrl, fallbackPermittedTab, canViewAnyTraderTab]);
 
   const handleTabChange = (tab: string) => {
+    if (!canViewAnyTraderTab(tab)) {
+      toast.error("Your staff role does not include access to that section.");
+      return;
+    }
     setActiveTab(tab as any);
     setSearchParams({ tab });
     setIsUsersExpanded(false);
@@ -171,6 +197,8 @@ export default function AnyTraderAdmin() {
   const [portfolioModerationUser, setPortfolioModerationUser] = useState<any | null>(null);
   const [removingPortfolioUrl, setRemovingPortfolioUrl] = useState<string | null>(null);
   const [isResettingAiSpend, setIsResettingAiSpend] = useState(false);
+  const [showEntityTreeModal, setShowEntityTreeModal] = useState(false);
+  const [entityTreeTarget, setEntityTreeTarget] = useState<AdminTreeTarget | null>(null);
 
   // Broadcast Form State
   const [showBroadcastModal, setShowBroadcastModal] = useState(false);
@@ -182,11 +210,23 @@ export default function AnyTraderAdmin() {
   const [isBroadcasting, setIsBroadcasting] = useState(false);
   const [isDraftingBroadcast, setIsDraftingBroadcast] = useState(false);
 
-  // Invitation Form State
+  // Invitation Form & Live Staff Access State
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [inviteEmail, setInviteEmail] = useState("");
-  const [invitePermissions, setInvitePermissions] = useState<string[]>([]);
+  const [invitePermissions, setInvitePermissions] = useState<string[]>(["view_analytics"]);
+  const [invitePortals, setInvitePortals] = useState<AdminPortalScope[]>(["anytrader"]);
+  const [inviteLocation, setInviteLocation] = useState("");
+  const [inviteRole, setInviteRole] = useState<"admin" | "ecosystem_manager">("admin");
   const [isInviting, setIsInviting] = useState(false);
+  const [adminDocsById, setAdminDocsById] = useState<Record<string, any>>({});
+  const [editingStaffMember, setEditingStaffMember] = useState<any | null>(null);
+  const [editStaffPortals, setEditStaffPortals] = useState<AdminPortalScope[]>(["anytrader"]);
+  const [editStaffPermissions, setEditStaffPermissions] = useState<string[]>([]);
+  const [editStaffLocation, setEditStaffLocation] = useState("");
+  const [editStaffRole, setEditStaffRole] = useState<"admin" | "ecosystem_manager">("admin");
+  const [isSavingStaffAccess, setIsSavingStaffAccess] = useState(false);
+  const [staffToRevoke, setStaffToRevoke] = useState<any | null>(null);
+  const [isRevokingStaff, setIsRevokingStaff] = useState(false);
   const [newPostcode, setNewPostcode] = useState("");
 
   // AI Insights State
@@ -285,11 +325,14 @@ export default function AnyTraderAdmin() {
   const filteredFeatures = featureSearchTerm.trim() === "" 
     ? [] 
     : ADMIN_FEATURES.filter(f => 
-        f.title.toLowerCase().includes(featureSearchTerm.toLowerCase()) || 
-        f.keywords.some(k => k.toLowerCase().includes(featureSearchTerm.toLowerCase()))
+        canViewAnyTraderTab(f.tab) && (
+          f.title.toLowerCase().includes(featureSearchTerm.toLowerCase()) || 
+          f.keywords.some(k => k.toLowerCase().includes(featureSearchTerm.toLowerCase()))
+        )
       ).slice(0, 5);
 
   const navigateToFeature = (feature: any) => {
+    if (!canViewAnyTraderTab(feature.tab)) return;
     handleTabChange(feature.tab);
     setFeatureSearchTerm("");
     
@@ -445,6 +488,20 @@ export default function AnyTraderAdmin() {
       (error) => handleGlobalFirestoreError(error, OperationType.GET, "invitations")
     );
 
+    const unsubAdmins = onSnapshot(
+      query(collection(db, "admins"), limit(100)),
+      (snapshot) => {
+        const mapped: Record<string, any> = {};
+        snapshot.docs.forEach((d) => {
+          mapped[d.id] = { id: d.id, ...d.data() };
+        });
+        setAdminDocsById(mapped);
+      },
+      () => {
+        // Non-super-admins may only read their own admins/{uid} doc; ignore list permission errors safely
+      }
+    );
+
     const unsubBroadcasts = onSnapshot(
       query(collection(db, "broadcasts"), orderBy("createdAt", "desc"), limit(20)), 
       (snapshot) => {
@@ -563,6 +620,7 @@ export default function AnyTraderAdmin() {
       unsubVideoKyc();
       unsubLogs();
       unsubInvites();
+      unsubAdmins();
       unsubBroadcasts();
       unsubReviews();
       unsubSearchLogs();
@@ -1045,10 +1103,12 @@ export default function AnyTraderAdmin() {
   };
 
   const handleSendInvite = async () => {
-    if (!user || !inviteEmail || invitePermissions.length === 0) return;
+    if (!user || !inviteEmail || invitePermissions.length === 0 || invitePortals.length === 0) return;
     setIsInviting(true);
     try {
       const idToken = await user.getIdToken();
+      const effectivePortals: AdminPortalScope[] =
+        inviteRole === "ecosystem_manager" ? ["ecosystem"] : invitePortals;
       const res = await fetch("/api/admin/invitations", {
         method: "POST",
         headers: {
@@ -1058,6 +1118,9 @@ export default function AnyTraderAdmin() {
         body: JSON.stringify({
           email: inviteEmail.trim().toLowerCase(),
           permissions: invitePermissions,
+          allowedPortals: effectivePortals,
+          assignedLocation: inviteLocation.trim(),
+          role: inviteRole,
         }),
       });
       const data = await res.json().catch(() => ({} as any));
@@ -1073,16 +1136,125 @@ export default function AnyTraderAdmin() {
 
       setShowInviteModal(false);
       setInviteEmail("");
-      setInvitePermissions([]);
+      setInvitePermissions(["view_analytics"]);
+      setInvitePortals(["anytrader"]);
+      setInviteLocation("");
+      setInviteRole("admin");
       showToast(
         "Invitation Sent",
-        `Secure invitation dispatched to ${data.email} (expires ${new Date(data.expiresAt).toLocaleDateString()}).`
+        `Secure invitation dispatched to ${data.email} (${effectivePortals.join(", ")}${inviteLocation.trim() ? ` · ${inviteLocation.trim()}` : ""}).`
       );
     } catch (err: any) {
       console.error(err);
       showToast("Invitation Error", err?.message || "Failed to send staff invitation.", "error");
     } finally {
       setIsInviting(false);
+    }
+  };
+
+  const openEditStaffModal = (staffUser: any) => {
+    const adminMeta = adminDocsById[staffUser.id] || {};
+    const existingRole: "admin" | "ecosystem_manager" =
+      adminMeta.role === "ecosystem_manager" || staffUser.role === "ecosystem_manager"
+        ? "ecosystem_manager"
+        : "admin";
+    const existingPortals: AdminPortalScope[] =
+      existingRole === "ecosystem_manager"
+        ? ["ecosystem"]
+        : Array.isArray(adminMeta.allowedPortals) && adminMeta.allowedPortals.length > 0
+          ? adminMeta.allowedPortals
+          : Array.isArray(staffUser.allowedPortals) && staffUser.allowedPortals.length > 0
+            ? staffUser.allowedPortals
+            : ["anytrader"];
+    const existingPerms: string[] =
+      Array.isArray(adminMeta.permissions) && adminMeta.permissions.length > 0
+        ? adminMeta.permissions
+        : Array.isArray(staffUser.permissions) && staffUser.permissions.length > 0
+          ? staffUser.permissions
+          : existingRole === "ecosystem_manager"
+            ? ["view_analytics", "manage_ecosystem"]
+            : ["view_analytics"];
+
+    setEditingStaffMember(staffUser);
+    setEditStaffRole(existingRole);
+    setEditStaffPortals(existingPortals);
+    setEditStaffPermissions(existingPerms);
+    setEditStaffLocation(String(adminMeta.assignedLocation || staffUser.assignedLocation || ""));
+  };
+
+  const handleSaveStaffAccess = async () => {
+    if (!user || !editingStaffMember) return;
+    if (editStaffPortals.length === 0 || editStaffPermissions.length === 0) {
+      showToast("Validation Required", "Select at least one portal and one permission.", "error");
+      return;
+    }
+    setIsSavingStaffAccess(true);
+    try {
+      const idToken = await user.getIdToken();
+      const effectivePortals: AdminPortalScope[] =
+        editStaffRole === "ecosystem_manager" ? ["ecosystem"] : editStaffPortals;
+      const res = await fetch(`/api/admin/staff/${encodeURIComponent(editingStaffMember.id)}/access`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          role: editStaffRole,
+          allowedPortals: effectivePortals,
+          permissions: editStaffPermissions,
+          assignedLocation: editStaffLocation.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({} as any));
+      if (!res.ok || !data?.success) {
+        showToast("Access Update Failed", data?.error || `Failed to update staff access (${res.status}).`, "error");
+        return;
+      }
+      setEditingStaffMember(null);
+      showToast(
+        "Staff Access Updated",
+        `Updated portal scope & permissions for ${editingStaffMember.name || editingStaffMember.email}. Active sessions were refreshed immediately.`
+      );
+    } catch (err: any) {
+      console.error(err);
+      showToast("Access Update Error", err?.message || "Failed to update staff access.", "error");
+    } finally {
+      setIsSavingStaffAccess(false);
+    }
+  };
+
+  const handleRevokeStaffAccess = async () => {
+    if (!user || !staffToRevoke) return;
+    setIsRevokingStaff(true);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch(`/api/admin/staff/${encodeURIComponent(staffToRevoke.id)}/access`, {
+        method: "DELETE",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          reason: "Administrative access revoked by Super Admin via Team Console",
+        }),
+      });
+      const data = await res.json().catch(() => ({} as any));
+      if (!res.ok || !data?.success) {
+        showToast("Revocation Failed", data?.error || `Failed to revoke staff access (${res.status}).`, "error");
+        return;
+      }
+      const revokedLabel = staffToRevoke.name || staffToRevoke.email || staffToRevoke.id;
+      setStaffToRevoke(null);
+      showToast(
+        "Staff Access Revoked",
+        `Removed admin privileges and revoked active sessions for ${revokedLabel}.`
+      );
+    } catch (err: any) {
+      console.error(err);
+      showToast("Revocation Error", err?.message || "Failed to revoke staff access.", "error");
+    } finally {
+      setIsRevokingStaff(false);
     }
   };
 
@@ -1235,21 +1407,19 @@ export default function AnyTraderAdmin() {
         }
       }
 
-      // Handle Founding Member ID Assignment if upgraded to at least verified
-      if (status !== "rejected" && userData) {
-        if (isTradeAccount && !userData.isFoundingMember) {
-          const foundingId = await assignFoundingId(userId);
-          if (foundingId) {
-            console.log(`Assigned Founding ID ${foundingId} to ${userData.name}`);
-            // Also notify the user about their prestigious status
-            await sendNotification(
-              userId,
-              "🎉 Founding Member Status!",
-              `Congratulations! You have been verified as one of our first 100 traders. Your new Elite Member ID is ${foundingId}.`,
-              "system",
-              "/profile"
-            );
-          }
+      // Founding Member ID (`T-001`..`T-100`) is now assigned atomically on the server
+      // inside POST /api/admin/traders/:uid/verify. Send celebration notice when newly awarded.
+      if (status !== "rejected" && verifyPayload?.foundingMemberId) {
+        try {
+          await sendNotification(
+            userId,
+            "🎉 Founding Member Status!",
+            `Congratulations! You have been verified as one of our first 100 traders. Your new Elite Member ID is ${verifyPayload.foundingMemberId}.`,
+            "system",
+            "/profile"
+          );
+        } catch (foundingNotifyErr) {
+          console.warn("Could not send founding member notification:", foundingNotifyErr);
         }
       }
 
@@ -1763,8 +1933,10 @@ export default function AnyTraderAdmin() {
 
   const exportUsersCSV = (roleFilter?: string) => {
     const filteredUsers = roleFilter ? users.filter(u => u.role === roleFilter) : users;
-    const headers = ["Name", "Email", "Role", "Tier", "Status", "Joined"];
+    const headers = ["Member ID", "UID", "Name", "Email", "Role", "Tier", "Status", "Joined"];
     const rows = filteredUsers.map(u => [
+      u.memberId || "N/A",
+      u.id || "N/A",
       u.name || "N/A",
       u.email || "N/A",
       u.role || "N/A",
@@ -2227,25 +2399,38 @@ export default function AnyTraderAdmin() {
     );
   }
 
-  const filteredUsers = users.filter(u => 
-    u.role !== "admin" && u.role !== "ecosystem_manager" &&
-    (u.name?.toLowerCase().includes(searchTerm.toLowerCase()) || u.email?.toLowerCase().includes(searchTerm.toLowerCase())) &&
-    (filter === "all" || u.role === filter || u.verificationStatus === filter)
-  );
+  const filteredUsers = users.filter(u => {
+    const q = searchTerm.trim().toLowerCase();
+    const matchesSearch =
+      !q ||
+      u.name?.toLowerCase().includes(q) ||
+      u.email?.toLowerCase().includes(q) ||
+      u.memberId?.toLowerCase().includes(q) ||
+      u.id?.toLowerCase().includes(q) ||
+      (Array.isArray(u.previousMemberIds) &&
+        u.previousMemberIds.some((prevId: any) => String(prevId || "").toLowerCase().includes(q)));
+    return (
+      u.role !== "admin" &&
+      u.role !== "ecosystem_manager" &&
+      matchesSearch &&
+      (filter === "all" || u.role === filter || u.verificationStatus === filter)
+    );
+  });
 
   const filteredJobs = jobs.filter(j => {
-    const searchLower = searchTerm.toLowerCase();
+    const searchLower = searchTerm.trim().toLowerCase();
     const normalizedSearch = searchLower.replace(/[^a-z0-9]/g, '');
-    const jobNoNormalized = j.jobNo?.toLowerCase().replace(/[^a-z0-9]/g, '') || "";
+    const jobNoNormalized = (j.jobNo || j.unifiedJobId || "").toLowerCase().replace(/[^a-z0-9]/g, '');
     
-    const matchesTitle = j.title?.toLowerCase().includes(searchLower);
+    const matchesTitle = !searchLower || j.title?.toLowerCase().includes(searchLower);
     const matchesJobNo = normalizedSearch !== "" && jobNoNormalized.includes(normalizedSearch);
+    const matchesId = searchLower !== "" && (j.id?.toLowerCase().includes(searchLower) || j.homeownerMemberId?.toLowerCase().includes(searchLower) || j.acceptedTraderMemberId?.toLowerCase().includes(searchLower));
     
     if (filter === "emergency") {
-      return (matchesTitle || matchesJobNo) && j.urgency === "emergency";
+      return (matchesTitle || matchesJobNo || matchesId) && j.urgency === "emergency";
     }
     
-    return (matchesTitle || matchesJobNo) && (filter === "all" || j.status === filter);
+    return (matchesTitle || matchesJobNo || matchesId) && (filter === "all" || j.status === filter);
   });
 
   const filteredGuestJobs = jobs.filter(j => {
@@ -2304,6 +2489,20 @@ export default function AnyTraderAdmin() {
       return "Date unavailable";
     }
   };
+
+  if (!canAccessPortal("anytrader")) {
+    return (
+      <div className="min-h-[60vh] flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white rounded-2xl border border-black p-6 text-center space-y-3">
+          <ShieldAlert className="w-10 h-10 text-black mx-auto" />
+          <h2 className="text-lg font-black text-black">AnyTrader Console Restricted</h2>
+          <p className="text-xs font-medium text-black">
+            Your staff account is scoped to another portal. Use the portal switcher above or ask a Super Admin to add AnyTrader access.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50/50 pb-20 sm:pb-8">
@@ -2453,14 +2652,33 @@ export default function AnyTraderAdmin() {
               <Shield className="w-8 h-8 sm:w-10 sm:h-10 text-white" />
             </div>
             <div>
-              <div className="flex items-center gap-2 mb-1">
+              <div className="flex items-center gap-2 flex-wrap mb-1">
                 <span className="px-2 py-0.5 bg-blue-100 text-blue-600 text-[10px] font-black rounded-full uppercase tracking-widest">Control Center</span>
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shadow-sm shadow-emerald-200" />
+                {assignedLocation && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-white border border-black text-[10px] font-black text-black uppercase tracking-wider">
+                    <MapPin className="w-3 h-3" />
+                    {assignedLocation}
+                  </span>
+                )}
               </div>
               <h1 className="text-2xl sm:text-4xl font-black text-slate-900 tracking-tight">
                 AnyTrader <span className="text-blue-600">Admin</span>
               </h1>
               <p className="text-sm sm:text-base text-slate-500 font-medium">Platform oversight, security & growth analytics.</p>
+            </div>
+            <div className="ml-auto">
+              <button
+                type="button"
+                onClick={() => {
+                  setEntityTreeTarget(null);
+                  setShowEntityTreeModal(true);
+                }}
+                className="px-4 py-2.5 rounded-xl bg-white border border-black text-black font-black text-xs hover:bg-slate-100 transition-colors inline-flex items-center gap-2 shadow-sm"
+              >
+                <GitBranch className="w-4 h-4 text-black" />
+                ID &amp; Tree Explorer
+              </button>
             </div>
           </div>
 
@@ -2608,6 +2826,14 @@ export default function AnyTraderAdmin() {
           onTestBreachTriggered={(breach) => setActiveBreachToasts(prev => [breach, ...prev])}
         />
 
+        {/* Unified ID & Relationship Tree Explorer Modal */}
+        <AdminEntityTreeModal
+          isOpen={showEntityTreeModal}
+          onClose={() => setShowEntityTreeModal(false)}
+          initialTarget={entityTreeTarget}
+          onNavigate={(path) => navigate(path)}
+        />
+
         {/* Clickable KPI Stats Grid */}
         <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3 sm:gap-5">
           <StatCard label="Total Users" value={stats.totalUsers} icon={<Users className="w-5 h-5 text-blue-600" />} color="blue" onClick={() => handleTabChange("users")} />
@@ -2628,56 +2854,61 @@ export default function AnyTraderAdmin() {
             {
               title: "Operations",
               items: [
-                { id: "users", label: "Users", icon: <Users className="w-4 h-4" /> },
-                { id: "jobs", label: "Jobs", icon: <Briefcase className="w-4 h-4" /> },
-                { id: "guest_jobs", label: "Guest Jobs", icon: <Ghost className="w-4 h-4" /> },
-                { id: "verifications", label: "KYC & Video", icon: <CheckCircle2 className="w-4 h-4" />, badge: stats.pendingVerifications },
-                { id: "disputes", label: "Disputes", icon: <Scale className="w-4 h-4" />, badge: stats.activeDisputes },
-                { id: "reviews", label: "Reviews", icon: <Star className="w-4 h-4" /> },
+                { id: "users" as AdminTabId, label: "Users", icon: <Users className="w-4 h-4" /> },
+                { id: "jobs" as AdminTabId, label: "Jobs", icon: <Briefcase className="w-4 h-4" /> },
+                { id: "guest_jobs" as AdminTabId, label: "Guest Jobs", icon: <Ghost className="w-4 h-4" /> },
+                { id: "verifications" as AdminTabId, label: "KYC & Video", icon: <CheckCircle2 className="w-4 h-4" />, badge: stats.pendingVerifications },
+                { id: "disputes" as AdminTabId, label: "Disputes", icon: <Scale className="w-4 h-4" />, badge: stats.activeDisputes },
+                { id: "reviews" as AdminTabId, label: "Reviews", icon: <Star className="w-4 h-4" /> },
               ],
             },
             {
               title: "Commerce & Growth",
               items: [
-                { id: "monetization", label: "Tiers & Fees", icon: <DollarSign className="w-4 h-4" /> },
-                { id: "supply_network", label: "Supply Network", icon: <Store className="w-4 h-4" />, badge: supplyNetworkBadgeCount },
-                { id: "subscriptions", label: "Subscriptions", icon: <CreditCard className="w-4 h-4" /> },
-                { id: "advertising", label: "Banner Ads", icon: <Tag className="w-4 h-4" /> },
-                { id: "affiliates", label: "Affiliates", icon: <LinkIcon className="w-4 h-4" /> },
-                { id: "categories", label: "Categories", icon: <Tags className="w-4 h-4" /> },
-                { id: "broadcast", label: "Broadcast", icon: <Megaphone className="w-4 h-4" /> },
+                { id: "monetization" as AdminTabId, label: "Tiers & Fees", icon: <DollarSign className="w-4 h-4" /> },
+                { id: "supply_network" as AdminTabId, label: "Supply Network", icon: <Store className="w-4 h-4" />, badge: supplyNetworkBadgeCount },
+                { id: "subscriptions" as AdminTabId, label: "Subscriptions", icon: <CreditCard className="w-4 h-4" /> },
+                { id: "advertising" as AdminTabId, label: "Banner Ads", icon: <Tag className="w-4 h-4" /> },
+                { id: "affiliates" as AdminTabId, label: "Affiliates", icon: <LinkIcon className="w-4 h-4" /> },
+                { id: "categories" as AdminTabId, label: "Categories", icon: <Tags className="w-4 h-4" /> },
+                { id: "broadcast" as AdminTabId, label: "Broadcast", icon: <Megaphone className="w-4 h-4" /> },
               ],
             },
             {
               title: "Finance & Risk",
               items: [
-                { id: "reconciliation", label: "Reconcile", icon: <ShieldCheck className="w-4 h-4" /> },
-                { id: "risk", label: "Risk Monitor", icon: <ShieldAlert className="w-4 h-4" /> },
-                { id: "sentinel_analytics", label: "Deals & Sentinel", icon: <Zap className="w-4 h-4" /> },
+                { id: "reconciliation" as AdminTabId, label: "Reconcile", icon: <ShieldCheck className="w-4 h-4" /> },
+                { id: "risk" as AdminTabId, label: "Risk Monitor", icon: <ShieldAlert className="w-4 h-4" /> },
+                { id: "sentinel_analytics" as AdminTabId, label: "Deals & Sentinel", icon: <Zap className="w-4 h-4" /> },
               ],
             },
             {
               title: "Analytics & AI",
               items: [
-                { id: "analytics", label: "Stats", icon: <BarChart3 className="w-4 h-4" /> },
-                { id: "insights", label: "AI Insights", icon: <Sparkles className="w-4 h-4" /> },
-                { id: "trends", label: "Category Trends", icon: <TrendingUp className="w-4 h-4" /> },
-                { id: "ai_agents", label: "AI Agents", icon: <Bot className="w-4 h-4" /> },
-                { id: "ai_intelligence", label: "AI Training & APIs", icon: <Cpu className="w-4 h-4" /> },
+                { id: "analytics" as AdminTabId, label: "Stats", icon: <BarChart3 className="w-4 h-4" /> },
+                { id: "insights" as AdminTabId, label: "AI Insights", icon: <Sparkles className="w-4 h-4" /> },
+                { id: "trends" as AdminTabId, label: "Category Trends", icon: <TrendingUp className="w-4 h-4" /> },
+                { id: "ai_agents" as AdminTabId, label: "AI Agents", icon: <Bot className="w-4 h-4" /> },
+                { id: "ai_intelligence" as AdminTabId, label: "AI Training & APIs", icon: <Cpu className="w-4 h-4" /> },
               ],
             },
             {
               title: "System & Governance",
               items: [
-                { id: "settings", label: "Configs", icon: <Settings className="w-4 h-4" /> },
-                { id: "ops_health", label: "Ops Health & Flags", icon: <Activity className="w-4 h-4" /> },
-                { id: "security", label: "System & Security", icon: <Key className="w-4 h-4" /> },
-                { id: "gdpr", label: "GDPR & Privacy", icon: <FileCheck2 className="w-4 h-4" /> },
-                { id: "team", label: "Staff", icon: <Shield className="w-4 h-4" /> },
-                { id: "logs", label: "Audit Logs", icon: <FileText className="w-4 h-4" /> },
+                { id: "settings" as AdminTabId, label: "Configs", icon: <Settings className="w-4 h-4" /> },
+                { id: "ops_health" as AdminTabId, label: "Ops Health & Flags", icon: <Activity className="w-4 h-4" /> },
+                { id: "security" as AdminTabId, label: "System & Security", icon: <Key className="w-4 h-4" /> },
+                { id: "gdpr" as AdminTabId, label: "GDPR & Privacy", icon: <FileCheck2 className="w-4 h-4" /> },
+                { id: "team" as AdminTabId, label: "Staff", icon: <Shield className="w-4 h-4" /> },
+                { id: "logs" as AdminTabId, label: "Audit Logs", icon: <FileText className="w-4 h-4" /> },
               ],
             },
-          ];
+          ]
+            .map((group) => ({
+              ...group,
+              items: group.items.filter((item) => canViewAnyTraderTab(item.id)),
+            }))
+            .filter((group) => group.items.length > 0);
 
           return mobileNavOpen ? (
             <div className="lg:hidden bg-white rounded-2xl border border-black p-4 space-y-4">
@@ -2777,7 +3008,13 @@ export default function AnyTraderAdmin() {
                   { id: "logs" as AdminTabId, label: "Audit Logs", icon: <FileText className="w-4 h-4" /> },
                 ],
               },
-            ]).map((group) => (
+            ])
+              .map((group) => ({
+                ...group,
+                items: group.items.filter((item) => canViewAnyTraderTab(item.id)),
+              }))
+              .filter((group) => group.items.length > 0)
+              .map((group) => (
               <div key={group.title} className="space-y-1">
                 <p className="px-2.5 text-[10px] font-black uppercase tracking-widest text-slate-500">
                   {group.title}
@@ -2814,6 +3051,16 @@ export default function AnyTraderAdmin() {
 
         {/* Dynamic Interface Container */}
         <div className="flex-1 min-w-0 w-full bg-white rounded-3xl border border-black shadow-xl shadow-slate-200/50 overflow-hidden flex flex-col min-h-[700px]">
+          {!canViewAnyTraderTab(activeTab) ? (
+            <div className="p-12 flex flex-col items-center justify-center text-center space-y-3 my-auto">
+              <ShieldAlert className="w-10 h-10 text-black" />
+              <h3 className="text-base font-black text-black">Section Restricted</h3>
+              <p className="text-xs font-medium text-black max-w-sm">
+                Your assigned permissions do not include the "{activeTab.replace(/_/g, " ")}" section.
+              </p>
+            </div>
+          ) : (
+            <>
           {/* Contextual Action & Filter Bar (only rendered on list tabs that consume search/filter) */}
           {(activeTab === "users" || activeTab === "jobs" || activeTab === "logs") && (
           <div className="p-5 sm:p-6 border-b border-black flex flex-col md:flex-row gap-4 items-stretch md:items-center bg-slate-50/40">
@@ -3197,6 +3444,23 @@ export default function AnyTraderAdmin() {
                               <BarChart3 className="w-4 h-4" />
                             </button>
 
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEntityTreeTarget({
+                                  entityType: "profile",
+                                  entityId: u.id,
+                                  label: u.memberId || u.id,
+                                });
+                                setShowEntityTreeModal(true);
+                              }}
+                              className="p-2 text-black bg-white hover:bg-slate-100 border border-black rounded-xl transition-all shadow-sm"
+                              title="Inspect Full Profile & Job Tree"
+                            >
+                              <GitBranch className="w-4 h-4" />
+                            </button>
+
                             {isServiceProviderProfile(u) && (
                               <button
                                 type="button"
@@ -3429,11 +3693,29 @@ export default function AnyTraderAdmin() {
                         </p>
                       </td>
                       <td className="p-4 text-right">
-                        <button 
-                          className="p-2.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-xl transition-all shadow-sm active:scale-95"
-                        >
-                          <Eye className="w-4 h-4" />
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEntityTreeTarget({
+                                entityType: "job",
+                                entityId: j.id,
+                                label: j.jobNo || j.unifiedJobId || j.id,
+                              });
+                              setShowEntityTreeModal(true);
+                            }}
+                            className="p-2 text-black bg-white hover:bg-slate-100 border border-black rounded-xl transition-all shadow-sm"
+                            title="Inspect Full Job Tree"
+                          >
+                            <GitBranch className="w-4 h-4" />
+                          </button>
+                          <button 
+                            className="p-2.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-xl transition-all shadow-sm active:scale-95"
+                          >
+                            <Eye className="w-4 h-4" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -3912,82 +4194,192 @@ export default function AnyTraderAdmin() {
 
           {activeTab === "team" && (
             <div className="p-6 space-y-8">
-              {/* ... existing team content ... */}
-              <div className="flex items-center justify-between">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
-                  <h3 className="text-lg font-bold text-slate-900">Staff & Moderators</h3>
-                  <p className="text-sm text-slate-500">Manage internal team access and permissions.</p>
+                  <h3 className="text-lg font-black text-black">Staff &amp; Portal Access Control</h3>
+                  <p className="text-sm text-black">
+                    Assign staff strictly to AnyTrader, AnyRoller, or Ecosystem portals with regional hub tags and granular permissions.
+                  </p>
                 </div>
-                <button 
-                  onClick={() => setShowInviteModal(true)}
-                  className="flex items-center gap-2 bg-blue-600 text-white px-4 py-2 rounded-xl font-bold text-sm hover:bg-blue-700 transition-all shadow-lg shadow-blue-100"
-                >
-                  <UserPlus className="w-4 h-4" />
-                  Invite Staff
-                </button>
+                {canSuperAdmin && (
+                  <button 
+                    onClick={() => setShowInviteModal(true)}
+                    className="flex items-center gap-2 bg-blue-600 text-white px-4 py-2.5 rounded-xl font-bold text-sm border border-black hover:bg-blue-700 transition-all shadow-sm shrink-0"
+                  >
+                    <UserPlus className="w-4 h-4" />
+                    Invite Staff
+                  </button>
+                )}
               </div>
 
               <div className="space-y-6">
                 <div className="space-y-3">
-                  <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider">Active Team</h4>
+                  <h4 className="text-xs font-black text-black uppercase tracking-wider">Active Team</h4>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {users.filter(u => u.role === "admin" || u.role === "ecosystem_manager").map(u => (
-                      <div key={u.id} className="bg-slate-50 p-4 rounded-2xl border border-black flex items-center justify-between">
-                        <div className="flex items-center gap-3">
-                          <div className="w-10 h-10 rounded-full bg-blue-100 flex items-center justify-center">
-                            <Shield className="w-5 h-5 text-blue-600" />
-                          </div>
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <p className="font-bold text-slate-900 text-sm">
-                                {u.name}
-                                <span className={cn(
-                                  "ml-2 text-[8px] font-black uppercase px-1.5 py-0.5 rounded-full",
-                                  u.role === "admin" ? "bg-red-100 text-red-600" : "bg-blue-100 text-blue-600"
-                                )}>
-                                  {u.role?.replace("_", " ")}
+                    {(() => {
+                      const usersById = new Map<string, any>(users.map((u) => [u.id, u]));
+                      const mergedStaffMap = new Map<string, any>();
+
+                      // 1. Authoritative `admins` collection (ensures staff are NEVER dropped past the 50-user page cap)
+                      Object.entries(adminDocsById).forEach(([uid, adminDoc]) => {
+                        const userDoc = usersById.get(uid) || {};
+                        mergedStaffMap.set(uid, {
+                          ...userDoc,
+                          ...adminDoc,
+                          id: uid,
+                          name: userDoc.name || adminDoc.name || "",
+                          email: adminDoc.email || userDoc.email || "",
+                          memberId: userDoc.memberId || adminDoc.memberId || "",
+                          role: adminDoc.role || userDoc.role || "admin",
+                          isDisabled: Boolean(userDoc.isDisabled || userDoc.isSuspended || adminDoc.isDisabled || adminDoc.isSuspended),
+                        });
+                      });
+
+                      // 2. Include any staff present in `users` whose `admins/{uid}` doc hasn't synced yet
+                      users
+                        .filter((u) => u.role === "admin" || u.role === "ecosystem_manager")
+                        .forEach((u) => {
+                          if (!mergedStaffMap.has(u.id)) {
+                            mergedStaffMap.set(u.id, {
+                              ...u,
+                              isDisabled: Boolean(u.isDisabled || u.isSuspended),
+                            });
+                          }
+                        });
+
+                      const activeStaffList = Array.from(mergedStaffMap.values()).sort((a, b) =>
+                        String(a.name || a.email || a.id).localeCompare(String(b.name || b.email || b.id))
+                      );
+
+                      if (activeStaffList.length === 0) {
+                        return (
+                          <p className="text-sm text-black italic py-4 col-span-full">
+                            No active staff members found.
+                          </p>
+                        );
+                      }
+
+                      return activeStaffList.map((u) => {
+                        const adminMeta = adminDocsById[u.id] || {};
+                        const isSelf = u.id === user?.uid;
+                        const staffPortals: string[] =
+                          adminMeta.role === "ecosystem_manager" || u.role === "ecosystem_manager"
+                            ? ["ecosystem"]
+                            : Array.isArray(adminMeta.allowedPortals) && adminMeta.allowedPortals.length > 0
+                              ? adminMeta.allowedPortals
+                              : Array.isArray(u.allowedPortals) && u.allowedPortals.length > 0
+                                ? u.allowedPortals
+                                : ["anytrader", "anyroller", "ecosystem"];
+                        const staffLocation = String(adminMeta.assignedLocation || u.assignedLocation || "").trim();
+                        const staffPerms: string[] =
+                          Array.isArray(adminMeta.permissions) && adminMeta.permissions.length > 0
+                            ? adminMeta.permissions
+                            : Array.isArray(u.permissions)
+                              ? u.permissions
+                              : [];
+                        const staffTier = String(adminMeta.adminTier || u.adminTier || (u.isSuperAdmin ? "super_admin" : "admin"));
+                        const staffMemberId = String(u.memberId || adminMeta.memberId || "").trim();
+
+                        return (
+                          <div key={u.id} className="bg-slate-50 p-4 rounded-2xl border border-black flex flex-col gap-3">
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="flex items-center gap-3 min-w-0">
+                                <div className="w-10 h-10 rounded-xl bg-white border border-black flex items-center justify-center shrink-0">
+                                  <Shield className="w-5 h-5 text-black" />
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <p className="font-black text-black text-sm truncate">
+                                      {u.name || u.email || "Unnamed Staff"}
+                                    </p>
+                                    {staffMemberId && (
+                                      <span className="text-[10px] font-black px-1.5 py-0.5 rounded-md bg-blue-50 border border-black text-black">
+                                        {staffMemberId}
+                                      </span>
+                                    )}
+                                    <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-md bg-white border border-black text-black">
+                                      {u.role?.replace("_", " ")}
+                                    </span>
+                                    {isSelf && (
+                                      <span className="text-[10px] font-black uppercase px-1.5 py-0.5 rounded-md bg-slate-200 border border-black text-black">
+                                        You
+                                      </span>
+                                    )}
+                                    {u.isDisabled && (
+                                      <span className="bg-red-100 text-red-700 text-[10px] font-black px-2 py-0.5 rounded-md uppercase border border-black">
+                                        Suspended
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-xs text-black truncate">{u.email || u.id}</p>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {canSuperAdmin && !isSelf && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditStaffModal(u)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-white border border-black text-black hover:bg-slate-100 text-[11px] font-black transition-colors flex items-center gap-1"
+                                    title="Edit Portal Scope & Permissions"
+                                  >
+                                    <Edit2 className="w-3.5 h-3.5" />
+                                    Edit Access
+                                  </button>
+                                )}
+                                {!isSelf && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleStaffStatus(u.id, u.isDisabled || false)}
+                                    className={cn(
+                                      "p-2 rounded-lg border border-black bg-white transition-colors",
+                                      u.isDisabled ? "text-emerald-700 hover:bg-emerald-50" : "text-amber-700 hover:bg-amber-50"
+                                    )}
+                                    title={u.isDisabled ? "Reinstate Access" : "Suspend Access"}
+                                  >
+                                    {u.isDisabled ? <UserCheck className="w-4 h-4" /> : <UserX className="w-4 h-4" />}
+                                  </button>
+                                )}
+                                {canSuperAdmin && !isSelf && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setStaffToRevoke(u)}
+                                    className="p-2 text-black hover:text-red-700 hover:bg-red-50 bg-white border border-black rounded-lg transition-colors"
+                                    title="Revoke Staff Access"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 flex-wrap pt-2 border-t border-black/15">
+                              {staffPortals.map((portal) => (
+                                <span
+                                  key={portal}
+                                  className="px-2 py-0.5 rounded-md bg-white border border-black text-[10px] font-black uppercase text-black"
+                                >
+                                  {portal === "anytrader" ? "AnyTrader" : portal === "anyroller" ? "AnyRoller" : "Ecosystem"}
                                 </span>
-                              </p>
-                              {u.isDisabled && (
-                                <span className="bg-red-100 text-red-600 text-[8px] font-bold px-1.5 py-0.5 rounded-full uppercase tracking-wider border border-red-200">
-                                  Suspended
+                              ))}
+                              {staffLocation && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-black text-[10px] font-black text-black">
+                                  <MapPin className="w-3 h-3" />
+                                  {staffLocation}
                                 </span>
                               )}
+                              <span className="ml-auto text-[10px] font-bold text-black">
+                                {staffTier.replace(/_/g, " ")} · {staffPerms.length > 0 ? `${staffPerms.length} perms` : "Full access"}
+                              </span>
                             </div>
-                            <p className="text-xs text-slate-500">{u.email}</p>
                           </div>
-                        </div>
-                        <div className="flex gap-1">
-                          {u.permissions?.map((p: string) => (
-                            <div key={p} className="w-2 h-2 rounded-full bg-blue-400" title={p} />
-                          ))}
-                        </div>
-                        <div className="flex items-center gap-2 ml-4">
-                          <button 
-                            onClick={() => handleToggleStaffStatus(u.id, u.isDisabled || false)}
-                            className={cn(
-                              "p-2 rounded-lg transition-colors",
-                              u.isDisabled ? "text-green-600 hover:bg-green-50" : "text-amber-600 hover:bg-amber-50"
-                            )}
-                            title={u.isDisabled ? "Reinstate Access" : "Restrict Access"}
-                          >
-                            {u.isDisabled ? <UserCheck className="w-4 h-4" /> : <UserX className="w-4 h-4" />}
-                          </button>
-                          <button 
-                            onClick={() => handleDeleteUser(u.id)}
-                            className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-                            title="Delete Staff"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+                        );
+                      });
+                    })()}
                   </div>
                 </div>
 
                 <div className="space-y-3">
-                  <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider">Pending Invitations</h4>
+                  <h4 className="text-xs font-black text-black uppercase tracking-wider">Pending Invitations</h4>
                   <div className="space-y-2">
                     {invitations.filter(i => i.status === "pending" || i.status === "delivery_failed").map(invite => {
                       const createdDateLabel = invite.createdAt?.seconds
@@ -3996,42 +4388,58 @@ export default function AnyTraderAdmin() {
                         ? new Date(invite.createdAtIso).toLocaleDateString()
                         : "Recently";
                       const isExpired = invite.expiresAt ? Date.parse(invite.expiresAt) <= Date.now() : false;
+                      const invitePortalsList: string[] = Array.isArray(invite.allowedPortals) && invite.allowedPortals.length > 0
+                        ? invite.allowedPortals
+                        : ["anytrader"];
                       return (
-                        <div key={invite.id} className="bg-white p-4 rounded-2xl border border-black flex items-center justify-between">
+                        <div key={invite.id} className="bg-white p-4 rounded-2xl border border-black flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                           <div className="flex items-center gap-3">
-                            <div className={cn("w-10 h-10 rounded-full flex items-center justify-center", invite.status === "delivery_failed" ? "bg-red-50" : "bg-amber-50")}>
-                              <Mail className={cn("w-5 h-5", invite.status === "delivery_failed" ? "text-red-600" : "text-amber-600")} />
+                            <div className={cn("w-10 h-10 rounded-xl border border-black flex items-center justify-center shrink-0", invite.status === "delivery_failed" ? "bg-red-50" : "bg-amber-50")}>
+                              <Mail className={cn("w-5 h-5", invite.status === "delivery_failed" ? "text-red-700" : "text-black")} />
                             </div>
                             <div>
-                              <div className="flex items-center gap-2">
-                                <p className="font-bold text-slate-900 text-sm">{invite.email}</p>
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <p className="font-bold text-black text-sm">{invite.email}</p>
                                 {invite.status === "delivery_failed" && (
-                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-red-100 text-red-700 border border-red-300">
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-red-100 text-red-700 border border-black">
                                     Delivery Failed
                                   </span>
                                 )}
                                 {isExpired && (
-                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-300">
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-black border border-black">
                                     Expired
                                   </span>
                                 )}
                               </div>
-                              <p className="text-[10px] text-slate-500 uppercase font-bold">
+                              <p className="text-[10px] text-black uppercase font-bold">
                                 Invited {createdDateLabel}{invite.expiresAt ? ` • Expires ${new Date(invite.expiresAt).toLocaleDateString()}` : ""}
                               </p>
+                              <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                                {invitePortalsList.map((p) => (
+                                  <span key={p} className="px-1.5 py-0.5 rounded bg-slate-50 border border-black text-[10px] font-black uppercase text-black">
+                                    {p}
+                                  </span>
+                                ))}
+                                {invite.assignedLocation && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-black text-[10px] font-bold text-black">
+                                    <MapPin className="w-2.5 h-2.5" />
+                                    {invite.assignedLocation}
+                                  </span>
+                                )}
+                              </div>
                               {invite.status === "delivery_failed" && invite.deliveryError && (
-                                <p className="text-[11px] text-red-600 mt-0.5">{invite.deliveryError}</p>
+                                <p className="text-[11px] text-red-700 mt-0.5">{invite.deliveryError}</p>
                               )}
                             </div>
                           </div>
                           <div className="flex items-center gap-4">
                             <div className="text-right">
-                              <p className="text-[10px] font-bold text-slate-400 uppercase">Permissions</p>
-                              <p className="text-xs text-slate-600">{Array.isArray(invite.permissions) ? invite.permissions.length : 0} granted</p>
+                              <p className="text-[10px] font-black text-black uppercase">Permissions</p>
+                              <p className="text-xs text-black">{Array.isArray(invite.permissions) ? invite.permissions.length : 0} granted</p>
                             </div>
                             <button 
                               onClick={() => handleCancelInvite(invite.id)}
-                              className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                              className="p-2 text-black hover:text-red-700 hover:bg-red-50 border border-black rounded-lg transition-colors"
                             >
                               <X className="w-4 h-4" />
                             </button>
@@ -4040,7 +4448,7 @@ export default function AnyTraderAdmin() {
                       );
                     })}
                     {invitations.filter(i => i.status === "pending" || i.status === "delivery_failed").length === 0 && (
-                      <p className="text-sm text-slate-400 italic py-4">No pending invitations.</p>
+                      <p className="text-sm text-black italic py-4">No pending invitations.</p>
                     )}
                   </div>
                 </div>
@@ -8218,6 +8626,8 @@ export default function AnyTraderAdmin() {
           )}
         </div>
       </div>
+            </>
+          )}
       </div>
     </div>
 
@@ -9278,85 +9688,441 @@ export default function AnyTraderAdmin() {
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.95 }}
-              className="relative w-full max-w-lg bg-white rounded-[32px] overflow-hidden shadow-2xl"
+              className="relative w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-white rounded-2xl border border-black shadow-2xl"
             >
-              <div className="p-8 space-y-8">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-4">
-                    <div className="w-12 h-12 rounded-2xl bg-blue-50 flex items-center justify-center">
-                      <UserPlus className="w-6 h-6 text-blue-600" />
+              <div className="p-6 space-y-6">
+                <div className="flex items-center justify-between border-b border-black pb-4">
+                  <div className="flex items-center gap-3">
+                    <div className="w-11 h-11 rounded-xl bg-blue-50 border border-black flex items-center justify-center">
+                      <UserPlus className="w-5 h-5 text-black" />
                     </div>
                     <div>
-                      <h3 className="text-2xl font-black text-slate-900">Invite Team Member</h3>
-                      <p className="text-sm text-slate-500">Grant specific access to platform tools.</p>
+                      <h3 className="text-xl font-black text-black">Invite Team Member</h3>
+                      <p className="text-xs font-medium text-black">Scope access by product portal, regional hub, and exact permissions.</p>
                     </div>
                   </div>
-                  <button onClick={() => setShowInviteModal(false)} className="p-2 hover:bg-slate-50 rounded-full transition-colors">
-                    <X className="w-6 h-6 text-slate-400" />
+                  <button onClick={() => setShowInviteModal(false)} className="p-2 hover:bg-slate-100 rounded-xl border border-black transition-colors">
+                    <X className="w-5 h-5 text-black" />
                   </button>
                 </div>
 
-                <div className="space-y-6">
-                  <div className="space-y-2">
-                    <label className="text-xs font-bold text-slate-500 uppercase tracking-wider">Email Address</label>
+                {/* Quick-Apply Role Presets */}
+                <div className="space-y-2">
+                  <label className="text-xs font-black text-black uppercase tracking-wider">Quick-Apply Role Preset</label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {STAFF_ROLE_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => {
+                          setInvitePortals([...preset.allowedPortals]);
+                          setInvitePermissions([...preset.permissions]);
+                          setInviteLocation(preset.suggestedLocation);
+                          setInviteRole(preset.id === "ecosystem_manager" ? "ecosystem_manager" : "admin");
+                        }}
+                        className="p-3 rounded-xl bg-slate-50 hover:bg-blue-50 border border-black text-left transition-all"
+                      >
+                        <p className="text-xs font-black text-black">{preset.name}</p>
+                        <p className="text-[11px] text-black mt-0.5 line-clamp-2">{preset.description}</p>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-black text-black uppercase tracking-wider">Email Address</label>
                     <div className="relative">
-                      <Mail className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-400" />
+                      <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-black" />
                       <input 
                         type="email" 
-                        placeholder="colleague@tradequote.co.uk"
-                        className="w-full pl-12 pr-4 py-4 rounded-2xl border border-black focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 transition-all font-medium"
+                        placeholder="colleague@anytrader.co.uk"
+                        className="w-full pl-10 pr-4 py-3 rounded-xl border border-black text-sm font-bold text-black focus:outline-none focus:ring-2 focus:ring-blue-600/20"
                         value={inviteEmail}
                         onChange={(e) => setInviteEmail(e.target.value)}
                       />
                     </div>
                   </div>
 
-                  <div className="space-y-4">
-                    <label className="text-xs font-bold text-slate-500 uppercase tracking-wider">Grant Access To</label>
-                    <div className="grid grid-cols-1 gap-3">
-                      {PERMISSIONS.map(p => (
-                        <button 
-                          key={p.id}
-                          onClick={() => {
-                            setInvitePermissions(prev => 
-                              prev.includes(p.id) ? prev.filter(id => id !== p.id) : [...prev, p.id]
-                            );
-                          }}
-                          className={cn(
-                            "flex items-center gap-4 p-4 rounded-2xl border transition-all text-left group",
-                            invitePermissions.includes(p.id) 
-                              ? "bg-blue-50 border-blue-200" 
-                              : "bg-white border-black hover:border-black"
-                          )}
-                        >
-                          <div className={cn(
-                            "w-6 h-6 rounded-lg flex items-center justify-center transition-colors",
-                            invitePermissions.includes(p.id) ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-300 group-hover:bg-slate-200"
-                          )}>
-                            {invitePermissions.includes(p.id) ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
-                          </div>
-                          <div className="flex-1">
-                            <p className={cn("text-sm font-bold", invitePermissions.includes(p.id) ? "text-blue-900" : "text-slate-700")}>{p.label}</p>
-                            <p className="text-[10px] text-slate-500">{p.description}</p>
-                          </div>
-                        </button>
-                      ))}
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-black text-black uppercase tracking-wider">Assigned Hub / Location</label>
+                    <div className="relative">
+                      <MapPin className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-black" />
+                      <input 
+                        type="text" 
+                        placeholder="e.g. Manchester Ops Hub"
+                        maxLength={80}
+                        className="w-full pl-10 pr-4 py-3 rounded-xl border border-black text-sm font-bold text-black focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                        value={inviteLocation}
+                        onChange={(e) => setInviteLocation(e.target.value)}
+                      />
                     </div>
                   </div>
                 </div>
 
-                <div className="flex flex-col gap-3">
+                {/* Portal Scope Selection */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-black text-black uppercase tracking-wider">Allowed Portals</label>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setInviteRole("admin")}
+                        className={cn(
+                          "px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border border-black",
+                          inviteRole === "admin" ? "bg-slate-900 text-white" : "bg-white text-black"
+                        )}
+                      >
+                        Portal Staff
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInviteRole("ecosystem_manager");
+                          setInvitePortals(["ecosystem"]);
+                          setInvitePermissions(["view_analytics", "manage_ecosystem"]);
+                        }}
+                        className={cn(
+                          "px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border border-black",
+                          inviteRole === "ecosystem_manager" ? "bg-slate-900 text-white" : "bg-white text-black"
+                        )}
+                      >
+                        Ecosystem Manager Only
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {ALL_ADMIN_PORTALS.map((portal) => {
+                      const selected = inviteRole === "ecosystem_manager" ? portal === "ecosystem" : invitePortals.includes(portal);
+                      const disabled = inviteRole === "ecosystem_manager" && portal !== "ecosystem";
+                      return (
+                        <button
+                          key={portal}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => {
+                            setInvitePortals((prev) =>
+                              prev.includes(portal) ? prev.filter((p) => p !== portal) : [...prev, portal]
+                            );
+                          }}
+                          className={cn(
+                            "p-3 rounded-xl border border-black text-xs font-black uppercase transition-all flex items-center justify-center gap-2 disabled:opacity-40",
+                            selected ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-slate-50"
+                          )}
+                        >
+                          {selected ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
+                          {portal === "anytrader" ? "AnyTrader" : portal === "anyroller" ? "AnyRoller" : "Ecosystem"}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Granular Permissions Selection */}
+                <div className="space-y-2">
+                  <label className="text-xs font-black text-black uppercase tracking-wider">
+                    Granular Permissions ({invitePermissions.length} selected)
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-60 overflow-y-auto pr-1">
+                    {ADMIN_PERMISSION_CATALOG.map((p) => {
+                      const isChecked = invitePermissions.includes(p.key);
+                      return (
+                        <button 
+                          key={p.key}
+                          type="button"
+                          onClick={() => {
+                            setInvitePermissions(prev => 
+                              prev.includes(p.key) ? prev.filter(id => id !== p.key) : [...prev, p.key]
+                            );
+                          }}
+                          className={cn(
+                            "flex items-start gap-2.5 p-3 rounded-xl border border-black transition-all text-left",
+                            isChecked ? "bg-blue-50" : "bg-white hover:bg-slate-50"
+                          )}
+                        >
+                          <div className={cn(
+                            "w-5 h-5 rounded-md flex items-center justify-center shrink-0 mt-0.5 border border-black",
+                            isChecked ? "bg-blue-600 text-white" : "bg-white text-black"
+                          )}>
+                            {isChecked ? <CheckSquare className="w-3.5 h-3.5" /> : <Square className="w-3.5 h-3.5" />}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-1">
+                              <p className="text-xs font-black text-black truncate">{p.label}</p>
+                              <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-white border border-black text-black shrink-0">
+                                {p.portal}
+                              </span>
+                            </div>
+                            <p className="text-[10px] text-black mt-0.5">{p.description}</p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-2 pt-2 border-t border-black">
                   <button 
                     onClick={handleSendInvite}
-                    disabled={!inviteEmail || invitePermissions.length === 0 || isInviting}
-                    className="w-full bg-blue-600 text-white p-5 rounded-2xl font-bold hover:bg-blue-700 transition-all shadow-lg shadow-blue-100 flex items-center justify-center gap-2 disabled:opacity-50"
+                    disabled={!inviteEmail || invitePermissions.length === 0 || invitePortals.length === 0 || isInviting}
+                    className="w-full bg-blue-600 text-white py-3.5 rounded-xl font-black text-sm border border-black hover:bg-blue-700 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
                   >
-                    {isInviting ? <Loader2 className="w-6 h-6 animate-spin" /> : <><Mail className="w-5 h-5" /> Send Invitation</>}
+                    {isInviting ? <Loader2 className="w-5 h-5 animate-spin" /> : <><Mail className="w-4 h-4" /> Send Scoped Invitation</>}
                   </button>
-                  <p className="text-[10px] text-center text-slate-400">
-                    The recipient will receive an email to create their account with these permissions.
+                  <p className="text-[11px] text-center text-black">
+                    Portal isolation and granular permissions are enforced across the console, API, and Firestore rules.
                   </p>
                 </div>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Edit Existing Staff Access Modal (Super Admin Only) */}
+      <AnimatePresence>
+        {editingStaffMember && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setEditingStaffMember(null)}
+              className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
+            />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="relative w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-white rounded-2xl border border-black shadow-2xl"
+            >
+              <div className="p-6 space-y-5">
+                <div className="flex items-center justify-between border-b border-black pb-4">
+                  <div>
+                    <h3 className="text-lg font-black text-black">Edit Staff Portal &amp; Permissions</h3>
+                    <p className="text-xs font-medium text-black">
+                      {editingStaffMember.name || "Staff Member"} ({editingStaffMember.email})
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setEditingStaffMember(null)}
+                    className="p-2 rounded-xl border border-black hover:bg-slate-100"
+                  >
+                    <X className="w-5 h-5 text-black" />
+                  </button>
+                </div>
+
+                {/* Quick Presets */}
+                <div className="space-y-1.5">
+                  <label className="text-xs font-black text-black uppercase tracking-wider">Apply Preset</label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {STAFF_ROLE_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => {
+                          setEditStaffPortals([...preset.allowedPortals]);
+                          setEditStaffPermissions([...preset.permissions]);
+                          if (!editStaffLocation.trim()) setEditStaffLocation(preset.suggestedLocation);
+                          setEditStaffRole(preset.id === "ecosystem_manager" ? "ecosystem_manager" : "admin");
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-50 hover:bg-blue-50 border border-black text-[11px] font-black text-black"
+                      >
+                        {preset.name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-black text-black uppercase tracking-wider">Role Classification</label>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditStaffRole("admin")}
+                        className={cn(
+                          "flex-1 py-2.5 rounded-xl text-xs font-black border border-black",
+                          editStaffRole === "admin" ? "bg-slate-900 text-white" : "bg-white text-black"
+                        )}
+                      >
+                        Portal Staff
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditStaffRole("ecosystem_manager");
+                          setEditStaffPortals(["ecosystem"]);
+                          setEditStaffPermissions(["view_analytics", "manage_ecosystem"]);
+                        }}
+                        className={cn(
+                          "flex-1 py-2.5 rounded-xl text-xs font-black border border-black",
+                          editStaffRole === "ecosystem_manager" ? "bg-slate-900 text-white" : "bg-white text-black"
+                        )}
+                      >
+                        Ecosystem Only
+                      </button>
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-black text-black uppercase tracking-wider">Assigned Location / Hub</label>
+                    <input
+                      type="text"
+                      maxLength={80}
+                      placeholder="e.g. Leeds Support Desk"
+                      value={editStaffLocation}
+                      onChange={(e) => setEditStaffLocation(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-black text-xs font-bold text-black"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-black text-black uppercase tracking-wider">Allowed Portals</label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {ALL_ADMIN_PORTALS.map((portal) => {
+                      const selected = editStaffRole === "ecosystem_manager" ? portal === "ecosystem" : editStaffPortals.includes(portal);
+                      const disabled = editStaffRole === "ecosystem_manager" && portal !== "ecosystem";
+                      return (
+                        <button
+                          key={portal}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() =>
+                            setEditStaffPortals((prev) =>
+                              prev.includes(portal) ? prev.filter((p) => p !== portal) : [...prev, portal]
+                            )
+                          }
+                          className={cn(
+                            "p-2.5 rounded-xl border border-black text-xs font-black uppercase flex items-center justify-center gap-1.5 disabled:opacity-40",
+                            selected ? "bg-blue-600 text-white" : "bg-white text-black"
+                          )}
+                        >
+                          {selected ? <CheckSquare className="w-4 h-4" /> : <Square className="w-4 h-4" />}
+                          {portal}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-black text-black uppercase tracking-wider">
+                    Granular Permissions ({editStaffPermissions.length} active)
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
+                    {ADMIN_PERMISSION_CATALOG.map((p) => {
+                      const isChecked = editStaffPermissions.includes(p.key);
+                      return (
+                        <button
+                          key={p.key}
+                          type="button"
+                          onClick={() =>
+                            setEditStaffPermissions((prev) =>
+                              prev.includes(p.key) ? prev.filter((k) => k !== p.key) : [...prev, p.key]
+                            )
+                          }
+                          className={cn(
+                            "flex items-start gap-2 p-2.5 rounded-xl border border-black text-left",
+                            isChecked ? "bg-blue-50" : "bg-white hover:bg-slate-50"
+                          )}
+                        >
+                          <div className={cn(
+                            "w-4 h-4 rounded flex items-center justify-center shrink-0 mt-0.5 border border-black",
+                            isChecked ? "bg-blue-600 text-white" : "bg-white text-black"
+                          )}>
+                            {isChecked ? <CheckSquare className="w-3 h-3" /> : <Square className="w-3 h-3" />}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-black text-black truncate">{p.label}</p>
+                            <p className="text-[10px] text-black">{p.portal}</p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-3 border-t border-black">
+                  <button
+                    type="button"
+                    onClick={() => setEditingStaffMember(null)}
+                    className="px-4 py-2.5 rounded-xl bg-white border border-black text-xs font-black text-black hover:bg-slate-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSavingStaffAccess || editStaffPortals.length === 0 || editStaffPermissions.length === 0}
+                    onClick={handleSaveStaffAccess}
+                    className="px-5 py-2.5 rounded-xl bg-blue-600 text-white border border-black text-xs font-black hover:bg-blue-700 disabled:opacity-50 inline-flex items-center gap-2"
+                  >
+                    {isSavingStaffAccess ? <Loader2 className="w-4 h-4 animate-spin" /> : "Save Access Scope"}
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Revoke Staff Access Confirmation Modal (Super Admin Only) */}
+      <AnimatePresence>
+        {staffToRevoke && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => !isRevokingStaff && setStaffToRevoke(null)}
+              className="absolute inset-0 bg-slate-900/60 backdrop-blur-sm"
+            />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="relative w-full max-w-md bg-white rounded-2xl border border-black shadow-2xl p-6 space-y-5"
+            >
+              <div className="flex items-start justify-between gap-3 border-b border-black pb-3">
+                <div>
+                  <h3 className="text-lg font-black text-black">Revoke Staff Access</h3>
+                  <p className="text-xs font-medium text-black">
+                    {staffToRevoke.name || staffToRevoke.email || staffToRevoke.id}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isRevokingStaff}
+                  onClick={() => setStaffToRevoke(null)}
+                  className="p-1.5 rounded-lg border border-black hover:bg-slate-100"
+                >
+                  <X className="w-4 h-4 text-black" />
+                </button>
+              </div>
+              <div className="p-4 rounded-xl bg-red-50 border border-black space-y-1.5">
+                <p className="text-xs font-black text-black uppercase">Immediate Remote Lockout</p>
+                <p className="text-xs font-medium text-black leading-relaxed">
+                  This removes their admin record, clears all portal permissions and custom claims, and immediately revokes active remote sessions. Their base account record is preserved for audit integrity.
+                </p>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={isRevokingStaff}
+                  onClick={() => setStaffToRevoke(null)}
+                  className="px-4 py-2.5 rounded-xl bg-white border border-black text-xs font-black text-black hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={isRevokingStaff}
+                  onClick={handleRevokeStaffAccess}
+                  className="px-4 py-2.5 rounded-xl bg-red-600 text-white border border-black text-xs font-black hover:bg-red-700 disabled:opacity-50 inline-flex items-center gap-2"
+                >
+                  {isRevokingStaff ? <Loader2 className="w-4 h-4 animate-spin" /> : "Revoke Admin Access"}
+                </button>
               </div>
             </motion.div>
           </div>

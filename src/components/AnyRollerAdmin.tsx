@@ -49,8 +49,32 @@ const VISIBLE_SIDEBAR_ITEMS = [
 ];
 
 export default function AnyRollerAdmin() {
-  const { canMutate, isReadOnly, label: capabilityLabel, tier: capabilityTier } = useAdminCapabilities();
+  const {
+    canMutate,
+    isReadOnly,
+    label: capabilityLabel,
+    tier: capabilityTier,
+    assignedLocation,
+    canAccessPortal,
+    hasPermission,
+    canViewAnyRollerScreen,
+  } = useAdminCapabilities();
+  const hasAnyRollerAccess = canAccessPortal("anyroller");
+  const canToggleRidesConfig = canMutate && hasPermission("manage_rides");
+
+  const permittedSidebarItems = React.useMemo(
+    () => VISIBLE_SIDEBAR_ITEMS.filter((item) => canViewAnyRollerScreen(item.id)),
+    [canViewAnyRollerScreen]
+  );
+
   const [activeScreen, setActiveScreen] = useState("dashboard");
+
+  useEffect(() => {
+    if (permittedSidebarItems.length > 0 && !permittedSidebarItems.some((i) => i.id === activeScreen)) {
+      setActiveScreen(permittedSidebarItems[0].id);
+    }
+  }, [activeScreen, permittedSidebarItems]);
+
   const [pendingVehicleCount, setPendingVehicleCount] = useState(0);
   const [pendingDocCount, setPendingDocCount] = useState(0);
   const [activeSosCount, setActiveSosCount] = useState(0);
@@ -86,20 +110,17 @@ export default function AnyRollerAdmin() {
 
     const q = searchQuery.toLowerCase();
     
-    return VISIBLE_SIDEBAR_ITEMS.filter(item => {
-      // Check title match
+    return permittedSidebarItems.filter(item => {
       if (item.label.toLowerCase().includes(q)) return true;
-      // Check category match
       if (item.category.toLowerCase().includes(q)) return true;
-      // Check targeted keywords match
       const kw = keywordMap[item.id];
       if (kw && kw.some(word => word.includes(q))) return true;
-      
       return false;
     });
-  }, [searchQuery]);
+  }, [searchQuery, permittedSidebarItems]);
 
   useEffect(() => {
+    if (!hasAnyRollerAccess) return;
     const unsubDrivers = onSnapshot(
       query(collection(db, "users"), where("isDriver", "==", true), limit(250)),
       (snapshot) => {
@@ -142,9 +163,10 @@ export default function AnyRollerAdmin() {
       unsubSos();
       unsubTickets();
     };
-  }, []);
+  }, [hasAnyRollerAccess]);
 
   useEffect(() => {
+    if (!hasAnyRollerAccess) return;
     const unsub = onSnapshot(doc(db, "platform_config", "rides"), (snapshot) => {
       if (snapshot.exists()) {
         const data = snapshot.data();
@@ -155,7 +177,19 @@ export default function AnyRollerAdmin() {
       console.error("Error subscribing to global admin toggles config:", error);
     });
     return () => unsub();
-  }, []);
+  }, [hasAnyRollerAccess]);
+
+  if (!hasAnyRollerAccess) {
+    return (
+      <div className="max-w-lg mx-auto my-12 bg-white border border-black rounded-2xl p-8 text-center space-y-3 shadow-sm">
+        <Lock className="w-10 h-10 text-red-600 mx-auto" />
+        <h2 className="text-xl font-black text-black">AnyRoller Portal Restricted</h2>
+        <p className="text-sm text-black/70">
+          Your admin account is not authorized to access the AnyRoller Command Center. Contact a Super Admin if you require AnyRoller portal scope.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-full bg-slate-50 overflow-hidden text-sm">
@@ -167,18 +201,24 @@ export default function AnyRollerAdmin() {
             AnyRoller
             <span className="text-[10px] uppercase font-bold text-slate-500 tracking-widest block -mt-1">Command Center</span>
           </h1>
+          {assignedLocation && (
+            <div className="mt-2 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/10 border border-white/20 text-[10px] font-bold text-white uppercase tracking-wider">
+              <MapPin className="w-3 h-3 text-emerald-400" />
+              <span>{assignedLocation}</span>
+            </div>
+          )}
         </div>
 
         <nav className="flex-1 px-4 space-y-6 pb-8">
           {["Core", "Financials", "Users", "Operations", "Support", "Marketing", "System"]
-            .filter(category => VISIBLE_SIDEBAR_ITEMS.some(item => item.category === category))
+            .filter(category => permittedSidebarItems.some(item => item.category === category))
             .map(category => (
             <div key={category}>
               <h2 className="text-[10px] font-black uppercase text-slate-500 tracking-widest mb-2 px-3">
                 {category}
               </h2>
               <div className="space-y-0.5">
-                {VISIBLE_SIDEBAR_ITEMS.filter(item => item.category === category).map(item => (
+                {permittedSidebarItems.filter(item => item.category === category).map(item => (
                   <button
                     key={item.id}
                     onClick={() => setActiveScreen(item.id)}
@@ -349,10 +389,10 @@ export default function AnyRollerAdmin() {
                   <p className="text-[8px] text-slate-500 font-bold uppercase mt-0.5">{globalAutoDispatch ? "Active" : "Disabled"}</p>
                 </div>
                 <button 
-                  disabled={!canMutate}
-                  title={isReadOnly ? "Read-only admin" : undefined}
+                  disabled={!canToggleRidesConfig}
+                  title={!canToggleRidesConfig ? "Requires manage_rides permission" : undefined}
                   onClick={() => {
-                    if (!canMutate) return;
+                    if (!canToggleRidesConfig) return;
                     setConfirmToggleType("dispatch");
                     setConfirmPendingValue(!globalAutoDispatch);
                   }}
@@ -373,10 +413,10 @@ export default function AnyRollerAdmin() {
                   <p className="text-[8px] text-slate-500 font-bold uppercase mt-0.5">{globalAutoSurge ? "Active" : "Disabled"}</p>
                 </div>
                 <button 
-                  disabled={!canMutate}
-                  title={isReadOnly ? "Read-only admin" : undefined}
+                  disabled={!canToggleRidesConfig}
+                  title={!canToggleRidesConfig ? "Requires manage_rides permission" : undefined}
                   onClick={() => {
-                    if (!canMutate) return;
+                    if (!canToggleRidesConfig) return;
                     setConfirmToggleType("surge");
                     setConfirmPendingValue(!globalAutoSurge);
                   }}
@@ -465,9 +505,17 @@ export default function AnyRollerAdmin() {
           )}
         </AnimatePresence>
 
-        {/* Dynamic Screen Content (15 Live Authoritative Modules Only) */}
+        {/* Dynamic Screen Content (Strictly filtered by RBAC permissions) */}
         <div className="flex-1 overflow-y-auto p-6">
-           {activeScreen === "dashboard" ? (
+           {!canViewAnyRollerScreen(activeScreen) ? (
+             <div className="max-w-lg mx-auto my-12 bg-white border border-black rounded-2xl p-8 text-center space-y-2 shadow-sm">
+               <Lock className="w-8 h-8 text-amber-600 mx-auto" />
+               <h3 className="text-base font-black text-black">Section Restricted</h3>
+               <p className="text-xs text-black/70">
+                 Your role does not include permission for this AnyRoller section.
+               </p>
+             </div>
+           ) : activeScreen === "dashboard" ? (
              <AnyRollerDashboard onNavigateTab={setActiveScreen} />
            ) : activeScreen === "active_rides" ? (
              <RidesCommandCenter onNavigateTab={setActiveScreen} />

@@ -20,6 +20,12 @@ import { normalizeJobUrgency, normalizeQuoteScope } from "../lib/marketplaceCont
 import { computeExclusiveUntilIso } from "../lib/unifiedJobMatching.ts";
 import { prepareFlashDealClaimInTx, PreparedFlashDealClaim } from "./flashDealsEngine.ts";
 import { resolveEffectiveMonetizationPolicy } from "../lib/monetizationMode.ts";
+import {
+  UNIFIED_JOB_COUNTER_DOC,
+  allocateUnifiedJobIdFromHandle,
+  readCounterInTx,
+  resolveRoleContextualMemberId,
+} from "./unifiedIdEngine.ts";
 
 /**
  * Server-owned & privileged fields that clients are strictly forbidden from supplying.
@@ -30,6 +36,12 @@ export const JOB_CREATE_PROTECTED_KEYS = new Set([
   ...SERVER_OWNED_PROTECTED_KEYS,
   "id",
   "jobNo",
+  "unifiedJobId",
+  "jobSequence",
+  "jobPlatform",
+  "homeownerMemberId",
+  "targetTraderMemberId",
+  "acceptedTraderMemberId",
   "createdByUid",
   "postedDate",
   "exclusiveUntil",
@@ -335,10 +347,9 @@ export async function executeCreateJobCommand(
   const initialStatus: JobStatus = "open";
   validateJobTransition("draft", initialStatus);
 
-  // 6. Pre-generate server-authoritative Job ID and human-friendly Job Number
+  // 6. Pre-generate server-authoritative Job document ID (sequential AT-100001+ jobNo allocated atomically inside transaction)
   const jobRef = db.collection("jobs").doc();
   const jobId = jobRef.id;
-  const jobNo = `JOB-${Math.floor(100000 + Math.random() * 900000)}`;
 
   // 7. Compute persistent idempotency hash
   const hash = crypto.createHash("sha256").update(`${identity.uid}:${normalizedIdempotencyKey}`).digest("hex");
@@ -454,27 +465,86 @@ export async function executeCreateJobCommand(
       });
     }
 
-    // C. Atomic Quota Enforcement (Skipped for emergencies and derived system jobs)
-    if (!isEmergency && !isDerivedSystemJob && quota && quota.enabled && !quota.isUnlimited) {
-      const quotaRef = db.collection("user_job_quotas").doc(`${identity.uid}_${quota.periodKey}`);
-      const quotaSnap = await transaction.get(quotaRef);
-      let currentCount = 0;
-      if (quotaSnap.exists) {
-        currentCount = Number(quotaSnap.data()?.count || 0);
-      }
-      if (currentCount >= quota.limit) {
-        throw new ForbiddenError(
-          `Job posting quota exceeded. Current: ${currentCount}, Limit: ${quota.limit} (${quota.periodKey})`
+    // B3. Resolve Unified Sequential Job Counter + Interlinked Profile Member IDs (reads strictly BEFORE any writes)
+    const resolvedTargetTraderId =
+      preparedFlashDeal?.traderId ||
+      validatedInput.targetTradespersonId ||
+      validatedInput.targetTraderId ||
+      validatedInput.directTraderId ||
+      null;
+    if (resolvedTargetTraderId && resolvedTargetTraderId === targetHomeownerId && identity.accountType !== "admin") {
+      throw new BadRequestError("You cannot send a direct quote request to yourself.");
+    }
+
+    const unifiedJobHandle = await readCounterInTx(transaction, db, UNIFIED_JOB_COUNTER_DOC, 100001);
+
+    let homeownerMemberId: string | null = null;
+    try {
+      const homeownerSnap: any = await transaction.get(db.collection("users").doc(targetHomeownerId));
+      const hExists = homeownerSnap && (typeof homeownerSnap.exists === "function" ? homeownerSnap.exists() : homeownerSnap.exists);
+      if (hExists) {
+        const hData = (typeof homeownerSnap.data === "function" ? homeownerSnap.data() : homeownerSnap.data) || {};
+        homeownerMemberId = resolveRoleContextualMemberId(
+          hData,
+          hData.role === "business" ? "business" : "homeowner"
         );
       }
+    } catch {
+      homeownerMemberId = null;
+    }
+
+    let targetTraderMemberId: string | null = null;
+    if (resolvedTargetTraderId) {
+      try {
+        const targetSnap: any = await transaction.get(db.collection("users").doc(resolvedTargetTraderId));
+        const tExists = targetSnap && (typeof targetSnap.exists === "function" ? targetSnap.exists() : targetSnap.exists);
+        if (tExists) {
+          const tData = (typeof targetSnap.data === "function" ? targetSnap.data() : targetSnap.data) || {};
+          targetTraderMemberId = resolveRoleContextualMemberId(
+            tData,
+            tData.role === "business" ? "business" : "tradesperson"
+          );
+        }
+      } catch {
+        targetTraderMemberId = null;
+      }
+    }
+
+    // C. Atomic Quota Enforcement (Skipped for emergencies and derived system jobs)
+    const shouldEnforceQuota = !isEmergency && !isDerivedSystemJob && quota && quota.enabled && !quota.isUnlimited;
+    let quotaRef: any = null;
+    let currentQuotaCount = 0;
+    if (shouldEnforceQuota && quota) {
+      quotaRef = db.collection("user_job_quotas").doc(`${identity.uid}_${quota.periodKey}`);
+      const quotaSnap: any = await transaction.get(quotaRef);
+      if (quotaSnap?.exists) {
+        currentQuotaCount = Number(quotaSnap.data()?.count || 0);
+      }
+      if (currentQuotaCount >= quota.limit) {
+        throw new ForbiddenError(
+          `Job posting quota exceeded. Current: ${currentQuotaCount}, Limit: ${quota.limit} (${quota.periodKey})`
+        );
+      }
+    }
+
+    // --- WRITE PHASE (all transaction reads completed above) ---
+    const nowIso = new Date().toISOString();
+    const allocatedJob = allocateUnifiedJobIdFromHandle({
+      tx: transaction,
+      counterHandle: unifiedJobHandle,
+      platform: "anytrader",
+      nowIso,
+    });
+
+    if (shouldEnforceQuota && quota && quotaRef) {
       transaction.set(
         quotaRef,
         {
           uid: identity.uid,
           periodKey: quota.periodKey,
           periodStart: quota.periodStart,
-          count: currentCount + 1,
-          updatedAt: new Date().toISOString(),
+          count: currentQuotaCount + 1,
+          updatedAt: nowIso,
         },
         { merge: true }
       );
@@ -485,20 +555,12 @@ export async function executeCreateJobCommand(
       idempotencyKey: normalizedIdempotencyKey,
       uid: identity.uid,
       jobId,
-      createdAt: new Date().toISOString(),
+      jobNo: allocatedJob.jobNo,
+      unifiedJobId: allocatedJob.unifiedJobId,
+      createdAt: nowIso,
     });
 
     // E. Assemble Server-Owned Job Record
-    const nowIso = new Date().toISOString();
-    const resolvedTargetTraderId =
-      preparedFlashDeal?.traderId ||
-      validatedInput.targetTradespersonId ||
-      validatedInput.targetTraderId ||
-      validatedInput.directTraderId ||
-      null;
-    if (resolvedTargetTraderId && resolvedTargetTraderId === targetHomeownerId && identity.accountType !== "admin") {
-      throw new BadRequestError("You cannot send a direct quote request to yourself.");
-    }
     const isDirect = Boolean(
       resolvedTargetTraderId ||
       validatedInput.isDirectQuote ||
@@ -513,8 +575,12 @@ export async function executeCreateJobCommand(
     const jobDocData: Record<string, any> = {
       ...validatedInput,
       id: jobId,
-      jobNo,
+      jobNo: allocatedJob.jobNo,
+      unifiedJobId: allocatedJob.unifiedJobId,
+      jobSequence: allocatedJob.jobSequence,
+      jobPlatform: allocatedJob.jobPlatform,
       homeownerId: targetHomeownerId,
+      homeownerMemberId,
       createdByUid: identity.uid,
       status: initialStatus,
       exclusiveUntil: computedExclusiveUntil,
@@ -535,6 +601,7 @@ export async function executeCreateJobCommand(
             targetTradespersonId: resolvedTargetTraderId,
             targetTraderId: resolvedTargetTraderId,
             directTraderId: resolvedTargetTraderId,
+            targetTraderMemberId,
             invitedTraderIds: [resolvedTargetTraderId],
             isDirectQuote: true,
             isDirectJob: true,

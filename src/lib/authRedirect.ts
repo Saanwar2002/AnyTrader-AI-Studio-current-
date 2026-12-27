@@ -78,6 +78,26 @@ export function savePendingLoginRedirect(raw: string | null | undefined): string
   return safe;
 }
 
+export function peekPendingLoginRedirect(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const stored = window.sessionStorage.getItem(PENDING_REDIRECT_KEY);
+    if (!stored) return null;
+    return sanitizePostLoginRedirect(stored);
+  } catch {
+    return null;
+  }
+}
+
+export function clearPendingLoginRedirect(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(PENDING_REDIRECT_KEY);
+  } catch {
+    // Ignore storage restriction errors in strict privacy contexts
+  }
+}
+
 export function consumePendingLoginRedirect(): string | null {
   if (typeof window === "undefined") return null;
   try {
@@ -89,3 +109,4 @@ export function consumePendingLoginRedirect(): string | null {
     return null;
   }
 }
+

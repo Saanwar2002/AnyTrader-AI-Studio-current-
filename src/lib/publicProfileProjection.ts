@@ -21,6 +21,7 @@ export { sanitizeMiniProfilePricingForPublic };
 export const PUBLIC_PROFILE_ALLOWED_KEYS = [
   "uid",
   "id",
+  "memberId",
   "name",
   "displayName",
   "businessName",

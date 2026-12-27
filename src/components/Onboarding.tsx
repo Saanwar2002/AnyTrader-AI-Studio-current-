@@ -298,8 +298,19 @@ export default function Onboarding() {
           setPermissions(Array.isArray(invite.permissions) ? invite.permissions : []);
           setInvitationId(match.id);
           if (match.kind === "admin") {
-            setHasAdminClaim(true);
-            setRole("admin");
+            const tokenRes = await user.getIdTokenResult().catch(() => null);
+            const hasVerifiedClaims =
+              tokenRes?.claims?.admin === true ||
+              tokenRes?.claims?.isAdmin === true ||
+              tokenRes?.claims?.ecosystemManager === true;
+            if (hasVerifiedClaims) {
+              setHasAdminClaim(true);
+              setRole("admin");
+            } else {
+              setError(
+                "You have a pending Admin Staff invitation. Please open the secure invitation link sent to your email address to activate your staff account."
+              );
+            }
           } else {
             setBusinessTeamInvite({
               invitationId: match.id,
@@ -576,9 +587,8 @@ export default function Onboarding() {
         `${navigator.userAgent}|${navigator.language}|${screen.width}x${screen.height}`
       ).slice(0, 256);
 
-      // Derive a non-privileged Member ID without writing to admin-only platform_counters/member_id.
-      // Only verified admins can increment platform_counters from the client; non-admin accounts
-      // get a deterministic role-prefixed ID (validated/persisted server-side when Admin SDK is available).
+      // Unified sequential role-prefixed Member ID (T-/B-/H-/D-10001+) is allocated
+      // strictly server-side inside POST /api/account/bootstrap-profile via platform_counters/member_id.
       const memberPrefix =
         finalRole === "tradesperson"
           ? "T"
@@ -588,17 +598,8 @@ export default function Onboarding() {
           ? "D"
           : "H";
       const sanitizedUidSuffix = user.uid.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8).toUpperCase() || "USER0001";
-      let memberId = `${memberPrefix}-${sanitizedUidSuffix}`;
-      let memberSequence: number | undefined = undefined;
-      if (isAuthorizedAdmin) {
-        try {
-          const generated = await generateMemberId(isBusiness ? "business" : "homeowner");
-          memberId = generated.memberId;
-          memberSequence = generated.memberSequence;
-        } catch (memberIdErr) {
-          console.warn("[Onboarding] Counter-backed memberId unavailable; using fallback ID:", memberIdErr);
-        }
-      }
+      const memberId = `${memberPrefix}-${sanitizedUidSuffix}`;
+      const memberSequence: number | undefined = undefined;
 
       // Fraud/duplicate checks run authoritatively server-side inside /api/account/bootstrap-profile
       const accountFlags: string[] = [];

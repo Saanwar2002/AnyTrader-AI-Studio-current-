@@ -21,11 +21,17 @@ import {
 import { PAYOUT_LEASE_DURATION_MS } from "./driverPayoutOrchestration.ts";
 import { resolveEffectiveMonetizationPolicy, type MonetizationMode } from "../lib/monetizationMode.ts";
 import { getUtcMonthKey } from "./aiBudgetGuard.ts";
+import {
+  type AdminCapabilityTier,
+  type AdminPermissionKey,
+  type AdminPortalScope,
+  type ResolvedAdminAccess,
+  resolveAdminAccess,
+  canAccessPortalScope,
+  hasGranularAdminPermission,
+} from "../lib/adminRbacPolicy.ts";
 
-export type AdminCapabilityTier =
-  | "support_readonly"
-  | "financial_operator"
-  | "super_admin";
+export type { AdminCapabilityTier, AdminPermissionKey, AdminPortalScope, ResolvedAdminAccess };
 
 const TIER_RANK: Record<AdminCapabilityTier, number> = {
   support_readonly: 1,
@@ -37,6 +43,12 @@ export interface AdminActor {
   uid: string;
   email?: string;
   tier: AdminCapabilityTier;
+  allowedPortals?: AdminPortalScope[];
+  permissions?: string[];
+  hasUnrestrictedPermissions?: boolean;
+  isSuperAdmin?: boolean;
+  isEcosystemManagerOnly?: boolean;
+  assignedLocation?: string;
 }
 
 export const DUAL_CONTROL_THRESHOLD_GBP = 500;
@@ -78,90 +90,25 @@ function toMillis(val: any): number {
 }
 
 /**
- * Resolves an authenticated admin's explicit capability tier from custom claims + user doc.
- * Supports:
- * - super_admin: full governance, config, and dual-control approval privileges
- * - financial_operator: payouts, refunds, financial reconciliation, and dual-control review
- * - support_readonly: read-only inspection of dashboards, audits, and user/job state (blocked from mutations)
+ * Resolves an authenticated admin's explicit capability tier using the shared isomorphic policy.
  */
 export function resolveAdminCapabilityTier(
   decodedToken?: Record<string, any> | null,
   userDocData?: Record<string, any> | null,
   adminDocData?: Record<string, any> | null
 ): AdminCapabilityTier {
-  const explicit =
-    decodedToken?.adminTier ||
-    decodedToken?.capabilityTier ||
-    adminDocData?.adminTier ||
-    adminDocData?.capabilityTier ||
-    userDocData?.adminTier ||
-    userDocData?.capabilityTier;
+  return resolveAdminAccess(decodedToken, userDocData, adminDocData).tier;
+}
 
-  if (
-    explicit === "support_readonly" ||
-    explicit === "financial_operator" ||
-    explicit === "super_admin"
-  ) {
-    return explicit;
-  }
-
-  if (
-    decodedToken?.isSuperAdmin === true ||
-    adminDocData?.isSuperAdmin === true ||
-    userDocData?.isSuperAdmin === true ||
-    userDocData?.role === "super_admin"
-  ) {
-    return "super_admin";
-  }
-
-  // Staff members with an explicit permissions / adminPermissions list are strictly bounded by those permissions
-  const rawPermissions =
-    (Array.isArray(adminDocData?.permissions) && adminDocData.permissions.length > 0
-      ? adminDocData.permissions
-      : null) ||
-    (Array.isArray(userDocData?.permissions) && userDocData.permissions.length > 0
-      ? userDocData.permissions
-      : null) ||
-    (Array.isArray(userDocData?.adminPermissions) && userDocData.adminPermissions.length > 0
-      ? userDocData.adminPermissions
-      : null);
-
-  if (rawPermissions && rawPermissions.length > 0) {
-    const permSet = new Set(
-      rawPermissions.map((p: any) => String(p || "").trim().toLowerCase()).filter(Boolean)
-    );
-    if (
-      permSet.has("manage_team") ||
-      permSet.has("manage_settings") ||
-      permSet.has("super_admin") ||
-      permSet.has("all")
-    ) {
-      return "super_admin";
-    }
-    if (
-      permSet.has("manage_payouts") ||
-      permSet.has("manage_users") ||
-      permSet.has("manage_jobs") ||
-      permSet.has("manage_disputes") ||
-      permSet.has("manage_adverts") ||
-      permSet.has("manage_categories")
-    ) {
-      return "financial_operator";
-    }
-    return "support_readonly";
-  }
-
-  // Verified full platform admins (e.g., bootstrap/primary admin claim with no restricted staff permissions) default to super_admin
-  if (
-    decodedToken?.admin === true ||
-    decodedToken?.isAdmin === true ||
-    userDocData?.role === "admin" ||
-    userDocData?.isAdmin === true
-  ) {
-    return "super_admin";
-  }
-
-  return "support_readonly";
+/**
+ * Resolves full server-authoritative admin actor context (tier, portals, granular permissions, location hub).
+ */
+export function resolveAdminActorContext(
+  decodedToken?: Record<string, any> | null,
+  userDocData?: Record<string, any> | null,
+  adminDocData?: Record<string, any> | null
+): ResolvedAdminAccess {
+  return resolveAdminAccess(decodedToken, userDocData, adminDocData);
 }
 
 export function hasAdminCapability(
@@ -182,6 +129,62 @@ export function assertAdminCapability(
   if (!hasAdminCapability(actor.tier, requiredTier)) {
     throw new ForbiddenError(
       `Insufficient admin capability tier '${actor.tier}' for ${actionLabel}. Minimum required tier: '${requiredTier}'.`
+    );
+  }
+}
+
+export interface AdminScopeRequirement {
+  portal?: AdminPortalScope;
+  minTier?: AdminCapabilityTier;
+  permissions?: readonly AdminPermissionKey[];
+  actionLabel?: string;
+}
+
+/**
+ * Enforces portal isolation, capability tier, and granular permission bounds on an admin actor.
+ */
+export function assertAdminScope(
+  actor: AdminActor | null | undefined,
+  requirement: AdminScopeRequirement
+): void {
+  if (!actor || !actor.uid) {
+    throw new UnauthorizedError("Admin authentication required.");
+  }
+  const label = requirement.actionLabel || "this administrative action";
+  const access: ResolvedAdminAccess = {
+    tier: actor.tier,
+    isReadOnly: actor.tier === "support_readonly",
+    canMutate: actor.tier !== "support_readonly",
+    canSuperAdmin: Boolean(actor.isSuperAdmin || actor.tier === "super_admin"),
+    isSuperAdmin: Boolean(actor.isSuperAdmin || actor.tier === "super_admin"),
+    isEcosystemManagerOnly: Boolean(actor.isEcosystemManagerOnly),
+    allowedPortals:
+      Array.isArray(actor.allowedPortals) && actor.allowedPortals.length > 0
+        ? actor.allowedPortals
+        : ["anytrader", "anyroller", "ecosystem"],
+    permissions: Array.isArray(actor.permissions) ? actor.permissions : [],
+    hasUnrestrictedPermissions: Boolean(actor.hasUnrestrictedPermissions),
+    assignedLocation: actor.assignedLocation || "",
+    label: actor.tier,
+  };
+
+  if (requirement.portal && !canAccessPortalScope(access, requirement.portal)) {
+    throw new ForbiddenError(
+      `Admin account is not authorized for the '${requirement.portal}' portal (${label}).`
+    );
+  }
+  if (requirement.minTier && !hasAdminCapability(actor.tier, requirement.minTier)) {
+    throw new ForbiddenError(
+      `Insufficient admin capability tier '${actor.tier}' for ${label}. Minimum required tier: '${requirement.minTier}'.`
+    );
+  }
+  if (
+    requirement.permissions &&
+    requirement.permissions.length > 0 &&
+    !hasGranularAdminPermission(access, requirement.permissions)
+  ) {
+    throw new ForbiddenError(
+      `Missing required granular admin permission (${requirement.permissions.join(" or ")}) for ${label}.`
     );
   }
 }

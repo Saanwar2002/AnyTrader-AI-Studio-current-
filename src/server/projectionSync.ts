@@ -14,6 +14,8 @@ export const MAX_PROJECTION_BATCH_OPS = 450;
 export interface PublicJobCard {
   id: string;
   jobNo?: string;
+  unifiedJobId?: string;
+  jobPlatform?: string;
   category: string;
   subCategory?: string;
   title: string;
@@ -260,6 +262,8 @@ export function sanitizeJobToPublicCard(jobId: string, jobData: Record<string, a
   return {
     id: jobId,
     jobNo: jobData.jobNo || undefined,
+    unifiedJobId: jobData.unifiedJobId || jobData.jobNo || undefined,
+    jobPlatform: jobData.jobPlatform || "anytrader",
     category: jobData.category || "General",
     subCategory: resolvedSubCategory,
     title: sanitizedTitle,
@@ -380,6 +384,50 @@ export function startPublicJobCardsSync(firestoreDb: admin.firestore.Firestore):
 }
 
 /**
+ * Paginated collection traversal helper using `__name__` cursor pagination
+ * when supported by the Firestore SDK, falling back safely for minimal mocks.
+ */
+async function fetchCollectionDocsPaginated(
+  colRef: any,
+  pageSize: number = 500,
+  maxPages: number = 200
+): Promise<any[]> {
+  if (typeof colRef?.orderBy !== "function") {
+    const snap = await colRef.get();
+    return Array.isArray(snap?.docs) ? snap.docs : [];
+  }
+
+  const allDocs: any[] = [];
+  let lastId: string | null = null;
+
+  for (let page = 0; page < maxPages; page++) {
+    let q = colRef.orderBy("__name__");
+    if (typeof q?.limit !== "function") {
+      if (page === 0) {
+        const snap = await colRef.get();
+        return Array.isArray(snap?.docs) ? snap.docs : [];
+      }
+      break;
+    }
+    if (lastId && typeof q.startAfter === "function") {
+      q = q.startAfter(lastId);
+    }
+    const snap = await q.limit(pageSize).get();
+    const docs = Array.isArray(snap?.docs) ? snap.docs : [];
+    if (docs.length === 0) break;
+
+    allDocs.push(...docs);
+    if (docs.length < pageSize || typeof q.startAfter !== "function") {
+      break;
+    }
+    lastId = docs[docs.length - 1]?.id || null;
+    if (!lastId) break;
+  }
+
+  return allDocs;
+}
+
+/**
  * AT-PROJ-01 & AT-PROJ-02:
  * Manual backfill migration helper to sync all active public marketplace jobs to /public_job_cards
  * AND actively retract stale/direct/completed/deleted cards already in /public_job_cards,
@@ -389,16 +437,16 @@ export async function backfillPublicJobCards(
   firestoreDb: admin.firestore.Firestore,
   chunkSize: number = MAX_PROJECTION_BATCH_OPS
 ): Promise<{ total: number; synced: number; retracted: number; batchesCommitted: number }> {
-  const [jobsSnap, existingPublicSnap] = await Promise.all([
-    firestoreDb.collection("jobs").get(),
-    firestoreDb.collection("public_job_cards").get(),
+  const [jobDocs, existingPublicDocs] = await Promise.all([
+    fetchCollectionDocsPaginated(firestoreDb.collection("jobs")),
+    fetchCollectionDocsPaginated(firestoreDb.collection("public_job_cards")),
   ]);
 
   const ops: Array<{ type: "set" | "delete"; ref: any; data?: Record<string, any> }> = [];
   const eligibleIds = new Set<string>();
   let synced = 0;
 
-  for (const doc of jobsSnap.docs) {
+  for (const doc of jobDocs) {
     const data = doc.data();
     if (isJobEligibleForPublicCard(data)) {
       eligibleIds.add(doc.id);
@@ -412,7 +460,7 @@ export async function backfillPublicJobCards(
   }
 
   let retracted = 0;
-  for (const pubDoc of existingPublicSnap.docs || []) {
+  for (const pubDoc of existingPublicDocs) {
     if (!eligibleIds.has(pubDoc.id)) {
       ops.push({
         type: "delete",
@@ -424,7 +472,7 @@ export async function backfillPublicJobCards(
 
   const batchesCommitted = await commitOperationsInChunks(firestoreDb, ops, chunkSize);
 
-  return { total: jobsSnap.size, synced, retracted, batchesCommitted };
+  return { total: jobDocs.length, synced, retracted, batchesCommitted };
 }
 
 /**
@@ -553,16 +601,16 @@ export async function backfillPublicProperties(
   firestoreDb: admin.firestore.Firestore,
   chunkSize: number = MAX_PROJECTION_BATCH_OPS
 ): Promise<{ total: number; synced: number; retracted: number; batchesCommitted: number }> {
-  const [propSnap, existingPublicSnap] = await Promise.all([
-    firestoreDb.collection("properties").get(),
-    firestoreDb.collection("public_properties").get(),
+  const [propDocs, existingPublicDocs] = await Promise.all([
+    fetchCollectionDocsPaginated(firestoreDb.collection("properties")),
+    fetchCollectionDocsPaginated(firestoreDb.collection("public_properties")),
   ]);
 
   const ops: Array<{ type: "set" | "delete"; ref: any; data?: Record<string, any> }> = [];
   const eligibleIds = new Set<string>();
   let synced = 0;
 
-  for (const doc of propSnap.docs) {
+  for (const doc of propDocs) {
     const data = doc.data();
     if (isPropertyEligibleForPublicPassport(data)) {
       eligibleIds.add(doc.id);
@@ -576,7 +624,7 @@ export async function backfillPublicProperties(
   }
 
   let retracted = 0;
-  for (const pubDoc of existingPublicSnap.docs || []) {
+  for (const pubDoc of existingPublicDocs) {
     if (!eligibleIds.has(pubDoc.id)) {
       ops.push({
         type: "delete",
@@ -588,7 +636,7 @@ export async function backfillPublicProperties(
 
   const batchesCommitted = await commitOperationsInChunks(firestoreDb, ops, chunkSize);
 
-  return { total: propSnap.size, synced, retracted, batchesCommitted };
+  return { total: propDocs.length, synced, retracted, batchesCommitted };
 }
 
 const BLOCKED_AD_PAYMENT_STATUSES = new Set([
@@ -854,16 +902,16 @@ export async function backfillPublicAds(
   firestoreDb: admin.firestore.Firestore,
   chunkSize: number = MAX_PROJECTION_BATCH_OPS
 ): Promise<{ total: number; synced: number; retracted: number; batchesCommitted: number }> {
-  const [adsSnap, existingPublicSnap] = await Promise.all([
-    firestoreDb.collection("advertisements").get(),
-    firestoreDb.collection("public_ads").get(),
+  const [adDocs, existingPublicDocs] = await Promise.all([
+    fetchCollectionDocsPaginated(firestoreDb.collection("advertisements")),
+    fetchCollectionDocsPaginated(firestoreDb.collection("public_ads")),
   ]);
 
   const ops: Array<{ type: "set" | "delete"; ref: any; data?: Record<string, any> }> = [];
   const eligibleIds = new Set<string>();
   let synced = 0;
 
-  for (const doc of adsSnap.docs) {
+  for (const doc of adDocs) {
     const data = doc.data();
     if (isAdEligibleForPublicProjection(data)) {
       eligibleIds.add(doc.id);
@@ -877,7 +925,7 @@ export async function backfillPublicAds(
   }
 
   let retracted = 0;
-  for (const pubDoc of existingPublicSnap.docs || []) {
+  for (const pubDoc of existingPublicDocs) {
     if (!eligibleIds.has(pubDoc.id)) {
       ops.push({
         type: "delete",
@@ -888,5 +936,5 @@ export async function backfillPublicAds(
   }
 
   const batchesCommitted = await commitOperationsInChunks(firestoreDb, ops, chunkSize);
-  return { total: adsSnap.size, synced, retracted, batchesCommitted };
+  return { total: adDocs.length, synced, retracted, batchesCommitted };
 }

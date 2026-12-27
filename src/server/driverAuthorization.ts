@@ -19,6 +19,7 @@ import {
 } from "../lib/rideAccountGuards.ts";
 import { loadRidesFareConfig } from "./rideFareCalculator.ts";
 import { normalizeVehicleCategoryId } from "../lib/anyrollerVehicleAndFare.ts";
+import { resolveRoleContextualMemberId } from "./unifiedIdEngine.ts";
 
 export interface AuthenticatedDriverUser {
   uid: string;
@@ -235,6 +236,11 @@ export async function executeAcceptRideCommand(
     }
     resolvedPassengerId = passengerId || undefined;
 
+    let resolvedPassengerMemberId: string | null =
+      typeof rideData.passengerMemberId === "string" && rideData.passengerMemberId.trim()
+        ? rideData.passengerMemberId.trim()
+        : null;
+
     if (passengerId) {
       let passengerData: Record<string, any> | null = null;
       try {
@@ -245,6 +251,9 @@ export async function executeAcceptRideCommand(
         if (pExists) {
           passengerData =
             (typeof passengerSnap.data === "function" ? passengerSnap.data() : passengerSnap.data) || {};
+          if (!resolvedPassengerMemberId) {
+            resolvedPassengerMemberId = resolveRoleContextualMemberId(passengerData, "homeowner");
+          }
         }
       } catch {
         // Minimal test mocks without passenger doc
@@ -391,9 +400,12 @@ export async function executeAcceptRideCommand(
       Number.isFinite(stackedActiveDropoffLng);
 
     // 4. Atomic Transaction Writes
+    const driverMemberId = resolveRoleContextualMemberId(userData, "fleet_driver");
     transaction.update(rideRef, {
       driverId: effectiveDriverId,
       assignedDriverId: effectiveDriverId,
+      driverMemberId,
+      ...(resolvedPassengerMemberId ? { passengerMemberId: resolvedPassengerMemberId } : {}),
       status: "accepted",
       driverName,
       driverPhone,

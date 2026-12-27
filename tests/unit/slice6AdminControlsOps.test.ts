@@ -370,8 +370,8 @@ describe("Slice 6: Admin Controls, Pricing Overrides & Operations Hardening", ()
         expect(serverCode).toContain(snippet);
       }
 
-      // Honest 501 response — zero fake closed-loop execution claims
-      expect(serverCode).toContain("res.status(501).json({");
+      // Real server-authoritative admin agent execution — zero fake closed-loop execution claims
+      expect(serverCode.includes("executeServerAgentAction")).toBe(true);
       expect(serverCode).not.toContain("38 active verified tradespeople");
       expect(serverCode).not.toContain("via Stripe Escrow. Both parties notified.");
     });

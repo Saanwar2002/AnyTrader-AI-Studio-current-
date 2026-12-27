@@ -527,8 +527,12 @@ export default function Profile() {
   const isPayoutEligible = roleView.isPayoutEligible;
   const canUpgradeToTradesperson =
     activePortal === "anytrader" &&
+    !isBusinessProfile &&
     !isPropertyBusiness &&
-    (profile?.role === "homeowner" || profile?.role === "customer");
+    (profile?.role === "homeowner" ||
+      profile?.role === "customer" ||
+      profile?.role === "fleet_driver" ||
+      profile?.role === "driver");
   const navigate = useNavigate();
   const location = useLocation();
   const { isInstallable, installApp } = usePWAInstall();

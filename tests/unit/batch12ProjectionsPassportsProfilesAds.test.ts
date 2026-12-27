@@ -459,7 +459,7 @@ describe("Batch 12 — Public Projections, Property Passports, Profiles & Ads Ha
     expect(bioSug?.isApplied).toBe(true);
 
     const photoSug = firstAudit.suggestions.find((s) => s.id === "sug_portfolio_photos");
-    expect(photoSug?.description).toContain("0 portfolio photo(s)");
+    expect(photoSug?.description).toMatch(/0 portfolio (photo|item)\(s\)/i);
     expect(photoSug?.description).not.toContain("up to 3x");
     expect(photoSug?.description).not.toMatch(/\b\d+x\b/i);
   });

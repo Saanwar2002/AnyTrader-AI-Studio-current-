@@ -235,7 +235,8 @@ describe("Pre-Production Security Audit Safeguards", () => {
       const profileCode = readRepoFile("src/components/Profile.tsx");
       expect(profileCode).toMatch(/create-setup-session[\s\S]{0,220}Authorization/);
       expect(profileCode).not.toContain("(Simulated)");
-      expect(profileCode).toContain("delete finalData.badges;");
+      expect(profileCode).toContain("sanitizeSelectableProfessionalBadges");
+      expect(profileCode).not.toMatch(/finalData\.badges\s*=/);
 
       const driverExpensesCode = readRepoFile("src/components/driver/DriverExpenses.tsx");
       expect(driverExpensesCode).not.toContain("proFeaturesEnabled: !isPro");

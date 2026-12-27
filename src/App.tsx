@@ -5,7 +5,7 @@
 
 import React, { useState, useEffect, Suspense } from "react";
 import { BrowserRouter, Routes, Route, useNavigate, useLocation, Navigate, Link } from "react-router-dom";
-import { consumePendingLoginRedirect, extractRedirectFromSearch } from "./lib/authRedirect";
+import { consumePendingLoginRedirect, extractRedirectFromSearch, peekPendingLoginRedirect } from "./lib/authRedirect";
 import { CategoryProvider } from "./lib/CategoryProvider";
 import { useAuth } from "./components/AuthProvider";
 import { Toaster, toast } from "sonner";
@@ -472,7 +472,7 @@ export default function App() {
 
   // Maintenance Mode Check
   const isMaintenanceMode = platformConfig?.maintenanceMode;
-  const isAdmin = isAdminAccount(profile);
+  const isAdmin = isAdminAccount(profile) || isEcosystemManagerAccount(profile);
 
   if (isMaintenanceMode && !isAdmin) {
     return (
@@ -577,7 +577,26 @@ export default function App() {
               <Route path="*" element={<Login />} />
             </>
           ) : !profile || isIncompleteBusinessTeamStubProfile(profile) ? (
-            <Route path="*" element={<Onboarding />} />
+            (() => {
+              const pendingInvite = peekPendingLoginRedirect();
+              const isPendingInviteRoute = Boolean(
+                pendingInvite &&
+                  (pendingInvite.startsWith("/admin-invite") ||
+                    pendingInvite.startsWith("/team-invite"))
+              );
+              return (
+                <Route
+                  path="*"
+                  element={
+                    isPendingInviteRoute && pendingInvite ? (
+                      <Navigate to={pendingInvite} replace />
+                    ) : (
+                      <Onboarding />
+                    )
+                  }
+                />
+              );
+            })()
           ) : (
             <>
               <Route path="/" element={<Layout />}>
