@@ -12,7 +12,8 @@ import { createJobViaCommand } from "../services/jobCommandService";
 import { AnimatePresence, motion } from "framer-motion";
 import { useJsApiLoader } from "@react-google-maps/api";
 import { getGoogleMapsApiKey } from "@/src/lib/capacitor";
-import { getInstantMatchCopy } from "@/src/lib/boosts";
+import { formatDetectedUkAddress, formatMilesBadge, geocodeViaProxy, isGmpQuotaError, notifyGmpQuotaExceeded, parseUkAddressFields, searchPlacesNearestFirst } from "@/src/lib/geocodeProxy";
+import { getEmergencyBoostCopy, getInstantMatchCopy } from "@/src/lib/boosts";
 import { toast } from "sonner";
 import VoiceJobAssistant, { type ExtractedVoiceJob } from "./voice/VoiceJobAssistant";
 import { useVoiceDictation, mergeDictatedText } from "@/src/lib/voiceDictation";
@@ -20,9 +21,27 @@ import {
   CANONICAL_EMERGENCY_BOOST_PRICE_ID,
   CANONICAL_INSTANT_MATCH_PRICE_ID,
   formatGbpPrice,
+  isEmergencyBoostEnabled,
+  isInstantMatchEnabled,
+  resolveEmergencyBoostDurationHours,
+  resolveEmergencyBoostExtraRadiusMiles,
+  resolveEmergencyBoostMaxRecipients,
   resolveEmergencyBoostPriceGbp,
   resolveInstantMatchPriceGbp,
 } from "@/src/lib/paidAddonPricing";
+import {
+  DEFAULT_DIRECT_EMERGENCY_MONTHLY_LIMIT,
+  DEFAULT_EMERGENCY_REQUIRES_PAID_UPGRADE,
+  DEFAULT_FREE_MONTHLY_EMERGENCY_LIMIT,
+  EMERGENCY_QUOTA_COLLECTION,
+  computeEmergencyAllowanceState,
+  getEmergencyQuotaDocId,
+  getUtcMonthKey,
+  resolveDirectEmergencyMonthlyLimit,
+  resolveEmergencyRequiresPaidUpgrade,
+  resolveFreeMonthlyEmergencyLimit,
+  type EmergencyAllowanceState,
+} from "@/src/lib/emergencyAllowance";
 
 const libraries: any[] = ['places', 'geometry'];
 
@@ -134,30 +153,279 @@ export default function EmergencyJobWizard() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [platformConfig, setPlatformConfig] = useState<any>(null);
-  const [instantMatchCopy, setInstantMatchCopy] = useState<any>(getInstantMatchCopy(formData.category || ""));
+  const [emergencyAllowance, setEmergencyAllowance] = useState<EmergencyAllowanceState | null>(null);
+  const [loadingAllowance, setLoadingAllowance] = useState(false);
+  const [supplyCheck, setSupplyCheck] = useState<{
+    eligibleBoostProsCount: number;
+    eligibleInstantMatchProsCount: number;
+    canBookEmergencyBoost: boolean;
+    canBookInstantMatch: boolean;
+    boostExtraRadiusMiles: number;
+  } | null>(null);
+  const [loadingSupplyCheck, setLoadingSupplyCheck] = useState(false);
+
+  const emergencyBoostPriceGbp = resolveEmergencyBoostPriceGbp(platformConfig);
+  const instantMatchPriceGbp = resolveInstantMatchPriceGbp(platformConfig);
+  const emergencyBoostDurationHours = resolveEmergencyBoostDurationHours(platformConfig);
+  const emergencyBoostMaxRecipients = resolveEmergencyBoostMaxRecipients(platformConfig);
+  const emergencyBoostExtraRadiusMiles = resolveEmergencyBoostExtraRadiusMiles(platformConfig);
+  const emergencyBoostEnabled = isEmergencyBoostEnabled(platformConfig);
+  const instantMatchEnabled = isInstantMatchEnabled(platformConfig);
+
+  const emergencyBoostCopy = React.useMemo(
+    () =>
+      getEmergencyBoostCopy({
+        priceGbp: emergencyBoostPriceGbp,
+        durationHours: emergencyBoostDurationHours,
+        maxRecipients: emergencyBoostMaxRecipients,
+        extraRadiusMiles: emergencyBoostExtraRadiusMiles,
+      }),
+    [
+      emergencyBoostPriceGbp,
+      emergencyBoostDurationHours,
+      emergencyBoostMaxRecipients,
+      emergencyBoostExtraRadiusMiles,
+    ]
+  );
+
+  const instantMatchCopy = React.useMemo(
+    () =>
+      getInstantMatchCopy(formData.category || "", {
+        priceGbp: instantMatchPriceGbp,
+        maxAttempts: Number(platformConfig?.imMaxAttempts || 10),
+        attemptIntervalSeconds: Number(platformConfig?.imAttemptIntervalSeconds || 60),
+      }),
+    [
+      formData.category,
+      instantMatchPriceGbp,
+      platformConfig?.imMaxAttempts,
+      platformConfig?.imAttemptIntervalSeconds,
+    ]
+  );
+
+  const fetchEmergencyAllowance = React.useCallback(async () => {
+    if (!user) return;
+    setLoadingAllowance(true);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch("/api/jobs/emergency-allowance", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setEmergencyAllowance({
+          emergencyRequiresPaidUpgrade:
+            typeof data.emergencyRequiresPaidUpgrade === "boolean"
+              ? data.emergencyRequiresPaidUpgrade
+              : DEFAULT_EMERGENCY_REQUIRES_PAID_UPGRADE,
+          directUsed: Number(data.directUsed || 0),
+          directLimit: Number(data.directLimit ?? DEFAULT_DIRECT_EMERGENCY_MONTHLY_LIMIT),
+          directRemaining: Number(data.directRemaining ?? DEFAULT_DIRECT_EMERGENCY_MONTHLY_LIMIT),
+          isDirectExhausted: Boolean(data.isDirectExhausted),
+          used: Number(data.used || 0),
+          limit: Number(data.limit ?? DEFAULT_FREE_MONTHLY_EMERGENCY_LIMIT),
+          remaining: Number(data.remaining ?? DEFAULT_FREE_MONTHLY_EMERGENCY_LIMIT),
+          isExhausted: Boolean(data.isExhausted),
+          monthKey: String(data.monthKey || ""),
+        });
+        return;
+      }
+
+      // If preview server Admin SDK lacks IAM permissions yet, read the caller's own quota doc via client Firebase SDK
+      const errBody = await res.json().catch(() => ({} as any));
+      if (res.status === 503 && errBody?.fallbackToClient) {
+        const monthKey = getUtcMonthKey();
+        const [cfgSnap, quotaSnap] = await Promise.all([
+          getDoc(doc(db, "platform_config", "global")).catch(() => null),
+          getDoc(doc(db, EMERGENCY_QUOTA_COLLECTION, getEmergencyQuotaDocId(user.uid, monthKey))).catch(() => null),
+        ]);
+        const cfg = cfgSnap?.exists() ? cfgSnap.data() : platformConfig;
+        const quotaData = quotaSnap?.exists() ? (quotaSnap.data() || {}) : {};
+        setEmergencyAllowance(
+          computeEmergencyAllowanceState(
+            Math.max(0, Number(quotaData.count || 0)),
+            resolveFreeMonthlyEmergencyLimit(cfg),
+            monthKey,
+            {
+              emergencyRequiresPaidUpgrade: resolveEmergencyRequiresPaidUpgrade(cfg),
+              directUsed: Math.max(0, Number(quotaData.directCount || 0)),
+              directLimit: resolveDirectEmergencyMonthlyLimit(cfg),
+            }
+          )
+        );
+      }
+    } catch {
+      // Non-blocking fallback
+    } finally {
+      setLoadingAllowance(false);
+    }
+  }, [user, platformConfig]);
 
   React.useEffect(() => {
-    if (step === 2 && formData.category && formData.description) {
-      import("@/src/services/gemini").then((gemini) => {
-        gemini.getDynamicInstantMatchPricing(formData.category, "Emergency Request", formData.description)
-        .then(res => {
-           if (res) {
-             setInstantMatchCopy({
-               price: res.price,
-               title: res.title,
-               desc: res.desc,
-               bullets: res.bullets.map((b: any) => ({ ...b, icon: Sparkles, color: "text-amber-500" })) // Sparkles imported
-             });
-           }
-        });
-      });
-    }
-  }, [step, formData.category, formData.description]);
+    void fetchEmergencyAllowance();
+  }, [fetchEmergencyAllowance]);
 
-  const [addressSuggestions, setAddressSuggestions] = useState<Array<{label: string, placeId: string, placePrediction: any}>>([]);
+  const isDirectMode = Boolean(targetTradespersonId);
+  const emergencyRequiresPaidUpgrade =
+    emergencyAllowance?.emergencyRequiresPaidUpgrade ??
+    resolveEmergencyRequiresPaidUpgrade(platformConfig);
+  const directMonthlyLimit =
+    emergencyAllowance?.directLimit ?? resolveDirectEmergencyMonthlyLimit(platformConfig);
+  const isDirectEmergencyExhausted = Boolean(
+    isDirectMode && (emergencyAllowance?.isDirectExhausted ?? directMonthlyLimit <= 0)
+  );
+  const isBroadcastPaidRequired = Boolean(
+    !isDirectMode && (emergencyRequiresPaidUpgrade || emergencyAllowance?.isExhausted)
+  );
+
+  // Live pre-checkout local supply check (aggregate counts only — zero trader PII)
+  React.useEffect(() => {
+    if (step !== 2 || isDirectMode || !user) {
+      setSupplyCheck(null);
+      return;
+    }
+    const cleanCategory = formData.category.trim();
+    const cleanPostcode = formData.postcode.trim();
+    if (!cleanCategory || cleanPostcode.length < 3) {
+      setSupplyCheck(null);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setLoadingSupplyCheck(true);
+      try {
+        const token = await user.getIdToken();
+        const res = await fetch("/api/jobs/emergency-supply-check", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            category: cleanCategory,
+            postcode: cleanPostcode,
+            title: `Emergency ${cleanCategory} Job`,
+            description: formData.description.slice(0, 300),
+          }),
+        });
+        if (!cancelled && res.ok) {
+          const data = await res.json();
+          setSupplyCheck({
+            eligibleBoostProsCount: Number(data.eligibleBoostProsCount || 0),
+            eligibleInstantMatchProsCount: Number(data.eligibleInstantMatchProsCount || 0),
+            canBookEmergencyBoost: Boolean(data.canBookEmergencyBoost),
+            canBookInstantMatch: Boolean(data.canBookInstantMatch),
+            boostExtraRadiusMiles: Number(data.boostExtraRadiusMiles ?? emergencyBoostExtraRadiusMiles),
+          });
+        }
+      } catch {
+        // Non-blocking fallback
+      } finally {
+        if (!cancelled) setLoadingSupplyCheck(false);
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [step, isDirectMode, user, formData.category, formData.postcode, formData.description, emergencyBoostExtraRadiusMiles]);
+
+  const canSelectEmergencyBoost =
+    emergencyBoostEnabled && (supplyCheck ? supplyCheck.canBookEmergencyBoost : true);
+  const canSelectInstantMatch =
+    instantMatchEnabled && (supplyCheck ? supplyCheck.canBookInstantMatch : true);
+  const noLocalEmergencyPros = Boolean(
+    !isDirectMode &&
+      supplyCheck &&
+      !supplyCheck.canBookEmergencyBoost &&
+      !supplyCheck.canBookInstantMatch
+  );
+
+  // Keep selected tier synchronized with availability and paid-only broadcast requirement
+  React.useEffect(() => {
+    if (isDirectMode) {
+      if (isEmergencyBoost) setIsEmergencyBoost(false);
+      if (isInstantMatch) setIsInstantMatch(false);
+      return;
+    }
+    if (isEmergencyBoost && !canSelectEmergencyBoost) {
+      setIsEmergencyBoost(false);
+    }
+    if (isInstantMatch && !canSelectInstantMatch) {
+      setIsInstantMatch(false);
+    }
+    if (isBroadcastPaidRequired && !isEmergencyBoost && !isInstantMatch) {
+      if (canSelectEmergencyBoost) {
+        setIsEmergencyBoost(true);
+      } else if (canSelectInstantMatch) {
+        setIsInstantMatch(true);
+      }
+    }
+  }, [
+    isDirectMode,
+    isBroadcastPaidRequired,
+    isEmergencyBoost,
+    isInstantMatch,
+    canSelectEmergencyBoost,
+    canSelectInstantMatch,
+  ]);
+
+  const handleSwitchToStandardAsap = () => {
+    navigate("/post-job", {
+      state: {
+        prefillFromEmergency: {
+          category: formData.category,
+          title: formData.category ? `Urgent ${formData.category} Job` : "",
+          description: formData.description,
+          postcode: formData.postcode,
+          city: formData.city,
+          area: formData.area,
+          fullAddress: formData.fullAddress,
+          mobileNumber: formData.mobileNumber,
+          photos: formData.photos || [],
+          urgency: "asap",
+          targetTradespersonId: targetTradespersonId || undefined,
+          targetTradespersonName: targetTradespersonName || undefined,
+        },
+        ...(targetTradespersonId ? { targetTradespersonId, targetTradespersonName } : {}),
+      },
+    });
+  };
+
+  const handleSwitchToPaidBroadcast = () => {
+    navigate(location.pathname, {
+      state: {
+        ...(location.state as any),
+        targetTradespersonId: null,
+        targetTradespersonName: null,
+        targetTrades: null,
+      },
+      replace: true,
+    });
+  };
+
+  const [addressSuggestions, setAddressSuggestions] = useState<Array<{label: string, placeId: string, placePrediction?: any, distance?: string}>>([]);
   const [addressSuggestionTimeout, setAddressSuggestionTimeout] = useState<NodeJS.Timeout | null>(null);
+  const addressSearchAbortRef = useRef<AbortController | null>(null);
   const [userProfile, setUserProfile] = useState<any>(null);
   const [useRegisteredAddress, setUseRegisteredAddress] = useState(false);
+  const [searchBiasCoords, setSearchBiasCoords] = useState<{ lat: number; lng: number } | null>(null);
+
+  React.useEffect(() => {
+    const pc = (formData.postcode || userProfile?.postcode || "").trim();
+    if (!pc || searchBiasCoords) return;
+    let active = true;
+    lookupPostcode(pc)
+      .then((res) => {
+        if (active && res && typeof res.latitude === "number" && typeof res.longitude === "number") {
+          setSearchBiasCoords({ lat: res.latitude, lng: res.longitude });
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [formData.postcode, userProfile?.postcode, searchBiasCoords]);
 
   const { isLoaded } = useJsApiLoader({
     id: 'google-map-script',
@@ -402,6 +670,32 @@ export default function EmergencyJobWizard() {
       setError("Please provide your mobile number.");
       return;
     }
+    if (isDirectMode && isDirectEmergencyExhausted) {
+      setError(
+        `You have used your ${directMonthlyLimit} free direct emergency request for this month across your account (all trades & categories combined). Send a free Standard ASAP direct request instead, or switch to the paid Emergency Service.`
+      );
+      return;
+    }
+    if (!isDirectMode && noLocalEmergencyPros) {
+      setError(
+        "There are currently no verified local emergency specialists available for this trade in your area. Please switch to a Free Standard ASAP job instead so you don't pay into an empty area."
+      );
+      return;
+    }
+    if (isBroadcastPaidRequired && !isEmergencyBoost && !isInstantMatch) {
+      setError(
+        "Emergency broadcast posting is a premium service. Please choose Emergency Boost or Instant Match below, or post a Free Standard ASAP job instead."
+      );
+      return;
+    }
+    if (isEmergencyBoost && !canSelectEmergencyBoost) {
+      setError("Emergency Boost is unavailable for this area right now. Please switch to a Free Standard ASAP job.");
+      return;
+    }
+    if (isInstantMatch && !canSelectInstantMatch) {
+      setError("Instant Match has no opted-in local specialists available right now. Please choose Emergency Boost or Free Standard ASAP.");
+      return;
+    }
     if (isEmergencyBoost || isInstantMatch) {
       setShowCheckout(true);
     } else {
@@ -458,7 +752,10 @@ export default function EmergencyJobWizard() {
           urgency: "emergency",
           isEmergency: true,
           photos: formData.photos || [],
-          isInstantMatch: isInstantMatch,
+          // Never claim Instant Match active pre-payment; Stripe webhook activates it after payment confirms
+          isInstantMatch: false,
+          holdForBoostPayment: isPaidOption,
+          requestedBoostTier: currentBoostTier,
           ...(isDirectPrivate
             ? {
                 isDirectJob: true,
@@ -480,35 +777,50 @@ export default function EmergencyJobWizard() {
 
       const serverJobId = commandResult.jobId;
 
-      // Notify relevant traders via server-authoritative distribution (respects private 1-to-1 target)
-      console.log("Notifying relevant traders for job:", serverJobId);
-      await distributeJobNotifications(
-        serverJobId,
-        formData.category,
-        finalPostcode,
-        "emergency",
-        isPaidOption
-      );
-      
+      // Only broadcast alerts if the job was published immediately (skip draft jobs held for Stripe payment)
+      if (commandResult.status !== "draft") {
+        await distributeJobNotifications(
+          serverJobId,
+          formData.category,
+          finalPostcode,
+          "emergency",
+          isPaidOption
+        );
+      }
+
       if (!isPaidOption) {
         navigate(`/job/${serverJobId}`);
       }
       return serverJobId;
-    } catch (err) {
+    } catch (err: any) {
       console.error("Error posting emergency job:", err);
+      const msg = String(err?.message || "");
+      if (
+        msg.toLowerCase().includes("free emergency") ||
+        msg.toLowerCase().includes("emergency allowance") ||
+        msg.toLowerCase().includes("direct emergency") ||
+        msg.toLowerCase().includes("premium service")
+      ) {
+        setError(msg);
+        void fetchEmergencyAllowance();
+        return;
+      }
+      setError(msg || "Could not post your emergency job. Please try again.");
       handleFirestoreError(err, OperationType.WRITE, "jobs");
     }
   };
 
   const handlePayment = async () => {
     setIsProcessingPayment(true);
+    let createdJobId: string | undefined;
     try {
-      // Create job first without navigating away so Stripe redirect completes cleanly
+      // Create job as a held draft first without navigating away so Stripe redirect completes cleanly
       const jobId = await handleSubmit(true);
       if (!jobId) {
         setIsProcessingPayment(false);
         return;
       }
+      createdJobId = jobId;
 
       // Initiate Stripe Checkout for the selected tier (Instant Match vs Emergency Boost)
       const token = await user?.getIdToken();
@@ -535,7 +847,7 @@ export default function EmergencyJobWizard() {
             jobId: jobId
           },
           successUrl: `${window.location.origin}/job/${jobId}?boost_success=true&tier=${selectedTier}`,
-          cancelUrl: `${window.location.origin}/job/${jobId}`
+          cancelUrl: `${window.location.origin}/job/${jobId}?payment_cancelled=true`
         }),
       });
 
@@ -547,10 +859,15 @@ export default function EmergencyJobWizard() {
       }
     } catch (err: any) {
       console.error("Checkout init failed:", err);
-      toast.error(err.message || "Failed to start checkout. Your emergency job was still posted.");
+      toast.error(
+        err?.message ||
+          "Could not start checkout. Your emergency job is saved as a private draft until payment is completed."
+      );
       setIsProcessingPayment(false);
       setShowCheckout(false);
-      navigate("/my-jobs");
+      if (createdJobId) {
+        navigate(`/job/${createdJobId}?payment_cancelled=true`);
+      }
     }
   };
 
@@ -649,11 +966,51 @@ export default function EmergencyJobWizard() {
 
       {step === 2 && (
         <div className="space-y-4">
-          <div className="bg-red-50 p-4 rounded-xl border border-black flex gap-3 mb-4">
-            <AlertTriangle className="w-6 h-6 text-red-600 flex-shrink-0" />
-            <div>
-              <h4 className="font-bold text-black">Priority Emergency Service</h4>
-              <p className="text-sm text-black/80">This priority post is exempt from your monthly allowance. Verified tradespeople will respond within 1 hour.</p>
+          <div className={cn(
+            "p-4 rounded-xl border border-black flex gap-3 mb-4",
+            (isDirectEmergencyExhausted || noLocalEmergencyPros) ? "bg-amber-50" : "bg-red-50"
+          )}>
+            <AlertTriangle className={cn("w-6 h-6 flex-shrink-0", (isDirectEmergencyExhausted || noLocalEmergencyPros) ? "text-amber-700" : "text-red-600")} />
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h4 className="font-bold text-black">
+                  {isDirectMode
+                    ? "Direct 1-to-1 Emergency Request"
+                    : isBroadcastPaidRequired
+                    ? "Premium Emergency Dispatch Service"
+                    : "Priority Emergency Service"}
+                </h4>
+                {!loadingAllowance && emergencyAllowance && isDirectMode && (
+                  <span className="text-[11px] font-black px-2 py-0.5 rounded-md border border-black bg-white text-black">
+                    {isDirectEmergencyExhausted
+                      ? `${emergencyAllowance.directUsed ?? directMonthlyLimit}/${directMonthlyLimit} Free Try Used This Month`
+                      : `${emergencyAllowance.directRemaining ?? directMonthlyLimit} of ${directMonthlyLimit} Free Try Left This Month`}
+                  </span>
+                )}
+                {!isDirectMode && isBroadcastPaidRequired && (
+                  <span className="text-[11px] font-black px-2 py-0.5 rounded-md border border-black bg-white text-black">
+                    {emergencyBoostEnabled ? `Boost ${formatGbpPrice(emergencyBoostPriceGbp)}` : ""}
+                    {emergencyBoostEnabled && instantMatchEnabled ? " · " : ""}
+                    {instantMatchEnabled ? `Instant Match ${formatGbpPrice(instantMatchPriceGbp)}` : ""}
+                  </span>
+                )}
+                {!loadingAllowance && emergencyAllowance && !isDirectMode && !isBroadcastPaidRequired && (
+                  <span className="text-[11px] font-black px-2 py-0.5 rounded-md border border-black bg-white text-black">
+                    {emergencyAllowance.isExhausted
+                      ? `${emergencyAllowance.used}/${emergencyAllowance.limit} Free Used This Month`
+                      : `${emergencyAllowance.remaining} of ${emergencyAllowance.limit} Free Left This Month`}
+                  </span>
+                )}
+              </div>
+              <p className="text-sm text-black">
+                {isDirectMode
+                  ? isDirectEmergencyExhausted
+                    ? `You have already used your ${directMonthlyLimit} free direct emergency try for this month across all tradespeople and categories. Switch to a free Standard ASAP job or select a paid priority upgrade below.`
+                    : `Direct 1-to-1 emergency requests are limited to ${directMonthlyLimit} free try per month overall across all tradespeople, categories, and jobs. Standard ASAP requests remain free.`
+                  : isBroadcastPaidRequired
+                  ? "Emergency broadcast dispatch is a premium priority service. Choose Emergency Boost or Instant Match below to publish immediately after secure Stripe checkout — or post a Standard ASAP job completely free."
+                  : "Urgent alerts are dispatched immediately to matched local tradespeople. Paid priority upgrades never count toward your monthly allowance."}
+              </p>
             </div>
           </div>
           
@@ -812,55 +1169,37 @@ export default function EmergencyJobWizard() {
                   setUseRegisteredAddress(false);
                   
                   if (addressSuggestionTimeout) clearTimeout(addressSuggestionTimeout);
+                  if (addressSearchAbortRef.current) {
+                    addressSearchAbortRef.current.abort();
+                    addressSearchAbortRef.current = null;
+                  }
                   
-                  if (!val || val.length < 2 || !window.google) {
+                  if (!val || val.length < 2) {
                     setAddressSuggestions([]);
                     return;
                   }
                   
                   const timeout = setTimeout(async () => {
-                    let predictions: any[] = [];
-                    try {
-                      const { AutocompleteSuggestion } = await google.maps.importLibrary("places") as any;
-                      const request = {
-                        input: val,
-                        includedRegionCodes: ['gb']
-                      };
-                      const res = await AutocompleteSuggestion.fetchAutocompleteSuggestions(request);
-                      predictions = res.suggestions || [];
-                    } catch (newApiError: any) {
-                      console.warn("New Places API fetch failed in EmergencyJobWizard, trying classic AutocompleteService:", newApiError);
-                      const classicService = new google.maps.places.AutocompleteService();
-                      const request = {
-                        input: val,
-                        componentRestrictions: { country: 'gb' }
-                      };
-                      predictions = await new Promise<any[]>((resolve) => {
-                        classicService.getPlacePredictions(request, (classicPredictions, status) => {
-                          if (status === google.maps.places.PlacesServiceStatus.OK && classicPredictions) {
-                            resolve(classicPredictions.map((cp: any) => ({
-                              placePrediction: {
-                                text: { text: cp.description },
-                                placeId: cp.place_id
-                              }
-                            })));
-                          } else {
-                            resolve([]);
-                          }
-                        });
-                      });
-                    }
-
-                    if (predictions && predictions.length > 0) {
-                      setAddressSuggestions(predictions.map((p: any) => ({
-                        label: p.placePrediction.text.text,
-                        placeId: p.placePrediction.placeId,
-                        placePrediction: p.placePrediction
-                      })));
-                    } else {
-                      setAddressSuggestions([]);
-                    }
-                  }, 500);
+                    const controller = new AbortController();
+                    addressSearchAbortRef.current = controller;
+                    const searchRes = await searchPlacesNearestFirst({
+                      input: val,
+                      origin: searchBiasCoords ?? undefined,
+                      radiusMeters: 15000,
+                      signal: controller.signal,
+                    });
+                    if (controller.signal.aborted || searchRes.status === "ABORTED") return;
+                    const mapped =
+                      searchRes.status === "OK"
+                        ? searchRes.suggestions.map((item) => ({
+                            label: item.label,
+                            placeId: item.placeId,
+                            placePrediction: item.placePrediction,
+                            distance: formatMilesBadge(item.distanceMeters),
+                          }))
+                        : [];
+                    setAddressSuggestions(mapped);
+                  }, 350);
                   setAddressSuggestionTimeout(timeout);
                 }}
                 onBlur={async (e) => {
@@ -897,47 +1236,27 @@ export default function EmergencyJobWizard() {
                       async (position) => {
                         try {
                           const { latitude: lat, longitude: lng } = position.coords;
-                          if (!window.google) {
-                            toast.error("Google Maps API not loaded. Please try again in a moment.");
-                            setIsLocating(false);
-                            return;
+                          setSearchBiasCoords({ lat, lng });
+                          const geoRes = await geocodeViaProxy({ lat, lng });
+                          if (geoRes.status === "OK" && geoRes.result?.formatted_address) {
+                            const foundAddress = formatDetectedUkAddress(geoRes.result) || geoRes.result.formatted_address;
+                            const parsed = parseUkAddressFields(foundAddress, geoRes.result.address_components);
+                            setAddressInput(foundAddress);
+                            setUseRegisteredAddress(false);
+                            setFormData(prev => ({
+                              ...prev,
+                              fullAddress: foundAddress,
+                              city: parsed.city || prev.city,
+                              area: parsed.area || prev.area,
+                              postcode: parsed.postcode || prev.postcode
+                            }));
+                          } else {
+                            toast.error(geoRes.errorMessage || `Could not determine address from location (Status: ${geoRes.status})`);
                           }
-                          const geocoder = new window.google.maps.Geocoder();
-                          geocoder.geocode({ location: { lat, lng } }, (results, status) => {
-                            if (status === "OK" && results?.[0]) {
-                              const foundAddress = results[0].formatted_address;
-                              setAddressInput(foundAddress);
-                              setFormData(prev => ({ ...prev, fullAddress: foundAddress }));
-                              
-                              let newCity = "";
-                              let newArea = "";
-                              let newPostcode = "";
-
-                              results[0].address_components.forEach((comp) => {
-                                if (comp.types.includes("postal_town") || comp.types.includes("locality")) newCity = comp.long_name;
-                                if (comp.types.includes("sublocality") || comp.types.includes("neighborhood")) newArea = comp.long_name;
-                                if (comp.types.includes("postal_code")) newPostcode = comp.long_name;
-                              });
-
-                              if (!newPostcode) {
-                                const pcMatch = foundAddress.match(/[A-Z]{1,2}[0-9][A-Z0-9]?\s?[0-9][A-Z]{2}/i);
-                                newPostcode = pcMatch ? pcMatch[0] : "";
-                              }
-
-                              setFormData(prev => ({
-                                ...prev,
-                                city: newCity,
-                                area: newArea,
-                                postcode: newPostcode
-                              }));
-                            } else {
-                              toast.error(`Could not determine address from location (Status: ${status})`);
-                            }
-                            setIsLocating(false);
-                          });
                         } catch (err) {
                           console.warn("Geocoding failed:", err);
                           toast.error("Error during address lookup. Please try again.");
+                        } finally {
                           setIsLocating(false);
                         }
                       },
@@ -1006,41 +1325,42 @@ export default function EmergencyJobWizard() {
                               }));
                             }
                           } catch (err) {
-                            console.warn("New Places fetchFields failed, trying Geocoder fallback:", err);
+                            if (isGmpQuotaError(err)) {
+                              notifyGmpQuotaExceeded();
+                            }
+                            console.warn("New Places fetchFields failed, trying Geocoding REST proxy fallback:", err);
                             try {
-                              const geocoder = new google.maps.Geocoder();
-                              const geocodeRes = await geocoder.geocode({ placeId: suggestion.placeId });
-                              if (geocodeRes.results && geocodeRes.results.length > 0) {
-                                const result = geocodeRes.results[0];
-                                let newCity = formData.city;
-                                let newArea = formData.area;
-                                let newPostcode = "";
-                                result.address_components.forEach((comp: any) => {
-                                  if (comp.types.includes("postal_town") || comp.types.includes("locality")) newCity = comp.long_name;
-                                  if (comp.types.includes("sublocality") || comp.types.includes("neighborhood")) newArea = comp.long_name;
-                                  if (comp.types.includes("postal_code")) newPostcode = comp.long_name;
-                                });
-                                if (!newPostcode) {
-                                  const pcMatch = suggestion.label.match(/[A-Z]{1,2}[0-9][A-Z0-9]?\s?[0-9][A-Z]{2}/i);
-                                  newPostcode = pcMatch ? pcMatch[0] : "";
-                                }
+                              const geoRes = await geocodeViaProxy({ placeId: suggestion.placeId });
+                              if (geoRes.status === "OK" && geoRes.result) {
+                                const parsed = parseUkAddressFields(
+                                  geoRes.result.formatted_address,
+                                  geoRes.result.address_components,
+                                  suggestion.label
+                                );
                                 setFormData(prev => ({
                                   ...prev,
-                                  city: newCity || prev.city,
-                                  area: newArea || prev.area,
-                                  postcode: newPostcode
+                                  city: parsed.city || prev.city,
+                                  area: parsed.area || prev.area,
+                                  postcode: parsed.postcode
                                 }));
                               }
                             } catch (geoErr) {
-                              console.error("Geocoder fallback failed:", geoErr);
+                              console.error("Geocoding proxy fallback failed:", geoErr);
                             }
                           }
                         }
                       }}
-                      className="p-3 hover:bg-slate-50 cursor-pointer flex items-center gap-3 border-b border-slate-50 last:border-0"
+                      className="p-3 hover:bg-slate-50 cursor-pointer flex items-center justify-between gap-3 border-b border-slate-50 last:border-0"
                     >
-                      <MapPin className="w-4 h-4 text-slate-400 shrink-0" />
-                      <span className="text-sm text-slate-700 truncate">{suggestion.label}</span>
+                      <div className="flex items-center gap-3 min-w-0">
+                        <MapPin className="w-4 h-4 text-slate-400 shrink-0" />
+                        <span className="text-sm text-slate-700 truncate">{suggestion.label}</span>
+                      </div>
+                      {suggestion.distance && (
+                        <span className="text-[11px] font-bold text-slate-500 bg-slate-100 px-2 py-0.5 rounded-md shrink-0">
+                          {suggestion.distance}
+                        </span>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1101,120 +1421,243 @@ export default function EmergencyJobWizard() {
             />
           </div>
 
-          {/* Premium Job Upgrades */}
-          {platformConfig?.premiumJobUpgradesEnabled !== false && !targetTradespersonId && (() => {
-            const emergencyBoostPriceGbp = resolveEmergencyBoostPriceGbp(platformConfig);
-            const instantMatchPriceGbp = resolveInstantMatchPriceGbp(platformConfig);
+          {/* Direct 1-to-1 Monthly Cap Reached Notice */}
+          {isDirectMode && isDirectEmergencyExhausted && (
+            <div className="p-4 rounded-xl border border-black bg-amber-50 space-y-3">
+              <div className="space-y-1">
+                <h3 className="text-sm font-black text-black">
+                  Monthly Free Direct Emergency Try Used ({emergencyAllowance?.directUsed ?? directMonthlyLimit}/{directMonthlyLimit} Overall)
+                </h3>
+                <p className="text-xs font-medium text-black leading-relaxed">
+                  Your account allows {directMonthlyLimit} free direct emergency request per calendar month overall across all tradespeople, categories, and jobs. You can still send a Free Standard ASAP direct request to {targetTradespersonName || "this tradesperson"}, or switch to the Paid Emergency Service to reach all nearby specialists.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={handleSwitchToStandardAsap}
+                  className="w-full py-2.5 px-3 rounded-xl bg-white hover:bg-slate-50 text-black font-black text-xs border border-black transition-colors cursor-pointer"
+                >
+                  Send Free Standard ASAP Request
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSwitchToPaidBroadcast}
+                  className="w-full py-2.5 px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-black text-xs border border-black transition-colors cursor-pointer"
+                >
+                  Use Paid Emergency Broadcast
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Empty Local Area Safeguard (Blocks Paid Checkout When 0 Eligible Pros Exist) */}
+          {!isDirectMode && noLocalEmergencyPros && (
+            <div className="p-4 rounded-xl border border-black bg-amber-50 space-y-3">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <h3 className="text-sm font-black text-black">
+                    No Verified Local Emergency Specialists Online in {formData.postcode}
+                  </h3>
+                  <p className="text-xs font-medium text-black leading-relaxed">
+                    We checked live local availability for {formData.category} around {formData.postcode} (+{supplyCheck?.boostExtraRadiusMiles ?? emergencyBoostExtraRadiusMiles} mi expanded reach) and found 0 alertable specialists right now. Paid emergency checkout is paused so you never pay into an empty area.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleSwitchToStandardAsap}
+                className="w-full py-3 px-4 rounded-xl bg-white hover:bg-slate-50 text-black font-black text-xs border border-black transition-colors cursor-pointer"
+              >
+                Post as Free Standard ASAP Job Instead (Keep My Details)
+              </button>
+            </div>
+          )}
+
+          {/* Premium Emergency Service Tiers & Submit Action */}
+          {(() => {
             const selectedUpgradePriceGbp = isInstantMatch
               ? instantMatchPriceGbp
               : isEmergencyBoost
                 ? emergencyBoostPriceGbp
                 : 0;
+            const showUpgradeCards = !isDirectMode && (emergencyBoostEnabled || instantMatchEnabled);
+            const requiresPaymentToSubmit = !isDirectMode && (isEmergencyBoost || isInstantMatch || isBroadcastPaidRequired);
+            const submitBlocked =
+              (isDirectMode && isDirectEmergencyExhausted) ||
+              (!isDirectMode && noLocalEmergencyPros) ||
+              (requiresPaymentToSubmit && !isEmergencyBoost && !isInstantMatch);
+
             return (
-            <div className="space-y-3 pt-4 border-t border-red-100">
-              <h3 className="text-lg font-extrabold text-black mt-2 mb-2">Premium Upgrades (Optional)</h3>
-              
-              <div className={cn(
-                "relative p-3 rounded-lg border-2 transition-all cursor-pointer flex items-start gap-3",
-                isEmergencyBoost ? "border-red-500 bg-red-50/50 shadow-sm shadow-red-500/10" : "border-black hover:border-slate-400 bg-white"
-              )}
-            onClick={() => {
-              const next = !isEmergencyBoost;
-              setIsEmergencyBoost(next);
-              if (next) setIsInstantMatch(false);
-            }}
-            >
-               <div className={cn(
-                "w-5 h-5 rounded-full border-2 flex shrink-0 mt-0.5 transition-colors items-center justify-center",
-                isEmergencyBoost ? "border-red-500 bg-red-500" : "border-black"
-              )}>
-                {isEmergencyBoost && <div className="w-1.5 h-1.5 bg-white rounded-full" />}
-              </div>
-              <div className="flex-1 pr-6">
-                <div className="flex items-center gap-2 mb-0.5">
-                  <h4 className="text-base font-extrabold text-black">Emergency Boost <span className="text-red-600 font-black ml-1">{formatGbpPrice(emergencyBoostPriceGbp)}</span></h4>
-                </div>
-                <p className="text-xs text-black font-semibold line-clamp-2">Pin your job to the top of all local tradespeople's feeds and send them an instant push notification alert.</p>
-              </div>
-              <button 
-                onClick={(e) => { e.stopPropagation(); setShowBoostInfo('emergency'); }}
-                className="absolute top-2.5 right-2.5 text-slate-500 hover:text-red-500 transition-colors"
-                type="button"
-              >
-                <Info className="w-5 h-5 fill-slate-100" />
-              </button>
-            </div>
+              <div className="space-y-3 pt-4 border-t border-red-100">
+                {showUpgradeCards && (
+                  <>
+                    <div className="flex items-center justify-between gap-2 mt-2 mb-1 flex-wrap">
+                      <h3 className="text-lg font-extrabold text-black">
+                        {isBroadcastPaidRequired ? "Choose Your Emergency Dispatch Tier" : "Premium Emergency Upgrades"}
+                      </h3>
+                      {loadingSupplyCheck ? (
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-black bg-white px-2.5 py-1 rounded-md border border-black">
+                          <Loader2 className="w-3 h-3 animate-spin" /> Checking local pros...
+                        </span>
+                      ) : supplyCheck && !noLocalEmergencyPros ? (
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-black text-emerald-900 bg-emerald-50 px-2.5 py-1 rounded-md border border-black">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+                          {supplyCheck.eligibleBoostProsCount} local {supplyCheck.eligibleBoostProsCount === 1 ? "pro" : "pros"} ready
+                        </span>
+                      ) : null}
+                    </div>
 
-            <div className={cn(
-              "relative p-3 rounded-lg border-2 transition-all cursor-pointer flex items-start gap-3",
-              isInstantMatch ? "border-amber-500 bg-amber-50/50 shadow-sm shadow-amber-500/10" : "border-black hover:border-slate-400 bg-white"
-            )}
-            onClick={() => {
-              const next = !isInstantMatch;
-              setIsInstantMatch(next);
-              if (next) setIsEmergencyBoost(false);
-            }}
-            >
-               <div className={cn(
-                "w-5 h-5 shrink-0 rounded-full border-2 flex mt-0.5 transition-colors items-center justify-center",
-                isInstantMatch ? "border-amber-500 bg-amber-500" : "border-black"
-              )}>
-                {isInstantMatch && <div className="w-1.5 h-1.5 bg-white rounded-full" />}
-              </div>
-              <div className="flex-1 pr-6">
-                <div className="flex items-center gap-2 mb-0.5">
-                  <h4 className="text-base font-extrabold text-black tracking-tight">Instant Match <span className="text-amber-600 bg-amber-100 px-1.5 py-0.5 rounded-md font-black ml-1 text-[10px] uppercase">Premium Value</span> <span className="text-amber-600 font-black ml-0.5">{formatGbpPrice(instantMatchPriceGbp)}</span></h4>
-                </div>
-                <p className="text-xs text-black font-semibold line-clamp-2">
-                  {instantMatchCopy?.bullets?.map((b: any) => b.text).join(" • ")}
-                </p>
-              </div>
-              <button 
-                onClick={(e) => { e.stopPropagation(); setShowBoostInfo('instant'); }}
-                className="absolute top-2.5 right-2.5 text-slate-500 hover:text-amber-500 transition-colors"
-                type="button"
-              >
-                <Info className="w-5 h-5 fill-slate-100" />
-              </button>
-            </div>
+                    {emergencyBoostEnabled && (
+                      <div
+                        className={cn(
+                          "relative p-3.5 rounded-xl border transition-all flex items-start gap-3",
+                          !canSelectEmergencyBoost
+                            ? "border-black bg-slate-100 opacity-60 cursor-not-allowed"
+                            : isEmergencyBoost
+                            ? "border-2 border-red-600 bg-red-50/60 shadow-sm cursor-pointer"
+                            : "border border-black hover:bg-slate-50 bg-white cursor-pointer"
+                        )}
+                        onClick={() => {
+                          if (!canSelectEmergencyBoost) return;
+                          if (isBroadcastPaidRequired && isEmergencyBoost) return;
+                          const next = !isEmergencyBoost;
+                          setIsEmergencyBoost(next);
+                          if (next) setIsInstantMatch(false);
+                        }}
+                      >
+                        <div className={cn(
+                          "w-5 h-5 rounded-full border-2 flex shrink-0 mt-0.5 transition-colors items-center justify-center",
+                          isEmergencyBoost ? "border-red-600 bg-red-600" : "border-black"
+                        )}>
+                          {isEmergencyBoost && <div className="w-1.5 h-1.5 bg-white rounded-full" />}
+                        </div>
+                        <div className="flex-1 pr-7 space-y-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <h4 className="text-base font-extrabold text-black">
+                              Emergency Boost <span className="text-red-600 font-black ml-1">{formatGbpPrice(emergencyBoostPriceGbp)}</span>
+                            </h4>
+                            <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-md border border-black bg-white text-black">
+                              Fast Local Quotes
+                            </span>
+                          </div>
+                          <p className="text-xs text-black font-semibold leading-relaxed">
+                            {emergencyBoostCopy.shortSummary}
+                          </p>
+                          {!canSelectEmergencyBoost && supplyCheck && (
+                            <p className="text-[11px] font-black text-amber-800">
+                              Unavailable in {formData.postcode}: 0 alertable local pros right now.
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          onClick={(e) => { e.stopPropagation(); setShowBoostInfo("emergency"); }}
+                          className="absolute top-3 right-3 text-black hover:text-red-600 transition-colors"
+                          type="button"
+                          aria-label="Emergency Boost details"
+                        >
+                          <Info className="w-5 h-5" />
+                        </button>
+                      </div>
+                    )}
 
-            {(isEmergencyBoost || isInstantMatch) && (
-              <div className="bg-white p-3 rounded-lg border border-black text-xs text-black flex items-start gap-2 shadow-sm font-semibold">
-                 <CheckCircle2 className="w-4 h-4 text-green-600 shrink-0 mt-0.5" />
-                 <span>You have selected {isInstantMatch ? `Instant Match (${formatGbpPrice(instantMatchPriceGbp)})` : `Emergency Boost (${formatGbpPrice(emergencyBoostPriceGbp)})`}. You will be redirected to secure Stripe Checkout upon posting.</span>
-              </div>
-            )}
-            
-            <div className="mt-4 p-4 bg-white border border-red-100 rounded-xl shadow-sm space-y-3">
-              {(isEmergencyBoost || isInstantMatch) && (
-                <div className="flex items-center justify-between px-2">
-                  <span className="text-xs font-extrabold text-black uppercase">Total Fee</span>
-                  <span className="text-lg font-black text-red-600">
-                    {formatGbpPrice(selectedUpgradePriceGbp)}
-                  </span>
+                    {instantMatchEnabled && (
+                      <div
+                        className={cn(
+                          "relative p-3.5 rounded-xl border transition-all flex items-start gap-3",
+                          !canSelectInstantMatch
+                            ? "border-black bg-slate-100 opacity-70 cursor-not-allowed"
+                            : isInstantMatch
+                            ? "border-2 border-amber-600 bg-amber-50/70 shadow-sm cursor-pointer"
+                            : "border border-black hover:bg-slate-50 bg-white cursor-pointer"
+                        )}
+                        onClick={() => {
+                          if (!canSelectInstantMatch) return;
+                          if (isBroadcastPaidRequired && isInstantMatch) return;
+                          const next = !isInstantMatch;
+                          setIsInstantMatch(next);
+                          if (next) setIsEmergencyBoost(false);
+                        }}
+                      >
+                        <div className={cn(
+                          "w-5 h-5 shrink-0 rounded-full border-2 flex mt-0.5 transition-colors items-center justify-center",
+                          isInstantMatch ? "border-amber-600 bg-amber-600" : "border-black"
+                        )}>
+                          {isInstantMatch && <div className="w-1.5 h-1.5 bg-white rounded-full" />}
+                        </div>
+                        <div className="flex-1 pr-7 space-y-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <h4 className="text-base font-extrabold text-black tracking-tight">
+                              Instant Match <span className="text-amber-700 font-black ml-1">{formatGbpPrice(instantMatchPriceGbp)}</span>
+                            </h4>
+                            <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-md border border-black bg-amber-100 text-black">
+                              Auto-Refund Guarantee
+                            </span>
+                          </div>
+                          <p className="text-xs text-black font-semibold leading-relaxed">
+                            {instantMatchCopy.shortSummary}
+                          </p>
+                          {!canSelectInstantMatch && supplyCheck && (
+                            <p className="text-[11px] font-black text-amber-800">
+                              0 opted-in Instant Match specialists online in {formData.postcode} right now — choose Emergency Boost ({formatGbpPrice(emergencyBoostPriceGbp)}) instead.
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          onClick={(e) => { e.stopPropagation(); setShowBoostInfo("instant"); }}
+                          className="absolute top-3 right-3 text-black hover:text-amber-600 transition-colors"
+                          type="button"
+                          aria-label="Instant Match details"
+                        >
+                          <Info className="w-5 h-5" />
+                        </button>
+                      </div>
+                    )}
+
+                    {(isEmergencyBoost || isInstantMatch) && !noLocalEmergencyPros && (
+                      <div className="bg-white p-3 rounded-xl border border-black text-xs text-black flex items-start gap-2 shadow-sm font-semibold">
+                        <CheckCircle2 className="w-4 h-4 text-green-600 shrink-0 mt-0.5" />
+                        <span>
+                          Selected {isInstantMatch ? `Instant Match (${formatGbpPrice(instantMatchPriceGbp)})` : `Emergency Boost (${formatGbpPrice(emergencyBoostPriceGbp)})`}. Your job stays private until Stripe Checkout confirms payment, then dispatches immediately.
+                        </span>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                <div className="mt-4 p-4 bg-white border border-black rounded-xl shadow-sm space-y-3">
+                  {(isEmergencyBoost || isInstantMatch) && !noLocalEmergencyPros && (
+                    <div className="flex items-center justify-between px-1">
+                      <span className="text-xs font-extrabold text-black uppercase">Total One-Time Fee</span>
+                      <span className="text-lg font-black text-red-600">
+                        {formatGbpPrice(selectedUpgradePriceGbp)}
+                      </span>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleInitialSubmit}
+                    disabled={submitBlocked}
+                    className="w-full p-3.5 bg-red-600 text-white font-extrabold rounded-xl border border-black shadow-md shadow-red-600/20 active:scale-95 transition-transform disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    {requiresPaymentToSubmit
+                      ? `Pay ${formatGbpPrice(selectedUpgradePriceGbp)} & Dispatch Emergency Job`
+                      : targetTradespersonName
+                      ? `Send Direct Emergency Request to ${targetTradespersonName}`
+                      : "Post Emergency Job Now"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSwitchToStandardAsap}
+                    className="w-full py-2.5 px-3 text-xs font-black text-black bg-slate-50 hover:bg-slate-100 rounded-xl border border-black cursor-pointer"
+                  >
+                    Not an immediate emergency? Post a Free Standard ASAP job instead
+                  </button>
                 </div>
-              )}
-              <button 
-                onClick={handleInitialSubmit}
-                className="w-full p-3.5 bg-red-600 text-white font-extrabold rounded-xl shadow-md shadow-red-600/20 active:scale-95 transition-transform"
-              >
-                {(isEmergencyBoost || isInstantMatch) ? "Pay & Post Emergency Job" : "Post Emergency Job Now"}
-              </button>
-            </div>
-          </div>
+              </div>
             );
           })()}
-
-          {!(platformConfig?.premiumJobUpgradesEnabled !== false) && (
-            <div className="mt-4 p-4 bg-white border border-red-100 rounded-xl shadow-sm space-y-3">
-              <button 
-                onClick={handleInitialSubmit}
-                className="w-full p-3.5 bg-red-600 text-white font-extrabold rounded-xl shadow-md shadow-red-600/20 active:scale-95 transition-transform"
-              >
-                Post Emergency Job Now
-              </button>
-            </div>
-          )}
         </div>
       )}
 
@@ -1322,43 +1765,34 @@ export default function EmergencyJobWizard() {
               </div>
               
               <div className="space-y-4 flex-1">
-                <h3 className="text-2xl font-black text-slate-900 leading-tight">
-                  {showBoostInfo === 'emergency' ? "Emergency Boost" : instantMatchCopy?.title}
+                <h3 className="text-2xl font-black text-black leading-tight">
+                  {showBoostInfo === "emergency"
+                    ? `${emergencyBoostCopy.title} (${emergencyBoostCopy.formattedPrice})`
+                    : `${instantMatchCopy.title} (${instantMatchCopy.formattedPrice})`}
                 </h3>
-                <p className="text-slate-600 text-sm leading-relaxed">
-                  {showBoostInfo === 'emergency' ? 
-                   `Jump the queue! The Emergency Boost (${formatGbpPrice(resolveEmergencyBoostPriceGbp(platformConfig))}) pins your job listing to the top of all local tradespeople's feeds and sends them an immediate push notification alert, bypassing normal delays.` : 
-                   instantMatchCopy?.desc
-                  }
+                <p className="text-black text-sm leading-relaxed">
+                  {showBoostInfo === "emergency" ? emergencyBoostCopy.desc : instantMatchCopy.desc}
                 </p>
-                
-                <div className="bg-slate-50 p-4 rounded-xl border border-black mt-6 space-y-2">
-                   <h4 className="font-bold text-xs uppercase tracking-widest text-slate-400">Why choose this?</h4>
-                   <ul className="space-y-2">
-                     {showBoostInfo === 'emergency' ? (
-                       <>
-                         <li className="flex items-start gap-2 text-sm text-slate-700 font-medium"><CheckCircle2 className="w-4 h-4 text-red-500 mt-0.5" /> Increases quotes by 300%</li>
-                         <li className="flex items-start gap-2 text-sm text-slate-700 font-medium"><CheckCircle2 className="w-4 h-4 text-red-500 mt-0.5" /> Highlighted in red in the feed</li>
-                         <li className="flex items-start gap-2 text-sm text-slate-700 font-medium"><CheckCircle2 className="w-4 h-4 text-red-500 mt-0.5" /> Ideal for urgent needs</li>
-                       </>
-                     ) : (
-                       instantMatchCopy?.bullets?.map((b: any, i: number) => {
-                         const BulletIcon = b.icon;
-                         return (
-                           <li key={i} className="flex items-start gap-2 text-sm text-slate-700 font-medium">
-                             {BulletIcon && <BulletIcon className={`w-4 h-4 mt-0.5 ${b.color}`} />} {b.text}
-                           </li>
-                         );
-                       })
-                     )}
-                   </ul>
+
+                <div className="bg-slate-50 p-4 rounded-xl border border-black mt-4 space-y-2">
+                  <h4 className="font-bold text-xs uppercase tracking-widest text-black">What you get</h4>
+                  <ul className="space-y-2">
+                    {(showBoostInfo === "emergency" ? emergencyBoostCopy.bullets : instantMatchCopy.bullets).map((b: any, i: number) => {
+                      const BulletIcon = b.icon;
+                      return (
+                        <li key={i} className="flex items-start gap-2 text-sm text-black font-medium">
+                          {BulletIcon && <BulletIcon className={`w-4 h-4 mt-0.5 shrink-0 ${b.color}`} />} {b.text}
+                        </li>
+                      );
+                    })}
+                  </ul>
                 </div>
               </div>
-              <button 
+              <button
                 onClick={() => setShowBoostInfo(null)}
                 className={cn(
-                  "mt-6 w-full py-4 rounded-2xl font-bold flex items-center justify-center gap-2 text-white shadow-lg",
-                  showBoostInfo === "emergency" ? "bg-red-600 shadow-red-600/20 hover:bg-red-700" : "bg-amber-500 shadow-amber-500/20 hover:bg-amber-600"
+                  "mt-6 w-full py-3.5 rounded-xl border border-black font-bold flex items-center justify-center gap-2 text-white shadow-lg",
+                  showBoostInfo === "emergency" ? "bg-red-600 shadow-red-600/20 hover:bg-red-700" : "bg-amber-600 shadow-amber-600/20 hover:bg-amber-700"
                 )}
               >
                 Got it

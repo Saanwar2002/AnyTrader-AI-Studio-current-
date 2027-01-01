@@ -25,17 +25,17 @@ function readSource(relPath: string): string {
 
 describe("Phase 2 Remediation — Job Posting, Matching, Pricing Parity & Notifications", () => {
   describe("P2-01: Canonical Emergency Boost & Instant Match pricing parity", () => {
-    it("matches SERVER_PRICING_CATALOG defaults exactly (£5.00 and £2.99)", () => {
+    it("matches SERVER_PRICING_CATALOG defaults exactly (£4.99 and £9.99)", () => {
       expect(DEFAULT_EMERGENCY_BOOST_PRICE_GBP * 100).toBe(
         SERVER_PRICING_CATALOG.price_emergency_boost.amountPence
       );
       expect(DEFAULT_INSTANT_MATCH_PRICE_GBP * 100).toBe(
         SERVER_PRICING_CATALOG.price_instant_match.amountPence
       );
-      expect(resolveEmergencyBoostPriceGbp(null)).toBe(5);
-      expect(resolveInstantMatchPriceGbp(null)).toBe(2.99);
-      expect(formatGbpPrice(5)).toBe("£5.00");
-      expect(formatGbpPrice(2.99)).toBe("£2.99");
+      expect(resolveEmergencyBoostPriceGbp(null)).toBe(4.99);
+      expect(resolveInstantMatchPriceGbp(null)).toBe(9.99);
+      expect(formatGbpPrice(4.99)).toBe("£4.99");
+      expect(formatGbpPrice(9.99)).toBe("£9.99");
     });
 
     it("honours Admin platformConfig precedence and rejects invalid/non-positive overrides", () => {
@@ -56,26 +56,26 @@ describe("Phase 2 Remediation — Job Posting, Matching, Pricing Parity & Notifi
           paidAddons: { emergencyBoost: { price: -4 } },
           emergencyBoostFee: "not-a-number",
         })
-      ).toBe(5);
+      ).toBe(4.99);
 
       expect(
         resolveInstantMatchPriceGbp({
-          paidAddons: { instantMatch: { price: 3.49 } },
-          instantMatchFee: 4.0,
+          paidAddons: { instantMatch: { price: 11.49 } },
+          instantMatchFee: 8.0,
         })
-      ).toBe(3.49);
+      ).toBe(11.49);
       expect(
         resolveInstantMatchPriceGbp({
           paidAddons: { instantMatch: { price: "" } },
-          instantMatchFee: 3.99,
+          instantMatchFee: 7.99,
         })
-      ).toBe(3.99);
+      ).toBe(7.99);
       expect(
         resolveInstantMatchPriceGbp({
           paidAddons: { instantMatch: { price: -1 } },
           instantMatchFee: 0,
         })
-      ).toBe(2.99);
+      ).toBe(9.99);
     });
 
     it("keeps getInstantMatchCopy default price aligned across categories", () => {

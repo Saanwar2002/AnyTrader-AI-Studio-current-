@@ -237,6 +237,11 @@ import {
   type AdminActor,
   type AdminScopeRequirement,
 } from "./src/server/adminGovernance.ts";
+import {
+  assertAdminEscrowReleaseAuthorized,
+  resolveMilestoneTargetAmountGbp,
+} from "./src/server/escrowAdminGuard.ts";
+import { isClientProfileFallbackAllowed } from "./src/lib/signupValidation.ts";
 import { buildCompactAdminClaims } from "./src/lib/adminRbacPolicy.ts";
 import {
   executeAdminResolveDisputeCommand,
@@ -315,10 +320,44 @@ import { resolveAuthoritativeLineItem, SERVER_PRICING_CATALOG, calculateGothamSa
 import { normalizeTraderTier } from "./src/lib/traderTierPricing.ts";
 import { resolveTrustedCanonicalIdentity } from "./src/server/identity.ts";
 import { executeCreateJobCommand, executeUpdateJobCommand, executeDeleteJobCommand, resolveCreateJobQuota } from "./src/server/createJobCommand.ts";
+import {
+  EMERGENCY_QUOTA_COLLECTION,
+  getUtcMonthKey,
+  getEmergencyQuotaDocId,
+  resolveDirectEmergencyMonthlyLimit,
+  resolveEmergencyRequiresPaidUpgrade,
+  resolveFreeMonthlyEmergencyLimit,
+  computeEmergencyAllowanceState,
+} from "./src/lib/emergencyAllowance.ts";
+import {
+  DEFAULT_EMERGENCY_BOOST_DURATION_HOURS,
+  DEFAULT_EMERGENCY_BOOST_EXTRA_RADIUS_MILES,
+  DEFAULT_EMERGENCY_BOOST_MAX_RECIPIENTS,
+  DEFAULT_EMERGENCY_BOOST_PRICE_GBP,
+  DEFAULT_INSTANT_MATCH_PRICE_GBP,
+  isEmergencyBoostEnabled,
+  isInstantMatchEnabled,
+  resolveEmergencyBoostDurationHours,
+  resolveEmergencyBoostExtraRadiusMiles,
+  resolveEmergencyBoostMaxRecipients,
+  resolveEmergencyBoostPriceGbp,
+  resolveInstantMatchPriceGbp,
+} from "./src/lib/paidAddonPricing.ts";
 import { executeQuoteCommand, executeAcceptQuoteCommand } from "./src/server/quoteCommands.ts";
 import { executeAcceptRideCommand } from "./src/server/driverAuthorization.ts";
 import { executeCreateTripPaymentCommand } from "./src/server/tripPaymentAuthorization.ts";
 import { executeJobLifecycleCommand, executeJobScheduleActionCommand, executeRequestCompletionSignOffCommand } from "./src/server/jobLifecycleCommands.ts";
+import {
+  executeJoinLaunchWaitlistCommand,
+  listAdminLaunchWaitlist,
+  notifyLaunchWaitlistAreaCommand,
+  executeCreatePostcodeChangeRequestCommand,
+  executeReviewPostcodeChangeRequestCommand,
+} from "./src/server/launchWaitlistAndPostcodeChange.ts";
+import {
+  resolveAnyRollerLaunchPostcodePolicy,
+  sanitizeAllowedPostcodesList,
+} from "./src/lib/launchPostcodePolicy.ts";
 import {
   executeInviteTraderToJobCommand,
   executeDeclineJobInviteCommand,
@@ -479,6 +518,8 @@ import {
   distributeJobLeadsAuthoritative,
   expandLowQuoteJobsWave2,
   dispatchDeferredExclusiveWindowPushes,
+  notifyFifteenMinEmergencyUpgradeOffers,
+  countEligibleEmergencyLocalPros,
 } from "./src/server/leadDistribution.ts";
 import {
   createManualInvoiceCommand,
@@ -1468,11 +1509,16 @@ const startBackgroundSchedulers = () => {
     );
   });
 
-  // 11. Every 15 minutes Low-Quote Lead Wave 2 Radius Expansion + Deferred Priority Offers Push Dispatch
+  // 11. Every 15 minutes Low-Quote Lead Wave 2 Radius Expansion + Deferred Priority Offers Push Dispatch + 15-Min Emergency Upgrade Nudge
   cron.schedule("*/15 * * * *", async () => {
     await runWithSchedulerLease("lead_wave_expansion", 60000, async () => {
       const pushDispatch = (payload: any) => dispatchAuthoritativeFcmPush(db!, getFirebaseMessagingClient(), payload);
       await dispatchDeferredExclusiveWindowPushes({
+        db,
+        maxJobsPerRun: 25,
+        dispatchFcmPush: pushDispatch,
+      });
+      await notifyFifteenMinEmergencyUpgradeOffers({
         db,
         maxJobsPerRun: 25,
         dispatchFcmPush: pushDispatch,
@@ -3180,38 +3226,107 @@ async function startServerInternal() {
               const publicCardRef = db.collection("public_job_cards").doc(meta.jobId);
               const boostFulfillmentRef = db.collection("stripe_fulfillments").doc(`boost_${session.id}`);
               const isIM = meta.tier === "instant_match";
+              const resolvedBoostTier = isIM ? "instant_match" : "emergency_boost";
               const matchId = `im_${session.id}`;
               const matchRef = db.collection("instant_matches").doc(matchId);
               const instantMatchFulfillmentRef = db.collection("stripe_fulfillments").doc(`instant_match_${session.id}`);
-              const boostExpiresAt = new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString();
+              const nowIso = new Date().toISOString();
+              const currentMonthKey = getUtcMonthKey();
+              const emergencyQuotaRef = userId
+                ? db.collection(EMERGENCY_QUOTA_COLLECTION).doc(getEmergencyQuotaDocId(userId, currentMonthKey))
+                : null;
+              const livePlatformCfg = await getCachedConfig("global").catch(() => null);
+              const boostDurationHours = resolveEmergencyBoostDurationHours(livePlatformCfg);
+              const boostMaxRecipients = resolveEmergencyBoostMaxRecipients(livePlatformCfg);
+              const boostExtraRadiusMiles = resolveEmergencyBoostExtraRadiusMiles(livePlatformCfg);
+              // Strict tier separation: Emergency Boost pins top of feed for Admin durationHours;
+              // Instant Match gets live 1-to-1 dispatch + auto-refund and does NOT activate 4h feed pinning.
+              const boostExpiresAt = isIM
+                ? null
+                : new Date(Date.now() + boostDurationHours * 60 * 60 * 1000).toISOString();
+              let wasDraftAwaitingBoost = false;
+              let newlyActivatedBoost = false;
+              let mergedJobAfterBoost: Record<string, any> | null = null;
+
               await db.runTransaction(async (tx: any) => {
-              const claimSnap = await tx.get(eventRef);
-              const claimData = claimSnap.data() || {};
-              if (!ownsStripeWebhookClaim(claimData, claimToken)) {
-                throw new Error('Webhook claim lost before checkout fulfillment mutation.');
-              }
-                const [jobSnap, boostMarkerSnap, matchSnap, imMarkerSnap] = await Promise.all([
-                  tx.get(jobRef), tx.get(boostFulfillmentRef), ...(isIM ? [tx.get(matchRef), tx.get(instantMatchFulfillmentRef)] : [])
-                ]);
+                const claimSnap = await tx.get(eventRef);
+                const claimData = claimSnap.data() || {};
+                if (!ownsStripeWebhookClaim(claimData, claimToken)) {
+                  throw new Error('Webhook claim lost before checkout fulfillment mutation.');
+                }
+                const reads: Promise<any>[] = [
+                  tx.get(jobRef),
+                  tx.get(boostFulfillmentRef),
+                  ...(emergencyQuotaRef ? [tx.get(emergencyQuotaRef)] : []),
+                  ...(isIM ? [tx.get(matchRef), tx.get(instantMatchFulfillmentRef)] : []),
+                ];
+                const readResults = await Promise.all(reads);
+                const jobSnap = readResults[0];
+                const boostMarkerSnap = readResults[1];
+                let cursor = 2;
+                const emergencyQuotaSnap = emergencyQuotaRef ? readResults[cursor++] : null;
+                const matchSnap = isIM ? readResults[cursor++] : null;
+                const imMarkerSnap = isIM ? readResults[cursor++] : null;
+
                 if (!jobSnap.exists) throw new Error("Boost target job does not exist.");
                 const jobData = jobSnap.data() || {};
                 if (jobData.homeownerId && jobData.homeownerId !== userId) {
                   throw new Error("Boost payment user does not own the target job.");
                 }
+                wasDraftAwaitingBoost =
+                  String(jobData.status || "").toLowerCase() === "draft" &&
+                  jobData.awaitingBoostPayment === true;
+
+                const shouldCreditFreeEmergencySlot = Boolean(
+                  emergencyQuotaRef &&
+                    jobData.emergencyFreeSlotConsumed === true &&
+                    jobData.freeEmergencySlotCredited !== true &&
+                    jobData.emergencyFreeSlotMonthKey === currentMonthKey
+                );
+
+                const boostJobPatch: Record<string, any> = {
+                  isBoosted: !isIM,
+                  boostTier: resolvedBoostTier,
+                  boostExpiresAt,
+                  postedDate: admin.firestore.FieldValue.serverTimestamp(),
+                  isInstantMatch: isIM,
+                  isEmergencyBoost: !isIM,
+                  retryCount: 0,
+                  fifteenMinUpgradeNotifiedAt: null,
+                  updatedAt: nowIso,
+                  ...(wasDraftAwaitingBoost
+                    ? {
+                        status: "open",
+                        awaitingBoostPayment: false,
+                        pendingBoostTier: null,
+                        boostActivatedAt: nowIso,
+                      }
+                    : {}),
+                  ...(shouldCreditFreeEmergencySlot ? { freeEmergencySlotCredited: true } : {}),
+                };
+
                 if (!boostMarkerSnap.exists) {
-                  tx.update(jobRef, {
-                    isBoosted: true,
-                    boostTier: meta.tier || "emergency_boost",
-                    boostExpiresAt,
-                    postedDate: admin.firestore.FieldValue.serverTimestamp(),
-                    isInstantMatch: isIM,
-                    isEmergencyBoost: meta.tier === "emergency_boost",
-                    retryCount: 0
-                  });
+                  newlyActivatedBoost = true;
+                  tx.update(jobRef, boostJobPatch);
+                  if (shouldCreditFreeEmergencySlot && emergencyQuotaRef) {
+                    const prevCount = emergencyQuotaSnap?.exists ? Number(emergencyQuotaSnap.data()?.count || 0) : 0;
+                    const nextCount = Math.max(0, prevCount - 1);
+                    tx.set(
+                      emergencyQuotaRef,
+                      {
+                        uid: userId,
+                        monthKey: currentMonthKey,
+                        count: nextCount,
+                        lastCreditedJobId: meta.jobId,
+                        updatedAt: nowIso,
+                      },
+                      { merge: true }
+                    );
+                  }
                   tx.create(boostFulfillmentRef, {
                     eventId: event.id, sessionId: session.id,
                     intentId: session.metadata?.intentId || null,
-                    userId, jobId: meta.jobId, tier: meta.tier || "emergency_boost",
+                    userId, jobId: meta.jobId, tier: resolvedBoostTier,
                     type: "boost", createdAt: admin.firestore.FieldValue.serverTimestamp()
                   });
                 }
@@ -3244,23 +3359,67 @@ async function startServerInternal() {
                     createdAt: admin.firestore.FieldValue.serverTimestamp()
                   });
                 }
+                mergedJobAfterBoost = {
+                  ...jobData,
+                  ...boostJobPatch,
+                  ...(isIM ? { instantMatchId: matchId, instantMatchStatus: "searching" } : {}),
+                };
               });
-              // The projection is a separate transaction because it is not part of
-              // the monetary/job fulfillment commit. Still fence it with the event claim:
-              // a worker whose lease was taken over must not publish stale projection data.
-              await db.runTransaction(async (tx: any) => {
-                const claimSnap = await tx.get(eventRef);
-                const claimData = claimSnap.data() || {};
-                if (!ownsStripeWebhookClaim(claimData, claimToken)) {
-                  throw new Error('Webhook claim lost before boost projection mutation.');
-                }
-                tx.set(publicCardRef, {
-                  isBoosted: true,
-                  boostTier: meta.tier || "emergency_boost",
-                  isInstantMatch: isIM,
-                  updatedAt: admin.firestore.FieldValue.serverTimestamp()
-                }, { merge: true });
-              });
+
+              const isPrivateDirectJob = Boolean(
+                mergedJobAfterBoost?.isDirectJob === true ||
+                  mergedJobAfterBoost?.visibility === "private" ||
+                  mergedJobAfterBoost?.visibility === "direct"
+              );
+
+              if (!isPrivateDirectJob) {
+                // The projection is a separate transaction because it is not part of
+                // the monetary/job fulfillment commit. Still fence it with the event claim:
+                // a worker whose lease was taken over must not publish stale projection data.
+                await db.runTransaction(async (tx: any) => {
+                  const claimSnap = await tx.get(eventRef);
+                  const claimData = claimSnap.data() || {};
+                  if (!ownsStripeWebhookClaim(claimData, claimToken)) {
+                    throw new Error('Webhook claim lost before boost projection mutation.');
+                  }
+                  if (wasDraftAwaitingBoost && mergedJobAfterBoost) {
+                    tx.set(publicCardRef, sanitizeJobToPublicCard(meta.jobId, mergedJobAfterBoost), { merge: true });
+                  } else {
+                    tx.set(publicCardRef, {
+                      isBoosted: !isIM,
+                      boostTier: resolvedBoostTier,
+                      boostExpiresAt,
+                      isEmergencyBoost: !isIM,
+                      isInstantMatch: isIM,
+                      isEmergency: Boolean(
+                        mergedJobAfterBoost?.isEmergency === true ||
+                          String(mergedJobAfterBoost?.urgency || "").toLowerCase() === "emergency"
+                      ),
+                      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+                    }, { merge: true });
+                  }
+                });
+              }
+
+              // Deliver a fresh expanded priority alert blast when Emergency Boost is activated (with immediate SMS flush)
+              if (newlyActivatedBoost && !isIM && mergedJobAfterBoost) {
+                const messagingClient = getFirebaseMessagingClient();
+                void distributeJobLeadsAuthoritative({
+                  db,
+                  jobId: meta.jobId,
+                  jobData: mergedJobAfterBoost,
+                  callerUid: userId,
+                  maxRecipients: boostMaxRecipients,
+                  extraRadiusMiles: boostExtraRadiusMiles,
+                  wave: 1,
+                  forceRedistribute: true,
+                  isPaidBoost: true,
+                  onSmsEnqueued: () => processSmsQueue(),
+                  dispatchFcmPush: (payload) => dispatchAuthoritativeFcmPush(db!, messagingClient, payload),
+                }).catch((err) => {
+                  console.warn(`[EmergencyBoostDispatch] Non-blocking priority blast failed for job ${meta.jobId}:`, err);
+                });
+              }
             }
             if (meta?.type === 'taxi_trip' && meta?.rideId && db) {
               await fulfillTaxiTripCheckout({
@@ -4329,38 +4488,111 @@ async function startServerInternal() {
                 }
               } catch { /* non-blocking public card sync */ }
             } else if (meta.jobId && meta.type === 'boost') {
-              const boostExpiresAt = new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString();
+              const livePlatformCfg = await getCachedConfig("global").catch(() => null);
+              const boostDurationHours = resolveEmergencyBoostDurationHours(livePlatformCfg);
+              const boostMaxRecipients = resolveEmergencyBoostMaxRecipients(livePlatformCfg);
+              const boostExtraRadiusMiles = resolveEmergencyBoostExtraRadiusMiles(livePlatformCfg);
               const isIM = meta.tier === 'instant_match';
-              await db.collection("jobs").doc(meta.jobId).set({
-                isBoosted: true,
-                boostTier: meta.tier || 'emergency_boost',
+              const boostExpiresAt = isIM
+                ? null
+                : new Date(Date.now() + boostDurationHours * 60 * 60 * 1000).toISOString();
+              const resolvedBoostTier = isIM ? 'instant_match' : 'emergency_boost';
+              const nowIso = new Date().toISOString();
+              const currentMonthKey = getUtcMonthKey();
+              const jobRef = db.collection("jobs").doc(meta.jobId);
+              const existingJobSnap = await jobRef.get();
+              const existingJobData = existingJobSnap.exists ? (existingJobSnap.data() || {}) : {};
+              const wasDraftAwaitingBoost =
+                String(existingJobData.status || "").toLowerCase() === "draft" &&
+                existingJobData.awaitingBoostPayment === true;
+              const shouldCreditFreeEmergencySlot = Boolean(
+                existingJobData.emergencyFreeSlotConsumed === true &&
+                  existingJobData.freeEmergencySlotCredited !== true &&
+                  existingJobData.emergencyFreeSlotMonthKey === currentMonthKey
+              );
+
+              const boostPatch: Record<string, any> = {
+                isBoosted: !isIM,
+                boostTier: resolvedBoostTier,
                 boostExpiresAt,
                 postedDate: admin.firestore.FieldValue.serverTimestamp(),
                 isInstantMatch: isIM,
-                isEmergencyBoost: meta.tier === 'emergency_boost',
-                retryCount: 0
-              }, { merge: true });
+                isEmergencyBoost: !isIM,
+                retryCount: 0,
+                fifteenMinUpgradeNotifiedAt: null,
+                updatedAt: nowIso,
+                ...(wasDraftAwaitingBoost
+                  ? {
+                      status: "open",
+                      awaitingBoostPayment: false,
+                      pendingBoostTier: null,
+                      boostActivatedAt: nowIso,
+                    }
+                  : {}),
+                ...(shouldCreditFreeEmergencySlot ? { freeEmergencySlotCredited: true } : {}),
+              };
+              await jobRef.set(boostPatch, { merge: true });
 
-              try {
-                await db.collection("public_job_cards").doc(meta.jobId).set({
-                  isBoosted: true,
-                  boostTier: meta.tier || 'emergency_boost',
-                  isInstantMatch: isIM,
-                  updatedAt: new Date().toISOString()
-                }, { merge: true });
-              } catch (pubErr) {
-                console.warn("Could not sync public_job_cards for mock boost:", pubErr);
+              if (shouldCreditFreeEmergencySlot) {
+                const quotaRef = db
+                  .collection(EMERGENCY_QUOTA_COLLECTION)
+                  .doc(getEmergencyQuotaDocId(userId, currentMonthKey));
+                const quotaSnap = await quotaRef.get();
+                const prevCount = quotaSnap.exists ? Number(quotaSnap.data()?.count || 0) : 0;
+                await quotaRef.set(
+                  {
+                    uid: userId,
+                    monthKey: currentMonthKey,
+                    count: Math.max(0, prevCount - 1),
+                    lastCreditedJobId: meta.jobId,
+                    updatedAt: nowIso,
+                  },
+                  { merge: true }
+                );
+              }
+
+              const mergedJobData = { ...existingJobData, ...boostPatch };
+              const isPrivateDirectJob = Boolean(
+                mergedJobData.isDirectJob === true ||
+                  mergedJobData.visibility === "private" ||
+                  mergedJobData.visibility === "direct"
+              );
+
+              if (!isPrivateDirectJob) {
+                try {
+                  if (wasDraftAwaitingBoost) {
+                    await db
+                      .collection("public_job_cards")
+                      .doc(meta.jobId)
+                      .set(sanitizeJobToPublicCard(meta.jobId, mergedJobData), { merge: true });
+                  } else {
+                    await db.collection("public_job_cards").doc(meta.jobId).set({
+                      isBoosted: !isIM,
+                      boostTier: resolvedBoostTier,
+                      boostExpiresAt,
+                      isEmergencyBoost: !isIM,
+                      isInstantMatch: isIM,
+                      isEmergency: Boolean(
+                        mergedJobData.isEmergency === true ||
+                          String(mergedJobData.urgency || "").toLowerCase() === "emergency"
+                      ),
+                      updatedAt: nowIso
+                    }, { merge: true });
+                  }
+                } catch (pubErr) {
+                  console.warn("Could not sync public_job_cards for mock boost:", pubErr);
+                }
               }
 
               if (isIM) {
-                const globalCfgSnap = await db.collection("platform_config").doc("global").get().catch(() => null);
-                const imLimits = resolveInstantMatchDispatchLimits(globalCfgSnap?.exists ? globalCfgSnap.data() : null);
+                const imLimits = resolveInstantMatchDispatchLimits(livePlatformCfg);
+                const dynamicImPricePence = Math.round(resolveInstantMatchPriceGbp(livePlatformCfg) * 100);
                 const matchRef = db.collection("instant_matches").doc();
                 await matchRef.set({
                   id: matchRef.id,
                   jobId: meta.jobId,
                   customerId: userId,
-                  chargeAmountPence: 299,
+                  chargeAmountPence: dynamicImPricePence,
                   chargeTier: "instant_match",
                   feeWaived: false,
                   status: "searching",
@@ -4370,11 +4602,26 @@ async function startServerInternal() {
                   createdAt: admin.firestore.FieldValue.serverTimestamp(),
                   searchingAt: admin.firestore.FieldValue.serverTimestamp()
                 });
-                await db.collection("jobs").doc(meta.jobId).set({
+                await jobRef.set({
                   instantMatchId: matchRef.id,
                   instantMatchStatus: "searching",
                   isInstantMatch: true
                 }, { merge: true });
+              } else {
+                const messagingClient = getFirebaseMessagingClient();
+                void distributeJobLeadsAuthoritative({
+                  db,
+                  jobId: meta.jobId,
+                  jobData: mergedJobData,
+                  callerUid: userId,
+                  maxRecipients: boostMaxRecipients,
+                  extraRadiusMiles: boostExtraRadiusMiles,
+                  wave: 1,
+                  forceRedistribute: true,
+                  isPaidBoost: true,
+                  onSmsEnqueued: () => processSmsQueue(),
+                  dispatchFcmPush: (payload) => dispatchAuthoritativeFcmPush(db!, messagingClient, payload),
+                }).catch(() => {});
               }
             }
           }
@@ -4658,9 +4905,923 @@ async function startServerInternal() {
 
       res.json({ paymentMethods, defaultPaymentMethodId });
     } catch (error: any) {
+      const msg = String(error?.message || "");
+      if (error?.code === 7 || msg.includes("PERMISSION_DENIED")) {
+        console.warn("Fetch Payment Methods skipped: Firestore Admin SDK lacks IAM permissions on the configured project.");
+        return res.json({ paymentMethods: [], defaultPaymentMethodId: null, permissionsUnavailable: true });
+      }
       console.error("Fetch Payment Methods Error:", error);
       const status = error instanceof PaymentMethodRouteError ? error.statusCode : 500;
       res.status(status).json({ error: error.message || "Failed to fetch payment methods" });
+    }
+  });
+
+  // Server-side Google Maps Platform Geocoding API (v4/v3 REST) + Places API (New) proxy
+  // Replaces legacy client google.maps.Geocoder, preserves rooftop house numbers (street_number), and avoids CORS errors.
+  // Docs: https://developers.google.com/maps/documentation/geocoding/requests-reverse-geocoding?utm_campaign=gmp_mcp_codeassist_v1_aistudio
+  app.post("/api/maps/geocode", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      const apiKey = String(
+        process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || ""
+      ).trim();
+
+      const normalizePlaceComponents = (raw: any[]): Array<{ long_name: string; short_name: string; types: string[] }> =>
+        (Array.isArray(raw) ? raw : []).map((comp: any) => ({
+          long_name: String(comp?.longText ?? comp?.long_name ?? ""),
+          short_name: String(comp?.shortText ?? comp?.short_name ?? comp?.longText ?? ""),
+          types: Array.isArray(comp?.types) ? comp.types.map((t: any) => String(t)) : [],
+        }));
+
+      const extractNormalizedLocation = (rawLoc: any): { lat: number; lng: number } | undefined => {
+        const lat = Number(rawLoc?.latitude ?? rawLoc?.lat);
+        const lng = Number(rawLoc?.longitude ?? rawLoc?.lng);
+        if (Number.isFinite(lat) && Number.isFinite(lng)) {
+          return { lat, lng };
+        }
+        return undefined;
+      };
+
+      const formatAddressWithHouseNumber = (
+        rawFormatted: string,
+        components: Array<{ long_name: string; short_name: string; types: string[] }>
+      ): string => {
+        let formatted = String(rawFormatted || "").trim();
+        const stripped = formatted.replace(/,\s*(?:UK|United Kingdom)$/i, "").trim();
+        if (stripped.length >= 6) {
+          formatted = stripped;
+        }
+
+        const subpremise = components.find((c) => c.types.includes("subpremise"))?.long_name?.trim() || "";
+        const streetNumber = components.find((c) => c.types.includes("street_number"))?.long_name?.trim() || "";
+        const housePrefix =
+          subpremise && streetNumber
+            ? (subpremise.toLowerCase().includes(streetNumber.toLowerCase()) ? subpremise : `${subpremise}, ${streetNumber}`)
+            : (streetNumber || subpremise);
+
+        if (housePrefix) {
+          const escaped = housePrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          if (!new RegExp(`(^|[,\\s])${escaped}\\b`, "i").test(formatted)) {
+            formatted = formatted ? `${housePrefix} ${formatted}` : housePrefix;
+          }
+        }
+
+        const postcode = components.find((c) => c.types.includes("postal_code"))?.long_name?.trim() || "";
+        if (postcode && formatted && !formatted.toUpperCase().includes(postcode.toUpperCase())) {
+          formatted = `${formatted}, ${postcode}`;
+        }
+
+        return formatted;
+      };
+
+      const scoreGeocodeCandidate = (
+        candidate: {
+          formatted_address: string;
+          address_components: Array<{ long_name: string; short_name: string; types: string[] }>;
+          types?: string[];
+          granularity?: string;
+        }
+      ): number => {
+        const types = Array.isArray(candidate.types) ? candidate.types : [];
+        const compTypes = new Set(candidate.address_components.flatMap((c) => c.types));
+        let score = 0;
+        if (compTypes.has("street_number")) score += 100;
+        if (compTypes.has("subpremise")) score += 30;
+        if (compTypes.has("premise")) score += 25;
+        if (compTypes.has("route")) score += 20;
+        if (compTypes.has("postal_code")) score += 15;
+        if (types.includes("street_address")) score += 40;
+        if (types.includes("premise") || types.includes("subpremise")) score += 20;
+        if (candidate.granularity === "ROOFTOP") score += 25;
+        else if (candidate.granularity === "RANGE_INTERPOLATED") score += 15;
+        if (types.length > 0 && types.every((t) => t === "plus_code")) score -= 80;
+        if (/^[A-Z0-9]{4}\+[A-Z0-9]{2,3}\b/.test(candidate.formatted_address)) score -= 50;
+        return score;
+      };
+
+      const pickBestReverseCandidate = <T extends {
+        formatted_address: string;
+        address_components: Array<{ long_name: string; short_name: string; types: string[] }>;
+        place_id?: string;
+        location?: { lat: number; lng: number } | null;
+        types?: string[];
+        granularity?: string;
+      }>(candidates: T[]): T | null => {
+        if (!candidates.length) return null;
+        let best = candidates[0];
+        let bestScore = scoreGeocodeCandidate(best);
+        for (let i = 1; i < candidates.length; i++) {
+          const s = scoreGeocodeCandidate(candidates[i]);
+          if (s > bestScore) {
+            best = candidates[i];
+            bestScore = s;
+          }
+        }
+        return best;
+      };
+
+      const reverseGeocodeViaGoogleV4 = async (lat: number, lng: number) => {
+        if (!apiKey) return { quota: false, result: null as any };
+        const url = new URL("https://geocode.googleapis.com/v4/geocode/location");
+        url.searchParams.set("location.latitude", String(lat));
+        url.searchParams.set("location.longitude", String(lng));
+        url.searchParams.set("languageCode", "en");
+        url.searchParams.set("regionCode", "GB");
+
+        const upstreamRes = await fetch(url.toString(), {
+          method: "GET",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": apiKey,
+            "X-Goog-FieldMask": "results.placeId,results.formattedAddress,results.addressComponents,results.types,results.granularity,results.location",
+            "X-Goog-Maps-Solution-ID": "gmp_mcp_codeassist_v1_aistudio",
+          },
+        }).catch(() => null);
+
+        if (!upstreamRes) return { quota: false, result: null as any };
+        const payload: any = await upstreamRes.json().catch(() => null);
+        if (upstreamRes.status === 429 || payload?.error?.status === "RESOURCE_EXHAUSTED") {
+          return { quota: true, result: null as any };
+        }
+        if (!upstreamRes.ok || !Array.isArray(payload?.results) || payload.results.length === 0) {
+          return { quota: false, result: null as any };
+        }
+
+        const normalized = payload.results
+          .filter((r: any) => typeof r?.formattedAddress === "string" && r.formattedAddress.trim().length > 0)
+          .map((r: any) => {
+            const address_components = normalizePlaceComponents(r.addressComponents);
+            return {
+              formatted_address: formatAddressWithHouseNumber(r.formattedAddress, address_components),
+              address_components,
+              place_id: typeof r.placeId === "string" ? r.placeId : undefined,
+              location: extractNormalizedLocation(r.location) || { lat, lng },
+              types: Array.isArray(r.types) ? r.types.map((t: any) => String(t)) : [],
+              granularity: typeof r.granularity === "string" ? r.granularity : undefined,
+            };
+          });
+
+        const best = pickBestReverseCandidate(normalized);
+        if (!best) return { quota: false, result: null as any };
+        return {
+          quota: false,
+          result: {
+            formatted_address: best.formatted_address,
+            address_components: best.address_components,
+            place_id: best.place_id,
+            location: best.location,
+          },
+        };
+      };
+
+      const reverseGeocodeViaGoogleRestV3 = async (lat: number, lng: number) => {
+        if (!apiKey) return { quota: false, result: null as any };
+        const url = new URL("https://maps.googleapis.com/maps/api/geocode/json");
+        url.searchParams.set("latlng", `${lat},${lng}`);
+        url.searchParams.set("language", "en");
+        url.searchParams.set("region", "gb");
+        url.searchParams.set("key", apiKey);
+
+        const upstreamRes = await fetch(url.toString(), {
+          headers: {
+            "X-Goog-Maps-Solution-ID": "gmp_mcp_codeassist_v1_aistudio",
+          },
+        }).catch(() => null);
+
+        if (!upstreamRes) return { quota: false, result: null as any };
+        const payload: any = await upstreamRes.json().catch(() => null);
+        if (upstreamRes.status === 429 || payload?.status === "OVER_QUERY_LIMIT") {
+          return { quota: true, result: null as any };
+        }
+        if (payload?.status !== "OK" || !Array.isArray(payload?.results) || payload.results.length === 0) {
+          return { quota: false, result: null as any };
+        }
+
+        const normalized = payload.results
+          .filter((r: any) => typeof r?.formatted_address === "string" && r.formatted_address.trim().length > 0)
+          .map((r: any) => {
+            const address_components = normalizePlaceComponents(r.address_components);
+            return {
+              formatted_address: formatAddressWithHouseNumber(r.formatted_address, address_components),
+              address_components,
+              place_id: typeof r.place_id === "string" ? r.place_id : undefined,
+              location: extractNormalizedLocation(r.geometry?.location) || { lat, lng },
+              types: Array.isArray(r.types) ? r.types.map((t: any) => String(t)) : [],
+              granularity: typeof r.geometry?.location_type === "string" ? r.geometry.location_type : undefined,
+            };
+          });
+
+        const best = pickBestReverseCandidate(normalized);
+        if (!best) return { quota: false, result: null as any };
+        return {
+          quota: false,
+          result: {
+            formatted_address: best.formatted_address,
+            address_components: best.address_components,
+            place_id: best.place_id,
+            location: best.location,
+          },
+        };
+      };
+
+      const lookupViaPlacesSearchText = async (textQuery: string) => {
+        if (!apiKey) return { quota: false, result: null as any };
+        const upstreamRes = await fetch("https://places.googleapis.com/v1/places:searchText", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": apiKey,
+            "X-Goog-FieldMask": "places.id,places.formattedAddress,places.addressComponents,places.location",
+            "X-Goog-Maps-Solution-ID": "gmp_mcp_codeassist_v1_aistudio",
+          },
+          body: JSON.stringify({
+            textQuery,
+            regionCode: "GB",
+            maxResultCount: 1,
+          }),
+        });
+        const payload: any = await upstreamRes.json().catch(() => null);
+        if (upstreamRes.status === 429 || payload?.error?.status === "RESOURCE_EXHAUSTED") {
+          return { quota: true, result: null as any };
+        }
+        if (!upstreamRes.ok) {
+          return { quota: false, result: null as any };
+        }
+        const place = Array.isArray(payload?.places) ? payload.places[0] : null;
+        if (!place) {
+          return { quota: false, result: null as any };
+        }
+        const address_components = normalizePlaceComponents(place.addressComponents);
+        return {
+          quota: false,
+          result: {
+            formatted_address: formatAddressWithHouseNumber(String(place.formattedAddress || ""), address_components),
+            address_components,
+            place_id: typeof place.id === "string" ? place.id : undefined,
+            location: extractNormalizedLocation(place.location),
+          },
+        };
+      };
+
+      const body = (req.body && typeof req.body === "object") ? req.body : {};
+
+      // 1. Place ID lookup via Places API (New)
+      if (typeof body.placeId === "string" && body.placeId.trim().length > 0 && body.placeId.trim().length <= 256) {
+        if (!apiKey) {
+          return res.status(503).json({
+            status: "UNAVAILABLE",
+            error: { message: "Google Maps API key is not configured." },
+          });
+        }
+        const upstreamRes = await fetch(
+          `https://places.googleapis.com/v1/places/${encodeURIComponent(body.placeId.trim())}`,
+          {
+            headers: {
+              "X-Goog-Api-Key": apiKey,
+              "X-Goog-FieldMask": "id,formattedAddress,addressComponents,location",
+              "X-Goog-Maps-Solution-ID": "gmp_mcp_codeassist_v1_aistudio",
+            },
+          }
+        );
+        const payload: any = await upstreamRes.json().catch(() => null);
+        if (upstreamRes.status === 429 || payload?.error?.status === "RESOURCE_EXHAUSTED") {
+          return res.status(429).json({
+            status: "OVER_QUERY_LIMIT",
+            error: { status: "RESOURCE_EXHAUSTED", message: "Google Maps Platform quota reached." },
+          });
+        }
+        if (!upstreamRes.ok || !payload?.formattedAddress) {
+          return res.json({ status: "ZERO_RESULTS", result: null });
+        }
+        const address_components = normalizePlaceComponents(payload.addressComponents);
+        return res.json({
+          status: "OK",
+          result: {
+            formatted_address: formatAddressWithHouseNumber(String(payload.formattedAddress || ""), address_components),
+            address_components,
+            place_id: typeof payload.id === "string" ? payload.id : body.placeId.trim(),
+            location: extractNormalizedLocation(payload.location),
+          },
+        });
+      }
+
+      // 2. Address text lookup via Places API (New), with Geocoding REST fallback
+      if (typeof body.address === "string" && body.address.trim().length > 0 && body.address.trim().length <= 300) {
+        if (!apiKey) {
+          return res.status(503).json({
+            status: "UNAVAILABLE",
+            error: { message: "Google Maps API key is not configured." },
+          });
+        }
+        const searchRes = await lookupViaPlacesSearchText(body.address.trim());
+        if (searchRes.quota) {
+          return res.status(429).json({
+            status: "OVER_QUERY_LIMIT",
+            error: { status: "RESOURCE_EXHAUSTED", message: "Google Maps Platform quota reached." },
+          });
+        }
+        if (searchRes.result) {
+          return res.json({ status: "OK", result: searchRes.result });
+        }
+
+        const geoUrl = new URL("https://maps.googleapis.com/maps/api/geocode/json");
+        geoUrl.searchParams.set("address", body.address.trim());
+        geoUrl.searchParams.set("region", "gb");
+        geoUrl.searchParams.set("components", "country:GB");
+        geoUrl.searchParams.set("key", apiKey);
+        const geoRes = await fetch(geoUrl.toString()).catch(() => null);
+        const geoPayload: any = geoRes ? await geoRes.json().catch(() => null) : null;
+        if (geoRes?.status === 429 || geoPayload?.status === "OVER_QUERY_LIMIT") {
+          return res.status(429).json({
+            status: "OVER_QUERY_LIMIT",
+            error: { status: "RESOURCE_EXHAUSTED", message: "Google Maps Platform quota reached." },
+          });
+        }
+        const firstGeo = Array.isArray(geoPayload?.results) ? geoPayload.results[0] : null;
+        if (geoPayload?.status === "OK" && firstGeo?.formatted_address) {
+          const address_components = normalizePlaceComponents(firstGeo.address_components);
+          return res.json({
+            status: "OK",
+            result: {
+              formatted_address: formatAddressWithHouseNumber(firstGeo.formatted_address, address_components),
+              address_components,
+              place_id: typeof firstGeo.place_id === "string" ? firstGeo.place_id : undefined,
+              location: extractNormalizedLocation(firstGeo.geometry?.location),
+            },
+          });
+        }
+
+        return res.json({ status: "ZERO_RESULTS", result: null });
+      }
+
+      // 3. Reverse geocode: Google Geocoding API v4 REST -> Geocoding API v3 REST -> Distance-ranked Places API (New) -> UK postcodes.io fallback
+      if (
+        typeof body.lat === "number" &&
+        typeof body.lng === "number" &&
+        Number.isFinite(body.lat) &&
+        Number.isFinite(body.lng) &&
+        body.lat >= -90 &&
+        body.lat <= 90 &&
+        body.lng >= -180 &&
+        body.lng <= 180
+      ) {
+        // Primary: Google Maps Platform Geocoding API v4 REST (returns exact rooftop street_number)
+        const v4Res = await reverseGeocodeViaGoogleV4(body.lat, body.lng);
+        if (v4Res.quota) {
+          return res.status(429).json({
+            status: "OVER_QUERY_LIMIT",
+            error: { status: "RESOURCE_EXHAUSTED", message: "Google Maps Platform quota reached." },
+          });
+        }
+        if (v4Res.result?.formatted_address) {
+          return res.json({ status: "OK", result: v4Res.result });
+        }
+
+        // Secondary: Google Maps Platform Geocoding REST API v3 (returns exact rooftop street_number)
+        const v3Res = await reverseGeocodeViaGoogleRestV3(body.lat, body.lng);
+        if (v3Res.quota) {
+          return res.status(429).json({
+            status: "OVER_QUERY_LIMIT",
+            error: { status: "RESOURCE_EXHAUSTED", message: "Google Maps Platform quota reached." },
+          });
+        }
+        if (v3Res.result?.formatted_address) {
+          return res.json({ status: "OK", result: v3Res.result });
+        }
+
+        // Tertiary: Distance-ranked Places API (New) searchNearby within 60m (prefers any nearby premise with street_number)
+        if (apiKey) {
+          const nearbyRes = await fetch("https://places.googleapis.com/v1/places:searchNearby", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Goog-Api-Key": apiKey,
+              "X-Goog-FieldMask": "places.id,places.formattedAddress,places.addressComponents,places.location,places.types",
+              "X-Goog-Maps-Solution-ID": "gmp_mcp_codeassist_v1_aistudio",
+            },
+            body: JSON.stringify({
+              maxResultCount: 5,
+              rankPreference: "DISTANCE",
+              locationRestriction: {
+                circle: {
+                  center: { latitude: body.lat, longitude: body.lng },
+                  radius: 60,
+                },
+              },
+            }),
+          }).catch(() => null);
+          const nearbyJson: any = nearbyRes ? await nearbyRes.json().catch(() => null) : null;
+          if (nearbyRes?.status === 429 || nearbyJson?.error?.status === "RESOURCE_EXHAUSTED") {
+            return res.status(429).json({
+              status: "OVER_QUERY_LIMIT",
+              error: { status: "RESOURCE_EXHAUSTED", message: "Google Maps Platform quota reached." },
+            });
+          }
+          const nearbyPlaces = Array.isArray(nearbyJson?.places) ? nearbyJson.places : [];
+          const nearbyCandidates = nearbyPlaces
+            .filter((p: any) => typeof p?.formattedAddress === "string" && p.formattedAddress.trim().length > 0)
+            .map((p: any) => {
+              const address_components = normalizePlaceComponents(p.addressComponents);
+              return {
+                formatted_address: formatAddressWithHouseNumber(String(p.formattedAddress), address_components),
+                address_components,
+                place_id: typeof p.id === "string" ? p.id : undefined,
+                location: extractNormalizedLocation(p.location) || { lat: body.lat, lng: body.lng },
+                types: Array.isArray(p.types) ? p.types.map((t: any) => String(t)) : [],
+              };
+            });
+          const bestNearby = nearbyCandidates.find((c: any) =>
+            c.address_components.some((comp: any) => comp.types.includes("street_number"))
+          );
+          if (bestNearby) {
+            return res.json({
+              status: "OK",
+              result: {
+                formatted_address: bestNearby.formatted_address,
+                address_components: bestNearby.address_components,
+                place_id: bestNearby.place_id,
+                location: bestNearby.location,
+              },
+            });
+          }
+        }
+
+        // Final UK fallback: postcodes.io + Places API (New) enrichment
+        const pcRes = await fetch(
+          `https://api.postcodes.io/postcodes?lon=${encodeURIComponent(String(body.lng))}&lat=${encodeURIComponent(String(body.lat))}&limit=1`
+        ).catch(() => null);
+        const pcJson: any = pcRes && pcRes.ok ? await pcRes.json().catch(() => null) : null;
+        const nearest = Array.isArray(pcJson?.result) ? pcJson.result[0] : null;
+
+        if (nearest?.postcode) {
+          const postcode = String(nearest.postcode).trim();
+          const city = String(nearest.admin_district || nearest.parliamentary_constituency || "").trim();
+          const area = String(nearest.admin_ward || nearest.parish || "").trim();
+          const country = String(nearest.country || "UK").trim();
+
+          const enriched = await lookupViaPlacesSearchText(postcode).catch(() => ({ quota: false, result: null }));
+          if (enriched.quota) {
+            return res.status(429).json({
+              status: "OVER_QUERY_LIMIT",
+              error: { status: "RESOURCE_EXHAUSTED", message: "Google Maps Platform quota reached." },
+            });
+          }
+          if (enriched.result?.formatted_address) {
+            return res.json({
+              status: "OK",
+              result: {
+                ...enriched.result,
+                location: enriched.result.location || { lat: body.lat, lng: body.lng },
+              },
+            });
+          }
+
+          const parts = [area, city, postcode, country].filter(Boolean);
+          const components: Array<{ long_name: string; short_name: string; types: string[] }> = [];
+          if (city) components.push({ long_name: city, short_name: city, types: ["postal_town", "locality"] });
+          if (area) components.push({ long_name: area, short_name: area, types: ["sublocality", "neighborhood"] });
+          components.push({ long_name: postcode, short_name: postcode, types: ["postal_code"] });
+
+          return res.json({
+            status: "OK",
+            result: {
+              formatted_address: formatAddressWithHouseNumber(parts.join(", "), components),
+              address_components: components,
+              location: { lat: body.lat, lng: body.lng },
+            },
+          });
+        }
+
+        return res.json({ status: "ZERO_RESULTS", result: null });
+      }
+
+      return res.status(400).json({
+        status: "INVALID_REQUEST",
+        error: { message: "Provide valid lat/lng coordinates, placeId, or address." },
+      });
+    } catch (error: any) {
+      console.error("Geocoding Proxy Error:", error?.message || error);
+      return res.status(500).json({
+        status: "ERROR",
+        error: { message: "Error during address lookup. Please try again." },
+      });
+    }
+  });
+
+  // Google Maps Platform Routes API v2 (computeRoutes) proxy — replaces deprecated JS DirectionsService
+  app.post("/api/maps/routes", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      const apiKey = (process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || "").trim();
+      if (!apiKey) {
+        return res.status(503).json({
+          status: "UNCONFIGURED",
+          error: { message: "Google Maps Platform API key is not configured." },
+        });
+      }
+
+      const body = req.body || {};
+      const parseCoord = (pt: any): { lat: number; lng: number } | null => {
+        if (!pt || typeof pt !== "object") return null;
+        const lat = Number(pt.lat);
+        const lng = Number(pt.lng);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+          return null;
+        }
+        return { lat, lng };
+      };
+
+      const origin = parseCoord(body.origin);
+      const destination = parseCoord(body.destination);
+      if (!origin || !destination) {
+        return res.status(400).json({
+          status: "INVALID_REQUEST",
+          error: { message: "Valid origin and destination lat/lng coordinates are required." },
+        });
+      }
+
+      const rawIntermediates = Array.isArray(body.intermediates) ? body.intermediates : [];
+      const intermediates = rawIntermediates
+        .slice(0, 25)
+        .map(parseCoord)
+        .filter((p): p is { lat: number; lng: number } => Boolean(p));
+
+      const includeSteps = body.includeSteps === true;
+      const fieldMask = includeSteps
+        ? [
+            "routes.duration",
+            "routes.distanceMeters",
+            "routes.polyline.encodedPolyline",
+            "routes.legs.duration",
+            "routes.legs.distanceMeters",
+            "routes.legs.startLocation",
+            "routes.legs.endLocation",
+            "routes.legs.steps.distanceMeters",
+            "routes.legs.steps.staticDuration",
+            "routes.legs.steps.polyline.encodedPolyline",
+            "routes.legs.steps.startLocation",
+            "routes.legs.steps.endLocation",
+            "routes.legs.steps.navigationInstruction",
+          ].join(",")
+        : "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.legs.duration,routes.legs.distanceMeters";
+
+      const computeBody: Record<string, unknown> = {
+        origin: { location: { latLng: { latitude: origin.lat, longitude: origin.lng } } },
+        destination: { location: { latLng: { latitude: destination.lat, longitude: destination.lng } } },
+        travelMode: "DRIVE",
+        routingPreference: "TRAFFIC_AWARE",
+        languageCode: "en-GB",
+        units: "IMPERIAL",
+      };
+
+      if (intermediates.length > 0) {
+        computeBody.intermediates = intermediates.map((pt) => ({
+          location: { latLng: { latitude: pt.lat, longitude: pt.lng } },
+        }));
+      }
+
+      const upstreamRes = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Goog-Api-Key": apiKey,
+          "X-Goog-FieldMask": fieldMask,
+          "X-Goog-Maps-Solution-ID": "gmp_mcp_codeassist_v1_aistudio",
+        },
+        body: JSON.stringify(computeBody),
+      });
+
+      const payload: any = await upstreamRes.json().catch(() => null);
+
+      if (upstreamRes.status === 429 || payload?.error?.status === "RESOURCE_EXHAUSTED") {
+        return res.status(429).json({
+          status: "OVER_QUERY_LIMIT",
+          error: {
+            status: "RESOURCE_EXHAUSTED",
+            message: payload?.error?.message || "Google Maps Platform quota reached.",
+          },
+        });
+      }
+
+      if (!upstreamRes.ok) {
+        return res.status(upstreamRes.status).json({
+          status: payload?.error?.status || "REQUEST_DENIED",
+          error: {
+            status: payload?.error?.status || "REQUEST_DENIED",
+            message: payload?.error?.message || `Routes API failed (${upstreamRes.status})`,
+          },
+        });
+      }
+
+      const firstRoute = Array.isArray(payload?.routes) ? payload.routes[0] : null;
+      if (!firstRoute) {
+        return res.json({ status: "ZERO_RESULTS", route: null });
+      }
+
+      const parseDurationSeconds = (dur: unknown): number => {
+        if (typeof dur === "number" && Number.isFinite(dur)) return Math.round(dur);
+        if (typeof dur === "string") {
+          const match = dur.match(/^(\d+(?:\.\d+)?)s$/i);
+          if (match) return Math.round(Number(match[1]));
+        }
+        return 0;
+      };
+
+      const parseLatLngObj = (loc: any): { lat: number; lng: number } | undefined => {
+        const ll = loc?.latLng;
+        if (!ll) return undefined;
+        const lat = Number(ll.latitude);
+        const lng = Number(ll.longitude);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return undefined;
+        return { lat, lng };
+      };
+
+      const legs = Array.isArray(firstRoute.legs)
+        ? firstRoute.legs.map((leg: any) => ({
+            distanceMeters: Number(leg?.distanceMeters || 0),
+            durationSeconds: parseDurationSeconds(leg?.duration),
+            ...(includeSteps
+              ? {
+                  startLocation: parseLatLngObj(leg?.startLocation),
+                  endLocation: parseLatLngObj(leg?.endLocation),
+                  steps: Array.isArray(leg?.steps)
+                    ? leg.steps.map((step: any) => ({
+                        distanceMeters: Number(step?.distanceMeters || 0),
+                        durationSeconds: parseDurationSeconds(step?.staticDuration),
+                        encodedPolyline: String(step?.polyline?.encodedPolyline || ""),
+                        startLocation: parseLatLngObj(step?.startLocation),
+                        endLocation: parseLatLngObj(step?.endLocation),
+                        instructions: String(step?.navigationInstruction?.instructions || ""),
+                        maneuver: String(step?.navigationInstruction?.maneuver || ""),
+                      }))
+                    : [],
+                }
+              : {}),
+          }))
+        : [];
+
+      const totalDistanceMeters =
+        Number(firstRoute.distanceMeters || 0) ||
+        legs.reduce((sum: number, l: any) => sum + (l.distanceMeters || 0), 0);
+      const totalDurationSeconds =
+        parseDurationSeconds(firstRoute.duration) ||
+        legs.reduce((sum: number, l: any) => sum + (l.durationSeconds || 0), 0);
+
+      return res.json({
+        status: "OK",
+        route: {
+          distanceMeters: totalDistanceMeters,
+          durationSeconds: totalDurationSeconds,
+          encodedPolyline: String(firstRoute?.polyline?.encodedPolyline || ""),
+          legs,
+        },
+      });
+    } catch (error: any) {
+      console.error("Routes Proxy Error:", error?.message || error);
+      return res.status(500).json({
+        status: "ERROR",
+        error: { message: "Error calculating route. Please try again." },
+      });
+    }
+  });
+
+  // Google Maps Platform Places API (New) nearest-first autocomplete + local POI searchText enrichment
+  app.post("/api/maps/places-suggest", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      const apiKey = (process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || "").trim();
+      if (!apiKey) {
+        return res.status(503).json({
+          status: "UNCONFIGURED",
+          suggestions: [],
+          error: { message: "Google Maps Platform API key is not configured." },
+        });
+      }
+
+      const body = req.body || {};
+      const input = typeof body.input === "string" ? body.input.trim() : "";
+      if (input.length < 2) {
+        return res.json({ status: "OK", suggestions: [] });
+      }
+
+      const rawOrigin = body.origin;
+      const hasValidOrigin =
+        rawOrigin &&
+        typeof rawOrigin.lat === "number" &&
+        typeof rawOrigin.lng === "number" &&
+        Number.isFinite(rawOrigin.lat) &&
+        Number.isFinite(rawOrigin.lng) &&
+        rawOrigin.lat >= -90 &&
+        rawOrigin.lat <= 90 &&
+        rawOrigin.lng >= -180 &&
+        rawOrigin.lng <= 180;
+      const origin = hasValidOrigin ? { lat: rawOrigin.lat, lng: rawOrigin.lng } : null;
+      const radiusMeters = Math.min(Math.max(Number(body.radiusMeters) || 15000, 1000), 50000);
+
+      const haversineMeters = (lat1: number, lng1: number, lat2: number, lng2: number): number => {
+        const toRad = Math.PI / 180;
+        const R = 6371000;
+        const dLat = (lat2 - lat1) * toRad;
+        const dLng = (lng2 - lng1) * toRad;
+        const a =
+          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+          Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+        return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+      };
+
+      const stripTrailingUk = (addr: string): string => {
+        const cleaned = addr.replace(/,\s*(?:UK|United Kingdom)$/i, "").trim();
+        return cleaned.length >= 4 ? cleaned : addr.trim();
+      };
+
+      const acBody: Record<string, unknown> = {
+        input,
+        includedRegionCodes: ["GB"],
+        languageCode: "en-GB",
+      };
+      if (origin) {
+        acBody.origin = { latitude: origin.lat, longitude: origin.lng };
+        acBody.locationBias = {
+          circle: {
+            center: { latitude: origin.lat, longitude: origin.lng },
+            radius: radiusMeters,
+          },
+        };
+      }
+
+      const forwardReferer =
+        (typeof req.headers.referer === "string" && req.headers.referer.trim()) ||
+        (typeof req.headers.origin === "string" && req.headers.origin.trim()) ||
+        "";
+
+      const acRes = await fetch("https://places.googleapis.com/v1/places:autocomplete", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Goog-Api-Key": apiKey,
+          "X-Goog-FieldMask": "suggestions.placePrediction.placeId,suggestions.placePrediction.text.text,suggestions.placePrediction.distanceMeters",
+          "X-Goog-Maps-Solution-ID": "gmp_mcp_codeassist_v1_aistudio",
+          ...(forwardReferer ? { Referer: forwardReferer } : {}),
+        },
+        body: JSON.stringify(acBody),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => null);
+
+      const acPayload: any = acRes ? await acRes.json().catch(() => null) : null;
+      if (acRes?.status === 429 || acPayload?.error?.status === "RESOURCE_EXHAUSTED") {
+        return res.status(429).json({
+          status: "OVER_QUERY_LIMIT",
+          suggestions: [],
+          error: {
+            status: "RESOURCE_EXHAUSTED",
+            message: acPayload?.error?.message || "Google Maps Platform quota reached.",
+          },
+        });
+      }
+
+      if (!acRes || !acRes.ok) {
+        const statusCode = acRes?.status || 502;
+        return res.status(statusCode).json({
+          status: statusCode === 403 ? "REQUEST_DENIED" : "ERROR",
+          suggestions: [],
+          error: {
+            status: acPayload?.error?.status || "UPSTREAM_ERROR",
+            message: acPayload?.error?.message || `Places autocomplete failed (${statusCode})`,
+          },
+        });
+      }
+
+      type NormalizedSuggestion = {
+        label: string;
+        placeId: string;
+        distanceMeters?: number;
+        lat?: number;
+        lng?: number;
+        source: "autocomplete" | "searchText";
+      };
+
+      const mergedById = new Map<string, NormalizedSuggestion>();
+      const acList = Array.isArray(acPayload?.suggestions) ? acPayload.suggestions : [];
+      for (const item of acList) {
+        const pred = item?.placePrediction;
+        const label = typeof pred?.text?.text === "string" ? stripTrailingUk(pred.text.text) : "";
+        const placeId = typeof pred?.placeId === "string" ? pred.placeId : "";
+        if (!label || !placeId) continue;
+        const dist = typeof pred?.distanceMeters === "number" && Number.isFinite(pred.distanceMeters)
+          ? Math.round(pred.distanceMeters)
+          : undefined;
+        mergedById.set(placeId, {
+          label,
+          placeId,
+          distanceMeters: dist,
+          source: "autocomplete",
+        });
+      }
+
+      // If origin is known and autocomplete returned fewer than 3 nearby matches within 12 miles (~19.3 km),
+      // enrich with distance-ranked Places API (New) searchText so semantic queries like "Train station",
+      // "Hospital", or "Supermarket" surface the closest local places at the very top of the dropdown.
+      const LOCAL_RADIUS_METERS = 19312;
+      const nearbyAcCount = Array.from(mergedById.values()).filter(
+        (s) => typeof s.distanceMeters === "number" && s.distanceMeters <= LOCAL_RADIUS_METERS
+      ).length;
+
+      if (origin && input.length >= 3 && nearbyAcCount < 3) {
+        const stRes = await fetch("https://places.googleapis.com/v1/places:searchText", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": apiKey,
+            "X-Goog-FieldMask": "places.id,places.displayName,places.formattedAddress,places.location",
+            "X-Goog-Maps-Solution-ID": "gmp_mcp_codeassist_v1_aistudio",
+            ...(forwardReferer ? { Referer: forwardReferer } : {}),
+          },
+          body: JSON.stringify({
+            textQuery: input,
+            regionCode: "GB",
+            languageCode: "en-GB",
+            rankPreference: "DISTANCE",
+            maxResultCount: 6,
+            locationBias: {
+              circle: {
+                center: { latitude: origin.lat, longitude: origin.lng },
+                radius: radiusMeters,
+              },
+            },
+          }),
+          signal: AbortSignal.timeout(4000),
+        }).catch(() => null);
+
+        const stPayload: any = stRes ? await stRes.json().catch(() => null) : null;
+        if (stRes?.status === 429 || stPayload?.error?.status === "RESOURCE_EXHAUSTED") {
+          return res.status(429).json({
+            status: "OVER_QUERY_LIMIT",
+            suggestions: [],
+            error: {
+              status: "RESOURCE_EXHAUSTED",
+              message: stPayload?.error?.message || "Google Maps Platform quota reached.",
+            },
+          });
+        }
+
+        const stPlaces = Array.isArray(stPayload?.places) ? stPayload.places : [];
+        for (const p of stPlaces) {
+          const placeId = typeof p?.id === "string" ? p.id : "";
+          const displayName = typeof p?.displayName?.text === "string" ? p.displayName.text.trim() : "";
+          const rawAddr = typeof p?.formattedAddress === "string" ? stripTrailingUk(p.formattedAddress) : "";
+          if (!placeId || (!displayName && !rawAddr)) continue;
+
+          let label = rawAddr;
+          if (displayName && rawAddr) {
+            label = rawAddr.toLowerCase().includes(displayName.toLowerCase())
+              ? rawAddr
+              : `${displayName}, ${rawAddr}`;
+          } else if (displayName) {
+            label = displayName;
+          }
+
+          const lat = typeof p?.location?.latitude === "number" ? p.location.latitude : undefined;
+          const lng = typeof p?.location?.longitude === "number" ? p.location.longitude : undefined;
+          const distanceMeters =
+            typeof lat === "number" && typeof lng === "number"
+              ? haversineMeters(origin.lat, origin.lng, lat, lng)
+              : undefined;
+
+          const existing = mergedById.get(placeId);
+          if (!existing || existing.lat === undefined) {
+            mergedById.set(placeId, {
+              label,
+              placeId,
+              distanceMeters: distanceMeters ?? existing?.distanceMeters,
+              lat,
+              lng,
+              source: "searchText",
+            });
+          }
+        }
+      }
+
+      // Deduplicate by normalized label and sort strictly nearest-first
+      const seenLabels = new Set<string>();
+      const suggestions = Array.from(mergedById.values())
+        .sort((a, b) => {
+          const distA = typeof a.distanceMeters === "number" ? a.distanceMeters : Number.POSITIVE_INFINITY;
+          const distB = typeof b.distanceMeters === "number" ? b.distanceMeters : Number.POSITIVE_INFINITY;
+          return distA - distB;
+        })
+        .filter((s) => {
+          const norm = s.label.trim().toLowerCase();
+          if (seenLabels.has(norm)) return false;
+          seenLabels.add(norm);
+          return true;
+        })
+        .slice(0, 8);
+
+      return res.json({ status: "OK", suggestions });
+    } catch (error: any) {
+      console.error("Places Suggest Proxy Error:", error?.message || error);
+      return res.status(500).json({
+        status: "ERROR",
+        suggestions: [],
+        error: { message: "Error searching places. Please try again." },
+      });
     }
   });
 
@@ -6440,6 +7601,232 @@ async function startServerInternal() {
       return sendHttpError(res, err, req);
     }
   });
+
+  // Regional Launch Postcode Waitlist (AnyTrader + AnyRoller)
+  app.post("/api/launch/waitlist", generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      let verifiedUid: string | null = null;
+      const authHeader = req.headers.authorization;
+      if (authHeader && authHeader.startsWith("Bearer ")) {
+        try {
+          const decoded = await verifyTokenSafely(authHeader.split("Bearer ")[1]);
+          verifiedUid = decoded?.uid || null;
+        } catch {
+          verifiedUid = null;
+        }
+      }
+      const result = await executeJoinLaunchWaitlistCommand({
+        db,
+        callerUid: verifiedUid,
+        rawInput: req.body,
+      });
+      return res.status(201).json(result);
+    } catch (err: any) {
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.get(
+    "/api/admin/launch/waitlist",
+    requireAdmin,
+    requireAdminTier("support_readonly", "View regional launch postcode waitlist"),
+    async (req, res) => {
+      try {
+        if (!db) return res.status(503).json({ error: "Database service unavailable" });
+        const rawPortal = String(req.query.portal || "all").toLowerCase();
+        const portal =
+          rawPortal === "anytrader" || rawPortal === "anyroller" ? rawPortal : "all";
+        const result = await listAdminLaunchWaitlist({
+          db,
+          portal,
+          limit: Number(req.query.limit) || 500,
+        });
+        return res.json({ success: true, ...result });
+      } catch (err: any) {
+        return sendHttpError(res, err, req);
+      }
+    }
+  );
+
+  app.post(
+    "/api/admin/launch/waitlist/notify",
+    requireAdmin,
+    requireAdminTier("financial_operator", "Notify launch waitlist users for opened postcode area"),
+    async (req, res) => {
+      try {
+        if (!db) return res.status(503).json({ error: "Database service unavailable" });
+        const adminUser = (req as any).user;
+        const result = await notifyLaunchWaitlistAreaCommand({
+          db,
+          adminUid: adminUser.uid,
+          adminEmail: adminUser.email || "",
+          postcodeRule: String(req.body?.postcodeRule || ""),
+          portal: req.body?.portal === "anyroller" ? "anyroller" : "anytrader",
+          roles: Array.isArray(req.body?.roles) ? req.body.roles : undefined,
+          customMessage:
+            typeof req.body?.customMessage === "string" ? req.body.customMessage.slice(0, 400) : undefined,
+          appUrl: getAuthoritativeAppUrl(),
+        });
+        return res.json(result);
+      } catch (err: any) {
+        return sendHttpError(res, err, req);
+      }
+    }
+  );
+
+  // User Relocation / Profile Postcode Change Requests (with Supporting Documents)
+  app.post("/api/account/postcode-change-requests", requireAuth, generalLimiter, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const caller = (req as any).user;
+      const result = await executeCreatePostcodeChangeRequestCommand({
+        db,
+        caller: { uid: caller.uid, email: caller.email || null },
+        rawInput: req.body,
+      });
+      return res.status(201).json(result);
+    } catch (err: any) {
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.get("/api/account/postcode-change-requests/mine", requireAuth, async (req, res) => {
+    try {
+      if (!db) return res.status(503).json({ error: "Database service unavailable" });
+      const caller = (req as any).user;
+      const snap = await db
+        .collection("postcode_change_requests")
+        .where("userId", "==", caller.uid)
+        .limit(20)
+        .get();
+      const requests = snap.docs
+        .map((d: any) => ({ id: d.id, ...d.data() }))
+        .sort((a: any, b: any) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+      return res.json({ success: true, requests });
+    } catch (err: any) {
+      return sendHttpError(res, err, req);
+    }
+  });
+
+  app.get(
+    "/api/admin/postcode-change-requests",
+    requireAdmin,
+    requireAdminTier("support_readonly", "View relocation postcode change requests"),
+    async (req, res) => {
+      try {
+        if (!db) return res.status(503).json({ error: "Database service unavailable" });
+        const statusFilter = String(req.query.status || "all").toLowerCase();
+        const snap = await db.collection("postcode_change_requests").limit(200).get();
+        const requests = snap.docs
+          .map((d: any) => ({ id: d.id, ...d.data() }))
+          .filter((r: any) => statusFilter === "all" || r.status === statusFilter)
+          .sort((a: any, b: any) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+        return res.json({ success: true, requests });
+      } catch (err: any) {
+        return sendHttpError(res, err, req);
+      }
+    }
+  );
+
+  app.post(
+    "/api/admin/postcode-change-requests/:requestId/review",
+    requireAdmin,
+    requireAdminTier("financial_operator", "Approve or reject relocation postcode change request"),
+    async (req, res) => {
+      try {
+        if (!db) return res.status(503).json({ error: "Database service unavailable" });
+        const adminUser = (req as any).user;
+        const rawDecision = String(req.body?.decision || "").toLowerCase();
+        const decision =
+          rawDecision === "approved" || rawDecision === "approve"
+            ? "approved"
+            : rawDecision === "rejected" || rawDecision === "reject"
+              ? "rejected"
+              : null;
+        if (!decision) {
+          throw new BadRequestError("decision must be 'approved' or 'rejected'.");
+        }
+        const result = await executeReviewPostcodeChangeRequestCommand({
+          db,
+          requestId: req.params.requestId,
+          decision,
+          reviewNotes: typeof req.body?.reviewNotes === "string" ? req.body.reviewNotes : "",
+          adminUid: adminUser.uid,
+          adminEmail: adminUser.email || "",
+        });
+        return res.json(result);
+      } catch (err: any) {
+        return sendHttpError(res, err, req);
+      }
+    }
+  );
+
+  // AnyRoller Independent Regional Launch & Coverage Postcode Controls
+  app.post(
+    "/api/admin/anyroller/launch-postcodes",
+    requireAdmin,
+    requireAdminScope({ portal: "anyroller", permissions: ["manage_rides"], minTier: "financial_operator" }),
+    async (req, res) => {
+      try {
+        if (!db) return res.status(503).json({ error: "Database service unavailable" });
+        const adminUser = (req as any).user;
+        const { validRules, invalidRules } = sanitizeAllowedPostcodesList(req.body?.anyrollerAllowedPostcodes);
+        if (invalidRules.length > 0) {
+          throw new BadRequestError(
+            `Invalid UK postcode rule(s): ${invalidRules.slice(0, 5).join(", ")}`
+          );
+        }
+        const rawEnabled =
+          req.body?.anyrollerPostcodeRestrictionsEnabled !== undefined
+            ? Boolean(req.body.anyrollerPostcodeRestrictionsEnabled)
+            : Boolean(req.body?.anyrollerLaunchRestrictionsEnabled);
+        const resolved = resolveAnyRollerLaunchPostcodePolicy({
+          anyrollerPostcodeRestrictionsEnabled: rawEnabled,
+          anyrollerRestrictDriverSignup: req.body?.anyrollerRestrictDriverSignup !== false,
+          anyrollerRestrictRideBooking: req.body?.anyrollerRestrictRideBooking !== false,
+          anyrollerRequireLocationCrossCheck: Boolean(req.body?.anyrollerRequireLocationCrossCheck),
+          anyrollerLocationMaxDistanceMiles: req.body?.anyrollerLocationMaxDistanceMiles,
+          anyrollerAllowedPostcodes: validRules,
+          anyrollerRestrictedAreaMessage: req.body?.anyrollerRestrictedAreaMessage,
+        });
+        if (resolved.enabled && resolved.allowedPostcodes.length === 0) {
+          throw new BadRequestError(
+            "Add at least one UK postcode area or district before enabling AnyRoller postcode restrictions."
+          );
+        }
+        const nowIso = new Date().toISOString();
+        await db.collection("platform_config").doc("rides").set(
+          {
+            anyrollerPostcodeRestrictionsEnabled: resolved.enabled,
+            anyrollerRestrictDriverSignup: resolved.restrictDriverSignup,
+            anyrollerRestrictRideBooking: resolved.restrictRideBooking,
+            anyrollerRequireLocationCrossCheck: resolved.requireLocationCrossCheck,
+            anyrollerLocationMaxDistanceMiles: resolved.locationMaxDistanceMiles,
+            anyrollerAllowedPostcodes: resolved.allowedPostcodes,
+            anyrollerRestrictedAreaMessage: resolved.restrictedAreaMessage,
+            updatedAt: nowIso,
+            updatedBy: adminUser.uid,
+          },
+          { merge: true }
+        );
+        configCache.delete("rides");
+        await db.collection("admin_audit_logs").add({
+          action: "ANYROLLER_LAUNCH_POSTCODES_UPDATED",
+          adminUid: adminUser.uid,
+          adminEmail: adminUser.email || "",
+          enabled: resolved.enabled,
+          restrictDriverSignup: resolved.restrictDriverSignup,
+          restrictRideBooking: resolved.restrictRideBooking,
+          allowedPostcodesCount: resolved.allowedPostcodes.length,
+          timestamp: nowIso,
+        });
+        return res.json({ success: true, policy: resolved });
+      } catch (err: any) {
+        return sendHttpError(res, err, req);
+      }
+    }
+  );
 
   // Privacy-safe nearby online drivers for passenger map (no driver UIDs, names, or PII)
   app.get("/api/rides/nearby-drivers", requireAuth, generalLimiter, async (req, res) => {
@@ -8835,10 +10222,10 @@ async function startServerInternal() {
     });
   });
 
-  // Server-Authoritative Milestone Release Route & QR Handshake (V6 Hardened)
-  app.post("/api/release-milestone", requireAuth, handshakeLimiter, async (req, res) => {
+  // Server-Authoritative Milestone Release Route & QR Handshake (V6 Hardened + AF-202/AF-203)
+  app.post("/api/release-milestone", requireAuth, paymentLimiter, paymentAttemptAbuseLimiter, handshakeLimiter, async (req, res) => {
     try {
-      const { jobId, quoteId, milestoneId, isQrHandshake } = req.body;
+      const { jobId, quoteId, milestoneId, isQrHandshake, approvalRequestId } = req.body;
       const handshakeCode = req.body.handshakeCode || req.body.pin || req.body.verificationPin;
       const authUser = (req as any).user;
       const authUid = authUser.uid;
@@ -8873,6 +10260,42 @@ async function startServerInternal() {
         });
       }
 
+      // AF-202: When an administrator invokes escrow release as an admin override (not as the job owner or QR trader),
+      // enforce financial_operator tier, AnyTrader manage_payouts scope, and £500 dual-control approval.
+      const callerHasAdminClaim = await checkIsAdmin(authUser);
+      let authorizedAdminOverride = false;
+      if (callerHasAdminClaim) {
+        const [jobPreSnap, quotePreSnap] = await Promise.all([
+          firestoreDb.collection("jobs").doc(jobId).get(),
+          firestoreDb.collection("jobs").doc(jobId).collection("quotes").doc(quoteId).get(),
+        ]);
+        const jobPreData = jobPreSnap.exists ? (jobPreSnap.data() || {}) : {};
+        const quotePreData = quotePreSnap.exists ? (quotePreSnap.data() || {}) : {};
+        const isJobOwnerCaller =
+          jobPreData.homeownerId === authUid ||
+          jobPreData.userId === authUid ||
+          jobPreData.customerId === authUid;
+        const isAcceptedTraderQrCaller =
+          Boolean(isQrHandshake) &&
+          (quotePreData.tradespersonId === authUid || quotePreData.traderId === authUid);
+
+        if (!isJobOwnerCaller && !isAcceptedTraderQrCaller) {
+          const adminActor = await hydrateAdminActorOnRequest(req, authUser);
+          const targetAmountGbp = resolveMilestoneTargetAmountGbp(quotePreData, milestoneId);
+          await assertAdminEscrowReleaseAuthorized({
+            db: firestoreDb,
+            adminActor,
+            isSuspended: Boolean((req as any).adminActorSuspended),
+            jobId,
+            quoteId,
+            milestoneId,
+            targetAmountGbp,
+            approvalRequestId: typeof approvalRequestId === "string" ? approvalRequestId : undefined,
+          });
+          authorizedAdminOverride = true;
+        }
+      }
+
       // Delegate to canonical authority
       const result = await PaymentLedgerEngine.releaseEscrowFunds(firestoreDb, {
         jobId,
@@ -8882,7 +10305,7 @@ async function startServerInternal() {
         idempotencyKey,
         isQrHandshake: Boolean(isQrHandshake),
         handshakeCode: typeof handshakeCode === "string" ? handshakeCode : undefined,
-        isAdmin: await checkIsAdmin(authUser)
+        isAdmin: authorizedAdminOverride
       });
 
       // Execute Stripe side-effects
@@ -9318,8 +10741,14 @@ async function startServerInternal() {
     try {
       const caller = (req as any).user;
       const clientIp = req.ip || req.socket.remoteAddress;
+      const allowFallback = isClientProfileFallbackAllowed(process.env.NODE_ENV);
 
       if (!db) {
+        if (!allowFallback) {
+          return res.status(503).json({
+            error: "Account registration service is temporarily unavailable. Please try again shortly.",
+          });
+        }
         const parseResult = bootstrapProfileSchema.safeParse(req.body);
         if (!parseResult.success) {
           throw new BadRequestError(`Invalid profile payload: ${parseResult.error.message}`);
@@ -9332,7 +10761,10 @@ async function startServerInternal() {
         });
       }
 
-      const result = await executeBootstrapProfileCommand(db, caller, req.body, clientIp);
+      const result = await executeBootstrapProfileCommand(db, caller, req.body, clientIp, {
+        requirePhone: true,
+        requireComplianceAcceptance: true,
+      });
       res.status(201).json(result);
     } catch (error: any) {
       if (
@@ -9340,7 +10772,13 @@ async function startServerInternal() {
         error?.message?.includes("PERMISSION_DENIED") ||
         error?.message?.includes("Missing or insufficient permissions")
       ) {
-        console.warn("[/api/account/bootstrap-profile] Server Firestore access restricted. Authorizing client SDK persistence:", error.message);
+        if (!isClientProfileFallbackAllowed(process.env.NODE_ENV)) {
+          console.error("[/api/account/bootstrap-profile] Production Firestore Admin SDK access restricted. Refusing client fallback:", error.message);
+          return res.status(503).json({
+            error: "Account registration service is temporarily unavailable. Please try again shortly.",
+          });
+        }
+        console.warn("[/api/account/bootstrap-profile] Server Firestore access restricted (non-production). Authorizing client SDK persistence:", error.message);
         return res.status(200).json({
           success: true,
           uid: (req as any).user?.uid,
@@ -9717,17 +11155,40 @@ async function startServerInternal() {
       const { jobId } = req.params;
       if (!db) return res.status(503).json({ error: "Database service unavailable" });
 
+      let trustedProfile: Record<string, any> | null = null;
       const identity = await resolveTrustedCanonicalIdentity(req as any, async (uid) => {
         const profileSnap = await db!.collection("users").doc(uid).get();
-        return profileSnap.exists ? (profileSnap.data() || null) : null;
+        trustedProfile = profileSnap.exists ? (profileSnap.data() || null) : null;
+        return trustedProfile;
       });
+
+      const platformConfig = await getCachedConfig("global");
+      const globalTiers = await getCachedConfig("global_tiers");
+      const quota = resolveCreateJobQuota(trustedProfile, platformConfig, globalTiers);
 
       const result = await executeUpdateJobCommand({
         db,
         identity,
         jobId,
         rawPayload: req.body || {},
+        quota,
       });
+
+      // When a held draft emergency job is switched to Free Standard ASAP, publish Wave 1 alerts immediately
+      if (req.body?.switchDraftToStandardAsap === true && result.job?.status === "open") {
+        const messagingClient = getFirebaseMessagingClient();
+        void distributeJobLeadsAuthoritative({
+          db,
+          jobId,
+          jobData: result.job,
+          callerUid: identity.uid,
+          maxRecipients: 25,
+          wave: 1,
+          dispatchFcmPush: (payload) => dispatchAuthoritativeFcmPush(db!, messagingClient, payload),
+        }).catch((err) => {
+          console.warn(`[DraftToStandardDispatch] Non-blocking dispatch failed for job ${jobId}:`, err);
+        });
+      }
 
       return res.json({
         success: true,
@@ -9856,9 +11317,9 @@ async function startServerInternal() {
         quota,
       });
 
-      // Server-side automatic Wave 1 lead distribution on freshly created jobs
-      // (idempotent with client POST /api/jobs/:id/distribute-leads so recurring/BOM/tab-close jobs are never missed)
-      if (!result.wasReplayed && db) {
+      // Server-side automatic Wave 1 lead distribution on freshly created open jobs
+      // (skip draft jobs held for Stripe boost payment until webhook confirms payment)
+      if (!result.wasReplayed && db && result.job.status !== "draft") {
         const messagingClient = getFirebaseMessagingClient();
         void distributeJobLeadsAuthoritative({
           db,
@@ -9883,6 +11344,134 @@ async function startServerInternal() {
     } catch (error: any) {
       console.error("Server Job Creation Error:", error);
       sendHttpError(res, error, req);
+    }
+  });
+
+  // Authoritative Emergency Service Policy, Profile-Wide 1/Mo Direct Allowance & Live Add-On Config
+  app.get("/api/jobs/emergency-allowance", requireAuth, async (req, res) => {
+    try {
+      const userId = (req as any).user.uid;
+      if (!db) {
+        const fallback = computeEmergencyAllowanceState(0, 2, getUtcMonthKey(), {
+          emergencyRequiresPaidUpgrade: true,
+          directUsed: 0,
+          directLimit: 1,
+        });
+        return res.json({
+          ...fallback,
+          emergencyBoostPrice: DEFAULT_EMERGENCY_BOOST_PRICE_GBP,
+          instantMatchPrice: DEFAULT_INSTANT_MATCH_PRICE_GBP,
+          emergencyBoostEnabled: true,
+          instantMatchEnabled: true,
+          emergencyBoostDurationHours: DEFAULT_EMERGENCY_BOOST_DURATION_HOURS,
+          emergencyBoostMaxRecipients: DEFAULT_EMERGENCY_BOOST_MAX_RECIPIENTS,
+          emergencyBoostExtraRadiusMiles: DEFAULT_EMERGENCY_BOOST_EXTRA_RADIUS_MILES,
+        });
+      }
+
+      const platformConfig = await getCachedConfig("global");
+      const emergencyRequiresPaidUpgrade = resolveEmergencyRequiresPaidUpgrade(platformConfig);
+      const directLimit = resolveDirectEmergencyMonthlyLimit(platformConfig);
+      const freeLimit = resolveFreeMonthlyEmergencyLimit(platformConfig);
+      const monthKey = getUtcMonthKey();
+      const quotaSnap = await db
+        .collection(EMERGENCY_QUOTA_COLLECTION)
+        .doc(getEmergencyQuotaDocId(userId, monthKey))
+        .get();
+      const quotaData = quotaSnap.exists ? (quotaSnap.data() || {}) : {};
+      const used = Math.max(0, Number(quotaData.count || 0));
+      const directUsed = Math.max(0, Number(quotaData.directCount || 0));
+      const allowance = computeEmergencyAllowanceState(used, freeLimit, monthKey, {
+        emergencyRequiresPaidUpgrade,
+        directUsed,
+        directLimit,
+      });
+
+      return res.json({
+        ...allowance,
+        emergencyBoostPrice: resolveEmergencyBoostPriceGbp(platformConfig),
+        instantMatchPrice: resolveInstantMatchPriceGbp(platformConfig),
+        emergencyBoostEnabled: isEmergencyBoostEnabled(platformConfig),
+        instantMatchEnabled: isInstantMatchEnabled(platformConfig),
+        emergencyBoostDurationHours: resolveEmergencyBoostDurationHours(platformConfig),
+        emergencyBoostMaxRecipients: resolveEmergencyBoostMaxRecipients(platformConfig),
+        emergencyBoostExtraRadiusMiles: resolveEmergencyBoostExtraRadiusMiles(platformConfig),
+      });
+    } catch (error: any) {
+      const errMsg = String(error?.message || error || "");
+      if (
+        error?.code === 7 ||
+        errMsg.includes("PERMISSION_DENIED") ||
+        errMsg.includes("Missing or insufficient permissions")
+      ) {
+        console.warn(
+          "[/api/jobs/emergency-allowance] Server Admin SDK lacks Firestore IAM permissions in this preview environment. Signaling client SDK fallback."
+        );
+        return res.status(503).json({
+          error: "Server Firestore permissions unavailable in this preview environment.",
+          fallbackToClient: true,
+        });
+      }
+      console.error("Emergency Allowance Check Error:", error);
+      return sendHttpError(res, error, req);
+    }
+  });
+
+  // Privacy-Safe Pre-Checkout Local Emergency Supply Check (returns aggregate counts ONLY — zero trader PII)
+  app.post("/api/jobs/emergency-supply-check", requireAuth, postcodeLimiter, async (req, res) => {
+    try {
+      const userId = (req as any).user.uid;
+      const rawCategory = typeof req.body?.category === "string" ? req.body.category.trim().slice(0, 100) : "";
+      const rawSubCategory = typeof req.body?.subCategory === "string" ? req.body.subCategory.trim().slice(0, 120) : "";
+      const rawPostcode = typeof req.body?.postcode === "string" ? req.body.postcode.trim().toUpperCase().slice(0, 16) : "";
+      const rawTitle = typeof req.body?.title === "string" ? req.body.title.trim().slice(0, 160) : "";
+      const rawDescription = typeof req.body?.description === "string" ? req.body.description.trim().slice(0, 400) : "";
+      const parsedLat = Number(req.body?.lat);
+      const parsedLng = Number(req.body?.lng);
+
+      if (!rawCategory || !rawPostcode) {
+        return res.status(400).json({ error: "Both category and postcode are required to check local emergency availability." });
+      }
+      if (!db) {
+        return res.json({
+          eligibleBoostProsCount: 0,
+          eligibleInstantMatchProsCount: 0,
+          canBookEmergencyBoost: false,
+          canBookInstantMatch: false,
+          boostExtraRadiusMiles: DEFAULT_EMERGENCY_BOOST_EXTRA_RADIUS_MILES,
+        });
+      }
+
+      const supply = await countEligibleEmergencyLocalPros({
+        db,
+        callerUid: userId,
+        category: rawCategory,
+        subCategory: rawSubCategory || undefined,
+        title: rawTitle || undefined,
+        description: rawDescription || undefined,
+        postcode: rawPostcode,
+        lat: Number.isFinite(parsedLat) ? parsedLat : null,
+        lng: Number.isFinite(parsedLng) ? parsedLng : null,
+      });
+
+      return res.json(supply);
+    } catch (error: any) {
+      const errMsg = String(error?.message || error || "");
+      if (
+        error?.code === 7 ||
+        errMsg.includes("PERMISSION_DENIED") ||
+        errMsg.includes("Missing or insufficient permissions")
+      ) {
+        console.warn(
+          "[/api/jobs/emergency-supply-check] Server Admin SDK lacks Firestore IAM permissions in this preview environment."
+        );
+        return res.status(503).json({
+          error: "Server Firestore permissions unavailable in this preview environment.",
+          fallbackToClient: true,
+        });
+      }
+      console.error("Emergency Supply Check Error:", error);
+      return sendHttpError(res, error, req);
     }
   });
 
@@ -10982,130 +12571,92 @@ async function startServerInternal() {
     }
   });
 
-  // Check job posting limit
+  // Check job posting limit (authoritative quota read for both standard and monthly free emergency caps)
   app.post("/api/check-job-limit", requireAuth, async (req, res) => {
     try {
       const userId = (req as any).user.uid; // Strictly derive from authenticated token
-      const { isEmergency, requestedCount = 1 } = req.body;
-      if (!db) return res.json({ allowed: true, count: 0, limit: Infinity, isEmergency: !!isEmergency, warning: "Database backend disabled in sandbox" });
-
-      // Emergency jobs don't count towards the limit
-      if (isEmergency) {
-        return res.json({ allowed: true, count: 0, limit: Infinity, isEmergency: true });
-      }
-
-      const userDoc = await db.collection("users").doc(userId).get();
-      if (!userDoc.exists) return res.status(404).json({ error: "User not found" });
-
-      const userData = userDoc.data();
-      const isBusiness = userData?.subscriptionType === "business";
-      const hasActiveSubscription = userData?.subscriptionId && userData?.subscriptionStatus === "active";
-      
-      // Default tier if not subscribed
-      const defaultBusinessTier = { name: "Trial", jobPostsLimit: 10, limitPeriod: "lifetime" };
-      const tierId = userData?.tierId || (isBusiness ? "Business Basic" : "Basic");
-      
-      // Platform Configuration
-      const platformConfig = await getCachedConfig("global");
-      const globalTiers = await getCachedConfig("global_tiers");
-      
-      const monetizationPolicy = resolveEffectiveMonetizationPolicy(platformConfig);
-      if (monetizationPolicy.isPaused) {
-        const fairUseLimit = monetizationPolicy.fairUseMonthlyJobLimit;
-        if (fairUseLimit <= 0) {
-          return res.json({
-            allowed: true,
-            count: 0,
-            limit: Infinity,
-            betaMode: true,
-            monetizationMode: monetizationPolicy.mode,
-          });
-        }
-        const startOfMonth = new Date();
-        startOfMonth.setUTCDate(1);
-        startOfMonth.setUTCHours(0, 0, 0, 0);
-        const monthlyJobsSnap = await db
-          .collection("jobs")
-          .where("homeownerId", "==", userId)
-          .where("urgency", "!=", "emergency")
-          .where("createdAt", ">=", admin.firestore.Timestamp.fromDate(startOfMonth))
-          .get();
-        const monthlyCount = monthlyJobsSnap.size;
+      const { isEmergency, requestedCount = 1 } = req.body || {};
+      const safeRequestedCount = Math.max(1, Number(requestedCount) || 1);
+      if (!db) {
+        const fallbackEmergency = computeEmergencyAllowanceState(0, 2);
         return res.json({
-          allowed: monthlyCount + requestedCount <= fairUseLimit,
-          count: monthlyCount,
-          limit: fairUseLimit,
-          betaMode: true,
-          monetizationMode: monetizationPolicy.mode,
-          fairUseEnforced: true,
+          allowed: true,
+          count: 0,
+          limit: isEmergency ? fallbackEmergency.limit : Infinity,
+          isEmergency: !!isEmergency,
+          emergencyAllowance: fallbackEmergency,
+          warning: "Database backend disabled in sandbox",
         });
       }
 
-      let tier;
-      let limit = 0;
+      const [userDoc, platformConfig, globalTiers] = await Promise.all([
+        db.collection("users").doc(userId).get(),
+        getCachedConfig("global"),
+        getCachedConfig("global_tiers"),
+      ]);
+      if (!userDoc.exists) return res.status(404).json({ error: "User not found" });
 
-      if (globalTiers && userData?.subscription?.providerModel) {
-        const model = userData.subscription.providerModel;
-        const tierId = userData.subscription.tierId || "basic";
-        const tierConfig = globalTiers.providerModels?.[model]?.tiers?.[tierId];
-        
-        if (tierConfig) {
-          tier = { 
-            name: tierId, 
-            jobPostsLimit: tierConfig.maxQuotes,
-            limitPeriod: "monthly" // Simplified to monthly for now
-          };
-          limit = tier.jobPostsLimit;
-        }
+      const userData = userDoc.data() || {};
+      const monthKey = getUtcMonthKey();
+      const emergencyRequiresPaidUpgrade = resolveEmergencyRequiresPaidUpgrade(platformConfig);
+      const directLimit = resolveDirectEmergencyMonthlyLimit(platformConfig);
+      const freeEmergencyLimit = resolveFreeMonthlyEmergencyLimit(platformConfig);
+      const emergencyQuotaSnap = await db
+        .collection(EMERGENCY_QUOTA_COLLECTION)
+        .doc(getEmergencyQuotaDocId(userId, monthKey))
+        .get();
+      const emergencyQuotaData = emergencyQuotaSnap.exists ? (emergencyQuotaSnap.data() || {}) : {};
+      const emergencyUsed = Math.max(0, Number(emergencyQuotaData.count || 0));
+      const directUsed = Math.max(0, Number(emergencyQuotaData.directCount || 0));
+      const emergencyAllowance = computeEmergencyAllowanceState(emergencyUsed, freeEmergencyLimit, monthKey, {
+        emergencyRequiresPaidUpgrade,
+        directUsed,
+        directLimit,
+      });
+
+      if (isEmergency) {
+        const isDirectCheck = Boolean(req.body?.isDirect || req.body?.targetTraderId || req.body?.targetTradespersonId);
+        const isAllowed = isDirectCheck
+          ? emergencyAllowance.directUsed + safeRequestedCount <= emergencyAllowance.directLimit
+          : !emergencyAllowance.emergencyRequiresPaidUpgrade &&
+            emergencyAllowance.used + safeRequestedCount <= emergencyAllowance.limit;
+        return res.json({
+          allowed: isAllowed,
+          count: isDirectCheck ? emergencyAllowance.directUsed : emergencyAllowance.used,
+          limit: isDirectCheck ? emergencyAllowance.directLimit : emergencyAllowance.limit,
+          remaining: isDirectCheck ? emergencyAllowance.directRemaining : emergencyAllowance.remaining,
+          isEmergency: true,
+          emergencyAllowance,
+        });
       }
 
-      // Legacy fallback
-      if (!tier) {
-        const tierId = userData?.tierId || (isBusiness ? "Business Basic" : "Basic");
-        if (isBusiness) {
-          if (!hasActiveSubscription) {
-            tier = defaultBusinessTier;
-          } else {
-            tier = platformConfig?.businessTiers?.find((t: any) => t.name === tierId);
-          }
-        } else {
-          tier = platformConfig?.feeTiers?.find((t: any) => t.name === tierId);
-        }
-        limit = tier?.jobPostsLimit || Infinity;
+      const isBusiness = userData?.subscriptionType === "business";
+      const hasActiveSubscription = Boolean(userData?.subscriptionId && userData?.subscriptionStatus === "active");
+      const monetizationPolicy = resolveEffectiveMonetizationPolicy(platformConfig);
+      const quota = resolveCreateJobQuota(userData, platformConfig, globalTiers);
+
+      let jobCount = 0;
+      let limit = quota.limit;
+      let isAllowed = true;
+
+      if (quota.enabled && !quota.isUnlimited && quota.limit > 0) {
+        const quotaSnap = await db.collection("user_job_quotas").doc(`${userId}_${quota.periodKey}`).get();
+        jobCount = quotaSnap.exists ? Number(quotaSnap.data()?.count || 0) : 0;
+        isAllowed = jobCount + safeRequestedCount <= quota.limit;
+      } else {
+        limit = Infinity;
       }
-      
-      if (!tier) return res.json({ allowed: true });
-
-      const isLifetime = tier.limitPeriod === "lifetime";
-      const startOfMonth = new Date();
-      startOfMonth.setDate(1);
-      startOfMonth.setHours(0, 0, 0, 0);
-
-      let jobsQuery = db.collection("jobs")
-        .where("homeownerId", "==", userId)
-        .where("urgency", "!=", "emergency");
-      
-      if (!isLifetime) {
-        jobsQuery = jobsQuery.where("createdAt", ">=", admin.firestore.Timestamp.fromDate(startOfMonth));
-      }
-
-      const jobsSnapshot = await jobsQuery.get();
-      const jobCount = jobsSnapshot.size;
-      
-      // Check if the requested number of posts is allowed
-      const isAllowed = (jobCount + requestedCount) <= tier.jobPostsLimit;
 
       // Check for duplicate accounts based on deviceId
       let securityAlert: string | null = null;
       let suggestedStatus = "posted";
-      
+
       if (userData?.deviceId && db) {
         const duplicateUsers = await db.collection("users").where("deviceId", "==", userData.deviceId).get();
         if (duplicateUsers.size > 1) {
           securityAlert = "Potential duplicate account detected (same device)";
           suggestedStatus = "pending_admin_review";
-          
-          // Log security alert
+
           await db.collection("security_alerts").add({
             userId,
             type: "duplicate_account",
@@ -11116,13 +12667,17 @@ async function startServerInternal() {
         }
       }
 
-      res.json({ 
-        allowed: isAllowed, 
-        count: jobCount, 
-        limit: tier.jobPostsLimit,
+      return res.json({
+        allowed: isAllowed,
+        count: jobCount,
+        limit: limit === null ? Infinity : limit,
+        betaMode: monetizationPolicy.isPaused,
+        monetizationMode: monetizationPolicy.mode,
+        fairUseEnforced: monetizationPolicy.isPaused && quota.enabled && !quota.isUnlimited,
         isTrial: isBusiness && !hasActiveSubscription,
+        emergencyAllowance,
         securityAlert,
-        suggestedStatus
+        suggestedStatus,
       });
     } catch (error: any) {
       console.error("Job Limit Check Error:", error);
@@ -13071,13 +14626,18 @@ Limit your response to just the text of the tip. Do not use quotes.`;
               maxJobsPerRun: 25,
               dispatchFcmPush: pushDispatch,
             });
+            const emergencyUpgrades = await notifyFifteenMinEmergencyUpgradeOffers({
+              db,
+              maxJobsPerRun: 25,
+              dispatchFcmPush: pushDispatch,
+            });
             const wave2 = await expandLowQuoteJobsWave2({
               db,
               extraRadiusMiles: 10,
               maxJobsPerRun: 25,
               dispatchFcmPush: pushDispatch,
             });
-            return { deferredPushes, wave2 };
+            return { deferredPushes, emergencyUpgrades, wave2 };
           });
           break;
         case "refund-reconciliation":
@@ -15452,6 +17012,20 @@ export async function bootstrap() {
       startInstantMatchEngine(firestoreDb, {
         dispatchFcmPush: (payload) =>
           dispatchAuthoritativeFcmPush(firestoreDb, getFirebaseMessagingClient(), payload),
+        flushSmsQueue: () => processSmsQueue(),
+        dispatchFallbackLeads: ({ jobId, callerUid }) =>
+          distributeJobLeadsAuthoritative({
+            db: firestoreDb,
+            jobId,
+            callerUid,
+            maxRecipients: 25,
+            wave: 1,
+            forceRedistribute: true,
+            isPaidBoost: false,
+            onSmsEnqueued: () => processSmsQueue(),
+            dispatchFcmPush: (payload) =>
+              dispatchAuthoritativeFcmPush(firestoreDb, getFirebaseMessagingClient(), payload),
+          }),
       });
       startCategoryRegistrySyncWorker(firestoreDb);
       startPublicJobCardsSync(firestoreDb);

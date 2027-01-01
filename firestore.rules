@@ -669,6 +669,12 @@ service cloud.firestore {
             'completedOnboarding', 'onboardingStep'
           ]) &&
           (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['postcode', 'postcodeArea']) ||
+            !exists(/databases/$(database)/documents/platform_config/global) ||
+            get(/databases/$(database)/documents/platform_config/global).data.get('onboardingRestrictionsEnabled', false) != true ||
+            resource.data.get('postcode', '') == ''
+          ) &&
+          (
             !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPetFriendly']) ||
             request.resource.data.isPetFriendly is bool
           ) &&
@@ -1075,12 +1081,27 @@ service cloud.firestore {
           (exists(/databases/$(database)/documents/conversations/$(conversationId)) && 
            request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants)
         );
+        // AF-131: Enforce allowlisted fields, max text length (4000), bounded file metadata, and HTTPS-only media URLs
         allow create: if isSignedIn() && (
           isAdmin() ||
           (request.auth.uid == request.resource.data.senderId &&
            exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
            request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants &&
-           !isConversationBlocked(get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants))
+           !isConversationBlocked(get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants) &&
+           request.resource.data.keys().hasOnly([
+             'senderId', 'senderName', 'text', 'imageUrl', 'fileUrl', 'audioUrl',
+             'fileName', 'fileSize', 'fileType', 'mimeType', 'createdAt', 'type', 'replyTo'
+           ]) &&
+           (('text' in request.resource.data) || ('imageUrl' in request.resource.data) || ('fileUrl' in request.resource.data) || ('audioUrl' in request.resource.data)) &&
+           (!('text' in request.resource.data) || (request.resource.data.text is string && request.resource.data.text.size() <= 4000)) &&
+           (!('senderName' in request.resource.data) || (request.resource.data.senderName is string && request.resource.data.senderName.size() <= 120)) &&
+           (!('fileName' in request.resource.data) || (request.resource.data.fileName is string && request.resource.data.fileName.size() <= 255)) &&
+           (!('fileType' in request.resource.data) || (request.resource.data.fileType is string && request.resource.data.fileType.size() <= 120)) &&
+           (!('mimeType' in request.resource.data) || (request.resource.data.mimeType is string && request.resource.data.mimeType.size() <= 120)) &&
+           (!('fileSize' in request.resource.data) || (request.resource.data.fileSize is number && request.resource.data.fileSize >= 0 && request.resource.data.fileSize <= 26214400)) &&
+           (!('imageUrl' in request.resource.data) || (request.resource.data.imageUrl is string && request.resource.data.imageUrl.size() <= 2048 && request.resource.data.imageUrl.matches('^https://.*'))) &&
+           (!('fileUrl' in request.resource.data) || (request.resource.data.fileUrl is string && request.resource.data.fileUrl.size() <= 2048 && request.resource.data.fileUrl.matches('^https://.*'))) &&
+           (!('audioUrl' in request.resource.data) || (request.resource.data.audioUrl is string && request.resource.data.audioUrl.size() <= 2048 && request.resource.data.audioUrl.matches('^https://.*'))))
         );
       }
     }
@@ -1505,6 +1526,9 @@ service cloud.firestore {
             'ownerId', 'homeownerId', 'userId', 'customerId', 'posterId',
             'stripeCustomerId', 'stripeAccountId', 'rating', 'trustScore', 'isVerified', 'verified',
             'isBoosted', 'boostTier', 'boostExpiresAt', 'exclusiveUntil', 'isInstantMatch', 'isEmergencyBoost',
+            'awaitingBoostPayment', 'pendingBoostTier', 'boostActivatedAt',
+            'emergencyFreeSlotConsumed', 'emergencyFreeSlotMonthKey', 'freeEmergencySlotCredited',
+            'fifteenMinUpgradeNotifiedAt', 'instantMatchId', 'instantMatchStatus',
             'verificationPin', 'hasVerificationPin', 'handshakeCode', 'chargebackFreeze', 'payoutFrozen', 'escrowFrozen'
           ])
         ) ||
@@ -2557,5 +2581,43 @@ service cloud.firestore {
       allow get, list: if isPortalAdmin('anyroller');
       allow create, update, delete: if false;
     }
+
+    // =========================================================================
+    // Regional Launch Postcode Waitlist (AnyTrader & AnyRoller)
+    // Server-authoritative writes via POST /api/launch/waitlist & /api/admin/launch/waitlist/notify
+    // =========================================================================
+    match /launch_postcode_waitlist/{entryId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // Relocation / Profile Postcode Change Requests (Admin-Reviewed with Supporting Docs)
+    // Server-authoritative writes via POST /api/account/postcode-change-requests & review route
+    // =========================================================================
+    match /postcode_change_requests/{requestId} {
+      allow get, list: if isAdmin() || (
+        isSignedIn() &&
+        resource.data.get('userId', '') == request.auth.uid
+      );
+      allow create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // Monthly Free Emergency Posting Allowance Ledger (AnyTrader)
+    // Document ID: {uid}_{YYYY-MM}; server Admin SDK transactional writes only
+    // =========================================================================
+    match /user_emergency_quotas/{quotaId} {
+      allow get: if isAdmin() || (
+        isSignedIn() &&
+        (
+          (resource != null && resource.data.get('uid', '') == request.auth.uid) ||
+          quotaId.matches('^' + request.auth.uid + '_[0-9]{4}-[0-9]{2}$')
+        )
+      );
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
   }
 }
+

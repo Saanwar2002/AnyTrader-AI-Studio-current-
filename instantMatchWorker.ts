@@ -34,9 +34,19 @@ export interface InstantMatchAlertDispatchHooks {
     eventType: string;
     data: Record<string, string>;
   }) => Promise<any>;
+  flushSmsQueue?: () => Promise<any>;
+  dispatchFallbackLeads?: (payload: {
+    jobId: string;
+    callerUid?: string;
+  }) => Promise<any>;
 }
 
 let registeredAlertHooks: InstantMatchAlertDispatchHooks = {};
+
+export function setInstantMatchAlertHooks(hooks: InstantMatchAlertDispatchHooks) {
+  registeredAlertHooks = hooks || {};
+}
+
 const processingMatches = new Set<string>();
 
 export async function expireAndRefundInstantMatch(db: admin.firestore.Firestore, matchRef: admin.firestore.DocumentReference, stripe: Stripe | null, reason: string): Promise<void> {
@@ -88,7 +98,7 @@ export async function expireAndRefundInstantMatch(db: admin.firestore.Firestore,
     if (!validEvidence) {
       tx.set(matchRef, { status: "expired", expiredAt: match.expiredAt || new Date().toISOString(), refundStatus: "manual_review", refundReviewReason: "missing_or_invalid_payment_intent_or_amount" }, { merge: true });
       tx.set(refundRef, { instantMatchId: matchRef.id, status: "manual_review", reason: "missing_or_invalid_payment_intent_or_amount", updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
-      return { action: "stop" as const };
+      return { action: "stop" as const, jobId: match.jobId || null, customerId: match.customerId || null, notifyHomeowner: true };
     }
     const idempotencyKey = "instant-match-expiry:" + matchRef.id;
     tx.set(matchRef, { status: "expired", expiredAt: match.expiredAt || new Date().toISOString(), refundStatus: "processing" }, { merge: true });
@@ -122,7 +132,7 @@ export async function expireAndRefundInstantMatch(db: admin.firestore.Firestore,
             type: "instant_match_expired",
             title: "Instant Match Fee Automatically Refunded",
             message:
-              "No emergency specialist was immediately available for Instant Match dispatch. Your Instant Match fee is being automatically refunded, and your job remains open for local quotes.",
+              "No emergency specialist was immediately available for Instant Match dispatch. Your Instant Match fee is being automatically refunded 100%, and we have notified local tradespeople so you can still receive quotes.",
             jobId: opAny.jobId || null,
             link: opAny.jobId ? `/job/${opAny.jobId}` : "/dashboard",
             actionPath: opAny.jobId ? `/job/${opAny.jobId}` : "/dashboard",
@@ -130,6 +140,15 @@ export async function expireAndRefundInstantMatch(db: admin.firestore.Firestore,
             isRead: false,
             createdAt: new Date().toISOString(),
           }).catch(() => {});
+        }
+        // Automatically trigger Wave 1 fallback local lead dispatch so the open job receives quotes
+        if (opAny.jobId && registeredAlertHooks.dispatchFallbackLeads) {
+          await registeredAlertHooks
+            .dispatchFallbackLeads({
+              jobId: String(opAny.jobId),
+              callerUid: opAny.customerId ? String(opAny.customerId) : undefined,
+            })
+            .catch(() => {});
         }
       }
     } catch {
@@ -514,11 +533,11 @@ export async function createInstantMatchAttempt(
 
     // Multi-channel push & emergency SMS so trader actually sees the 60s Instant Match offer!
     const traderInQuiet = trader.userData ? isTraderInQuietHours(trader.userData) : false;
-    const emergencyOptIn = Boolean(
-      trader.userData?.isAvailableForEmergency === true || trader.userData?.isAvailableForInstantMatch === true
-    );
+    const explicitImOptIn = trader.userData?.isAvailableForInstantMatch === true;
+    const explicitEmergencyOff = trader.userData?.isAvailableForEmergency === false && !explicitImOptIn;
+    const emergencyOptIn = Boolean(explicitImOptIn || trader.userData?.isAvailableForEmergency === true);
 
-    if (registeredAlertHooks.dispatchFcmPush && (!traderInQuiet || emergencyOptIn)) {
+    if (registeredAlertHooks.dispatchFcmPush && !explicitEmergencyOff && (!traderInQuiet || emergencyOptIn)) {
       await registeredAlertHooks
         .dispatchFcmPush({
           recipientId: trader.id,
@@ -536,7 +555,7 @@ export async function createInstantMatchAttempt(
     }
 
     const traderPhone = trader.phone || trader.userData?.phone || trader.userData?.phoneNumber;
-    if (traderPhone && (!traderInQuiet || emergencyOptIn)) {
+    if (traderPhone && !explicitEmergencyOff && (!traderInQuiet || emergencyOptIn)) {
       try {
         const smsColl = db.collection("sms_queue");
         if (smsColl && typeof smsColl.doc === "function") {
@@ -547,8 +566,16 @@ export async function createInstantMatchAttempt(
             instantMatchAttemptId: attemptRef.id,
             body: `INSTANT MATCH (${intervalSeconds}s): ${jobSummary?.jobCategory || "Trade"} job in ${jobSummary?.jobPostcodeArea || "your area"}${distLabel}. Open AnyTrader now to accept!`,
             status: "pending",
+            isEmergency: true,
+            isPaidBoost: true,
+            priority: "emergency",
+            eventType: "instant_match_offer",
             createdAt: new Date().toISOString(),
           });
+          // Immediately flush SMS queue so the 60s Instant Match offer delivers in seconds (not up to 60s cron lag)
+          if (registeredAlertHooks.flushSmsQueue) {
+            await Promise.resolve(registeredAlertHooks.flushSmsQueue()).catch(() => {});
+          }
         }
       } catch {
         // Non-blocking SMS enqueue failure

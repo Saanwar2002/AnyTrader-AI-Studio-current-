@@ -31,8 +31,11 @@ export interface PublicJobCard {
   createdAt?: any;
   updatedAt?: any;
   quoteCount?: number;
+  isEmergency?: boolean;
   isBoosted?: boolean;
+  isEmergencyBoost?: boolean;
   boostTier?: string | null;
+  boostExpiresAt?: string | null;
   isInstantMatch?: boolean;
   exclusiveUntil?: any;
   photosCount?: number;
@@ -285,8 +288,13 @@ export function sanitizeJobToPublicCard(jobId: string, jobData: Record<string, a
     createdAt: jobData.createdAt || undefined,
     updatedAt: jobData.updatedAt || undefined,
     quoteCount: typeof jobData.quoteCount === "number" ? jobData.quoteCount : 0,
+    isEmergency: Boolean(jobData.isEmergency || String(jobData.urgency || "").toLowerCase() === "emergency"),
     isBoosted: Boolean(jobData.isBoosted),
+    isEmergencyBoost: Boolean(
+      jobData.isEmergencyBoost || (jobData.isBoosted && jobData.boostTier === "emergency_boost")
+    ),
     boostTier: jobData.boostTier || null,
+    boostExpiresAt: jobData.boostExpiresAt || null,
     isInstantMatch: Boolean(jobData.isInstantMatch),
     exclusiveUntil: jobData.exclusiveUntil || null,
     ...(safeRequiredCertifications && safeRequiredCertifications.length > 0

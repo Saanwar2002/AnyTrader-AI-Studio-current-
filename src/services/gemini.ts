@@ -1,8 +1,29 @@
 import { auth } from "../firebase";
 import { getApiUrl } from "../lib/apiUrl";
 
+const HEAVY_AI_FUNCTIONS = new Set<string>([
+  "processVoiceAudio",
+  "transcribeVoiceAudio",
+  "scanReceipt",
+  "analyzeJobPhotos",
+  "analyzePropertyPhotos",
+  "analyzeDocument",
+  "generateBillOfMaterials",
+  "runServerPlatformMisuseDeepScan",
+  "runServerAutonomousAgentTask",
+]);
+
+const DEFAULT_AI_TIMEOUT_MS = 25_000;
+const HEAVY_AI_TIMEOUT_MS = 45_000;
+
 // Clean HTTP proxy to make authorized server-side Gemini calls
 async function callServerGemini(functionName: string, args: any[]): Promise<any> {
+  const timeoutMs = HEAVY_AI_FUNCTIONS.has(functionName)
+    ? HEAVY_AI_TIMEOUT_MS
+    : DEFAULT_AI_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
   try {
     const user = auth.currentUser;
     const token = user ? await user.getIdToken() : null;
@@ -17,6 +38,7 @@ async function callServerGemini(functionName: string, args: any[]): Promise<any>
       method: "POST",
       headers,
       body: JSON.stringify({ functionName, args }),
+      signal: controller.signal,
     });
     
     const contentType = response.headers.get("content-type") || "";
@@ -37,8 +59,18 @@ async function callServerGemini(functionName: string, args: any[]): Promise<any>
 
     return await response.json();
   } catch (error: any) {
+    if (error?.name === "AbortError") {
+      const timeoutErr = new TradeBotHttpError(
+        "AI service timed out. Please try again or enter the details manually.",
+        504
+      );
+      console.error(`AI Proxy Timeout [${functionName}] after ${timeoutMs}ms`);
+      throw timeoutErr;
+    }
     console.error(`AI Proxy Secure Execution Error [${functionName}]:`, error?.message || error);
     throw error;
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 

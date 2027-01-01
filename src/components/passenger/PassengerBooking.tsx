@@ -27,6 +27,7 @@ import { toast } from "sonner";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { processTaxiVoiceCommand } from "@/src/services/gemini";
 import { triggerHaptic, ImpactStyle, hideNativeKeyboard, getGoogleMapsApiKey } from "@/src/lib/capacitor";
+import { computeHaversineMeters, computeRouteViaProxy, decodeEncodedPolyline, formatDetectedUkAddress, formatMilesBadge, geocodeViaProxy, resetPlacesSessionToken, searchPlacesNearestFirst } from "@/src/lib/geocodeProxy";
 
 // Google Maps Imports
 import { GoogleMap, useJsApiLoader, MarkerF, PolylineF, OverlayViewF, OverlayView } from "@react-google-maps/api";
@@ -442,6 +443,9 @@ export default function PassengerBooking() {
   const [isMapFullScreen, setIsMapFullScreen] = useState(false);
   const [completedRideData, setCompletedRideData] = useState<any>(null);
   const [houseNumber, setHouseNumber] = useState("");
+  const [driverPos, setDriverPos] = useState<{lat: number, lng: number} | null>(null);
+  const [passengerPos, setPassengerPos] = useState<{lat: number, lng: number} | null>(null);
+  const searchOriginRef = useRef<{ lat: number; lng: number }>({ lat: 53.6458, lng: -1.7850 });
   const [pickup, setPickup] = useState(initialDraft.pickup);
   const [dropoff, setDropoff] = useState(initialDraft.dropoff);
   const pickupInputRef = useRef<HTMLInputElement>(null);
@@ -1072,29 +1076,22 @@ export default function PassengerBooking() {
       setComments(initialComments);
       setStops([]);
 
-      const geocoder =
-        isLoaded && window.google && window.google.maps
-          ? new window.google.maps.Geocoder()
-          : null;
-
-      if (initialPickup && !resolvedPickup && geocoder) {
+      if (initialPickup && !resolvedPickup) {
         try {
-          const res = await geocoder.geocode({ address: initialPickup, componentRestrictions: { country: "GB" } });
-          if (res.results && res.results.length > 0) {
-            const loc = res.results[0].geometry.location;
-            resolvedPickup = { lat: loc.lat(), lng: loc.lng() };
+          const geoRes = await geocodeViaProxy({ address: initialPickup });
+          if (geoRes.status === "OK" && geoRes.result?.location) {
+            resolvedPickup = geoRes.result.location;
           }
         } catch (e) {
           console.error("Failed to geocode URL pickup:", e);
         }
       }
 
-      if (initialDropoff && !resolvedDropoff && geocoder) {
+      if (initialDropoff && !resolvedDropoff) {
         try {
-          const res = await geocoder.geocode({ address: initialDropoff, componentRestrictions: { country: "GB" } });
-          if (res.results && res.results.length > 0) {
-            const loc = res.results[0].geometry.location;
-            resolvedDropoff = { lat: loc.lat(), lng: loc.lng() };
+          const geoRes = await geocodeViaProxy({ address: initialDropoff });
+          if (geoRes.status === "OK" && geoRes.result?.location) {
+            resolvedDropoff = geoRes.result.location;
           }
         } catch (e) {
           console.error("Failed to geocode URL dropoff:", e);
@@ -1158,7 +1155,6 @@ export default function PassengerBooking() {
         }
 
         try {
-          const directionsService = new window.google.maps.DirectionsService();
           const isMidJourneyEdit =
             isEditingJourney &&
             assignedDriverInfo?.status === "in_progress" &&
@@ -1189,77 +1185,62 @@ export default function PassengerBooking() {
             routeStops = stops.slice(stopIdx).filter(s => s.coords !== null);
           }
 
-          const validStops = routeStops.map(s => ({
-            location: new window.google.maps.LatLng(s.coords!.lat, s.coords!.lng),
-            stopover: true
-          }));
+          const intermediateCoords = routeStops
+            .map(s => s.coords)
+            .filter((c): c is { lat: number; lng: number } => Boolean(c));
 
-          const routeReq: google.maps.DirectionsRequest = {
-            origin: new window.google.maps.LatLng(originPoint.lat, originPoint.lng),
-            destination: new window.google.maps.LatLng(dropoffCoords.lat, dropoffCoords.lng),
-            travelMode: window.google.maps.TravelMode.DRIVING,
-            drivingOptions: {
-              departureTime: new Date(),
-              trafficModel: window.google.maps.TrafficModel.BEST_GUESS,
-            },
-          };
-          if (validStops.length > 0) {
-            routeReq.waypoints = validStops;
-          }
-
-          directionsService.route(routeReq, (result, status) => {
-            if (cancelled) return;
-            setIsRecalculatingRoute(false);
-            if (status === window.google.maps.DirectionsStatus.OK && result) {
-              // Draw the line
-              const path = result.routes[0].overview_path.map(p => ({ lat: p.lat(), lng: p.lng() }));
-              setRouteLine(path);
-
-              // Fit bounds
-              if (map) {
-                const bounds = new window.google.maps.LatLngBounds();
-                path.forEach((p: any) => bounds.extend(p));
-                map.fitBounds(bounds, { 
-                  top: 60, right: 50, bottom: 60, left: 50 
-                } as any);
-                
-                // Zoom out 1-2 ticks after bounds are set to give more breathing room
-                setTimeout(() => {
-                  const currentZoom = map.getZoom();
-                  if (currentZoom) {
-                     map.setZoom(currentZoom - 1);
-                  }
-                }, 150);
-              }
-
-              // Calculate distance/fare (preferring live traffic duration)
-              let totalDistanceMeters = 0;
-              let totalDurationSeconds = 0;
-              result.routes[0].legs.forEach((leg: any) => {
-                if (leg.distance) totalDistanceMeters += leg.distance.value;
-                const legSecs = leg.duration_in_traffic?.value ?? leg.duration?.value;
-                if (legSecs) totalDurationSeconds += legSecs;
-              });
-              const routeMiles = totalDistanceMeters / 1609.34;
-              const routeMins = totalDurationSeconds / 60;
-              const dMiles = isMidJourneyEdit ? drivenMiles + routeMiles : routeMiles;
-              const dMins = isMidJourneyEdit ? drivenMins + routeMins : routeMins;
-              
-              setAlreadyDrivenMiles(isMidJourneyEdit ? drivenMiles : 0);
-              setDistanceMiles(dMiles);
-              setDurationMinutes(dMins);
-
-              if (!currentRideId && !editId || hasModifiedRouteByUser) {
-                // Base Fare + Distance + Time using live Admin rates without re-triggering Directions API
-                const liveCfg = fareConfigRef.current;
-                const calcFare = liveCfg.baseFare + (dMiles * liveCfg.distanceRate) + (dMins * liveCfg.timeRate);
-                setFareEstimate(Math.max(calcFare, liveCfg.minFare));
-                setServerLockedFareEstimate(null);
-              }
-            }
-          }).catch(() => {
-            if (!cancelled) setIsRecalculatingRoute(false);
+          const routeRes = await computeRouteViaProxy({
+            origin: originPoint,
+            destination: dropoffCoords,
+            intermediates: intermediateCoords,
           });
+
+          if (cancelled) return;
+          setIsRecalculatingRoute(false);
+
+          if (routeRes.status === "OK" && routeRes.route) {
+            const decodedPath = routeRes.route.encodedPolyline
+              ? decodeEncodedPolyline(routeRes.route.encodedPolyline)
+              : [originPoint, ...intermediateCoords, dropoffCoords];
+            const path = decodedPath.length > 0 ? decodedPath : [originPoint, dropoffCoords];
+            setRouteLine(path);
+
+            // Fit bounds
+            if (map && window.google?.maps?.LatLngBounds) {
+              const bounds = new window.google.maps.LatLngBounds();
+              path.forEach((p) => bounds.extend(p));
+              map.fitBounds(bounds, { 
+                top: 60, right: 50, bottom: 60, left: 50 
+              } as any);
+              
+              // Zoom out 1-2 ticks after bounds are set to give more breathing room
+              setTimeout(() => {
+                const currentZoom = map.getZoom();
+                if (currentZoom) {
+                   map.setZoom(currentZoom - 1);
+                }
+              }, 150);
+            }
+
+            const totalDistanceMeters = Number(routeRes.route.distanceMeters) || 0;
+            const totalDurationSeconds = Number(routeRes.route.durationSeconds) || 0;
+            const routeMiles = totalDistanceMeters / 1609.34;
+            const routeMins = totalDurationSeconds / 60;
+            const dMiles = isMidJourneyEdit ? drivenMiles + routeMiles : routeMiles;
+            const dMins = isMidJourneyEdit ? drivenMins + routeMins : routeMins;
+            
+            setAlreadyDrivenMiles(isMidJourneyEdit ? drivenMiles : 0);
+            setDistanceMiles(dMiles);
+            setDurationMinutes(dMins);
+
+            if (!currentRideId && !editId || hasModifiedRouteByUser) {
+              // Base Fare + Distance + Time using live Admin rates without re-triggering Routes API
+              const liveCfg = fareConfigRef.current;
+              const calcFare = liveCfg.baseFare + (dMiles * liveCfg.distanceRate) + (dMins * liveCfg.timeRate);
+              setFareEstimate(Math.max(calcFare, liveCfg.minFare));
+              setServerLockedFareEstimate(null);
+            }
+          }
         } catch (e: any) {
           if (!cancelled) setIsRecalculatingRoute(false);
         }
@@ -1297,45 +1278,19 @@ export default function PassengerBooking() {
   ]);
 
 
-  const autoGeocodedMountRef = useRef(false);
-
+  // Only passively center the map and capture user location for nearby place search bias on mount.
+  // Pickup address and pin auto-detection ONLY run when the user explicitly taps the target icon.
   useEffect(() => {
-    if (navigator.geolocation && !pickupCoords && !searchParams.get("pickup")) {
+    if (navigator.geolocation && !searchParams.get("pickup")) {
       navigator.geolocation.getCurrentPosition((pos) => {
         const c = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-        setMapCenter(c);
-        setPickupCoords(c);
-        setMapZoom(16);
+        setPassengerPos((prev) => prev || c);
+        setMapCenter((prev) => (pickupCoords ? prev : c));
+        setMapZoom((prev) => (pickupCoords ? prev : 15));
       }, () => {});
     }
-  }, [pickupCoords, searchParams]);
-
-  // Reverse-geocode initial auto-detected GPS coords once Google Maps loads so Pickup input is populated
-  useEffect(() => {
-    if (
-      !isLoaded ||
-      !pickupCoords ||
-      pickup.trim().length > 0 ||
-      autoGeocodedMountRef.current ||
-      searchParams.get("pickup") ||
-      !window.google?.maps?.Geocoder
-    ) {
-      return;
-    }
-    autoGeocodedMountRef.current = true;
-    const geocoder = new window.google.maps.Geocoder();
-    geocoder.geocode({ location: pickupCoords }, (results, status) => {
-      if (status === "OK" && results && results[0]) {
-        const res = results[0];
-        let addr = res.formatted_address;
-        const postcode = res.address_components?.find((c: any) => c.types.includes("postal_code"))?.long_name;
-        if (postcode && !addr.includes(postcode)) {
-          addr += `, ${postcode}`;
-        }
-        setPickup((prev) => (prev.trim().length === 0 ? addr : prev));
-      }
-    });
-  }, [isLoaded, pickupCoords, pickup, searchParams]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (!user || !pickupCoords) {
@@ -1788,26 +1743,16 @@ export default function PassengerBooking() {
       }
   };
 
-  const geocodeLocation = (address: string, setter: (val: string) => void, coordSetter: (coords: {lat: number, lng: number}) => void) => {
+  const geocodeLocation = async (address: string, setter: (val: string) => void, coordSetter: (coords: {lat: number, lng: number}) => void) => {
     if (!address || address.trim() === "" || address.toLowerCase() === "uk" || address.toLowerCase() === "united kingdom") return;
-    
-    if (!window.google || !window.google.maps) {
-       setter(address);
-       return;
-    }
-    const geocoder = new window.google.maps.Geocoder();
-    geocoder.geocode({ 
-      address: address,
-      componentRestrictions: { country: "GB" }
-    }, (results, status) => {
-      if (status === "OK" && results && results[0]) {
-        const loc = results[0].geometry.location;
-        coordSetter({ lat: loc.lat(), lng: loc.lng() });
-        
-        const isJustCountry = results[0].types.includes('country');
-        const formatted = results[0].formatted_address;
-        
-        if (isJustCountry || formatted === 'United Kingdom' || formatted === 'UK') {
+    try {
+      const geoRes = await geocodeViaProxy({ address });
+      if (geoRes.status === "OK" && geoRes.result?.formatted_address) {
+        if (geoRes.result.location) {
+          coordSetter(geoRes.result.location);
+        }
+        const formatted = formatDetectedUkAddress(geoRes.result) || geoRes.result.formatted_address;
+        if (formatted === "United Kingdom" || formatted === "UK") {
           setter(address);
         } else {
           setter(formatted);
@@ -1815,7 +1760,9 @@ export default function PassengerBooking() {
       } else {
         setter(address);
       }
-    });
+    } catch {
+      setter(address);
+    }
   };
 
   const handleMarkerDragEnd = async (e: google.maps.MapMouseEvent, type: "pickup" | "dropoff" | "stop", stopIndex?: number) => {
@@ -1834,14 +1781,13 @@ export default function PassengerBooking() {
       setStops(newStops);
     }
     
-    if (!window.google || !window.google.maps) return;
-    
     try {
-      const geocoder = new window.google.maps.Geocoder();
-      const response = await geocoder.geocode({ location: newCoords });
-      if (response.results[0]) {
-        let foundAddr = response.results[0].formatted_address;
-        if (type === "pickup") setPickup(foundAddr);
+      const geoRes = await geocodeViaProxy({ lat: newCoords.lat, lng: newCoords.lng });
+      if (geoRes.status === "OK" && geoRes.result?.formatted_address) {
+        const foundAddr = formatDetectedUkAddress(geoRes.result) || geoRes.result.formatted_address;
+        if (type === "pickup") {
+          setPickup(foundAddr);
+        }
         if (type === "dropoff") setDropoff(foundAddr);
         if (type === "stop" && typeof stopIndex === "number") {
           const newStops = [...stops];
@@ -1892,6 +1838,7 @@ export default function PassengerBooking() {
   const [suggestions, setSuggestions] = useState<{label: string, lat?: number, lon?: number, placeId?: string, placePrediction?: any, isHistory?: boolean, distance?: string}[]>([]);
   const [activeField, setActiveField] = useState<string | null>(null);
   const [isLoadingAddress, setIsLoadingAddress] = useState(false);
+  const [addressSearchNotice, setAddressSearchNotice] = useState<string | null>(null);
   const [pastRides, setPastRides] = useState<any[]>([]);
   const [pastAddresses, setPastAddresses] = useState<{label: string, lat?: number, lon?: number}[]>([]);
 
@@ -1934,7 +1881,18 @@ export default function PassengerBooking() {
   }, [user]);
 
   useEffect(() => {
-    if (!isLoaded) return;
+    searchOriginRef.current = {
+      lat: pickupCoords?.lat || passengerPos?.lat || mapCenter?.lat || 53.6458,
+      lng: pickupCoords?.lng || passengerPos?.lng || mapCenter?.lng || -1.7850,
+    };
+  }, [pickupCoords, passengerPos, mapCenter]);
+
+  useEffect(() => {
+    if (!activeField) {
+      setIsLoadingAddress(false);
+      setAddressSearchNotice(null);
+      return;
+    }
     let val = "";
     if (activeField === "pickup") val = pickup;
     else if (activeField === "dropoff") val = dropoff;
@@ -2025,93 +1983,94 @@ export default function PassengerBooking() {
          finalSmart = finalSmart.filter(s => !s.label.toLowerCase().includes(dropoff.toLowerCase().split(',')[0]));
       }
 
+      setIsLoadingAddress(false);
+      setAddressSearchNotice(null);
       setSuggestions(finalSmart);
       return; 
     }
 
-      const fetchSuggestions = async () => {
+    let cancelled = false;
+    const abortController = new AbortController();
+
+    const fetchSuggestions = async () => {
+      if (cancelled) return;
       setIsLoadingAddress(true);
-      
-      const historyMatches = pastAddresses.filter(p => p.label.toLowerCase().includes(val.toLowerCase())).slice(0, 3).map(p => ({...p, isHistory: true}));
+      setAddressSearchNotice(null);
+
+      const userLat = searchOriginRef.current.lat;
+      const userLng = searchOriginRef.current.lng;
+
+      const historyMatches = pastAddresses
+        .filter((p) => p.label.toLowerCase().includes(val.toLowerCase()))
+        .slice(0, 3)
+        .map((p) => {
+          const distMeters =
+            typeof p.lat === "number" && typeof p.lon === "number"
+              ? computeHaversineMeters(userLat, userLng, p.lat, p.lon)
+              : undefined;
+          return {
+            ...p,
+            isHistory: true,
+            distanceMeters: distMeters,
+            distance: formatMilesBadge(distMeters),
+          };
+        });
 
       try {
-        if (!window.google || !window.google.maps) {
-          throw new Error("Google Maps not loaded. Check API Key or libraries.");
+        let cleaned: Array<{
+          label: string;
+          distance: string;
+          distanceMeters?: number;
+          placeId?: string;
+          lat?: number;
+          lon?: number;
+          placePrediction?: any;
+          isHistory?: boolean;
+        }> = [];
+
+        // Browser-first Google Maps Places API (New) with nearest-first local POI enrichment + server fallback
+        const searchRes = await searchPlacesNearestFirst({
+          input: val,
+          origin: { lat: userLat, lng: userLng },
+          radiusMeters: 15000,
+          signal: abortController.signal,
+        });
+
+        if (cancelled || searchRes.status === "ABORTED") return;
+
+        if (searchRes.status === "OK" && searchRes.suggestions.length > 0) {
+          setAddressSearchNotice(null);
+          cleaned = searchRes.suggestions.map((item) => ({
+            label: item.label,
+            distance: formatMilesBadge(item.distanceMeters),
+            distanceMeters: item.distanceMeters,
+            placeId: item.placeId,
+            lat: item.lat,
+            lon: item.lng,
+            placePrediction: item.placePrediction,
+            isHistory: false,
+          }));
+        } else if (
+          searchRes.status === "OVER_QUERY_LIMIT" ||
+          searchRes.status === "REQUEST_DENIED" ||
+          searchRes.status === "UNCONFIGURED"
+        ) {
+          setAddressSearchNotice(
+            "Address suggestions are temporarily unavailable. Please check Google Maps API access/quota or type a full UK postcode."
+          );
         }
 
-        let predictions: any[] = [];
-        const userLat = passengerPos?.lat || mapCenter?.lat || 53.6458;
-        const userLng = passengerPos?.lng || mapCenter?.lng || -1.7850;
+        if (cancelled) return;
 
-        try {
-          const { AutocompleteSuggestion } = await window.google.maps.importLibrary("places") as any;
-          const request = {
-            input: val,
-            includedRegionCodes: ['GB'],
-            locationBias: {
-              center: { lat: userLat, lng: userLng },
-              radius: 50000
-            },
-            origin: { lat: userLat, lng: userLng }
-          };
-          const res = await AutocompleteSuggestion.fetchAutocompleteSuggestions(request);
-          predictions = res.suggestions || [];
-        } catch (newApiError: any) {
-          console.warn("New Places API fetch failed, trying classic AutocompleteService fallback:", newApiError);
-          const classicService = new window.google.maps.places.AutocompleteService();
-          const request = {
-            input: val,
-            componentRestrictions: { country: 'gb' },
-            location: new window.google.maps.LatLng(userLat, userLng),
-            radius: 50000
-          };
-          predictions = await new Promise<any[]>((resolve) => {
-            classicService.getPlacePredictions(request as any, (classicPredictions, status) => {
-              if (status === window.google.maps.places.PlacesServiceStatus.OK && classicPredictions) {
-                resolve(classicPredictions.map((cp: any) => ({
-                  placePrediction: {
-                    text: { text: cp.description },
-                    placeId: cp.place_id,
-                    distanceMeters: undefined
-                  }
-                })));
-              } else {
-                resolve([]);
-              }
-            });
-          });
-        }
+        const uniqueCleaned = cleaned.filter(
+          (c) => !historyMatches.some((h) => h.label.toLowerCase() === c.label.toLowerCase())
+        );
 
-        setIsLoadingAddress(false);
-        let finalSuggestions: any[] = [];
-        
-        if (predictions && predictions.length > 0) {
-          // Sort predictions by distanceMeters if available
-          const sortedPredictions = [...predictions].sort((a: any, b: any) => {
-            const distA = a.placePrediction.distanceMeters ?? 9999999;
-            const distB = b.placePrediction.distanceMeters ?? 9999999;
-            return distA - distB;
-          });
-          
-          const cleaned = sortedPredictions.map((p: any) => {
-            const text = p.placePrediction.text.text;
-            const dist = p.placePrediction.distanceMeters;
-            const distStr = dist ? `${(dist / 1609.34).toFixed(1)} mi` : "";
-            return {
-              label: text,
-              distance: distStr,
-              placeId: p.placePrediction.placeId,
-              placePrediction: p.placePrediction // Save the raw prediction object to use toPlace() later
-            };
-          });
-          
-          // Deduplicate based on label
-          const uniqueCleaned = cleaned.filter((c: any) => !historyMatches.some(h => h.label.toLowerCase() === c.label.toLowerCase()));
-          
-          finalSuggestions = [...historyMatches, ...uniqueCleaned];
-        } else {
-          finalSuggestions = historyMatches;
-        }
+        let finalSuggestions = [...historyMatches, ...uniqueCleaned].sort((a, b) => {
+          const distA = typeof a.distanceMeters === "number" ? a.distanceMeters : Number.POSITIVE_INFINITY;
+          const distB = typeof b.distanceMeters === "number" ? b.distanceMeters : Number.POSITIVE_INFINITY;
+          return distA - distB;
+        });
 
         if (activeField === "dropoff" && pickup) {
            finalSuggestions = finalSuggestions.filter(s => !s.label.toLowerCase().includes(pickup.toLowerCase().split(',')[0]));
@@ -2129,16 +2088,23 @@ export default function PassengerBooking() {
 
         setSuggestions(finalSuggestions);
       } catch (err: any) {
+        if (cancelled) return;
         console.error("Google Places Exception:", err);
-        import("sonner").then(({ toast }) => toast.error(`Map Error: ${err.message}`));
         setSuggestions(historyMatches);
-        setIsLoadingAddress(false);
+      } finally {
+        if (!cancelled) {
+          setIsLoadingAddress(false);
+        }
       }
     };
 
-    const debounce = setTimeout(fetchSuggestions, 500);
-    return () => clearTimeout(debounce);
-  }, [pickup, dropoff, stops, activeField, mapCenter, isLoaded]);
+    const debounce = setTimeout(fetchSuggestions, 350);
+    return () => {
+      cancelled = true;
+      abortController.abort();
+      clearTimeout(debounce);
+    };
+  }, [pickup, dropoff, stops, activeField, isLoaded]);
 
   const handleDetectLocation = () => {
     if (assignedDriverInfo) return;
@@ -2159,26 +2125,15 @@ export default function PassengerBooking() {
       }
       
       const c = { lat: latitude, lng: longitude };
+      setPassengerPos(c);
       setMapCenter(c);
       setPickupCoords(c);
       setMapZoom(16);
 
-      if (!window.google || !window.google.maps) {
-        toast.error("Google Maps API not loaded. Please try again in a moment.");
-        setIsDetecting(false);
-        return;
-      }
-
-      const geocoder = new window.google.maps.Geocoder();
-      geocoder.geocode({ location: c }, (results, status) => {
-        setIsDetecting(false);
-        if (status === "OK" && results && results[0]) {
-          const res = results[0];
-          let addr = res.formatted_address;
-          const postcode = res.address_components.find((c: any) => c.types.includes("postal_code"))?.long_name;
-          if (postcode && !addr.includes(postcode)) {
-            addr += `, ${postcode}`;
-          }
+      try {
+        const geoRes = await geocodeViaProxy({ lat: latitude, lng: longitude });
+        if (geoRes.status === "OK" && geoRes.result?.formatted_address) {
+          const addr = formatDetectedUkAddress(geoRes.result) || geoRes.result.formatted_address;
           setPickup(addr);
           setSuggestions([]);
           
@@ -2191,8 +2146,15 @@ export default function PassengerBooking() {
               dropoffInputRef.current?.focus();
             }, 100);
           }
+        } else {
+          toast.error(geoRes.errorMessage || "Could not determine pickup address from location.");
         }
-      });
+      } catch (err) {
+        console.error("Pickup reverse geocoding failed:", err);
+        toast.error("Could not determine pickup address. Please try again.");
+      } finally {
+        setIsDetecting(false);
+      }
     }, (err) => {
       let msg = "Failed to detect location.";
       if (err.code === 1) msg = "Location permission denied. Please allow location access in your device settings.";
@@ -2202,9 +2164,6 @@ export default function PassengerBooking() {
       setIsDetecting(false);
     }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
   };
-
-  const [driverPos, setDriverPos] = useState<{lat: number, lng: number} | null>(null);
-  const [passengerPos, setPassengerPos] = useState<{lat: number, lng: number} | null>(null);
 
   const getComputedFareBreakdown = (catId: string) => {
     const normalizedCatId = normalizeVehicleCategoryId(catId);
@@ -3219,6 +3178,8 @@ export default function PassengerBooking() {
   }, [currentRideId, user, step]);
 
   const selectSuggestion = async (s: {label: string, lat?: number, lon?: number, placeId?: string, placePrediction?: any}) => {
+    resetPlacesSessionToken();
+    setAddressSearchNotice(null);
     setShowRegularJourneys(false);
     setShowFavorites(false);
     setShowHomeBlank(false);
@@ -3303,16 +3264,32 @@ export default function PassengerBooking() {
         finalizeSelection(null, s.label);
       }
     } else {
-      const coords = s.lat && s.lon ? { lat: s.lat, lng: s.lon } : null;
-      if (!coords && window.google?.maps) {
+      const coords =
+        typeof s.lat === "number" && typeof s.lon === "number"
+          ? { lat: s.lat, lng: s.lon }
+          : null;
+      if (!coords) {
         try {
           setIsLoadingAddress(true);
-          const geocoder = new window.google.maps.Geocoder();
-          const req = s.placeId ? { placeId: s.placeId } : { address: s.label };
-          const res = await geocoder.geocode(req);
-          if (res.results && res.results.length > 0) {
-            const loc = res.results[0].geometry.location;
-            finalizeSelection({ lat: loc.lat(), lng: loc.lng() }, s.label);
+          if (s.placeId && window.google?.maps?.importLibrary) {
+            try {
+              const { Place } = (await window.google.maps.importLibrary("places")) as any;
+              if (Place) {
+                const place = new Place({ id: s.placeId });
+                await place.fetchFields({ fields: ["location"] });
+                if (place.location) {
+                  finalizeSelection({ lat: place.location.lat(), lng: place.location.lng() }, s.label);
+                  setIsLoadingAddress(false);
+                  return;
+                }
+              }
+            } catch (placeErr) {
+              console.warn("Browser Place.fetchFields failed, falling back to geocode proxy:", placeErr);
+            }
+          }
+          const geoRes = await geocodeViaProxy(s.placeId ? { placeId: s.placeId } : { address: s.label });
+          if (geoRes.status === "OK" && geoRes.result?.location) {
+            finalizeSelection(geoRes.result.location, s.label);
             setIsLoadingAddress(false);
             return;
           }
@@ -3396,16 +3373,12 @@ export default function PassengerBooking() {
         }
 
         try {
-          const directionsService = new window.google.maps.DirectionsService();
           const remainingStopWaypoints =
             assignedDriverInfo?.status === "in_progress" && Array.isArray(stops)
               ? stops
                   .slice(Math.max(0, Number(assignedDriverInfo?.currentStopIndex || 0)))
-                  .filter((s) => s?.coords)
-                  .map((s) => ({
-                    location: new window.google.maps.LatLng(s.coords!.lat, s.coords!.lng),
-                    stopover: true,
-                  }))
+                  .map((s) => s?.coords)
+                  .filter((c): c is { lat: number; lng: number } => Boolean(c))
               : [];
 
           const stackedWaypoint =
@@ -3415,11 +3388,8 @@ export default function PassengerBooking() {
             typeof assignedDriverInfo?.stackedActiveDropoffLng === "number"
               ? [
                   {
-                    location: new window.google.maps.LatLng(
-                      assignedDriverInfo.stackedActiveDropoffLat,
-                      assignedDriverInfo.stackedActiveDropoffLng
-                    ),
-                    stopover: true,
+                    lat: assignedDriverInfo.stackedActiveDropoffLat,
+                    lng: assignedDriverInfo.stackedActiveDropoffLng,
                   },
                 ]
               : [];
@@ -3429,50 +3399,40 @@ export default function PassengerBooking() {
               ? remainingStopWaypoints
               : stackedWaypoint;
 
-          directionsService.route({
-            origin: new window.google.maps.LatLng(currentDriverPos.lat, currentDriverPos.lng),
-            destination: new window.google.maps.LatLng(destinationCoords.lat, destinationCoords.lng),
-            waypoints: combinedWaypoints.length > 0 ? combinedWaypoints : undefined,
-            optimizeWaypoints: false,
-            travelMode: window.google.maps.TravelMode.DRIVING,
-            drivingOptions: {
-              departureTime: new Date(),
-              trafficModel: window.google.maps.TrafficModel.BEST_GUESS,
-            },
-          }, (result, status) => {
-            if (status === window.google.maps.DirectionsStatus.OK && result && result.routes && result.routes[0]) {
-              lastQueriedDriverPosRef.current = currentDriverPos; // Update saved coords after a successful query
-              lastQueriedDestCoordsRef.current = { ...destinationCoords, stackedKey }; // Track target destination + stacked state
-              const path = result.routes[0].overview_path.map(p => ({ lat: p.lat(), lng: p.lng() }));
-              setLiveRouteLine(path);
-              
-              // Only overwrite liveEtaSeconds if driver terminal hasn't pushed a fresh Firestore ETA recently
-              // (For stacked rides still finishing drop-off #1, always prefer the 2-leg traffic route + 2 min handoff buffer)
-              const hasFreshServerEta =
-                !assignedDriverInfo?.isFinishingTrip &&
-                Date.now() - lastServerEtaSyncRef.current < 35000;
-              if (!hasFreshServerEta) {
-                let totalSecs = 0;
-                result.routes[0].legs.forEach((leg: any) => {
-                  const legSecs = leg.duration_in_traffic?.value ?? leg.duration?.value;
-                  if (legSecs) totalSecs += legSecs;
-                });
-                
-                if (assignedDriverInfo?.status === "accepted" && assignedDriverInfo?.isFinishingTrip) {
-                   // Realistic 2-minute buffer for dropping off the current passenger before departing
-                   totalSecs += 120;
-                }
-                if (assignedDriverInfo?.status === "accepted" && assignedDriverInfo?.stackedDriverDelay) {
-                   totalSecs += assignedDriverInfo.stackedDriverDelay * 60;
-                }
-
-                setLiveEtaMins(Math.ceil(totalSecs / 60));
-                setLiveEtaSeconds(totalSecs);
-              }
-            }
-          }).catch(() => {
-            // Silently catch the unhandled promise rejection that Maps API throws for UNKNOWN_ERROR
+          const routeRes = await computeRouteViaProxy({
+            origin: currentDriverPos,
+            destination: destinationCoords,
+            intermediates: combinedWaypoints,
           });
+
+          if (routeRes.status === "OK" && routeRes.route) {
+            lastQueriedDriverPosRef.current = currentDriverPos; // Update saved coords after a successful query
+            lastQueriedDestCoordsRef.current = { ...destinationCoords, stackedKey }; // Track target destination + stacked state
+            const decodedPath = routeRes.route.encodedPolyline
+              ? decodeEncodedPolyline(routeRes.route.encodedPolyline)
+              : [currentDriverPos, ...combinedWaypoints, destinationCoords];
+            setLiveRouteLine(decodedPath);
+            
+            // Only overwrite liveEtaSeconds if driver terminal hasn't pushed a fresh Firestore ETA recently
+            // (For stacked rides still finishing drop-off #1, always prefer the 2-leg traffic route + 2 min handoff buffer)
+            const hasFreshServerEta =
+              !assignedDriverInfo?.isFinishingTrip &&
+              Date.now() - lastServerEtaSyncRef.current < 35000;
+            if (!hasFreshServerEta) {
+              let totalSecs = Number(routeRes.route.durationSeconds) || 0;
+              
+              if (assignedDriverInfo?.status === "accepted" && assignedDriverInfo?.isFinishingTrip) {
+                 // Realistic 2-minute buffer for dropping off the current passenger before departing
+                 totalSecs += 120;
+              }
+              if (assignedDriverInfo?.status === "accepted" && assignedDriverInfo?.stackedDriverDelay) {
+                 totalSecs += assignedDriverInfo.stackedDriverDelay * 60;
+              }
+
+              setLiveEtaMins(Math.ceil(totalSecs / 60));
+              setLiveEtaSeconds(totalSecs);
+            }
+          }
         } catch (e: any) {
           // completely silence routing errors to avoid unhandled rejection/console noise
         }
@@ -3667,13 +3627,13 @@ export default function PassengerBooking() {
                     return;
                   }
                   
-                  if (!window.google || !window.google.maps) return;
                   try {
-                    const geocoder = new window.google.maps.Geocoder();
-                    const response = await geocoder.geocode({ location: coords });
-                    if (response.results[0]) {
-                      let foundAddr = response.results[0].formatted_address;
-                      if (typeToUpdate === "pickup") setPickup(foundAddr);
+                    const geoRes = await geocodeViaProxy({ lat: coords.lat, lng: coords.lng });
+                    if (geoRes.status === "OK" && geoRes.result?.formatted_address) {
+                      const foundAddr = formatDetectedUkAddress(geoRes.result) || geoRes.result.formatted_address;
+                      if (typeToUpdate === "pickup") {
+                        setPickup(foundAddr);
+                      }
                       else if (typeToUpdate === "dropoff") setDropoff(foundAddr);
                       else if (typeToUpdate === "stop" && stopIdx >= 0) {
                         setStops(prevStops => {
@@ -4112,16 +4072,21 @@ export default function PassengerBooking() {
                         </div>
 
                         <AnimatePresence>
-                          {activeField === "pickup" && (suggestions.length > 0 || isLoadingAddress) && (
+                          {activeField === "pickup" && (suggestions.length > 0 || isLoadingAddress || Boolean(addressSearchNotice)) && (
                             <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} onAnimationComplete={() => bottomSheetRef.current && bottomSheetRef.current.scrollTo({ top: bottomSheetRef.current.scrollHeight, behavior: 'smooth' })} className="z-[60] ml-6 mr-0 mt-1 overflow-hidden rounded-2xl shadow-sm border border-black bg-white origin-top flex flex-col">
                               <div className="flex justify-between items-center bg-slate-50 border-b border-black px-3 py-2 shrink-0">
                                 <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Suggestions</span>
-                                <button onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); setActiveField(null); setSuggestions([]); }} className="p-1 rounded-full bg-slate-200 text-slate-600 hover:bg-slate-300 transition-colors shadow-sm active:scale-95"><X className="w-4 h-4" /></button>
+                                <button onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); setActiveField(null); setSuggestions([]); setAddressSearchNotice(null); }} className="p-1 rounded-full bg-slate-200 text-slate-600 hover:bg-slate-300 transition-colors shadow-sm active:scale-95"><X className="w-4 h-4" /></button>
                               </div>
                               <div className="text-sm max-h-56 overflow-y-auto flex flex-col no-scrollbar">
                               {suggestions.length === 0 && isLoadingAddress && (
                                 <div className="py-4 flex items-center justify-center text-text-muted text-sm border-t border-black bg-white">
                                   <Loader2 className="w-4 h-4 animate-spin mr-2" /> Searching...
+                                </div>
+                              )}
+                              {suggestions.length === 0 && !isLoadingAddress && addressSearchNotice && (
+                                <div className="px-3 py-3 text-xs font-medium text-amber-900 bg-amber-50">
+                                  {addressSearchNotice}
                                 </div>
                               )}
                                 {[...suggestions].map((s, idx) => (
@@ -4234,16 +4199,21 @@ export default function PassengerBooking() {
                         </div>
 
                         <AnimatePresence>
-                          {activeField === "dropoff" && (suggestions.length > 0 || isLoadingAddress) && (
+                          {activeField === "dropoff" && (suggestions.length > 0 || isLoadingAddress || Boolean(addressSearchNotice)) && (
                             <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} onAnimationComplete={() => bottomSheetRef.current && bottomSheetRef.current.scrollTo({ top: bottomSheetRef.current.scrollHeight, behavior: 'smooth' })} className="z-[60] ml-6 mr-0 mt-1 overflow-hidden rounded-2xl shadow-sm border border-black bg-white origin-top flex flex-col">
                               <div className="flex justify-between items-center bg-slate-50 border-b border-black px-3 py-2 shrink-0">
                                 <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Suggestions</span>
-                                <button onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); setActiveField(null); setSuggestions([]); }} className="p-1 rounded-full bg-slate-200 text-slate-600 hover:bg-slate-300 transition-colors shadow-sm active:scale-95"><X className="w-4 h-4" /></button>
+                                <button onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); setActiveField(null); setSuggestions([]); setAddressSearchNotice(null); }} className="p-1 rounded-full bg-slate-200 text-slate-600 hover:bg-slate-300 transition-colors shadow-sm active:scale-95"><X className="w-4 h-4" /></button>
                               </div>
                               <div className="text-sm max-h-56 overflow-y-auto flex flex-col no-scrollbar">
                                 {suggestions.length === 0 && isLoadingAddress && (
                                   <div className="py-4 flex items-center justify-center text-text-muted text-sm border-t border-black bg-white">
                                     <Loader2 className="w-4 h-4 animate-spin mr-2" /> Searching...
+                                  </div>
+                                )}
+                                {suggestions.length === 0 && !isLoadingAddress && addressSearchNotice && (
+                                  <div className="px-3 py-3 text-xs font-medium text-amber-900 bg-amber-50">
+                                    {addressSearchNotice}
                                   </div>
                                 )}
                                 {[...suggestions].map((s, idx) => (

@@ -19,7 +19,6 @@ import {
   selectSupportedAudioMimeType,
   resolveQuickJobPrompts,
   buildQuickJobFallback,
-  mergeAiQuickJobResult,
 } from "@/src/lib/voiceDictation";
 
 export type { ExtractedVoiceJob };
@@ -104,7 +103,6 @@ export default function VoiceJobAssistant({
   const [interimTranscript, setInterimTranscript] = useState("");
   const [audioLevel, setAudioLevel] = useState(0);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [activeQuickPromptId, setActiveQuickPromptId] = useState<string | null>(null);
   const [extractedJob, setExtractedJob] = useState<ExtractedVoiceJob | null>(null);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
@@ -582,25 +580,21 @@ export default function VoiceJobAssistant({
     }
   };
 
-  const handleQuickPromptClick = async (prompt: QuickJobPrompt) => {
-    if (isProcessing || activeQuickPromptId) return;
+  const handleQuickPromptClick = (prompt: QuickJobPrompt) => {
+    if (isProcessing) return;
     clearRecordedAudio();
     setVoiceError(null);
     setTranscript(prompt.promptText);
     setInterimTranscript("");
-    setActiveQuickPromptId(prompt.id);
 
     try {
-      const categoryNames = categories.map((c) => c.name);
-      const aiResult = await processVoiceTranscript(prompt.promptText, categoryNames);
-      const resolvedJob = mergeAiQuickJobResult(aiResult, prompt, categories, mode);
+      // Quick-fill pills already carry canonical UK trade category, subcategory, urgency, and job copy.
+      // Apply immediately so emergency/common quick-fills never stall on an AI round-trip.
+      const resolvedJob = buildQuickJobFallback(prompt, categories, mode);
       onApplyVoiceJob(resolvedJob);
     } catch (err) {
-      console.warn("Live quick-fill AI structuring unavailable, applying canonical quick-fill:", err);
-      const fallbackJob = buildQuickJobFallback(prompt, categories, mode);
-      onApplyVoiceJob(fallbackJob);
-    } finally {
-      setActiveQuickPromptId(null);
+      console.error("Failed to apply quick-fill prompt:", err);
+      setVoiceError("Could not apply quick-fill option. Please pick a trade manually below.");
     }
   };
 
@@ -734,7 +728,7 @@ export default function VoiceJobAssistant({
               <button
                 type="button"
                 onClick={startVoiceRecording}
-                disabled={Boolean(activeQuickPromptId)}
+                disabled={isProcessing}
                 className={cn(
                   "w-full p-3 sm:p-4 rounded-xl border border-black text-black font-black active:scale-[0.99] transition-all flex items-center gap-3 cursor-pointer shadow-sm group min-w-0 disabled:opacity-60",
                   isEmergencyMode
@@ -790,35 +784,26 @@ export default function VoiceJobAssistant({
                     </span>
                   </p>
                   <div className="grid grid-cols-2 gap-1.5 min-w-0">
-                    {quickPrompts.slice(0, 6).map((prompt) => {
-                      const isThisLoading = activeQuickPromptId === prompt.id;
-                      return (
-                        <button
-                          key={prompt.id}
-                          type="button"
-                          disabled={Boolean(activeQuickPromptId)}
-                          onClick={() => handleQuickPromptClick(prompt)}
-                          title={`${prompt.label} (${prompt.category})`}
-                          className={cn(
-                            "w-full min-w-0 max-w-full h-8 min-h-0 max-h-8 overflow-hidden justify-start text-left bg-white border border-black rounded-lg px-2 py-1 text-[10px] sm:text-[11px] font-extrabold text-black leading-none transition-all flex items-center gap-1 active:scale-[0.98] cursor-pointer disabled:cursor-wait",
-                            isEmergencyMode ? "hover:bg-red-50" : "hover:bg-orange-50",
-                            isThisLoading && (isEmergencyMode ? "bg-red-50 ring-1 ring-red-600" : "bg-orange-50 ring-1 ring-orange-500"),
-                            activeQuickPromptId && !isThisLoading && "opacity-55"
-                          )}
-                        >
-                          {isThisLoading ? (
-                            <Loader2 className="w-3 h-3 text-black animate-spin shrink-0" />
-                          ) : (
-                            <span className="text-[11px] leading-none shrink-0" aria-hidden="true">
-                              {prompt.icon}
-                            </span>
-                          )}
-                          <span className="truncate whitespace-nowrap text-black font-extrabold tracking-tight">
-                            {isThisLoading ? "Filling..." : prompt.label}
-                          </span>
-                        </button>
-                      );
-                    })}
+                    {quickPrompts.slice(0, 6).map((prompt) => (
+                      <button
+                        key={prompt.id}
+                        type="button"
+                        disabled={isProcessing}
+                        onClick={() => handleQuickPromptClick(prompt)}
+                        title={`${prompt.label} (${prompt.category})`}
+                        className={cn(
+                          "w-full min-w-0 max-w-full h-8 min-h-0 max-h-8 overflow-hidden justify-start text-left bg-white border border-black rounded-lg px-2 py-1 text-[10px] sm:text-[11px] font-extrabold text-black leading-none transition-all flex items-center gap-1 active:scale-[0.98] cursor-pointer disabled:opacity-55",
+                          isEmergencyMode ? "hover:bg-red-50" : "hover:bg-orange-50"
+                        )}
+                      >
+                        <span className="text-[11px] leading-none shrink-0" aria-hidden="true">
+                          {prompt.icon}
+                        </span>
+                        <span className="truncate whitespace-nowrap text-black font-extrabold tracking-tight">
+                          {prompt.label}
+                        </span>
+                      </button>
+                    ))}
                   </div>
                 </div>
               )}
@@ -833,7 +818,7 @@ export default function VoiceJobAssistant({
               />
               <button
                 type="button"
-                disabled={Boolean(activeQuickPromptId)}
+                disabled={isProcessing}
                 onClick={() => fileInputRef.current?.click()}
                 className="w-full min-h-0 py-1 text-center text-[10.5px] font-bold text-black hover:opacity-80 underline decoration-black/60 hover:decoration-black transition-colors cursor-pointer disabled:opacity-50"
               >

@@ -79,13 +79,16 @@ import {
 import { openSafeExternalUrl } from "@/src/lib/safeExternalUrl";
 import { buildExternalNavigationUrl } from "@/src/lib/driverOperationalHelpers";
 import {
+  buildDirectionsResultFromRouteProxy,
+  computeRouteViaProxy,
+} from "@/src/lib/geocodeProxy";
+import {
   GoogleMap,
   useJsApiLoader,
   MarkerF,
   PolylineF,
   OverlayViewF,
   OverlayView,
-  DirectionsRenderer,
   CircleF,
 } from "@react-google-maps/api";
 import {
@@ -1959,8 +1962,8 @@ export default function DriverTerminal() {
         }
       }
 
-      // Single-call multi-stop Basic SKU routing (optimizeWaypoints: false)
-      const remainingWaypoints: google.maps.DirectionsWaypoint[] = [];
+      // Single-call multi-stop routing via Google Maps Platform Routes API v2 proxy
+      const intermediateCoords: Array<{ lat: number; lng: number }> = [];
       let routeDestLat = destLat;
       let routeDestLng = destLng;
       if (
@@ -1974,129 +1977,118 @@ export default function DriverTerminal() {
         const upcomingStops = activeRide.stops.slice(currentLegIndex, currentLegIndex + 10);
         upcomingStops.forEach((s: any) => {
           if (s?.coords?.lat && s?.coords?.lng) {
-            remainingWaypoints.push({
-              location: new window.google.maps.LatLng(s.coords.lat, s.coords.lng),
-              stopover: true,
+            intermediateCoords.push({
+              lat: Number(s.coords.lat),
+              lng: Number(s.coords.lng),
             });
           }
         });
-        if (remainingWaypoints.length > 0) {
+        if (intermediateCoords.length > 0) {
           routeDestLat = activeRide.dropoffLat;
           routeDestLng = activeRide.dropoffLng;
         }
       }
 
-      const directionsService = new window.google.maps.DirectionsService();
+      try {
+        const routeRes = await computeRouteViaProxy({
+          origin: { lat: originLat, lng: originLng },
+          destination: { lat: routeDestLat, lng: routeDestLng },
+          intermediates: intermediateCoords,
+          includeSteps: true,
+        });
 
-      directionsService.route(
-        {
-          origin: new window.google.maps.LatLng(originLat, originLng),
-          destination: new window.google.maps.LatLng(routeDestLat, routeDestLng),
-          ...(remainingWaypoints.length > 0
-            ? { waypoints: remainingWaypoints, optimizeWaypoints: false }
-            : {}),
-          travelMode: window.google.maps.TravelMode.DRIVING,
-          drivingOptions: {
-            departureTime: new Date(),
-            trafficModel: window.google.maps.TrafficModel.BEST_GUESS,
-          },
-          region: "GB",
-          language: "en-GB",
-        },
-        (result, status) => {
-          if (status === window.google.maps.DirectionsStatus.OK && result) {
-            setDirections(result);
-            offRouteConsecutiveRef.current = 0;
+        if (routeRes.status === "OK" && routeRes.route) {
+          const result = buildDirectionsResultFromRouteProxy(routeRes.route);
+          setDirections(result);
+          offRouteConsecutiveRef.current = 0;
 
-            // Calculate total legs duration in seconds (preferring live traffic duration)
-            let totalSecs = 0;
-            if (result.routes && result.routes[0] && result.routes[0].legs) {
-              result.routes[0].legs.forEach((leg: any) => {
-                const legSecs = leg.duration_in_traffic?.value ?? leg.duration?.value;
-                if (legSecs) totalSecs += legSecs;
-              });
-            }
-            if (totalSecs > 0) {
-              setLiveEtaMins(Math.ceil(totalSecs / 60));
-              setLiveEtaSeconds(totalSecs);
+          // Calculate total legs duration in seconds (preferring live traffic duration)
+          let totalSecs = routeRes.route.durationSeconds || 0;
+          if (!totalSecs && result.routes && result.routes[0] && result.routes[0].legs) {
+            result.routes[0].legs.forEach((leg: any) => {
+              const legSecs = leg.duration_in_traffic?.value ?? leg.duration?.value;
+              if (legSecs) totalSecs += legSecs;
+            });
+          }
+          if (totalSecs > 0) {
+            setLiveEtaMins(Math.ceil(totalSecs / 60));
+            setLiveEtaSeconds(totalSecs);
 
-              // Authoritative throttled ETA sync via POST /api/rides/transition (action: "update_eta")
-              const activeId = activeRide?.id;
-              const nowSync = Date.now();
-              if (
-                activeId &&
-                !activeRide?.isSimulated &&
-                user &&
-                nowSync - lastEtaSyncAtRef.current >= 15000
-              ) {
-                lastEtaSyncAtRef.current = nowSync;
-                user
-                  .getIdToken()
-                  .then((token) =>
-                    fetch("/api/rides/transition", {
-                      method: "POST",
-                      headers: {
-                        "Content-Type": "application/json",
-                        Authorization: `Bearer ${token}`,
-                      },
-                      body: JSON.stringify({
-                        rideId: activeId,
-                        action: "update_eta",
-                        liveEtaSeconds: totalSecs,
-                      }),
-                    })
-                  )
-                  .catch((err) =>
-                    console.warn("Failed to synchronize live ETA via server API:", err)
-                  );
-              }
-            }
-
-            if (isInitialFitBounds && mapInstance && result?.routes?.[0]?.bounds) {
-              const maxDim = Math.max(window.innerWidth, window.innerHeight);
-              const mapSize = maxDim * 1.45;
-              const overflowX = (mapSize - window.innerWidth) / 2;
-              const overflowY = (mapSize - window.innerHeight) / 2;
-              mapInstance.fitBounds(result.routes[0].bounds, {
-                top: 100 + overflowY,
-                bottom: 350 + overflowY,
-                left: 20 + overflowX,
-                right: 20 + overflowX,
-              });
-              isInitialFitBounds = false;
-            }
-
-            if (isRecalculation) {
-              updateRecalcCount(recalcCountRef.current + 1);
-            }
-
-            lastDirectionsFetchRef.current = {
-              originLat,
-              originLng,
-              destLat: routeDestLat,
-              destLng: routeDestLng,
-              stopsSignature,
-              journeyRevision: currentJourneyRevision,
-              time: now,
-            };
-          } else {
-            if (status !== window.google.maps.DirectionsStatus.UNKNOWN_ERROR) {
-              console.warn(
-                "DirectionsService failed:",
-                status,
-                "Origin:",
-                originLat,
-                originLng,
-                "Dest:",
-                routeDestLat,
-                routeDestLng
-              );
+            // Authoritative throttled ETA sync via POST /api/rides/transition (action: "update_eta")
+            const activeId = activeRide?.id;
+            const nowSync = Date.now();
+            if (
+              activeId &&
+              !activeRide?.isSimulated &&
+              user &&
+              nowSync - lastEtaSyncAtRef.current >= 15000
+            ) {
+              lastEtaSyncAtRef.current = nowSync;
+              user
+                .getIdToken()
+                .then((token) =>
+                  fetch("/api/rides/transition", {
+                    method: "POST",
+                    headers: {
+                      "Content-Type": "application/json",
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({
+                      rideId: activeId,
+                      action: "update_eta",
+                      liveEtaSeconds: totalSecs,
+                    }),
+                  })
+                )
+                .catch((err) =>
+                  console.warn("Failed to synchronize live ETA via server API:", err)
+                );
             }
           }
+
+          if (isInitialFitBounds && mapInstance && result?.routes?.[0]?.bounds) {
+            const maxDim = Math.max(window.innerWidth, window.innerHeight);
+            const mapSize = maxDim * 1.45;
+            const overflowX = (mapSize - window.innerWidth) / 2;
+            const overflowY = (mapSize - window.innerHeight) / 2;
+            mapInstance.fitBounds(result.routes[0].bounds, {
+              top: 100 + overflowY,
+              bottom: 350 + overflowY,
+              left: 20 + overflowX,
+              right: 20 + overflowX,
+            });
+            isInitialFitBounds = false;
+          }
+
+          if (isRecalculation) {
+            updateRecalcCount(recalcCountRef.current + 1);
+          }
+
+          lastDirectionsFetchRef.current = {
+            originLat,
+            originLng,
+            destLat: routeDestLat,
+            destLng: routeDestLng,
+            stopsSignature,
+            journeyRevision: currentJourneyRevision,
+            time: now,
+          };
+        } else if (routeRes.status !== "LATCHED_ERROR") {
+          console.warn(
+            "Routes API failed:",
+            routeRes.status,
+            routeRes.errorMessage || "",
+            "Origin:",
+            originLat,
+            originLng,
+            "Dest:",
+            routeDestLat,
+            routeDestLng
+          );
         }
-      ).catch(() => {
-        // Silently catch the unhandled promise rejection that Maps API throws for UNKNOWN_ERROR
-      });
+      } catch {
+        // Gracefully ignore transient network errors
+      }
     };
 
     const updateDynamicDirections = () => {
@@ -5679,17 +5671,14 @@ export default function DriverTerminal() {
                     );
                   })()}
 
-                {directions && (
-                  <DirectionsRenderer
-                    directions={directions}
+                {directions?.routes?.[0]?.overview_path &&
+                  directions.routes[0].overview_path.length > 1 && (
+                  <PolylineF
+                    path={directions.routes[0].overview_path}
                     options={{
-                      suppressMarkers: true,
-                      preserveViewport: true,
-                      polylineOptions: {
-                        strokeColor: "#007AFF", // Google Maps style Blue
-                        strokeOpacity: 0.5,
-                        strokeWeight: 4,
-                      },
+                      strokeColor: "#007AFF", // Google Maps style Blue
+                      strokeOpacity: 0.5,
+                      strokeWeight: 4,
                     }}
                   />
                 )}

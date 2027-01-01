@@ -1,6 +1,6 @@
 import { z } from "zod";
 import admin from "firebase-admin";
-import { BadRequestError, ConflictError, ForbiddenError } from "./httpErrors.ts";
+import { BadRequestError, ConflictError, ForbiddenError, ServiceUnavailableError } from "./httpErrors.ts";
 import {
   DEFAULT_DOCUMENT_GRACE_PERIOD_DAYS,
   DEFAULT_PROVISIONAL_MAX_QUOTES,
@@ -8,6 +8,11 @@ import {
   getRequiredCertificationsForTrades,
 } from "../lib/traderCompliance.ts";
 import { CURRENT_TERMS_VERSION } from "../constants/termsAndPrivacy.ts";
+import {
+  isBlockedSignupEmail,
+  isClientProfileFallbackAllowed,
+  normalizeUkOrE164Phone,
+} from "../lib/signupValidation.ts";
 import { computePhoneFingerprintHash } from "./accountUpgrade.ts";
 import { isIncompleteBusinessTeamStubProfile } from "../lib/invitationOnboarding.ts";
 import {
@@ -17,6 +22,7 @@ import {
   formatFallbackProfileId,
   readCounterInTx,
 } from "./unifiedIdEngine.ts";
+import { assertProfilePostcodeAllowedAndVerified } from "./launchPostcodeGuard.ts";
 
 function extractOutwardPostcode(rawPostcode?: string | null): string {
   const cleaned = String(rawPostcode || "").trim().toUpperCase().replace(/\s+/g, "");
@@ -80,6 +86,14 @@ export const bootstrapProfileSchema = z.object({
   verificationDocs: z.array(verificationDocInputSchema).max(20).optional(),
   acceptedComplianceDeclaration: z.boolean().optional(),
   termsVersion: z.string().trim().max(40).optional(),
+  deviceLocation: z
+    .object({
+      lat: z.number().finite().min(-90).max(90),
+      lng: z.number().finite().min(-180).max(180),
+      accuracyMeters: z.number().finite().nonnegative().max(100_000).nullish(),
+      capturedAt: z.string().trim().max(64).optional(),
+    })
+    .nullish(),
 }).strict();
 
 export function capabilitiesFor(
@@ -122,11 +136,19 @@ export function accountTypeFor(role: SelfServiceRole): string {
   }
 }
 
+export interface BootstrapPolicyOptions {
+  /** Require a valid UK mobile / E.164 phone for non-anonymous self-service signups (AF-011). */
+  requirePhone?: boolean;
+  /** Require explicit compliance declaration + current termsVersion for tradesperson / field_services (AF-020). */
+  requireComplianceAcceptance?: boolean;
+}
+
 export async function executeBootstrapProfileCommand(
   firestoreDb: any,
   caller: { uid: string; email?: string | null; firebase?: any },
   rawInput: unknown,
-  clientIp?: string
+  clientIp?: string,
+  options: BootstrapPolicyOptions = {}
 ): Promise<{
   success: boolean;
   uid: string;
@@ -139,12 +161,75 @@ export async function executeBootstrapProfileCommand(
     throw new BadRequestError("Database not initialized on server");
   }
 
+  // AF-012: Server-authoritative disposable/blocked email domain rejection
+  if (caller.email && isBlockedSignupEmail(caller.email)) {
+    throw new BadRequestError(
+      "Temporary or disposable email addresses are not permitted for account registration."
+    );
+  }
+
   const parseResult = bootstrapProfileSchema.safeParse(rawInput);
   if (!parseResult.success) {
     throw new BadRequestError(`Invalid profile payload: ${parseResult.error.message}`);
   }
 
   const input = parseResult.data;
+  const isAnonymousCaller = caller.firebase?.sign_in_provider === "anonymous";
+
+  // AF-011: Validate phone format whenever supplied, and require for non-anonymous HTTP signups
+  const rawPhone = String(input.phone || "").trim();
+  let normalizedPhone = "";
+  if (rawPhone) {
+    const parsedPhone = normalizeUkOrE164Phone(rawPhone);
+    if (!parsedPhone) {
+      throw new BadRequestError(
+        "Please provide a valid UK mobile number (e.g. 07123456789) or international E.164 phone number."
+      );
+    }
+    normalizedPhone = parsedPhone;
+  } else if (options.requirePhone && !isAnonymousCaller) {
+    throw new BadRequestError("A valid UK mobile phone number is required to complete registration.");
+  }
+
+  // AF-020: Enforce compliance declaration & current terms version for trade/field-service signups
+  const requiresTradeCompliance =
+    input.role === "tradesperson" ||
+    (input.role === "business" && (input.businessLayer === "field_services" || input.businessLayer === "trades"));
+  if (requiresTradeCompliance) {
+    if (input.acceptedComplianceDeclaration === false) {
+      throw new BadRequestError(
+        "You must accept the Tradesperson Compliance Declaration to register."
+      );
+    }
+    if (input.termsVersion && input.termsVersion !== CURRENT_TERMS_VERSION) {
+      throw new BadRequestError(
+        `Terms version '${input.termsVersion}' is outdated. Please review and accept Terms version '${CURRENT_TERMS_VERSION}'.`
+      );
+    }
+    if (options.requireComplianceAcceptance) {
+      if (input.acceptedComplianceDeclaration !== true) {
+        throw new BadRequestError(
+          "You must accept the Tradesperson Compliance Declaration to register."
+        );
+      }
+      if (input.termsVersion !== CURRENT_TERMS_VERSION) {
+        throw new BadRequestError(
+          `Current Terms version (${CURRENT_TERMS_VERSION}) acceptance is required.`
+        );
+      }
+    }
+  }
+
+  // Server-authoritative regional launch postcode gate & GPS-vs-postcode cross-check
+  const launchPostcodeCheck = await assertProfilePostcodeAllowedAndVerified({
+    db: firestoreDb,
+    role: input.role,
+    postcode: input.postcode,
+    postcodeLat: input.lat ?? null,
+    postcodeLng: input.lng ?? null,
+    deviceLocation: input.deviceLocation ?? null,
+  });
+
   const userRef = firestoreDb.collection("users").doc(caller.uid);
   const publicProfileRef = firestoreDb.collection("public_profiles").doc(caller.uid);
 
@@ -153,7 +238,7 @@ export async function executeBootstrapProfileCommand(
   const isPropertyOnlyBusiness = input.role === "business" && input.businessLayer === "properties";
   const canonicalAccountType = accountTypeFor(input.role);
   const canonicalCapabilities = capabilitiesFor(input.role, input.businessLayer);
-  const cleanPostcode = (input.postcode ?? "").toUpperCase().replace(/\s/g, "");
+  const cleanPostcode = (launchPostcodeCheck.normalizedPostcode || input.postcode || "").toUpperCase().replace(/\s/g, "");
   const effectiveTrades = isPropertyOnlyBusiness ? [] : input.trades;
   const effectiveSubcategories = isPropertyOnlyBusiness ? [] : input.subcategories;
 
@@ -267,10 +352,10 @@ export async function executeBootstrapProfileCommand(
   const certInfo = isTradeProviderBootstrap
     ? getRequiredCertificationsForTrades(effectiveTrades, effectiveSubcategories)
     : { hasRegulatedCategory: false, regulatedCategories: [] as string[], requiredCertifications: [] as string[] };
-  const normalizedPhoneDigits = String(input.phone || "").replace(/\D/g, "");
+  const normalizedPhoneDigits = normalizedPhone.replace(/\D/g, "");
   const phoneFingerprintHash =
     isTradeProviderBootstrap && hasComplianceDeclaration && normalizedPhoneDigits.length >= 7
-      ? computePhoneFingerprintHash(input.phone || "")
+      ? computePhoneFingerprintHash(normalizedPhone)
       : null;
 
   const outwardPostcode = extractOutwardPostcode(cleanPostcode);
@@ -304,12 +389,15 @@ export async function executeBootstrapProfileCommand(
     isAnonymous: caller.firebase?.sign_in_provider === "anonymous",
     name: input.name,
     displayName: input.name,
-    phone: input.phone ?? "",
+    phone: normalizedPhone,
     postcode: cleanPostcode,
     postcodeArea: outwardPostcode,
     city: input.city ?? "",
     county: input.county ?? "",
     ...validCoords,
+    ...(launchPostcodeCheck.locationVerification
+      ? { locationVerification: launchPostcodeCheck.locationVerification }
+      : {}),
     role: input.role,
     accountType: canonicalAccountType,
     capabilities: canonicalCapabilities,
@@ -590,8 +678,17 @@ export async function executeBootstrapProfileCommand(
       err?.message?.includes("The caller does not have permission");
 
     if (isPermissionOrAuthError) {
+      if (!isClientProfileFallbackAllowed(process.env.NODE_ENV)) {
+        console.error(
+          `[executeBootstrapProfileCommand] Production Firestore Admin SDK permission failure for uid: ${caller.uid}. Client fallback is disabled in production.`,
+          err?.message
+        );
+        throw new ServiceUnavailableError(
+          "Account registration service is temporarily unavailable. Please try again shortly."
+        );
+      }
       console.warn(
-        `[executeBootstrapProfileCommand] Server lacks direct Firestore admin credentials. Authorizing client SDK fallback for uid: ${caller.uid}`,
+        `[executeBootstrapProfileCommand] Server lacks direct Firestore admin credentials (non-production). Authorizing client SDK fallback for uid: ${caller.uid}`,
         err?.message
       );
       return {

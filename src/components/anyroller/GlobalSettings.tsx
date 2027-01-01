@@ -6,6 +6,7 @@ import {
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "motion/react";
 import { useAdminCapabilities } from "../../lib/adminCapabilities";
+import { AnyRollerLaunchPostcodePanel } from "./AnyRollerLaunchPostcodePanel";
 
 interface GlobalSettingsProps {
   onNavigateTab?: (tabId: string) => void;
@@ -144,6 +145,9 @@ const GlobalSettings: React.FC<GlobalSettingsProps> = ({ onNavigateTab }) => {
           ))}
         </div>
       </div>
+
+      {/* AnyRoller Regional Coverage & Launch Postcodes */}
+      <AnyRollerLaunchPostcodePanel />
 
       {/* Segment switcher */}
       <div className="flex border-b border-slate-200 mb-6 gap-4">

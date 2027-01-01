@@ -4276,6 +4276,64 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "tokenHash", "rfqId", "merchantId", "revoked", "expiresAt", "createdAt"]
+    },
+    "LaunchPostcodeWaitlistEntry": {
+      "title": "LaunchPostcodeWaitlistEntry",
+      "description": "Out-of-area user waitlist signup for regional UK postcode rollout notifications across AnyTrader and AnyRoller.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "name": { "type": "string" },
+        "role": { "type": "string", "enum": ["homeowner", "tradesperson", "business", "driver", "passenger"] },
+        "portal": { "type": "string", "enum": ["anytrader", "anyroller"] },
+        "postcode": { "type": "string" },
+        "area": { "type": "string" },
+        "district": { "type": "string" },
+        "status": { "type": "string", "enum": ["waiting", "notified"] },
+        "userId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "notifiedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "email", "role", "portal", "postcode", "area", "district", "status", "createdAt"]
+    },
+    "PostcodeChangeRequest": {
+      "title": "PostcodeChangeRequest",
+      "description": "User relocation request to update a locked profile postcode into another open launch area, with supporting address proof documents reviewed by Admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string", "format": "email" },
+        "userName": { "type": "string" },
+        "userRole": { "type": "string" },
+        "currentPostcode": { "type": "string" },
+        "requestedPostcode": { "type": "string" },
+        "requestedArea": { "type": "string" },
+        "requestedDistrict": { "type": "string" },
+        "reason": { "type": "string" },
+        "supportingDocuments": { "type": "array" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "reviewNotes": { "type": "string" },
+        "reviewedByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "reviewedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "requestedPostcode", "reason", "supportingDocuments", "status", "createdAt"]
+    },
+    "UserEmergencyQuota": {
+      "title": "UserEmergencyQuota",
+      "description": "Server-authoritative per-profile monthly counter tracking free emergency job posts ({uid}_{YYYY-MM}). Paid Emergency Boost and Instant Match add-ons never increment this counter.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "monthKey": { "type": "string" },
+        "count": { "type": "number" },
+        "lastJobId": { "type": "string" },
+        "lastCreditedJobId": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "monthKey", "count", "updatedAt"]
     }
   },
   "firestore": {
@@ -5074,6 +5132,24 @@
         "$ref": "#/entities/Job"
       },
       "description": "Scheduled social campaign drafts queued when autoPublishSocial is enabled in Admin AI Agent settings."
+    },
+    "/launch_postcode_waitlist/{entryId}": {
+      "schema": {
+        "$ref": "#/entities/LaunchPostcodeWaitlistEntry"
+      },
+      "description": "Server-authoritative out-of-area UK postcode waitlist registrations and area-opening notification status for AnyTrader and AnyRoller."
+    },
+    "/postcode_change_requests/{requestId}": {
+      "schema": {
+        "$ref": "#/entities/PostcodeChangeRequest"
+      },
+      "description": "Server-authoritative profile postcode relocation requests with supporting proof documents reviewed and approved/rejected by Admins."
+    },
+    "/user_emergency_quotas/{quotaId}": {
+      "schema": {
+        "$ref": "#/entities/UserEmergencyQuota"
+      },
+      "description": "Server-authoritative per-profile UTC calendar month free emergency job allowance ledger ({uid}_{YYYY-MM})."
     }
   }
 }

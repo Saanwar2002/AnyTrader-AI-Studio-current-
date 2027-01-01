@@ -4,7 +4,7 @@ import { useSearchParams } from "react-router-dom";
 import { db, doc, getDoc, setDoc, serverTimestamp, handleFirestoreError, OperationType, collection, query, where, getDocs, updateDoc, onSnapshot, auth, logout, increment, storage, ref, uploadBytes, getDownloadURL } from "@/src/firebase";
 import { RecaptchaVerifier, linkWithPhoneNumber, PhoneAuthProvider } from "firebase/auth";
 import { motion } from "motion/react";
-import { User, Briefcase, Loader2, MapPin, Shield, CheckCircle2, ChevronRight, ChevronLeft, Upload, AlertCircle, Info, PoundSterling, Award, Gift, Home, Building2, Star, CarFront, Check, LogOut, Search, X, Wrench } from "lucide-react";
+import { User, Briefcase, Loader2, MapPin, Shield, CheckCircle2, ChevronRight, ChevronLeft, Upload, AlertCircle, Info, PoundSterling, Award, Gift, Home, Building2, Star, CarFront, Check, LogOut, Search, X, Wrench, Crosshair } from "lucide-react";
 import { cn } from "@/src/lib/utils";
 import { toast } from "sonner";
 import { useCategories } from "../lib/CategoryProvider";
@@ -40,6 +40,14 @@ import {
   normalizeVehicleCategoriesList,
   resolveVehicleMultipliers,
 } from "@/src/lib/anyrollerVehicleAndFare";
+import {
+  evaluateLocationAgainstPostcodeCoords,
+  evaluatePostcodeAgainstAllowedRules,
+  isProfileRoleRestrictedByPolicy,
+  resolveAnyRollerLaunchPostcodePolicy,
+  resolveLaunchPostcodePolicy,
+} from "@/src/lib/launchPostcodePolicy";
+import { LaunchWaitlistInlineCard } from "./shared/LaunchWaitlistInlineCard";
 
 const PROPERTY_BUSINESS_CATEGORIES = [
   { id: "private_landlord", name: "Private Landlord", icon: "🏠", description: "Manage 1–5 residential rental properties" },
@@ -70,12 +78,28 @@ export default function Onboarding() {
   const [livePetFeeGbp, setLivePetFeeGbp] = useState<number>(3);
   const [permissions, setPermissions] = useState<string[]>([]);
 
+  const [ridesConfig, setRidesConfig] = useState<any>(null);
+  const [deviceLocation, setDeviceLocation] = useState<{
+    lat: number;
+    lng: number;
+    accuracyMeters?: number;
+    capturedAt: string;
+  } | null>(null);
+  const [capturingLocation, setCapturingLocation] = useState(false);
+  const [locationCaptureError, setLocationCaptureError] = useState<string | null>(null);
+  const [blockedPostcodeInfo, setBlockedPostcodeInfo] = useState<{
+    postcode: string;
+    portal: "anytrader" | "anyroller";
+    customMessage?: string;
+  } | null>(null);
+
   useEffect(() => {
     const unsub = onSnapshot(
       doc(db, "platform_config", "rides"),
       (snap) => {
         if (snap.exists()) {
           const data = snap.data();
+          setRidesConfig(data);
           setLiveVehicleMultipliers(resolveVehicleMultipliers(data));
           const parsedPetFee = Number(data?.petFee);
           if (Number.isFinite(parsedPetFee) && parsedPetFee >= 0) {
@@ -138,6 +162,166 @@ export default function Onboarding() {
     });
     return () => unsub();
   }, []);
+
+  const anytraderLaunchPolicy = useMemo(
+    () => resolveLaunchPostcodePolicy(platformConfig),
+    [platformConfig]
+  );
+  const anyrollerLaunchPolicy = useMemo(
+    () => resolveAnyRollerLaunchPostcodePolicy(ridesConfig),
+    [ridesConfig]
+  );
+
+  const requiresGpsCrossCheck = useMemo(() => {
+    if (!role || role === "admin") return false;
+    if (role === "fleet_driver") {
+      return anyrollerLaunchPolicy.requireLocationCrossCheck || anytraderLaunchPolicy.requireLocationCrossCheck;
+    }
+    return anytraderLaunchPolicy.requireLocationCrossCheck;
+  }, [role, anytraderLaunchPolicy, anyrollerLaunchPolicy]);
+
+  const gpsMaxDistanceMiles = useMemo(() => {
+    if (role === "fleet_driver" && anyrollerLaunchPolicy.requireLocationCrossCheck) {
+      return anyrollerLaunchPolicy.locationMaxDistanceMiles;
+    }
+    return anytraderLaunchPolicy.locationMaxDistanceMiles;
+  }, [role, anytraderLaunchPolicy, anyrollerLaunchPolicy]);
+
+  const liveGpsMatchResult = useMemo(() => {
+    if (!deviceLocation || typeof lat !== "number" || typeof lng !== "number") return null;
+    return evaluateLocationAgainstPostcodeCoords({
+      deviceLat: deviceLocation.lat,
+      deviceLng: deviceLocation.lng,
+      postcodeLat: lat,
+      postcodeLng: lng,
+      maxDistanceMiles: gpsMaxDistanceMiles,
+    });
+  }, [deviceLocation, lat, lng, gpsMaxDistanceMiles]);
+
+  const evaluateOnboardingPostcodePolicy = (
+    targetPostcode: string,
+    pcLat: number | null,
+    pcLng: number | null,
+    currentDeviceLoc: { lat: number; lng: number; accuracyMeters?: number; capturedAt: string } | null
+  ): { ok: true } | { ok: false; message: string; blocked?: { postcode: string; portal: "anytrader" | "anyroller"; customMessage?: string } } => {
+    if (!role || role === "admin") return { ok: true };
+
+    // 1. Check AnyTrader postcode restriction for this role
+    if (isProfileRoleRestrictedByPolicy(anytraderLaunchPolicy, role)) {
+      const check = evaluatePostcodeAgainstAllowedRules(targetPostcode, anytraderLaunchPolicy.allowedPostcodes);
+      if (!check.allowed) {
+        return {
+          ok: false,
+          message:
+            anytraderLaunchPolicy.restrictedAreaMessage ||
+            check.reason ||
+            "Sorry, we are not currently accepting registrations in your postcode area yet. Join the launch waitlist below to get notified first.",
+          blocked: {
+            postcode: targetPostcode.trim().toUpperCase(),
+            portal: role === "fleet_driver" ? "anyroller" : "anytrader",
+            customMessage: anytraderLaunchPolicy.restrictedAreaMessage,
+          },
+        };
+      }
+    }
+
+    // 2. Check AnyRoller independent driver launch coverage restriction
+    if (role === "fleet_driver" && anyrollerLaunchPolicy.enabled && anyrollerLaunchPolicy.restrictDriverSignup) {
+      const arCheck = evaluatePostcodeAgainstAllowedRules(targetPostcode, anyrollerLaunchPolicy.allowedPostcodes);
+      if (!arCheck.allowed) {
+        return {
+          ok: false,
+          message:
+            anyrollerLaunchPolicy.restrictedAreaMessage ||
+            arCheck.reason ||
+            "AnyRoller driver onboarding is not open in your postcode area yet. Join the launch waitlist below to be notified first.",
+          blocked: {
+            postcode: targetPostcode.trim().toUpperCase(),
+            portal: "anyroller",
+            customMessage: anyrollerLaunchPolicy.restrictedAreaMessage,
+          },
+        };
+      }
+    }
+
+    // 3. Anti-spoofing GPS location cross-check
+    if (requiresGpsCrossCheck) {
+      if (!currentDeviceLoc) {
+        return {
+          ok: false,
+          message:
+            "Please tap 'Verify Current Location (GPS)' below to confirm your real location matches your entered postcode.",
+        };
+      }
+      if (typeof pcLat === "number" && typeof pcLng === "number") {
+        const gpsCheck = evaluateLocationAgainstPostcodeCoords({
+          deviceLat: currentDeviceLoc.lat,
+          deviceLng: currentDeviceLoc.lng,
+          postcodeLat: pcLat,
+          postcodeLng: pcLng,
+          maxDistanceMiles: gpsMaxDistanceMiles,
+        });
+        if (!gpsCheck.verified) {
+          return {
+            ok: false,
+            message:
+              gpsCheck.message ||
+              `Your GPS location does not match postcode ${targetPostcode.toUpperCase()} (must be within ${gpsMaxDistanceMiles} miles).`,
+          };
+        }
+      }
+    }
+
+    return { ok: true };
+  };
+
+  const handleCaptureDeviceLocation = () => {
+    setLocationCaptureError(null);
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      setLocationCaptureError("Location services are not supported in this browser. Please enable GPS in a supported browser.");
+      return;
+    }
+    setCapturingLocation(true);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const captured = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracyMeters: Number.isFinite(pos.coords.accuracy) ? Math.round(pos.coords.accuracy) : undefined,
+          capturedAt: new Date().toISOString(),
+        };
+        setDeviceLocation(captured);
+        setCapturingLocation(false);
+        // Ensure postcode coordinates are loaded so immediate green/red badge appears
+        if (postcode && (lat === null || lng === null)) {
+          try {
+            const geo = await lookupPostcode(postcode);
+            if (geo) {
+              setCity(geo.city);
+              setCounty(geo.county);
+              setPostcode(geo.postcode);
+              setLat(typeof geo.latitude === "number" && Number.isFinite(geo.latitude) ? geo.latitude : null);
+              setLng(typeof geo.longitude === "number" && Number.isFinite(geo.longitude) ? geo.longitude : null);
+            }
+          } catch {
+            // ignore
+          }
+        }
+        toast.success("Current GPS location captured for postcode verification.");
+      },
+      (geoErr) => {
+        setCapturingLocation(false);
+        if (geoErr.code === 1) {
+          setLocationCaptureError("Location permission denied. Please allow location access in your browser settings and try again.");
+        } else if (geoErr.code === 2) {
+          setLocationCaptureError("Unable to determine your GPS position. Check that device location services are enabled.");
+        } else {
+          setLocationCaptureError("Location lookup timed out. Please try again.");
+        }
+      },
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
+    );
+  };
 
   const relevantCategories =
     role === "business" && businessLayer === "consultancy" ? CONSULTANCY_CATEGORIES : categories;
@@ -438,29 +622,17 @@ export default function Onboarding() {
         return;
       }
 
-      // 3. Postcode Restriction Check (runs unconditionally; duplicate checks are server-side in /api/account/bootstrap-profile)
-      if (platformConfig?.onboardingRestrictionsEnabled) {
-        const allowedPostcodes = platformConfig.allowedPostcodes || [];
-        const userClean = postcode.toUpperCase().replace(/\s/g, "");
-        
-        const isAllowed = allowedPostcodes.some((p: string) => {
-          const allowed = p.toUpperCase().replace(/\s/g, "");
-          
-          // Area Level: If allowed is just letters (e.g. "B", "HD"), match any postcode starting with it
-          if (/^[A-Z]+$/.test(allowed)) {
-            return userClean.startsWith(allowed);
-          }
-          
-          // District Level: Match the outward code exactly (e.g. "B1" matches "B1 1AA" but not "B10 1AA")
-          const userOutward = userClean.length > 3 ? userClean.slice(0, -3) : userClean;
-          return userOutward === allowed || userClean === allowed;
-        });
-        
-        if (!isAllowed) {
-          setError("Sorry, we are not currently accepting registrations in your area. Please check back later.");
-          setLoading(false);
-          return;
+      // 3. Canonical UK Postcode Launch Area & GPS Cross-Check Gate
+      setBlockedPostcodeInfo(null);
+      const launchCheck = evaluateOnboardingPostcodePolicy(postcode, lat, lng, deviceLocation);
+      if (launchCheck.ok === false) {
+        if (launchCheck.blocked) {
+          setBlockedPostcodeInfo(launchCheck.blocked);
         }
+        setError(launchCheck.message);
+        setLoading(false);
+        setStep(1);
+        return;
       }
     }
 
@@ -714,6 +886,7 @@ export default function Onboarding() {
             ...(typeof resolvedLat === "number" && typeof resolvedLng === "number"
               ? { lat: resolvedLat, lng: resolvedLng }
               : {}),
+            ...(deviceLocation ? { deviceLocation } : {}),
             trades: profileTrades,
             subcategories: isPropertyOnlyBusiness ? [] : selectedSubcategories,
             businessLayer: role === "business" ? businessLayer : null,
@@ -742,10 +915,17 @@ export default function Onboarding() {
           }),
         });
 
+        const allowClientFallback = !import.meta.env.PROD;
+
         if (response.ok) {
           const resData = await response.json().catch(() => ({}));
           if (resData.fallbackToClient) {
-            console.log("[Onboarding] Server requested client-side persistence fallback.");
+            if (!allowClientFallback) {
+              const prodErr: any = new Error("Account registration service is temporarily unavailable. Please try again shortly.");
+              prodErr.isServerPolicyRejection = true;
+              throw prodErr;
+            }
+            console.log("[Onboarding] Server requested client-side persistence fallback (non-production).");
             profileSavedServerSide = false;
           } else {
             profileSavedServerSide = true;
@@ -754,26 +934,45 @@ export default function Onboarding() {
         } else {
           const errorData = await response.json().catch(() => ({}));
           if (
-            response.status === 503 ||
-            response.status === 500 ||
-            errorData.fallbackToClient ||
-            errorData.code === "FIRESTORE_ACCESS_RESTRICTED"
+            allowClientFallback &&
+            (response.status === 503 ||
+              response.status === 500 ||
+              errorData.fallbackToClient ||
+              errorData.code === "FIRESTORE_ACCESS_RESTRICTED")
           ) {
-            console.warn("[Onboarding] Server persistence restricted; proceeding with client-side Firestore submission:", errorData);
+            console.warn("[Onboarding] Server persistence restricted (non-production); proceeding with client-side Firestore submission:", errorData);
             profileSavedServerSide = false;
           } else {
-            throw new Error(errorData.error || "Failed to create user profile");
+            if (errorData.code === "POSTCODE_NOT_LAUNCHED") {
+              setBlockedPostcodeInfo({
+                postcode: (resolvedPostcode || postcode).trim().toUpperCase(),
+                portal: finalRole === "fleet_driver" ? "anyroller" : "anytrader",
+              });
+              setStep(1);
+            } else if (
+              errorData.code === "LOCATION_VERIFICATION_REQUIRED" ||
+              errorData.code === "LOCATION_MISMATCH"
+            ) {
+              setStep(1);
+            }
+            const hardErr: any = new Error(errorData.error || "Failed to create user profile");
+            hardErr.isServerPolicyRejection = true;
+            throw hardErr;
           }
         }
       } catch (reqErr: any) {
-        if (reqErr.message && reqErr.message.includes("Failed to create user profile")) {
+        if (
+          import.meta.env.PROD ||
+          reqErr?.isServerPolicyRejection ||
+          (reqErr?.message && reqErr.message.includes("Failed to create user profile"))
+        ) {
           throw reqErr;
         }
-        console.warn("[Onboarding] Server API call encountered error; falling back to direct client profile creation:", reqErr);
+        console.warn("[Onboarding] Server API call encountered error (non-production); falling back to direct client profile creation:", reqErr);
         profileSavedServerSide = false;
       }
 
-      if (!profileSavedServerSide) {
+      if (!profileSavedServerSide && !import.meta.env.PROD) {
         console.log("[Onboarding] Writing allowlisted user profile doc directly via Firebase Client SDK, uid:", user.uid);
         const normalizedRole = String(finalRole || "");
         const safeClientRole: "homeowner" | "tradesperson" | "business" | "fleet_driver" =
@@ -1222,11 +1421,75 @@ export default function Onboarding() {
                       />
                     </div>
                     {city && (
-                      <div className="mt-1.5 px-3 py-1.5 bg-green-50 rounded-lg border border-green-200/60 flex items-center gap-2">
+                      <div className="mt-1.5 px-3 py-1.5 bg-green-50 rounded-lg border border-black flex items-center gap-2">
                         <CheckCircle2 className="w-3.5 h-3.5 text-green-600 shrink-0" />
-                        <span className="text-xs text-green-800 font-bold">
+                        <span className="text-xs text-black font-bold">
                           Verified: {city}{county ? `, ${county}` : ""}
                         </span>
+                      </div>
+                    )}
+
+                    {/* Anti-Spoofing Current GPS Location Verification */}
+                    {requiresGpsCrossCheck && (
+                      <div className="mt-2 p-3 rounded-xl border border-black bg-slate-50 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <div className="text-[11px] font-black uppercase text-black flex items-center gap-1.5">
+                              <Crosshair className="w-3.5 h-3.5 text-blue-600" />
+                              Location Verification Required
+                            </div>
+                            <p className="text-[11px] text-black/75 mt-0.5">
+                              Confirm your current GPS location is within {gpsMaxDistanceMiles} miles of your postcode to prevent fake profiles.
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleCaptureDeviceLocation}
+                          disabled={capturingLocation}
+                          className="w-full py-2 px-3 rounded-lg border border-black bg-white hover:bg-blue-50 text-xs font-black text-black flex items-center justify-center gap-1.5 disabled:opacity-50"
+                        >
+                          {capturingLocation ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Crosshair className="w-3.5 h-3.5 text-blue-600" />
+                          )}
+                          {capturingLocation
+                            ? "Checking Your Location..."
+                            : deviceLocation
+                            ? "Re-Verify Current Location (GPS)"
+                            : "Verify Current Location (GPS)"}
+                        </button>
+                        {locationCaptureError && (
+                          <div className="text-[11px] font-bold text-red-700 bg-red-50 border border-black rounded-lg p-2">
+                            {locationCaptureError}
+                          </div>
+                        )}
+                        {deviceLocation && liveGpsMatchResult && (
+                          <div
+                            className={cn(
+                              "text-[11px] font-bold rounded-lg p-2 border border-black flex items-center gap-1.5 text-black",
+                              liveGpsMatchResult.verified ? "bg-emerald-50" : "bg-red-50"
+                            )}
+                          >
+                            {liveGpsMatchResult.verified ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                            ) : (
+                              <AlertCircle className="w-3.5 h-3.5 text-red-700 shrink-0" />
+                            )}
+                            <span>
+                              {liveGpsMatchResult.verified
+                                ? `GPS Confirmed (${(liveGpsMatchResult.distanceMiles ?? 0).toFixed(1)} miles from ${postcode.toUpperCase()})`
+                                : liveGpsMatchResult.message}
+                            </span>
+                          </div>
+                        )}
+                        {deviceLocation && !liveGpsMatchResult && (
+                          <div className="text-[11px] font-bold rounded-lg p-2 border border-black bg-blue-50 text-black flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+                            <span>GPS captured — will cross-check against your postcode automatically.</span>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1303,10 +1566,21 @@ export default function Onboarding() {
               </div>
 
               {error && (
-                <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold shadow-sm flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+                <div className="p-3.5 rounded-xl bg-red-50 border border-black text-black text-xs font-bold shadow-sm flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                   <span>{error}</span>
                 </div>
+              )}
+
+              {blockedPostcodeInfo && role && role !== "admin" && (
+                <LaunchWaitlistInlineCard
+                  postcode={blockedPostcodeInfo.postcode}
+                  portal={blockedPostcodeInfo.portal}
+                  role={role === "fleet_driver" ? "driver" : role}
+                  defaultEmail={user?.email || ""}
+                  defaultName={name}
+                  customMessage={blockedPostcodeInfo.customMessage}
+                />
               )}
 
               {/* Continue Button & Helper message */}
@@ -1315,6 +1589,7 @@ export default function Onboarding() {
                   type="button"
                   onClick={async () => {
                     setError(null);
+                    setBlockedPostcodeInfo(null);
                     if (role !== "admin") {
                       const emailDomain = user?.email?.split("@")[1]?.toLowerCase();
                       if (emailDomain && BLOCKED_DOMAINS.includes(emailDomain)) {
@@ -1326,33 +1601,40 @@ export default function Onboarding() {
                         setError("Please enter a valid UK mobile number (e.g., 07123 456789).");
                         return;
                       }
-                      if (platformConfig?.onboardingRestrictionsEnabled) {
-                        const allowedPostcodes = platformConfig.allowedPostcodes || [];
-                        const userClean = postcode.toUpperCase().replace(/\s/g, "");
-                        const isAllowed = allowedPostcodes.some((p: string) => {
-                          const allowed = p.toUpperCase().replace(/\s/g, "");
-                          if (/^[A-Z]+$/.test(allowed)) return userClean.startsWith(allowed);
-                          const userOutward = userClean.length > 3 ? userClean.slice(0, -3) : userClean;
-                          return userOutward === allowed || userClean === allowed;
-                        });
-                        if (!isAllowed) {
-                          setError("Sorry, we are not currently accepting registrations in your area. Please check back later.");
-                          return;
-                        }
-                      }
-                      if (postcode && (!city || lat === null || lng === null)) {
+
+                      let checkLat = lat;
+                      let checkLng = lng;
+                      let checkPostcode = postcode;
+                      if (postcode && (!city || checkLat === null || checkLng === null)) {
                         try {
                           const geo = await lookupPostcode(postcode);
                           if (geo) {
                             setCity(geo.city);
                             setCounty(geo.county);
                             setPostcode(geo.postcode);
-                            setLat(typeof geo.latitude === "number" && Number.isFinite(geo.latitude) ? geo.latitude : null);
-                            setLng(typeof geo.longitude === "number" && Number.isFinite(geo.longitude) ? geo.longitude : null);
+                            checkPostcode = geo.postcode;
+                            checkLat = typeof geo.latitude === "number" && Number.isFinite(geo.latitude) ? geo.latitude : null;
+                            checkLng = typeof geo.longitude === "number" && Number.isFinite(geo.longitude) ? geo.longitude : null;
+                            setLat(checkLat);
+                            setLng(checkLng);
                           }
                         } catch {
                           // Best-effort geocode before advancing
                         }
+                      }
+
+                      const launchCheck = evaluateOnboardingPostcodePolicy(
+                        checkPostcode,
+                        checkLat,
+                        checkLng,
+                        deviceLocation
+                      );
+                      if (launchCheck.ok === false) {
+                        if (launchCheck.blocked) {
+                          setBlockedPostcodeInfo(launchCheck.blocked);
+                        }
+                        setError(launchCheck.message);
+                        return;
                       }
                     }
 

@@ -29,6 +29,8 @@ import { HomeownerIdentityCard } from "./profile/HomeownerIdentityCard";
 import { SafetyEmergencyCard } from "./profile/SafetyEmergencyCard";
 import { SupportTicketPanel } from "./profile/SupportTicketPanel";
 import { AiDataConsentCard } from "./profile/AiDataConsentCard";
+import { PostcodeRelocationModal } from "./profile/PostcodeRelocationModal";
+import { resolveLaunchPostcodePolicy } from "@/src/lib/launchPostcodePolicy";
 import { getApiUrl } from "@/src/lib/apiUrl";
 import { useDialogA11y } from "@/src/lib/useDialogA11y";
 import {
@@ -1557,6 +1559,13 @@ export default function Profile() {
     }
   }, [user?.uid]);
 
+  const [showRelocationModal, setShowRelocationModal] = useState(false);
+  const isPostcodeEditLocked =
+    resolveLaunchPostcodePolicy(platformConfig).enabled &&
+    profile?.role !== "admin" &&
+    !(profile as any)?.isAdmin &&
+    Boolean(profile?.postcode);
+
   useEffect(() => {
     const unsubConfig = onSnapshot(doc(db, "platform_config", "global"), (doc) => {
       if (doc.exists()) {
@@ -2045,18 +2054,22 @@ export default function Profile() {
 
     setIsSaving(true);
     try {
-      let resolvedPostcode = String(editData.postcode || "").trim().toUpperCase();
+      let resolvedPostcode = isPostcodeEditLocked
+        ? String(profile?.postcode || "").trim().toUpperCase()
+        : String(editData.postcode || "").trim().toUpperCase();
       let resolvedCity = String(editData.city || "").trim();
       let resolvedCounty = String(editData.county || "").trim();
       let resolvedLat = typeof editData.lat === "number" && Number.isFinite(editData.lat) ? editData.lat : null;
       let resolvedLng = typeof editData.lng === "number" && Number.isFinite(editData.lng) ? editData.lng : null;
 
-      const postcodeChanged = resolvedPostcode.replace(/\s+/g, "") !== String(profile?.postcode || "").trim().toUpperCase().replace(/\s+/g, "");
+      const postcodeChanged = !isPostcodeEditLocked && resolvedPostcode.replace(/\s+/g, "") !== String(profile?.postcode || "").trim().toUpperCase().replace(/\s+/g, "");
       if (resolvedPostcode && (postcodeChanged || resolvedLat === null || resolvedLng === null || !resolvedCity)) {
         try {
           const geo = await lookupPostcode(resolvedPostcode);
           if (geo) {
-            resolvedPostcode = geo.postcode || resolvedPostcode;
+            if (!isPostcodeEditLocked) {
+              resolvedPostcode = geo.postcode || resolvedPostcode;
+            }
             resolvedCity = geo.city || resolvedCity;
             resolvedCounty = geo.county || resolvedCounty;
             if (typeof geo.latitude === "number" && Number.isFinite(geo.latitude)) resolvedLat = geo.latitude;
@@ -2073,8 +2086,12 @@ export default function Profile() {
         displayName: String(editData.name || "").trim(),
         phone: phoneCheck.normalized,
         phoneNumber: phoneCheck.normalized,
-        postcode: resolvedPostcode,
-        ...(outwardArea ? { postcodeArea: outwardArea } : {}),
+        ...(!isPostcodeEditLocked
+          ? {
+              postcode: resolvedPostcode,
+              ...(outwardArea ? { postcodeArea: outwardArea } : {}),
+            }
+          : {}),
         city: resolvedCity,
         county: resolvedCounty,
         ...(resolvedLat !== null && resolvedLng !== null ? { lat: resolvedLat, lng: resolvedLng } : {}),
@@ -5454,13 +5471,27 @@ export default function Profile() {
                   )}
                 </div>
                 <div>
-                  <label className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1 block">Postcode</label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="text-xs font-bold text-slate-400 uppercase tracking-wider block">Postcode</label>
+                    {isPostcodeEditLocked && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-black text-[10px] font-black text-black uppercase">
+                        <Lock className="w-3 h-3" />
+                        Locked During Regional Launch
+                      </span>
+                    )}
+                  </div>
                   <input 
                     type="text"
-                    className="w-full p-3 rounded-xl border border-black focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all uppercase"
-                    value={editData.postcode}
-                    onChange={(e) => setEditData({ ...editData, postcode: e.target.value, lat: null, lng: null })}
+                    readOnly={isPostcodeEditLocked}
+                    disabled={isPostcodeEditLocked}
+                    className={`w-full p-3 rounded-xl border border-black focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 outline-none transition-all uppercase ${isPostcodeEditLocked ? "bg-slate-100 text-black/70 cursor-not-allowed font-mono font-bold" : ""}`}
+                    value={isPostcodeEditLocked ? (profile?.postcode || editData.postcode) : editData.postcode}
+                    onChange={(e) => {
+                      if (isPostcodeEditLocked) return;
+                      setEditData({ ...editData, postcode: e.target.value, lat: null, lng: null });
+                    }}
                     onBlur={async (e) => {
+                      if (isPostcodeEditLocked) return;
                       const val = e.target.value;
                       if (!val) return;
                       try {
@@ -5480,6 +5511,20 @@ export default function Profile() {
                       }
                     }}
                   />
+                  {isPostcodeEditLocked && (
+                    <div className="mt-2 p-3 rounded-xl border border-black bg-blue-50 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <p className="text-[11px] font-medium text-black leading-snug">
+                        Relocated to another open launch area? Submit a postcode change request with proof of your new address for Admin review.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setShowRelocationModal(true)}
+                        className="px-3 py-1.5 rounded-lg border border-black bg-black text-white text-xs font-black hover:bg-slate-800 shrink-0"
+                      >
+                        Request Postcode Change
+                      </button>
+                    </div>
+                  )}
                 </div>
                 {editData.city && (
                   <div className="mt-2 px-3 py-1.5 bg-slate-50 rounded-lg border border-black flex items-center gap-2">
@@ -6668,6 +6713,15 @@ export default function Profile() {
             </div>
           </div>
         </div>
+      )}
+      {user && (
+        <PostcodeRelocationModal
+          open={showRelocationModal}
+          onClose={() => setShowRelocationModal(false)}
+          userId={user.uid}
+          currentPostcode={profile?.postcode || ""}
+          platformConfig={platformConfig}
+        />
       )}
     </div>
   );

@@ -27,6 +27,12 @@ import {
 } from "../lib/unifiedJobMatching.ts";
 import { isOpenJobStatus } from "../lib/marketplaceContracts.ts";
 import { getCategoryMetadata } from "../lib/fuzzyMatch.ts";
+import { resolveEmergencyRequiresPaidUpgrade } from "../lib/emergencyAllowance.ts";
+import {
+  resolveEmergencyBoostExtraRadiusMiles,
+  resolveEmergencyBoostMaxRecipients,
+} from "../lib/paidAddonPricing.ts";
+import { evaluateInstantMatchCandidate } from "./instantMatchEligibility.ts";
 
 export interface LeadCandidateRecord {
   id: string;
@@ -49,6 +55,7 @@ export interface LeadJobCriteria {
   lat?: number | null;
   lng?: number | null;
   isEmergency?: boolean;
+  isPaidBoost?: boolean;
   urgency?: string;
   exclusiveUntil?: any;
   exclusiveGatingEnabled?: boolean;
@@ -262,19 +269,24 @@ export function evaluateLeadRecipient(
   const exclusiveUntilMs = inExclusiveWindow ? parseTimestampToMs(job.exclusiveUntil) : null;
   const delayedVisibleAtMs = inExclusiveWindow && !isExclusivePriority ? exclusiveUntilMs : null;
 
-  // Quiet Hours & Emergency opt-in gating
+  // Quiet Hours & Emergency toggle gating
+  // Explicit Emergency OFF (`isAvailableForEmergency === false`) mutes BOTH Push and SMS (day & night),
+  // while keeping emergency jobs visible silently in the trader's Job Feed.
+  // Instant Match opt-in does NOT override an explicitly OFF Emergency toggle on Emergency broadcasts.
   const nowDate = new Date(nowMs);
   const inQuietHours = isTraderInQuietHours(trader, nowDate);
   const isEmergency = Boolean(job.isEmergency || String(job.urgency || "").toLowerCase() === "emergency");
-  const traderEmergencyOptIn =
-    trader.isAvailableForEmergency === true || trader.isAvailableForInstantMatch === true;
   const traderEmergencyExplicitOff = trader.isAvailableForEmergency === false;
+  const traderEmergencyOptIn = trader.isAvailableForEmergency === true;
 
-  // Immediate push allowed unless delayed by exclusive window or muted by quiet hours (emergency opt-in bypasses quiet hours)
+  // Immediate push allowed unless muted by Emergency OFF, delayed by exclusive window, or muted by quiet hours
   const allowImmediatePush =
-    delayedVisibleAtMs === null && (!inQuietHours || (isEmergency && traderEmergencyOptIn));
+    delayedVisibleAtMs === null &&
+    !(isEmergency && traderEmergencyExplicitOff) &&
+    (!inQuietHours || (isEmergency && traderEmergencyOptIn));
 
-  // Emergency SMS only sent if job is emergency, trader has phone, did NOT opt out of emergency, and not delayed by exclusive window
+  // Emergency SMS only sent if job is emergency, trader did NOT switch Emergency OFF, not delayed by exclusive window,
+  // and either outside Quiet Hours or explicitly opted into Emergency alerts
   const allowEmergencySms =
     isEmergency &&
     delayedVisibleAtMs === null &&
@@ -350,15 +362,19 @@ export function filterEligibleLeadRecipients<T extends LeadCandidateRecord>(
   }
 
   // Deterministic ranking:
-  // 1. Immediate Wave (non-delayed / Priority Exclusive) before delayed Wave 2
-  // 2. Higher unified score first (includes proximity, rating, video, velocity & fairness rotation)
-  // 3. Closer distance tiebreaker
-  // 4. Deterministic UID tiebreaker
+  // 1. Immediate Wave (non-delayed) before delayed Wave 2
+  // 2. For FREE jobs: Priority Offers subscribers rank first.
+  //    For PAID Emergency Boost jobs (`job.isPaidBoost === true`): pure merit/proximity/readiness ranking
+  //    so Priority Offers subscribers never crowd out closer, higher-merit local emergency pros.
+  // 3. Higher unified score first (includes proximity, rating, video, velocity & fairness rotation)
+  // 4. Closer distance tiebreaker
+  // 5. Deterministic UID tiebreaker
+  const meritOnlyPaidBoost = Boolean(job.isPaidBoost);
   scored.sort((a, b) => {
     const aDelayed = a.delayedVisibleAtMs !== null ? 1 : 0;
     const bDelayed = b.delayedVisibleAtMs !== null ? 1 : 0;
     if (aDelayed !== bDelayed) return aDelayed - bDelayed;
-    if (a.isExclusivePriority !== b.isExclusivePriority) {
+    if (!meritOnlyPaidBoost && a.isExclusivePriority !== b.isExclusivePriority) {
       return a.isExclusivePriority ? -1 : 1;
     }
     if (b.score !== a.score) return b.score - a.score;
@@ -455,6 +471,8 @@ export interface DistributeJobLeadsOptions {
   wave?: 1 | 2;
   extraRadiusMiles?: number;
   forceRedistribute?: boolean;
+  isPaidBoost?: boolean;
+  onSmsEnqueued?: () => Promise<any>;
   dispatchFcmPush?: (payload: {
     recipientId: string;
     title: string;
@@ -487,6 +505,8 @@ export async function distributeJobLeadsAuthoritative(
     wave = 1,
     extraRadiusMiles = 0,
     forceRedistribute = false,
+    isPaidBoost: isPaidBoostOpt = false,
+    onSmsEnqueued,
     dispatchFcmPush,
   } = options;
 
@@ -524,6 +544,7 @@ export async function distributeJobLeadsAuthoritative(
   const postcode = extractJobPostcode(jobData) || String(jobData.postcode || "").trim();
   const urgency = String(jobData.urgency || "standard").toLowerCase();
   const isEmergency = urgency === "emergency" || jobData.isEmergency === true;
+  const isPaidBoost = Boolean(isPaidBoostOpt || jobData.isBoosted === true || jobData.isEmergencyBoost === true);
   const previouslyNotified: string[] = Array.isArray(jobData.notifiedTraderIds)
     ? jobData.notifiedTraderIds.map(String)
     : [];
@@ -546,7 +567,7 @@ export async function distributeJobLeadsAuthoritative(
   }> = [];
 
   if (targetDirectTraderId) {
-    if (wave === 2 || previouslyNotified.includes(targetDirectTraderId)) {
+    if (wave === 2 || (!forceRedistribute && previouslyNotified.includes(targetDirectTraderId))) {
       return { notifiedCount: 0, skippedAlreadyDistributed: true, recipientIds: [], wave };
     }
     const targetSnap = await db.collection("users").doc(targetDirectTraderId).get();
@@ -562,6 +583,8 @@ export async function distributeJobLeadsAuthoritative(
         ["suspended", "frozen", "banned", "deleted", "disabled"].includes(targetStatus);
       if (!isTargetInactive) {
         const inQuietHours = isTraderInQuietHours(targetData);
+        const targetEmergencyOff = isEmergency && targetData.isAvailableForEmergency === false;
+        const targetEmergencyOptIn = targetData.isAvailableForEmergency === true;
         eligibleRecipients = [
           {
             id: targetSnap.id,
@@ -571,8 +594,8 @@ export async function distributeJobLeadsAuthoritative(
             isExclusivePriority: true,
             delayedVisibleAtMs: null,
             inQuietHours,
-            allowImmediatePush: !inQuietHours || isEmergency,
-            allowEmergencySms: isEmergency && targetData.isAvailableForEmergency !== false,
+            allowImmediatePush: !targetEmergencyOff && (!inQuietHours || (isEmergency && targetEmergencyOptIn)),
+            allowEmergencySms: isEmergency && !targetEmergencyOff && (!inQuietHours || targetEmergencyOptIn),
           },
         ];
       }
@@ -599,7 +622,11 @@ export async function distributeJobLeadsAuthoritative(
       // Fail open to default Priority Offers window behavior if config read is unavailable in unit tests
     }
 
-    const candidateDocs = await fetchIndexedLeadCandidates(db, category, 300);
+    const rawCandidateDocs = await fetchIndexedLeadCandidates(db, category, 300);
+    // Traders who explicitly switched Emergency OFF must not receive Push/SMS/bell alerts or consume paid Emergency Boost slots (job stays silently visible in JobFeed via public_job_cards)
+    const candidateDocs = isEmergency
+      ? rawCandidateDocs.filter((c) => c.data?.isAvailableForEmergency !== false)
+      : rawCandidateDocs;
     const jobLat = Number(jobData.lat ?? jobData.latitude ?? jobData.coordinates?.lat ?? jobData.location?.lat);
     const jobLng = Number(jobData.lng ?? jobData.longitude ?? jobData.coordinates?.lng ?? jobData.location?.lng);
 
@@ -620,6 +647,7 @@ export async function distributeJobLeadsAuthoritative(
         lat: Number.isFinite(jobLat) ? jobLat : null,
         lng: Number.isFinite(jobLng) ? jobLng : null,
         isEmergency,
+        isPaidBoost,
         urgency,
         exclusiveUntil: jobData.exclusiveUntil,
         exclusiveGatingEnabled,
@@ -628,7 +656,7 @@ export async function distributeJobLeadsAuthoritative(
           ? jobData.requiredCertifications
           : undefined,
         extraRadiusMiles,
-        excludeTraderIds: previouslyNotified,
+        excludeTraderIds: forceRedistribute ? [] : previouslyNotified,
         fairnessConfig,
       },
       maxRecipients
@@ -636,6 +664,7 @@ export async function distributeJobLeadsAuthoritative(
   }
 
   let notifiedCount = 0;
+  let enqueuedSmsCount = 0;
   const recipientIds: string[] = [];
   const pushTargets: Array<{ id: string; isExclusive: boolean; distanceMiles?: number | null }> = [];
   const deferredPushTraderIds: string[] = [];
@@ -660,6 +689,8 @@ export async function distributeJobLeadsAuthoritative(
       type: targetDirectTraderId ? "direct_job_request" : wave === 2 ? "expanded_job_lead" : "new_job_lead",
       title: targetDirectTraderId
         ? `Direct Quote Request: ${category}`
+        : isEmergency && isPaidBoost
+        ? `PRIORITY BOOSTED Emergency ${category} Lead in ${postcode || "your area"}${distanceLabel}`
         : isEmergency
         ? `Emergency ${category} Lead in ${postcode || "your area"}${distanceLabel}`
         : wave === 2
@@ -667,6 +698,8 @@ export async function distributeJobLeadsAuthoritative(
         : `New ${category} Lead in ${postcode || "your area"}${distanceLabel}`,
       message: targetDirectTraderId
         ? `A customer sent you a direct 1-to-1 quote request for "${jobData.title || category}".`
+        : isEmergency && isPaidBoost
+        ? `BOOSTED PRIORITY: Customer boosted this emergency ${category} job for immediate response.`
         : isEmergency
         ? `URGENT: Emergency ${category} job needs a fast response.`
         : `Matched to your ${category} profile${recipient.score ? ` (${recipient.score}% match)` : ""}.`,
@@ -674,6 +707,7 @@ export async function distributeJobLeadsAuthoritative(
       matchScore: recipient.score ?? null,
       distanceMiles: recipient.distanceMiles ?? null,
       isExclusivePriority: Boolean(recipient.isExclusivePriority),
+      isPaidBoost,
       leadWave: wave,
       link: `/job/${jobId}`,
       actionPath: `/job/${jobId}`,
@@ -691,13 +725,20 @@ export async function distributeJobLeadsAuthoritative(
         to: trader.phone,
         toUserId: recipient.id,
         jobId,
-        body: `EMERGENCY ALERT: New ${category} job near you in ${postcode || "your area"}${distanceLabel}. Open AnyTrader to quote.`,
+        body: isPaidBoost
+          ? `PRIORITY BOOSTED EMERGENCY: New ${category} job near you in ${postcode || "your area"}${distanceLabel}. Open AnyTrader to quote now.`
+          : `EMERGENCY ALERT: New ${category} job near you in ${postcode || "your area"}${distanceLabel}. Open AnyTrader to quote.`,
         status: "pending",
+        isEmergency: true,
+        isPaidBoost,
+        priority: "emergency",
+        eventType: isPaidBoost ? "emergency_boost_lead" : "emergency_lead",
         createdAt: admin.firestore.FieldValue?.serverTimestamp
           ? admin.firestore.FieldValue.serverTimestamp()
           : nowIso,
         requestedBy: effectiveCallerUid,
       });
+      enqueuedSmsCount++;
     }
 
     if (recipient.allowImmediatePush) {
@@ -736,25 +777,34 @@ export async function distributeJobLeadsAuthoritative(
   if (notifiedCount > 0) {
     await batch.commit();
 
+    // Immediately flush SMS queue for emergency / paid boost leads so alerts deliver in seconds (cron stays as retry fallback)
+    if (enqueuedSmsCount > 0 && onSmsEnqueued) {
+      await Promise.resolve(onSmsEnqueued()).catch(() => {});
+    }
+
     if (dispatchFcmPush && pushTargets.length > 0) {
       await Promise.allSettled(
         pushTargets.slice(0, maxRecipients).map((target) =>
           dispatchFcmPush({
             recipientId: target.id,
-            title: isEmergency
-              ? `Emergency ${category} Job Nearby`
-              : target.isExclusive
-              ? `Priority ${category} Job Match`
-              : `New ${category} Job Match`,
+            title:
+              isEmergency && isPaidBoost
+                ? `PRIORITY BOOSTED Emergency ${category} Job Nearby`
+                : isEmergency
+                ? `Emergency ${category} Job Nearby`
+                : target.isExclusive
+                ? `Priority ${category} Job Match`
+                : `New ${category} Job Match`,
             body: `A new ${category} job in ${postcode || "your area"}${
               typeof target.distanceMiles === "number" ? ` (~${target.distanceMiles.toFixed(1)} mi)` : ""
             } is ready for quotes.`,
             channelId: isEmergency ? "emergency_leads" : "job_leads",
-            eventType: isEmergency ? "emergency_lead" : "job_lead",
+            eventType: isEmergency && isPaidBoost ? "emergency_boost_lead" : isEmergency ? "emergency_lead" : "job_lead",
             data: {
               jobId,
               category: String(category),
-              type: isEmergency ? "emergency_lead" : "job_lead",
+              type: isEmergency && isPaidBoost ? "emergency_boost_lead" : isEmergency ? "emergency_lead" : "job_lead",
+              isPaidBoost: isPaidBoost ? "true" : "false",
               wave: String(wave),
             },
           })
@@ -950,3 +1000,265 @@ export async function expandLowQuoteJobsWave2(options: {
 
   return { jobsScanned, jobsExpanded, totalTradersNotified };
 }
+
+/**
+ * 15-Minute No-Match Emergency Upgrade Offer Worker:
+ * Scans open, unboosted emergency jobs that are >= 15 minutes old (and <= 24 hours old)
+ * with no accepted trader and haven't yet received the 15-minute boost nudge.
+ * Sends one in-app notification + optional FCM push offering Emergency Boost (£5) or Instant Match (£2.99)
+ * and notes that upgrading restores their free monthly emergency slot.
+ */
+export async function notifyFifteenMinEmergencyUpgradeOffers(options: {
+  db: any;
+  nowMs?: number;
+  minAgeMinutes?: number;
+  maxJobsPerRun?: number;
+  dispatchFcmPush?: DistributeJobLeadsOptions["dispatchFcmPush"];
+}): Promise<{ jobsScanned: number; jobsNotified: number }> {
+  const {
+    db,
+    nowMs = Date.now(),
+    minAgeMinutes = 15,
+    maxJobsPerRun = 25,
+    dispatchFcmPush,
+  } = options;
+  if (!db) return { jobsScanned: 0, jobsNotified: 0 };
+
+  // In paid-only emergency broadcast mode (default), broadcast emergencies are already paid at posting time,
+  // so suppress the legacy 15-minute free-emergency upgrade nudge worker cleanly.
+  try {
+    const cfgSnap = await db.collection("platform_config").doc("global").get();
+    const cfgData =
+      cfgSnap && (typeof cfgSnap.exists === "function" ? cfgSnap.exists() : Boolean(cfgSnap.exists))
+        ? (typeof cfgSnap.data === "function" ? cfgSnap.data() : cfgSnap.data) || null
+        : null;
+    if (resolveEmergencyRequiresPaidUpgrade(cfgData)) {
+      return { jobsScanned: 0, jobsNotified: 0 };
+    }
+  } catch {
+    // Default paid-only policy if config read fails
+    return { jobsScanned: 0, jobsNotified: 0 };
+  }
+
+  let openSnap: any;
+  try {
+    openSnap = await db
+      .collection("jobs")
+      .where("status", "in", ["open", "posted", "quoted", "quoting"])
+      .limit(100)
+      .get();
+  } catch {
+    return { jobsScanned: 0, jobsNotified: 0 };
+  }
+
+  let jobsScanned = 0;
+  let jobsNotified = 0;
+  const nowIso = new Date(nowMs).toISOString();
+  const minAgeMs = Math.max(1, minAgeMinutes) * 60 * 1000;
+  const maxAgeMs = 24 * 60 * 60 * 1000;
+
+  for (const docSnap of openSnap.docs || []) {
+    if (jobsNotified >= maxJobsPerRun) break;
+    jobsScanned++;
+    const job = docSnap.data() || {};
+
+    if (!isOpenJobStatus(job.status)) continue;
+    if (job.clientDeleted === true) continue;
+    const isEmergency = job.isEmergency === true || String(job.urgency || "").toLowerCase() === "emergency";
+    if (!isEmergency) continue;
+    if (job.isBoosted === true || job.isEmergencyBoost === true || job.instantMatchId) continue;
+    if (job.acceptedTradespersonId || job.acceptedTraderId || job.assignedTraderId) continue;
+    if (job.fifteenMinUpgradeNotifiedAt) continue;
+
+    const createdMs = parseTimestampToMs(job.createdAt || job.postedDate);
+    if (createdMs === null) continue;
+    const ageMs = nowMs - createdMs;
+    if (ageMs < minAgeMs || ageMs > maxAgeMs) continue;
+
+    const ownerId = String(job.homeownerId || job.userId || job.ownerId || job.customerId || "").trim();
+    if (!ownerId) continue;
+
+    const category = String(job.category || "Emergency").trim();
+    const title = "No match yet? Boost your emergency job";
+    const message = `Your emergency ${category} job has been live for ${minAgeMinutes}+ mins without an accepted pro. Upgrade with Emergency Boost or Instant Match to speed up responses.`;
+
+    const notifRef = db.collection("notifications").doc();
+    await notifRef.set({
+      userId: ownerId,
+      senderId: "system",
+      type: "emergency_upgrade_offer",
+      title,
+      message,
+      jobId: docSnap.id,
+      link: `/job/${docSnap.id}?upgrade=15m`,
+      actionPath: `/job/${docSnap.id}?upgrade=15m`,
+      read: false,
+      isRead: false,
+      createdAt: admin.firestore.FieldValue?.serverTimestamp
+        ? admin.firestore.FieldValue.serverTimestamp()
+        : nowIso,
+    });
+
+    await db
+      .collection("jobs")
+      .doc(docSnap.id)
+      .set({ fifteenMinUpgradeNotifiedAt: nowIso }, { merge: true })
+      .catch(() => {});
+
+    if (dispatchFcmPush) {
+      await dispatchFcmPush({
+        recipientId: ownerId,
+        title,
+        body: message,
+        channelId: "emergency_leads",
+        eventType: "emergency_upgrade_offer",
+        data: {
+          jobId: docSnap.id,
+          type: "emergency_upgrade_offer",
+          link: `/job/${docSnap.id}?upgrade=15m`,
+        },
+      }).catch(() => {});
+    }
+
+    jobsNotified++;
+  }
+
+  return { jobsScanned, jobsNotified };
+}
+
+export interface EmergencyLocalSupplySummary {
+  eligibleBoostProsCount: number;
+  eligibleInstantMatchProsCount: number;
+  canBookEmergencyBoost: boolean;
+  canBookInstantMatch: boolean;
+  boostExtraRadiusMiles: number;
+}
+
+/**
+ * Privacy-safe pre-checkout local supply check for Premium Emergency Posting.
+ * Evaluates live local eligibility using the EXACT same matching, radius, certification,
+ * and Emergency toggle rules used by Emergency Boost and Instant Match dispatch — returning
+ * ONLY aggregate counts & availability booleans (zero trader IDs, names, coordinates, or PII).
+ */
+export async function countEligibleEmergencyLocalPros(options: {
+  db: any;
+  callerUid: string;
+  category: string;
+  subCategory?: string;
+  title?: string;
+  description?: string;
+  postcode: string;
+  lat?: number | null;
+  lng?: number | null;
+  nowMs?: number;
+}): Promise<EmergencyLocalSupplySummary> {
+  const {
+    db,
+    callerUid,
+    category,
+    subCategory,
+    title,
+    description,
+    postcode,
+    lat = null,
+    lng = null,
+    nowMs = Date.now(),
+  } = options;
+
+  if (!db || !String(category || "").trim() || !String(postcode || "").trim()) {
+    return {
+      eligibleBoostProsCount: 0,
+      eligibleInstantMatchProsCount: 0,
+      canBookEmergencyBoost: false,
+      canBookInstantMatch: false,
+      boostExtraRadiusMiles: 10,
+    };
+  }
+
+  let globalCfg: Record<string, any> | null = null;
+  try {
+    const cfgSnap = await db.collection("platform_config").doc("global").get();
+    if (cfgSnap && (typeof cfgSnap.exists === "function" ? cfgSnap.exists() : Boolean(cfgSnap.exists))) {
+      globalCfg = (typeof cfgSnap.data === "function" ? cfgSnap.data() : cfgSnap.data) || null;
+    }
+  } catch {
+    globalCfg = null;
+  }
+
+  const boostExtraRadiusMiles = resolveEmergencyBoostExtraRadiusMiles(globalCfg);
+  const maxBoostRecipients = resolveEmergencyBoostMaxRecipients(globalCfg);
+  const candidateDocs = await fetchIndexedLeadCandidates(db, category, 300);
+
+  // 1. Emergency Boost local alertable supply (excludes traders who explicitly switched Emergency OFF)
+  const boostMatches = filterEligibleLeadRecipients(
+    candidateDocs,
+    {
+      jobId: "supply_precheck",
+      ownerId: callerUid,
+      callerUid,
+      category,
+      subCategory,
+      title,
+      description,
+      postcode,
+      lat,
+      lng,
+      isEmergency: true,
+      isPaidBoost: true,
+      urgency: "emergency",
+      exclusiveGatingEnabled: false,
+      extraRadiusMiles: boostExtraRadiusMiles,
+      nowMs,
+    },
+    maxBoostRecipients
+  ).filter((r) => r.allowImmediatePush || r.allowEmergencySms);
+
+  // 2. Instant Match opted-in local specialist supply
+  const imConfig = {
+    imRequireOptIn: globalCfg?.imRequireOptIn !== false,
+    imRequireEmergencyToggle: globalCfg?.imRequireEmergencyToggle === true,
+    imRequireVerified: globalCfg?.imRequireVerified !== false,
+    imRequireCategoryMatch: globalCfg?.imRequireCategoryMatch !== false,
+    imRequireTagMatch: globalCfg?.imRequireTagMatch === true,
+  };
+  const jobText = `${title || ""} ${description || ""}`.toLowerCase();
+  let eligibleInstantMatchProsCount = 0;
+
+  for (const candidate of candidateDocs) {
+    if (candidate.data?.isAvailableForEmergency === false) {
+      continue;
+    }
+    const res = evaluateInstantMatchCandidate(
+      candidate.id,
+      candidate.data,
+      null,
+      imConfig,
+      {
+        jobCategory: category,
+        jobSubCategory: subCategory || null,
+        jobText,
+        jobPostcode: postcode,
+        jobLat: lat,
+        jobLng: lng,
+        homeownerId: callerUid,
+        triedTraderIds: [],
+      },
+      { requirePublicProjection: false }
+    );
+    if (res.eligible) {
+      eligibleInstantMatchProsCount++;
+    }
+  }
+
+  const eligibleBoostProsCount = boostMatches.length;
+
+  return {
+    eligibleBoostProsCount,
+    eligibleInstantMatchProsCount,
+    canBookEmergencyBoost: eligibleBoostProsCount > 0,
+    canBookInstantMatch: eligibleInstantMatchProsCount > 0,
+    boostExtraRadiusMiles,
+  };
+}
+
+

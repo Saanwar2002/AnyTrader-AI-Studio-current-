@@ -40,6 +40,7 @@ import { SiteVisitAdminAnalyticsCard } from "./SiteVisitAdminAnalyticsCard";
 import { AdminSupplyNetworkTab } from "./admin/AdminSupplyNetworkTab";
 import { AdminQuickFillPillsCard } from "./admin/AdminQuickFillPillsCard";
 import { AdminEntityTreeModal, type AdminTreeTarget } from "./admin/AdminEntityTreeModal";
+import { RegionalLaunchControlsPanel } from "./admin/RegionalLaunchControlsPanel";
 import { extractCanonicalPortfolioMedia } from "@/src/lib/profileOfferingsAndBadges";
 import { startAdminThresholdBreachListener, ActiveBreachAlert } from "../services/adminAlertThresholdService";
 import {  
@@ -576,15 +577,17 @@ export default function AnyTraderAdmin() {
             },
             emergencyBoost: {
               enabled: true,
-              price: 5.00,
+              price: 4.99,
               durationHours: 4,
-              description: "Top-of-feed emergency red banner & instant SMS alert"
+              maxRecipients: 40,
+              extraRadiusMiles: 10,
+              description: "Top-of-feed 4-hour emergency pin, expanded local radius & immediate SMS + push alerts"
             },
             instantMatch: {
               enabled: true,
-              price: 2.99,
+              price: 9.99,
               slaMinutes: 15,
-              description: "Guaranteed priority matchmaking algorithm for local traders"
+              description: "Live 60s sequential 1-to-1 SMS & push dispatch to available emergency pros with automatic refund & fallback"
             },
             milestoneEscrow: {
               enabled: true,
@@ -872,8 +875,8 @@ export default function AnyTraderAdmin() {
       const paidAddons = updatedConfig.paidAddons || {
         exclusiveLeads: { enabled: true, price: 29.00, earlyAccessMinutes: 30, description: "Exclusive leads add-on with 30-min priority notifications" },
         verifiedVideoPro: { enabled: true, monthlyPrice: 15.00, annualPrice: 144.00, matchScoreBonus: 35, description: "Verified Video Pro credential badge, priority quotes & +35 match score points" },
-        emergencyBoost: { enabled: true, price: 5.00, durationHours: 4, description: "Top-of-feed emergency red banner & instant SMS alert" },
-        instantMatch: { enabled: true, price: 2.99, slaMinutes: 15, description: "Guaranteed priority matchmaking algorithm for local traders" },
+        emergencyBoost: { enabled: true, price: 4.99, durationHours: 4, maxRecipients: 40, extraRadiusMiles: 10, description: "Top-of-feed 4-hour emergency pin, expanded local radius & immediate SMS + push alerts" },
+        instantMatch: { enabled: true, price: 9.99, slaMinutes: 15, description: "Live 60s sequential 1-to-1 SMS & push dispatch to available emergency pros with automatic refund & fallback" },
         milestoneEscrow: { enabled: true, homeownerMediationStake: 25.00, traderMediationStake: 25.00, description: "Stripe Connect milestone stage payments & dispute mediation staking" },
         appointments: { enabled: true, price: 9.99, description: "Real-time customer appointment booking & calendar slots" },
         siteVisit: { enabled: true, trialDays: 28, trialInvoiceCap: 10, trialSeatLimit: 3, soloPriceGbp: 19.00, proPriceGbp: 39.00, teamPriceGbp: 79.00, soloOverageGbp: 0.75, proOverageGbp: 0.50, teamOverageGbp: 0.40, goldDiscountPct: 25, platinumSoloIncluded: true, platinumDiscountPct: 40 }
@@ -994,8 +997,8 @@ export default function AnyTraderAdmin() {
       const paidAddons = tempConfig.paidAddons || {
         exclusiveLeads: { enabled: true, price: 29.00, earlyAccessMinutes: 30, description: "Exclusive leads add-on with 30-min priority notifications" },
         verifiedVideoPro: { enabled: true, monthlyPrice: 15.00, annualPrice: 144.00, matchScoreBonus: 35, description: "Verified Video Pro credential badge, priority quotes & +35 match score points" },
-        emergencyBoost: { enabled: true, price: 5.00, durationHours: 4, description: "Top-of-feed emergency red banner & instant SMS alert" },
-        instantMatch: { enabled: true, price: 2.99, slaMinutes: 15, description: "Guaranteed priority matchmaking algorithm for local traders" },
+        emergencyBoost: { enabled: true, price: 4.99, durationHours: 4, maxRecipients: 40, extraRadiusMiles: 10, description: "Top-of-feed 4-hour emergency pin, expanded local radius & immediate SMS + push alerts" },
+        instantMatch: { enabled: true, price: 9.99, slaMinutes: 15, description: "Live 60s sequential 1-to-1 SMS & push dispatch to available emergency pros with automatic refund & fallback" },
         milestoneEscrow: { enabled: true, homeownerMediationStake: 25.00, traderMediationStake: 25.00, description: "Stripe Connect milestone stage payments & dispute mediation staking" },
         appointments: { enabled: true, price: 9.99, description: "Real-time customer appointment booking & calendar slots" },
         siteVisit: { enabled: true, trialDays: 28, trialInvoiceCap: 10, trialSeatLimit: 3, soloPriceGbp: 19.00, proPriceGbp: 39.00, teamPriceGbp: 79.00, soloOverageGbp: 0.75, proOverageGbp: 0.50, teamOverageGbp: 0.40, goldDiscountPct: 25, platinumSoloIncluded: true, platinumDiscountPct: 40 }
@@ -2317,15 +2320,17 @@ export default function AnyTraderAdmin() {
         },
         emergencyBoost: {
           enabled: true,
-          price: 5.00,
+          price: 4.99,
           durationHours: 4,
-          description: "Top-of-feed emergency red banner & instant SMS alert"
+          maxRecipients: 40,
+          extraRadiusMiles: 10,
+          description: "Top-of-feed 4-hour emergency pin, expanded local radius & immediate SMS + push alerts"
         },
         instantMatch: {
           enabled: true,
-          price: 2.99,
+          price: 9.99,
           slaMinutes: 15,
-          description: "Guaranteed priority matchmaking algorithm for local traders"
+          description: "Live 60s sequential 1-to-1 SMS & push dispatch to available emergency pros with automatic refund & fallback"
         },
         milestoneEscrow: {
           enabled: true,
@@ -5467,6 +5472,95 @@ export default function AnyTraderAdmin() {
                   />
                 </div>
               </div>
+
+              <div className="bg-white p-6 rounded-2xl border border-black shadow-sm space-y-5">
+                <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                  <div>
+                    <p className="text-base font-bold text-black">Premium Emergency Broadcast Policy</p>
+                    <p className="text-xs text-black">
+                      When enabled (recommended), broadcast emergency jobs require selecting and paying for Emergency Boost or Instant Match before publishing. Standard &amp; ASAP jobs remain 100% free.
+                    </p>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      className="sr-only peer"
+                      disabled={!canSuperAdmin}
+                      checked={tempConfig.emergencyRequiresPaidUpgrade ?? true}
+                      onChange={(e) => {
+                        setTempConfig({
+                          ...tempConfig,
+                          emergencyRequiresPaidUpgrade: e.target.checked,
+                        });
+                        setHasUnsavedChanges(true);
+                      }}
+                    />
+                    <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full border border-black peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-[3px] after:left-[3px] after:bg-white after:border-black after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-red-600"></div>
+                  </label>
+                </div>
+
+                <div className="pt-4 border-t border-black/15 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                  <div>
+                    <p className="text-sm font-bold text-black">Free Direct 1-to-1 Emergency Tries per Profile / Month</p>
+                    <p className="text-xs text-black">
+                      Strict overall monthly allowance per profile across ALL tradespeople, categories, and jobs combined (default 1; set 0 to require paid upgrade for direct emergencies too).
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <input
+                      type="number"
+                      min={0}
+                      max={10}
+                      step={1}
+                      disabled={!canSuperAdmin}
+                      value={tempConfig.directEmergencyMonthlyLimit ?? 1}
+                      onChange={(e) => {
+                        const parsed = parseInt(e.target.value, 10);
+                        const clamped = Number.isFinite(parsed) ? Math.max(0, Math.min(10, parsed)) : 0;
+                        setTempConfig({
+                          ...tempConfig,
+                          directEmergencyMonthlyLimit: clamped,
+                        });
+                        setHasUnsavedChanges(true);
+                      }}
+                      className="w-24 px-3 py-2 rounded-xl border border-black bg-slate-50 text-sm font-bold text-black text-right"
+                    />
+                    <span className="text-xs font-black text-black">/ mo overall</span>
+                  </div>
+                </div>
+
+                {(tempConfig.emergencyRequiresPaidUpgrade ?? true) === false && (
+                  <div className="pt-4 border-t border-black/15 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-bold text-black">Legacy Free Broadcast Emergency Posts per Profile</p>
+                      <p className="text-xs text-black">
+                        Applies only when Premium Emergency Broadcast Policy is switched OFF. Maximum free broadcast emergency jobs per profile per month.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <input
+                        type="number"
+                        min={0}
+                        max={50}
+                        step={1}
+                        disabled={!canSuperAdmin}
+                        value={tempConfig.freeMonthlyEmergencyLimit ?? 2}
+                        onChange={(e) => {
+                          const parsed = parseInt(e.target.value, 10);
+                          const clamped = Number.isFinite(parsed) ? Math.max(0, Math.min(50, parsed)) : 0;
+                          setTempConfig({
+                            ...tempConfig,
+                            freeMonthlyEmergencyLimit: clamped,
+                          });
+                          setHasUnsavedChanges(true);
+                        }}
+                        className="w-24 px-3 py-2 rounded-xl border border-black bg-slate-50 text-sm font-bold text-black text-right"
+                      />
+                      <span className="text-xs font-black text-black">/ mo</span>
+                    </div>
+                  </div>
+                )}
+              </div>
             </section>
 
             <section className="space-y-8">
@@ -6004,155 +6098,211 @@ export default function AnyTraderAdmin() {
                          </label>
                        </div>
 
-                       <p className="text-xs text-slate-600">
-                         Highlights urgent job posts at the top of active trader feeds with a flashing red banner and high-priority SMS alerts.
-                       </p>
+                        <p className="text-xs text-black">
+                          Top-of-feed priority pin, merit-only ranking, expanded local radius, and immediate SMS + push broadcast alerts to available emergency pros.
+                        </p>
 
-                       <div className="grid grid-cols-2 gap-3 pt-2">
-                         <div>
-                           <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Boost Fee (£)</label>
-                           <input 
-                             type="number"
-                             step="0.01"
-                             className="w-full px-3 py-2 rounded-xl border border-black bg-slate-50 text-sm font-bold mt-1"
-                             value={tempConfig.paidAddons?.emergencyBoost?.price ?? 5.00}
-                             onChange={(e) => {
-                               const val = parseFloat(e.target.value) || 0;
-                               setTempConfig((prev: any) => ({
-                                 ...prev,
-                                 paidAddons: {
-                                   ...prev?.paidAddons,
-                                   emergencyBoost: {
-                                     ...prev?.paidAddons?.emergencyBoost,
-                                     price: val
-                                   }
-                                 }
-                               }));
-                               setHasUnsavedChanges(true);
-                             }}
-                           />
-                         </div>
-                         <div>
-                           <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Duration (Hours)</label>
-                           <input 
-                             type="number"
-                             className="w-full px-3 py-2 rounded-xl border border-black bg-slate-50 text-sm font-bold mt-1"
-                             value={tempConfig.paidAddons?.emergencyBoost?.durationHours ?? 4}
-                             onChange={(e) => {
-                               const val = parseInt(e.target.value) || 4;
-                               setTempConfig((prev: any) => ({
-                                 ...prev,
-                                 paidAddons: {
-                                   ...prev?.paidAddons,
-                                   emergencyBoost: {
-                                     ...prev?.paidAddons?.emergencyBoost,
-                                     durationHours: val
-                                   }
-                                 }
-                               }));
-                               setHasUnsavedChanges(true);
-                             }}
-                           />
-                         </div>
-                       </div>
-                     </div>
-                     <div className="text-[11px] text-red-700 bg-red-50/70 p-2 rounded-xl border border-red-200">
-                       ✓ 100% platform retained fee • Auto-pinned to JobFeed priority banner
-                     </div>
-                   </div>
+                        <div className="grid grid-cols-2 gap-3 pt-2">
+                          <div>
+                            <label className="text-[10px] font-black text-black uppercase tracking-widest">Boost Fee (£)</label>
+                            <input 
+                              type="number"
+                              step="0.01"
+                              min="0.50"
+                              max="199"
+                              className="w-full px-3 py-2 rounded-xl border border-black bg-slate-50 text-sm font-bold text-black mt-1"
+                              value={tempConfig.paidAddons?.emergencyBoost?.price ?? 4.99}
+                              onChange={(e) => {
+                                const val = parseFloat(e.target.value);
+                                setTempConfig((prev: any) => ({
+                                  ...prev,
+                                  paidAddons: {
+                                    ...prev?.paidAddons,
+                                    emergencyBoost: {
+                                      ...prev?.paidAddons?.emergencyBoost,
+                                      price: Number.isFinite(val) ? val : 0
+                                    }
+                                  }
+                                }));
+                                setHasUnsavedChanges(true);
+                              }}
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-black text-black uppercase tracking-widest">Duration (Hours)</label>
+                            <input 
+                              type="number"
+                              min={1}
+                              max={24}
+                              className="w-full px-3 py-2 rounded-xl border border-black bg-slate-50 text-sm font-bold text-black mt-1"
+                              value={tempConfig.paidAddons?.emergencyBoost?.durationHours ?? 4}
+                              onChange={(e) => {
+                                const val = parseInt(e.target.value, 10);
+                                setTempConfig((prev: any) => ({
+                                  ...prev,
+                                  paidAddons: {
+                                    ...prev?.paidAddons,
+                                    emergencyBoost: {
+                                      ...prev?.paidAddons?.emergencyBoost,
+                                      durationHours: Number.isFinite(val) ? Math.max(1, Math.min(24, val)) : 4
+                                    }
+                                  }
+                                }));
+                                setHasUnsavedChanges(true);
+                              }}
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-black text-black uppercase tracking-widest">Max Pros Reached</label>
+                            <input 
+                              type="number"
+                              min={5}
+                              max={200}
+                              className="w-full px-3 py-2 rounded-xl border border-black bg-slate-50 text-sm font-bold text-black mt-1"
+                              value={tempConfig.paidAddons?.emergencyBoost?.maxRecipients ?? 40}
+                              onChange={(e) => {
+                                const val = parseInt(e.target.value, 10);
+                                setTempConfig((prev: any) => ({
+                                  ...prev,
+                                  paidAddons: {
+                                    ...prev?.paidAddons,
+                                    emergencyBoost: {
+                                      ...prev?.paidAddons?.emergencyBoost,
+                                      maxRecipients: Number.isFinite(val) ? Math.max(5, Math.min(200, val)) : 40
+                                    }
+                                  }
+                                }));
+                                setHasUnsavedChanges(true);
+                              }}
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-black text-black uppercase tracking-widest">Extra Radius (+mi)</label>
+                            <input 
+                              type="number"
+                              min={0}
+                              max={50}
+                              className="w-full px-3 py-2 rounded-xl border border-black bg-slate-50 text-sm font-bold text-black mt-1"
+                              value={tempConfig.paidAddons?.emergencyBoost?.extraRadiusMiles ?? 10}
+                              onChange={(e) => {
+                                const val = parseInt(e.target.value, 10);
+                                setTempConfig((prev: any) => ({
+                                  ...prev,
+                                  paidAddons: {
+                                    ...prev?.paidAddons,
+                                    emergencyBoost: {
+                                      ...prev?.paidAddons?.emergencyBoost,
+                                      extraRadiusMiles: Number.isFinite(val) ? Math.max(0, Math.min(50, val)) : 10
+                                    }
+                                  }
+                                }));
+                                setHasUnsavedChanges(true);
+                              }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                      <div className="text-[11px] text-black bg-red-50/70 p-2 rounded-xl border border-black font-semibold">
+                        ✓ Live Stripe price • Immediate SMS flush • Merit-only ranking
+                      </div>
+                    </div>
 
-                   {/* 4. INSTANT MATCH GUARANTEE */}
-                   <div className="bg-white p-6 rounded-3xl border border-black shadow-sm space-y-4 flex flex-col justify-between">
-                     <div className="space-y-3">
-                       <div className="flex items-center justify-between">
-                         <div className="flex items-center gap-2">
-                           <div className="w-8 h-8 rounded-xl bg-purple-50 text-purple-700 flex items-center justify-center font-bold text-sm border border-purple-200">
-                             🎯
-                           </div>
-                           <div>
-                             <h5 className="font-bold text-sm text-slate-900">Instant Match Guarantee</h5>
-                             <p className="text-[10px] text-slate-500 font-medium">Fast-track matching guarantee</p>
-                           </div>
-                         </div>
-                         <label className="relative inline-flex items-center cursor-pointer">
-                           <input 
-                             type="checkbox" 
-                             className="sr-only peer"
-                             checked={tempConfig.paidAddons?.instantMatch?.enabled ?? true}
-                             onChange={(e) => {
-                               setTempConfig((prev: any) => ({
-                                 ...prev,
-                                 paidAddons: {
-                                   ...prev?.paidAddons,
-                                   instantMatch: {
-                                     ...prev?.paidAddons?.instantMatch,
-                                     enabled: e.target.checked
-                                   }
-                                 }
-                               }));
-                               setHasUnsavedChanges(true);
-                             }}
-                           />
-                           <div className="w-9 h-5 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-purple-600"></div>
-                         </label>
-                       </div>
+                    {/* 4. INSTANT MATCH GUARANTEE */}
+                    <div className="bg-white p-6 rounded-3xl border border-black shadow-sm space-y-4 flex flex-col justify-between">
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-2">
+                            <div className="w-8 h-8 rounded-xl bg-purple-50 text-purple-700 flex items-center justify-center font-bold text-sm border border-black">
+                              🎯
+                            </div>
+                            <div>
+                              <h5 className="font-bold text-sm text-black">Instant Match Dispatch</h5>
+                              <p className="text-[10px] text-black font-medium">Dedicated 1-to-1 live dispatch</p>
+                            </div>
+                          </div>
+                          <label className="relative inline-flex items-center cursor-pointer">
+                            <input 
+                              type="checkbox" 
+                              className="sr-only peer"
+                              checked={tempConfig.paidAddons?.instantMatch?.enabled ?? true}
+                              onChange={(e) => {
+                                setTempConfig((prev: any) => ({
+                                  ...prev,
+                                  paidAddons: {
+                                    ...prev?.paidAddons,
+                                    instantMatch: {
+                                      ...prev?.paidAddons?.instantMatch,
+                                      enabled: e.target.checked
+                                    }
+                                  }
+                                }));
+                                setHasUnsavedChanges(true);
+                              }}
+                            />
+                            <div className="w-9 h-5 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-purple-600"></div>
+                          </label>
+                        </div>
 
-                       <p className="text-xs text-slate-600">
-                         Priority algorithm dispatch guaranteeing connection with top 3 verified available tradespeople within target SLA.
-                       </p>
+                        <p className="text-xs text-black">
+                          Contacts verified emergency pros one-by-one every 60s via immediate SMS &amp; push. Auto-refunds in full and triggers local quote fallback if unmatched.
+                        </p>
 
-                       <div className="grid grid-cols-2 gap-3 pt-2">
-                         <div>
-                           <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Price (£)</label>
-                           <input 
-                             type="number"
-                             step="0.01"
-                             className="w-full px-3 py-2 rounded-xl border border-black bg-slate-50 text-sm font-bold mt-1"
-                             value={tempConfig.paidAddons?.instantMatch?.price ?? 2.99}
-                             onChange={(e) => {
-                               const val = parseFloat(e.target.value) || 0;
-                               setTempConfig((prev: any) => ({
-                                 ...prev,
-                                 paidAddons: {
-                                   ...prev?.paidAddons,
-                                   instantMatch: {
-                                     ...prev?.paidAddons?.instantMatch,
-                                     price: val
-                                   }
-                                 }
-                               }));
-                               setHasUnsavedChanges(true);
-                             }}
-                           />
-                         </div>
-                         <div>
-                           <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">SLA (Mins)</label>
-                           <input 
-                             type="number"
-                             className="w-full px-3 py-2 rounded-xl border border-black bg-slate-50 text-sm font-bold mt-1"
-                             value={tempConfig.paidAddons?.instantMatch?.slaMinutes ?? 15}
-                             onChange={(e) => {
-                               const val = parseInt(e.target.value) || 15;
-                               setTempConfig((prev: any) => ({
-                                 ...prev,
-                                 paidAddons: {
-                                   ...prev?.paidAddons,
-                                   instantMatch: {
-                                     ...prev?.paidAddons?.instantMatch,
-                                     slaMinutes: val
-                                   }
-                                 }
-                               }));
-                               setHasUnsavedChanges(true);
-                             }}
-                           />
-                         </div>
-                       </div>
-                     </div>
-                     <div className="text-[11px] text-purple-700 bg-purple-50/70 p-2 rounded-xl border border-purple-200">
-                       ✓ Full refund if SLA is unmet • Directly processed via Stripe Checkout
-                     </div>
-                   </div>
+                        <div className="grid grid-cols-2 gap-3 pt-2">
+                          <div>
+                            <label className="text-[10px] font-black text-black uppercase tracking-widest">Price (£)</label>
+                            <input 
+                              type="number"
+                              step="0.01"
+                              min="0.50"
+                              max="199"
+                              className="w-full px-3 py-2 rounded-xl border border-black bg-slate-50 text-sm font-bold text-black mt-1"
+                              value={tempConfig.paidAddons?.instantMatch?.price ?? 9.99}
+                              onChange={(e) => {
+                                const val = parseFloat(e.target.value);
+                                setTempConfig((prev: any) => ({
+                                  ...prev,
+                                  paidAddons: {
+                                    ...prev?.paidAddons,
+                                    instantMatch: {
+                                      ...prev?.paidAddons?.instantMatch,
+                                      price: Number.isFinite(val) ? val : 0
+                                    }
+                                  }
+                                }));
+                                setHasUnsavedChanges(true);
+                              }}
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-black text-black uppercase tracking-widest">SLA (Mins)</label>
+                            <input 
+                              type="number"
+                              min={5}
+                              max={60}
+                              className="w-full px-3 py-2 rounded-xl border border-black bg-slate-50 text-sm font-bold text-black mt-1"
+                              value={tempConfig.paidAddons?.instantMatch?.slaMinutes ?? 15}
+                              onChange={(e) => {
+                                const val = parseInt(e.target.value, 10);
+                                setTempConfig((prev: any) => ({
+                                  ...prev,
+                                  paidAddons: {
+                                    ...prev?.paidAddons,
+                                    instantMatch: {
+                                      ...prev?.paidAddons?.instantMatch,
+                                      slaMinutes: Number.isFinite(val) ? Math.max(5, Math.min(60, val)) : 15
+                                    }
+                                  }
+                                }));
+                                setHasUnsavedChanges(true);
+                              }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                      <div className="text-[11px] text-black bg-purple-50/70 p-2 rounded-xl border border-black font-semibold">
+                        ✓ Full auto-refund if unmatched • Auto local Wave 1 fallback
+                      </div>
+                    </div>
 
                    {/* 5. MILESTONE ESCROW & MEDIATION */}
                    <div className="bg-white p-6 rounded-3xl border border-black shadow-sm space-y-4 flex flex-col justify-between">
@@ -7309,78 +7459,13 @@ export default function AnyTraderAdmin() {
                     </div>
                   </div>
 
-                  {/* Onboarding Restrictions */}
-                  <div className="bg-white p-6 rounded-3xl border border-black shadow-sm space-y-6">
-                    <div className="flex items-center justify-between">
-                      <h4 className="text-xs font-bold text-black uppercase tracking-wider">Onboarding Restrictions</h4>
-                      <button 
-                        type="button"
-                        onClick={() => {
-                          setTempConfig({ ...tempConfig, onboardingRestrictionsEnabled: !tempConfig.onboardingRestrictionsEnabled });
-                          setHasUnsavedChanges(true);
-                        }}
-                        className={cn(
-                          "w-12 h-6 rounded-full relative transition-all",
-                          tempConfig.onboardingRestrictionsEnabled ? "bg-blue-600" : "bg-slate-200"
-                        )}
-                      >
-                        <div className={cn(
-                          "absolute top-1 w-4 h-4 bg-white rounded-full transition-all",
-                          tempConfig.onboardingRestrictionsEnabled ? "right-1" : "left-1"
-                        )} />
-                      </button>
-                    </div>
-                    
-                    {tempConfig.onboardingRestrictionsEnabled && (
-                      <div className="space-y-4">
-                        <div className="space-y-2">
-                          <label className="text-[10px] font-bold text-black uppercase">Allowed Postcodes</label>
-                          <div className="flex flex-wrap gap-2 mb-2">
-                            {(tempConfig.allowedPostcodes || []).map((p: string, pIdx: number) => (
-                              <div key={`${p}-${pIdx}`} className="flex items-center gap-1 bg-blue-50 text-blue-700 border border-black px-2 py-1 rounded-lg text-xs font-bold">
-                                {p}
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setTempConfig({ ...tempConfig, allowedPostcodes: tempConfig.allowedPostcodes.filter((pc: string) => pc !== p) });
-                                    setHasUnsavedChanges(true);
-                                  }}
-                                >
-                                  <X className="w-3 h-3" />
-                                </button>
-                              </div>
-                            ))}
-                          </div>
-                          <div className="flex gap-2">
-                            <input 
-                              type="text"
-                              value={newPostcode}
-                              onChange={(e) => setNewPostcode(e.target.value.toUpperCase())}
-                              className="flex-1 p-3 rounded-xl border border-black bg-slate-50 focus:bg-white transition-all font-mono text-sm text-black"
-                              placeholder="e.g. SW1A"
-                            />
-                            <button 
-                              type="button"
-                              onClick={() => {
-                                const cleaned = newPostcode.trim().toUpperCase();
-                                if (cleaned && !tempConfig.allowedPostcodes?.includes(cleaned)) {
-                                  setTempConfig({ ...tempConfig, allowedPostcodes: [...(tempConfig.allowedPostcodes || []), cleaned] });
-                                  setNewPostcode("");
-                                  setHasUnsavedChanges(true);
-                                }
-                              }}
-                              className="bg-blue-600 text-white px-4 rounded-xl font-bold text-sm hover:bg-blue-700"
-                            >
-                              Add
-                            </button>
-                          </div>
-                        </div>
-                        <p className="text-[10px] text-slate-500">
-                          Enter letters only (e.g. <span className="font-bold text-slate-700">B</span>) for a whole city, or letters + numbers (e.g. <span className="font-bold text-slate-700">B1</span>) for a specific district.
-                        </p>
-                      </div>
-                    )}
-                  </div>
+                  {/* Regional Launch Postcode Controls, Anti-Spoofing GPS, Waitlist & Relocations */}
+                  <RegionalLaunchControlsPanel
+                    tempConfig={tempConfig}
+                    setTempConfig={setTempConfig}
+                    setHasUnsavedChanges={setHasUnsavedChanges}
+                    canMutateAdmin={canMutateAdmin}
+                  />
 
                   {/* Trader Document Upload Grace Period & Auto-Restrict Controls */}
                   {(() => {

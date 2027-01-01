@@ -17,8 +17,8 @@ describe("Stripe Connect & Financial Flow Invariants", () => {
   });
   it("enforces that all platform catalog products route 100% of fees to platform account", async () => {
     const catalogEntries = [
-      { body: { metadata: { type: "boost", tier: "emergency_boost", jobId: "job_test" } }, expectedAmount: 500 },
-      { body: { metadata: { type: "boost", tier: "instant_match", jobId: "job_test" } }, expectedAmount: 299 },
+      { body: { metadata: { type: "boost", tier: "emergency_boost", jobId: "job_test" } }, expectedAmount: 499 },
+      { body: { metadata: { type: "boost", tier: "instant_match", jobId: "job_test" } }, expectedAmount: 999 },
       { body: { priceId: "price_landlord" }, expectedAmount: 1900 },
       { body: { priceId: "price_pro" }, expectedAmount: 1999 },
       { body: { priceId: "price_premium" }, expectedAmount: 4999 },
@@ -130,8 +130,8 @@ describe("Stripe Connect & Financial Flow Invariants", () => {
     };
 
     const authoritative = await resolveAuthoritativeLineItem(tamperedPayload, "owner_uid", checkoutDb("owner_uid"));
-    // Server must strictly return the canonical catalog price (£5.00 = 500p)
-    expect(authoritative.authoritativeAmountPence).toBe(500);
+    // Server must strictly return the canonical catalog price (£4.99 = 499p)
+    expect(authoritative.authoritativeAmountPence).toBe(499);
   });
 
   it("prevents client-side price tampering on dispute mediation stake", async () => {

@@ -315,8 +315,9 @@ export function registerPropertyQuotaRoutes(
       }
 
       const propertyRef = db.collection("properties").doc(propertyId);
+      // AF-204: Upgrade newly minted transfer codes to 10 chars (32^10 ≈ 1.12e15 space) while remaining backwards compatible with legacy 6-char codes
       const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-      const code = "TRF-" + Array.from({ length: 6 }, () => alphabet[crypto.randomInt(0, alphabet.length)]).join("");
+      const code = "TRF-" + Array.from({ length: 10 }, () => alphabet[crypto.randomInt(0, alphabet.length)]).join("");
       const now = new Date();
       const expiresAt = new Date(now.getTime() + validityDays * 24 * 60 * 60 * 1000).toISOString();
       await db.runTransaction(async (tx: any) => {
@@ -455,12 +456,49 @@ export function registerPropertyQuotaRoutes(
     }
   });
 
+  // AF-204: Track failed transfer-code lookup attempts per caller IP/UID to block online guessing
+  const transferFailureTracker = new Map<string, { count: number; resetAt: number }>();
+  const TRANSFER_FAILURE_MAX = 10;
+  const TRANSFER_FAILURE_WINDOW_MS = 15 * 60 * 1000;
+
+  const isTransferCallerLocked = (key: string): boolean => {
+    const entry = transferFailureTracker.get(key);
+    if (!entry) return false;
+    if (Date.now() > entry.resetAt) {
+      transferFailureTracker.delete(key);
+      return false;
+    }
+    return entry.count >= TRANSFER_FAILURE_MAX;
+  };
+
+  const recordTransferFailure = (key: string): void => {
+    const now = Date.now();
+    const existing = transferFailureTracker.get(key);
+    if (!existing || now > existing.resetAt) {
+      transferFailureTracker.set(key, { count: 1, resetAt: now + TRANSFER_FAILURE_WINDOW_MS });
+    } else {
+      existing.count += 1;
+    }
+    if (transferFailureTracker.size > 5000) {
+      for (const [k, v] of transferFailureTracker.entries()) {
+        if (now > v.resetAt) transferFailureTracker.delete(k);
+      }
+    }
+  };
+
+  const TRANSFER_CODE_PATTERN = /^TRF-[A-HJ-NP-Z2-9]{6,10}$/;
+
   // Public transfer-code verification returns only the preview fields shown to a buyer.
   app.get("/api/properties/transfer/:code", paymentLimiter, async (req, res) => {
     try {
+      const callerKey = `verify:${req.ip || req.socket?.remoteAddress || "unknown"}`;
+      if (isTransferCallerLocked(callerKey)) {
+        return res.status(429).json({ error: "Too many failed transfer code attempts. Please try again later." });
+      }
       const db = getDb();
       const code = String(req.params.code || "").trim().toUpperCase();
-      if (!/^TRF-[A-HJ-NP-Z2-9]{6}$/.test(code)) {
+      if (!TRANSFER_CODE_PATTERN.test(code)) {
+        recordTransferFailure(callerKey);
         return res.status(400).json({ error: "Invalid transfer code." });
       }
       if (!db) return res.status(503).json({ error: "Property transfer verification is unavailable." });
@@ -469,7 +507,10 @@ export function registerPropertyQuotaRoutes(
         .where("transferStatus", "==", "pending")
         .limit(2)
         .get();
-      if (matches.size !== 1) return res.status(404).json({ error: "Invalid or expired transfer code." });
+      if (matches.size !== 1) {
+        recordTransferFailure(callerKey);
+        return res.status(404).json({ error: "Invalid or expired transfer code." });
+      }
       const propertyDoc = matches.docs[0];
       const property = propertyDoc.data() || {};
       // AT-PASS-06: Require an explicit valid future expiration timestamp on pending transfer codes
@@ -515,9 +556,16 @@ export function registerPropertyQuotaRoutes(
       if (!db) throw new BadRequestError("Database service unavailable");
       const user = (req as any).user;
       const userId = String(user?.uid || "");
+      const claimCallerKey = `claim:${userId || req.ip || "unknown"}`;
+      if (isTransferCallerLocked(claimCallerKey)) {
+        return res.status(429).json({ error: "Too many failed transfer claim attempts. Please try again later." });
+      }
       const code = String(req.body?.code || "").trim().toUpperCase();
       if (!userId) throw new ForbiddenError("Authenticated user is required.");
-      if (!/^TRF-[A-HJ-NP-Z2-9]{6}$/.test(code)) throw new BadRequestError("A valid transfer code is required.");
+      if (!TRANSFER_CODE_PATTERN.test(code)) {
+        recordTransferFailure(claimCallerKey);
+        throw new BadRequestError("A valid transfer code is required.");
+      }
 
       const claimRef = db.collection("property_transfer_claims").doc(userId + "_" + code);
       const priorClaim = await claimRef.get();

@@ -44,6 +44,15 @@ import {
   resolveLiveDriverPricingConfig,
 } from "../lib/driverPricingAndBookkeeping.ts";
 import { calculateCanonicalGothamPlan } from "../lib/gothamPricing.ts";
+import {
+  DEFAULT_EMERGENCY_BOOST_PRICE_GBP,
+  DEFAULT_INSTANT_MATCH_PRICE_GBP,
+  isEmergencyBoostEnabled,
+  isInstantMatchEnabled,
+  resolveEmergencyBoostDurationHours,
+  resolveEmergencyBoostPriceGbp,
+  resolveInstantMatchPriceGbp,
+} from "../lib/paidAddonPricing.ts";
 
 export { DEFAULT_ANYTRADER_COMMISSIONS, DEFAULT_ANYTRADER_COMMISSION_CAP_GBP };
 
@@ -203,18 +212,18 @@ export const SERVER_PRICING_CATALOG: Record<string, CatalogItem> = {
   price_emergency_boost: {
     id: "price_emergency_boost",
     name: "Emergency Dispatch Priority Boost",
-    amountPence: 500, // £5.00
+    amountPence: Math.round(DEFAULT_EMERGENCY_BOOST_PRICE_GBP * 100), // £4.99
     currency: "gbp",
     mode: "payment",
-    description: "4-hour priority emergency broadcast to nearby active tradespeople",
+    description: "4-hour priority emergency top-pin & expanded instant Push/SMS broadcast to local tradespeople",
   },
   price_instant_match: {
     id: "price_instant_match",
     name: "Instant Match Dispatch Fee",
-    amountPence: 299, // £2.99
+    amountPence: Math.round(DEFAULT_INSTANT_MATCH_PRICE_GBP * 100), // £9.99
     currency: "gbp",
     mode: "payment",
-    description: "Automated instant trader matching and direct dispatch",
+    description: "Live 1-to-1 sequential specialist dispatch with preset rates, Arrival PIN & 100% auto-refund guarantee",
   },
   price_dispute_stake: {
     id: "price_dispute_stake",
@@ -514,7 +523,11 @@ async function loadAuthorizedCheckoutJob(firestoreDb: any, jobId: string, authUi
     if (jobData.mediationStakePaid === true || jobData.dispute?.mediationStakePaid === true) throw new BadRequestError("The mediation stake has already been paid for this job");
   } else {
     if (authUid !== ownerId) throw new ForbiddenError("Only the job owner can purchase a job boost");
-    if (!["open", "quoted", "posted", "quoting", "in_bidding"].includes(String(jobData.status || ""))) throw new BadRequestError("Only active jobs can be boosted");
+    const statusLower = String(jobData.status || "").toLowerCase();
+    const isDraftAwaitingBoost = statusLower === "draft" && jobData.awaitingBoostPayment === true;
+    if (!isDraftAwaitingBoost && !["open", "quoted", "posted", "quoting", "in_bidding"].includes(statusLower)) {
+      throw new BadRequestError("Only active jobs can be boosted");
+    }
   }
   return jobData;
 }
@@ -850,7 +863,7 @@ async function resolveAuthoritativeLineItemInternal(
   }
 
   // =========================================================================
-  // 5. PRIORITY BOOSTS (Emergency £5.00, Instant Match £2.99)
+  // 5. PRIORITY BOOSTS (Emergency Boost £4.99 default, Instant Match £9.99 default — Admin-editable)
   // =========================================================================
   if (
     ["price_emergency_boost", "price_instant_match", "price_mock_boost", "price_mock_instant_match"].includes(String(body.priceId || "")) ||
@@ -861,17 +874,26 @@ async function resolveAuthoritativeLineItemInternal(
       metadata.tier === "instant_match" ||
       body.priceId === "price_instant_match" ||
       body.priceId === "price_mock_instant_match";
+
+    if (isInstantMatch && !isInstantMatchEnabled(globalConfig)) {
+      throw new BadRequestError("Instant Match is currently disabled by platform administration.");
+    }
+    if (!isInstantMatch && !isEmergencyBoostEnabled(globalConfig)) {
+      throw new BadRequestError("Emergency Boost is currently disabled by platform administration.");
+    }
+
     const catalogItem = isInstantMatch
       ? SERVER_PRICING_CATALOG.price_instant_match
       : SERVER_PRICING_CATALOG.price_emergency_boost;
 
-    const dynamicPrice = isInstantMatch
-      ? Number(globalConfig?.paidAddons?.instantMatch?.price || globalConfig?.instantMatchFee)
-      : Number(globalConfig?.paidAddons?.emergencyBoost?.price || globalConfig?.emergencyBoostFee);
-
-    const resolvedAmountPence = (!isNaN(dynamicPrice) && dynamicPrice > 0)
-      ? Math.round(dynamicPrice * 100)
-      : catalogItem.amountPence;
+    const resolvedPriceGbp = isInstantMatch
+      ? resolveInstantMatchPriceGbp(globalConfig)
+      : resolveEmergencyBoostPriceGbp(globalConfig);
+    const resolvedAmountPence = Math.round(resolvedPriceGbp * 100);
+    const boostDurationHours = resolveEmergencyBoostDurationHours(globalConfig);
+    const resolvedDescription = isInstantMatch
+      ? catalogItem.description
+      : `${boostDurationHours}-hour priority emergency top-pin & expanded instant Push/SMS broadcast to local tradespeople`;
 
     return {
       mode: "payment",
@@ -883,7 +905,7 @@ async function resolveAuthoritativeLineItemInternal(
           unit_amount: resolvedAmountPence,
           product_data: {
             name: catalogItem.name,
-            description: catalogItem.description,
+            description: resolvedDescription,
           },
         },
         quantity: 1,

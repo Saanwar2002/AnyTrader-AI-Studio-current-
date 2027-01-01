@@ -10,6 +10,7 @@ import {
 } from "../lib/traderCompliance.ts";
 import { CURRENT_TERMS_VERSION } from "../constants/termsAndPrivacy.ts";
 import { computeUpgradedProfileId } from "./unifiedIdEngine.ts";
+import { assertProfilePostcodeAllowedAndVerified } from "./launchPostcodeGuard.ts";
 
 /**
  * Normalizes UK & international phone strings to digits-only canonical form
@@ -128,6 +129,12 @@ export async function executeUpgradeHomeownerToTraderCommand(
   }
 
   const input = parseResult.data;
+  await assertProfilePostcodeAllowedAndVerified({
+    db: firestoreDb,
+    role: "tradesperson",
+    postcode: input.postcode,
+    skipLocationCrossCheck: true,
+  });
   const cleanPostcode = input.postcode.toUpperCase().replace(/\s+/g, " ").trim();
   const dedupedTrades = Array.from(new Set(input.trades.map((t) => t.trim()).filter(Boolean)));
   const dedupedSubcategories = Array.from(new Set((input.subcategories || []).map((s) => s.trim()).filter(Boolean)));

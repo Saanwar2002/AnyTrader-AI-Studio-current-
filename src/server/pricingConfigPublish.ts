@@ -25,6 +25,27 @@ import {
   type MonetizationMode,
   type LaunchGrowthConfig,
 } from "../lib/monetizationMode.ts";
+import {
+  DEFAULT_LOCATION_MAX_DISTANCE_MILES,
+  MAX_LOCATION_MAX_DISTANCE_MILES,
+  MIN_LOCATION_MAX_DISTANCE_MILES,
+  resolveLaunchPostcodePolicy,
+  sanitizeAllowedPostcodesList,
+} from "../lib/launchPostcodePolicy.ts";
+import {
+  MAX_DIRECT_EMERGENCY_MONTHLY_LIMIT,
+  MAX_FREE_MONTHLY_EMERGENCY_LIMIT,
+  resolveDirectEmergencyMonthlyLimit,
+  resolveEmergencyRequiresPaidUpgrade,
+  resolveFreeMonthlyEmergencyLimit,
+} from "../lib/emergencyAllowance.ts";
+import {
+  resolveEmergencyBoostDurationHours,
+  resolveEmergencyBoostExtraRadiusMiles,
+  resolveEmergencyBoostMaxRecipients,
+  resolveEmergencyBoostPriceGbp,
+  resolveInstantMatchPriceGbp,
+} from "../lib/paidAddonPricing.ts";
 
 export interface PublishPricingConfigInput {
   db: any;
@@ -270,6 +291,57 @@ export async function publishPlatformPricingConfigAtomic(
           ? Math.floor(Number(currentGlobal.provisionalMaxQuotes))
           : 5;
 
+    const resolvedEmergencyRequiresPaidUpgrade =
+      typeof tempConfig.emergencyRequiresPaidUpgrade === "boolean"
+        ? tempConfig.emergencyRequiresPaidUpgrade
+        : resolveEmergencyRequiresPaidUpgrade(currentGlobal);
+
+    const rawDirectEmergencyLimit = tempConfig.directEmergencyMonthlyLimit;
+    if (
+      rawDirectEmergencyLimit !== undefined &&
+      rawDirectEmergencyLimit !== null &&
+      rawDirectEmergencyLimit !== ""
+    ) {
+      const parsedDirectLimit = assertFiniteNonNegative(
+        rawDirectEmergencyLimit,
+        "directEmergencyMonthlyLimit"
+      );
+      if (parsedDirectLimit > MAX_DIRECT_EMERGENCY_MONTHLY_LIMIT) {
+        throw new BadRequestError(
+          `Invalid configuration value for 'directEmergencyMonthlyLimit': cannot exceed ${MAX_DIRECT_EMERGENCY_MONTHLY_LIMIT}.`
+        );
+      }
+    }
+    const resolvedDirectEmergencyMonthlyLimit =
+      rawDirectEmergencyLimit !== undefined &&
+      rawDirectEmergencyLimit !== null &&
+      rawDirectEmergencyLimit !== ""
+        ? resolveDirectEmergencyMonthlyLimit({ directEmergencyMonthlyLimit: rawDirectEmergencyLimit })
+        : resolveDirectEmergencyMonthlyLimit(currentGlobal);
+
+    const rawFreeMonthlyEmergencyLimit = tempConfig.freeMonthlyEmergencyLimit;
+    if (
+      rawFreeMonthlyEmergencyLimit !== undefined &&
+      rawFreeMonthlyEmergencyLimit !== null &&
+      rawFreeMonthlyEmergencyLimit !== ""
+    ) {
+      const parsedEmergLimit = assertFiniteNonNegative(
+        rawFreeMonthlyEmergencyLimit,
+        "freeMonthlyEmergencyLimit"
+      );
+      if (parsedEmergLimit > MAX_FREE_MONTHLY_EMERGENCY_LIMIT) {
+        throw new BadRequestError(
+          `Invalid configuration value for 'freeMonthlyEmergencyLimit': cannot exceed ${MAX_FREE_MONTHLY_EMERGENCY_LIMIT}.`
+        );
+      }
+    }
+    const resolvedFreeMonthlyEmergencyLimit =
+      rawFreeMonthlyEmergencyLimit !== undefined &&
+      rawFreeMonthlyEmergencyLimit !== null &&
+      rawFreeMonthlyEmergencyLimit !== ""
+        ? resolveFreeMonthlyEmergencyLimit({ freeMonthlyEmergencyLimit: rawFreeMonthlyEmergencyLimit })
+        : resolveFreeMonthlyEmergencyLimit(currentGlobal);
+
     const rawFlexiPayMode = tempConfig.flexiPayMode;
     if (
       rawFlexiPayMode !== undefined &&
@@ -293,11 +365,83 @@ export async function publishPlatformPricingConfigAtomic(
       : Array.isArray(currentGlobal.businessTiers)
         ? currentGlobal.businessTiers
         : [];
-    const finalPaidAddons = hasExplicitPaidAddons
+    const mergedRawPaidAddons: Record<string, any> = hasExplicitPaidAddons
       ? { ...(currentGlobal.paidAddons || {}), ...(inputPaidAddons || {}) }
       : (currentGlobal.paidAddons && typeof currentGlobal.paidAddons === "object"
-        ? currentGlobal.paidAddons
+        ? { ...currentGlobal.paidAddons }
         : {});
+
+    // Validate & normalize Emergency Boost and Instant Match paid add-ons
+    if (mergedRawPaidAddons.emergencyBoost && typeof mergedRawPaidAddons.emergencyBoost === "object") {
+      const eb = { ...mergedRawPaidAddons.emergencyBoost };
+      if (eb.price !== undefined && eb.price !== null && eb.price !== "") {
+        const p = assertFiniteNonNegative(eb.price, "paidAddons.emergencyBoost.price");
+        if (p < 0.5 || p > 500) {
+          throw new BadRequestError("Emergency Boost price must be between £0.50 and £500.00.");
+        }
+        eb.price = Math.round(p * 100) / 100;
+      }
+      if (eb.durationHours !== undefined && eb.durationHours !== null && eb.durationHours !== "") {
+        const hrs = assertFiniteNonNegative(eb.durationHours, "paidAddons.emergencyBoost.durationHours");
+        if (hrs < 1 || hrs > 24) {
+          throw new BadRequestError("Emergency Boost duration must be between 1 and 24 hours.");
+        }
+        eb.durationHours = Math.floor(hrs);
+      }
+      if (eb.maxRecipients !== undefined && eb.maxRecipients !== null && eb.maxRecipients !== "") {
+        const rec = assertFiniteNonNegative(eb.maxRecipients, "paidAddons.emergencyBoost.maxRecipients");
+        if (rec < 5 || rec > 100) {
+          throw new BadRequestError("Emergency Boost max recipients must be between 5 and 100.");
+        }
+        eb.maxRecipients = Math.floor(rec);
+      }
+      if (eb.extraRadiusMiles !== undefined && eb.extraRadiusMiles !== null && eb.extraRadiusMiles !== "") {
+        const rad = assertFiniteNonNegative(eb.extraRadiusMiles, "paidAddons.emergencyBoost.extraRadiusMiles");
+        if (rad > 50) {
+          throw new BadRequestError("Emergency Boost extra radius cannot exceed 50 miles.");
+        }
+        eb.extraRadiusMiles = Math.floor(rad);
+      }
+      mergedRawPaidAddons.emergencyBoost = {
+        ...eb,
+        enabled: eb.enabled !== false,
+        durationHours: resolveEmergencyBoostDurationHours({ paidAddons: { emergencyBoost: eb } }),
+        maxRecipients: resolveEmergencyBoostMaxRecipients({ paidAddons: { emergencyBoost: eb } }),
+        extraRadiusMiles: resolveEmergencyBoostExtraRadiusMiles({ paidAddons: { emergencyBoost: eb } }),
+      };
+    }
+
+    if (mergedRawPaidAddons.instantMatch && typeof mergedRawPaidAddons.instantMatch === "object") {
+      const im = { ...mergedRawPaidAddons.instantMatch };
+      if (im.price !== undefined && im.price !== null && im.price !== "") {
+        const p = assertFiniteNonNegative(im.price, "paidAddons.instantMatch.price");
+        if (p < 0.5 || p > 500) {
+          throw new BadRequestError("Instant Match price must be between £0.50 and £500.00.");
+        }
+        im.price = Math.round(p * 100) / 100;
+      }
+      if (im.slaMinutes !== undefined && im.slaMinutes !== null && im.slaMinutes !== "") {
+        const sla = assertFiniteNonNegative(im.slaMinutes, "paidAddons.instantMatch.slaMinutes");
+        if (sla < 1 || sla > 120) {
+          throw new BadRequestError("Instant Match SLA window must be between 1 and 120 minutes.");
+        }
+        im.slaMinutes = Math.floor(sla);
+      }
+      mergedRawPaidAddons.instantMatch = {
+        ...im,
+        enabled: im.enabled !== false,
+      };
+    }
+
+    const finalPaidAddons = mergedRawPaidAddons;
+    const resolvedEmergencyBoostFeeGbp = resolveEmergencyBoostPriceGbp({
+      paidAddons: finalPaidAddons,
+      emergencyBoostFee: tempConfig.emergencyBoostFee ?? currentGlobal.emergencyBoostFee,
+    });
+    const resolvedInstantMatchFeeGbp = resolveInstantMatchPriceGbp({
+      paidAddons: finalPaidAddons,
+      instantMatchFee: tempConfig.instantMatchFee ?? currentGlobal.instantMatchFee,
+    });
 
     const rawMonetizationMode = tempConfig.monetizationMode;
     if (
@@ -341,21 +485,75 @@ export async function publishPlatformPricingConfigAtomic(
     };
     resolvedLaunchGrowthConfig = sanitizeLaunchGrowthConfig(mergedRawLaunchConfig, modeDefaults);
 
+    // Sanitize & validate Regional Launch Postcode Controls (prevents invalid tokens or accidental empty-list lockout)
+    const incomingAllowedRaw =
+      tempConfig.allowedPostcodes !== undefined
+        ? tempConfig.allowedPostcodes
+        : currentGlobal.allowedPostcodes;
+    const { validRules: sanitizedAllowedPostcodes, invalidRules } =
+      sanitizeAllowedPostcodesList(incomingAllowedRaw);
+    if (tempConfig.allowedPostcodes !== undefined && invalidRules.length > 0) {
+      throw new BadRequestError(
+        `Invalid UK postcode rule(s): ${invalidRules.slice(0, 5).join(", ")}. Use UK areas (e.g. HD, B), districts (e.g. HD6, SW1A), sectors (e.g. HD6 4), or full postcodes (e.g. HD6 4TF).`
+      );
+    }
+
+    const mergedPostcodeCandidate = {
+      ...currentGlobal,
+      ...tempConfig,
+      allowedPostcodes: sanitizedAllowedPostcodes,
+    };
+    const resolvedPostcodePolicy = resolveLaunchPostcodePolicy(mergedPostcodeCandidate);
+    if (resolvedPostcodePolicy.enabled && resolvedPostcodePolicy.allowedPostcodes.length === 0) {
+      throw new BadRequestError(
+        "At least one valid UK postcode area or district is required before enabling Regional Postcode Restrictions."
+      );
+    }
+    if (tempConfig.locationMaxDistanceMiles !== undefined && tempConfig.locationMaxDistanceMiles !== "") {
+      const dist = Number(tempConfig.locationMaxDistanceMiles);
+      if (
+        !Number.isFinite(dist) ||
+        dist < MIN_LOCATION_MAX_DISTANCE_MILES ||
+        dist > MAX_LOCATION_MAX_DISTANCE_MILES
+      ) {
+        throw new BadRequestError(
+          `Location verification radius must be between ${MIN_LOCATION_MAX_DISTANCE_MILES} and ${MAX_LOCATION_MAX_DISTANCE_MILES} miles.`
+        );
+      }
+    }
+
     // Merge currentGlobal FIRST so partial publishes (e.g. Launch Controls or FlexiPay toggles)
     // NEVER wipe out existing maintenanceMode, taxiPortalMode, feeTiers, businessTiers, or paidAddons.
     const nextGlobalPayload = {
       ...currentGlobal,
       ...tempConfig,
+      onboardingRestrictionsEnabled: resolvedPostcodePolicy.enabled,
+      restrictProfileCreation: resolvedPostcodePolicy.restrictProfileCreation,
+      restrictJobPosting: resolvedPostcodePolicy.restrictJobPosting,
+      restrictHomeownerSignup: resolvedPostcodePolicy.restrictHomeownerSignup,
+      restrictTraderSignup: resolvedPostcodePolicy.restrictTraderSignup,
+      restrictBusinessSignup: resolvedPostcodePolicy.restrictBusinessSignup,
+      restrictDriverSignup: resolvedPostcodePolicy.restrictDriverSignup,
+      requireLocationCrossCheck: resolvedPostcodePolicy.requireLocationCrossCheck,
+      locationMaxDistanceMiles:
+        resolvedPostcodePolicy.locationMaxDistanceMiles || DEFAULT_LOCATION_MAX_DISTANCE_MILES,
+      allowedPostcodes: resolvedPostcodePolicy.allowedPostcodes,
+      restrictedAreaMessage: resolvedPostcodePolicy.restrictedAreaMessage,
       monetizationMode: resolvedMonetizationMode,
       paywallEnabled: resolvedPaywallEnabled,
       launchGrowthConfig: resolvedLaunchGrowthConfig,
       feeTiers: finalFeeTiers,
       businessTiers: finalBusinessTiers,
       paidAddons: finalPaidAddons,
+      emergencyBoostFee: resolvedEmergencyBoostFeeGbp,
+      instantMatchFee: resolvedInstantMatchFeeGbp,
       commissionCapGbp: resolvedCommissionCapGbp,
       documentGracePeriodDays: resolvedGraceDays,
       enforceDocumentGracePeriod: resolvedEnforceGrace,
       provisionalMaxQuotes: resolvedProvisionalMaxQuotes,
+      emergencyRequiresPaidUpgrade: resolvedEmergencyRequiresPaidUpgrade,
+      directEmergencyMonthlyLimit: resolvedDirectEmergencyMonthlyLimit,
+      freeMonthlyEmergencyLimit: resolvedFreeMonthlyEmergencyLimit,
       flexiPayMode: resolvedFlexiPayMode,
       configVersion: publishedVersion,
       updatedAt: nowIso,

@@ -26,6 +26,15 @@ import {
   readCounterInTx,
   resolveRoleContextualMemberId,
 } from "./unifiedIdEngine.ts";
+import { assertJobPostcodeAllowed } from "./launchPostcodeGuard.ts";
+import {
+  EMERGENCY_QUOTA_COLLECTION,
+  getEmergencyQuotaDocId,
+  getUtcMonthKey,
+  resolveDirectEmergencyMonthlyLimit,
+  resolveEmergencyRequiresPaidUpgrade,
+  resolveFreeMonthlyEmergencyLimit,
+} from "../lib/emergencyAllowance.ts";
 
 /**
  * Server-owned & privileged fields that clients are strictly forbidden from supplying.
@@ -150,6 +159,8 @@ export const JOB_CREATE_INPUT_SCHEMA = z.object({
   contactEmail: z.string().optional().nullable(),
   metadata: z.record(z.string(), z.any()).optional(),
   isInstantMatch: z.boolean().optional(),
+  holdForBoostPayment: z.boolean().optional(),
+  requestedBoostTier: z.enum(["emergency_boost", "instant_match"]).optional().nullable(),
 }).strict();
 
 export type CreateJobInput = z.infer<typeof JOB_CREATE_INPUT_SCHEMA>;
@@ -334,17 +345,29 @@ export async function executeCreateJobCommand(
   // 2. Strict schema validation & protected key rejection
   const validatedInput = validateCreateJobInput(rawPayload);
 
-  // 3. Derived-job / system-job path evaluation & emergency detection
+  // 3. Derived-job / system-job path evaluation & emergency / paid add-on draft-hold detection
   const isDerivedSystemJob = Boolean(validatedInput.isBOMDeliveryJob || validatedInput.isRecurringInstance);
   const isEmergency = validatedInput.urgency === "emergency" || validatedInput.isEmergency === true;
+  const isPaidBoostHold = Boolean(
+    !isDerivedSystemJob &&
+      (validatedInput.holdForBoostPayment === true ||
+        Boolean(validatedInput.requestedBoostTier) ||
+        validatedInput.metadata?.boostRequested === true)
+  );
+  const resolvedPendingBoostTier: "emergency_boost" | "instant_match" | null = isPaidBoostHold
+    ? validatedInput.requestedBoostTier === "instant_match" ||
+      validatedInput.metadata?.requestedBoostTier === "instant_match"
+      ? "instant_match"
+      : "emergency_boost"
+    : null;
 
   // 4. Standard Job Authorization: Ordinary jobs require 'homeowner' capability
   if (!isDerivedSystemJob) {
     requireCapability(identity, "homeowner");
   }
 
-  // 5. Initial state validation
-  const initialStatus: JobStatus = "open";
+  // 5. Initial state validation (paid/over-limit emergency posts stay in 'draft' until verified Stripe payment)
+  const initialStatus: JobStatus = isPaidBoostHold ? "draft" : "open";
   validateJobTransition("draft", initialStatus);
 
   // 6. Pre-generate server-authoritative Job document ID (sequential AT-100001+ jobNo allocated atomically inside transaction)
@@ -355,7 +378,7 @@ export async function executeCreateJobCommand(
   const hash = crypto.createHash("sha256").update(`${identity.uid}:${normalizedIdempotencyKey}`).digest("hex");
   const idempotencyRef = db.collection("job_creation_idempotency").doc(hash);
 
-  // 7b. Resolve platform_config/global for Priority Offers early-access window (non-blocking if absent in minimal test DBs)
+  // 7b. Resolve platform_config/global for Priority Offers early-access window & Regional Launch Postcode Gate
   let globalPlatformConfig: Record<string, any> | null = null;
   try {
     const cfgSnap = await db.collection("platform_config").doc("global").get();
@@ -365,6 +388,13 @@ export async function executeCreateJobCommand(
   } catch {
     globalPlatformConfig = null;
   }
+
+  // 7c. Server-Authoritative Regional Launch Postcode Gate for Job Posting
+  assertJobPostcodeAllowed({
+    globalConfig: globalPlatformConfig,
+    postcode: validatedInput.postcode,
+    isAdmin: identity.accountType === "admin",
+  });
 
   // 8. Atomic transaction for Authorization + Idempotency + Quota + Job Write + Public Projection
   let transactionResult: {
@@ -510,7 +540,7 @@ export async function executeCreateJobCommand(
       }
     }
 
-    // C. Atomic Quota Enforcement (Skipped for emergencies and derived system jobs)
+    // C. Atomic Quota Enforcement (Standard jobs use user_job_quotas; free emergencies use user_emergency_quotas)
     const shouldEnforceQuota = !isEmergency && !isDerivedSystemJob && quota && quota.enabled && !quota.isUnlimited;
     let quotaRef: any = null;
     let currentQuotaCount = 0;
@@ -523,6 +553,109 @@ export async function executeCreateJobCommand(
       if (currentQuotaCount >= quota.limit) {
         throw new ForbiddenError(
           `Job posting quota exceeded. Current: ${currentQuotaCount}, Limit: ${quota.limit} (${quota.periodKey})`
+        );
+      }
+    }
+
+    // C2. Paid-Only Broadcast Emergency Policy + Strict Profile-Wide 1/Month Overall Cap on Free Direct 1-to-1 Emergencies
+    // - Broadcast emergency posts require selecting Emergency Boost or Instant Match (held in 'draft' until Stripe confirms)
+    //   whenever `emergencyRequiresPaidUpgrade` is enabled (default true).
+    // - Direct 1-to-1 emergency requests to a chosen tradesperson allow at most `directEmergencyMonthlyLimit` (default 1)
+    //   free try per UTC calendar month OVERALL per profile across ALL tradespeople, categories, and jobs combined.
+    // - Paid add-on drafts NEVER consume a free direct or legacy broadcast emergency slot.
+    const isDirectRequest = Boolean(
+      resolvedTargetTraderId ||
+        validatedInput.isDirectQuote ||
+        validatedInput.isDirectJob ||
+        validatedInput.visibility === "private" ||
+        validatedInput.visibility === "direct"
+    );
+    const emergencyRequiresPaidUpgrade = resolveEmergencyRequiresPaidUpgrade(globalPlatformConfig);
+    const directEmergencyMonthlyLimit = resolveDirectEmergencyMonthlyLimit(globalPlatformConfig);
+    const freeEmergencyLimit = resolveFreeMonthlyEmergencyLimit(globalPlatformConfig);
+    const emergencyMonthKey = getUtcMonthKey();
+
+    if (
+      isEmergency &&
+      !isDerivedSystemJob &&
+      !isDirectRequest &&
+      emergencyRequiresPaidUpgrade &&
+      !isPaidBoostHold &&
+      identity.accountType !== "admin"
+    ) {
+      throw new ForbiddenError(
+        "Emergency broadcast posting is a premium service. Please select Emergency Boost or Instant Match to publish immediately, or post a free Standard ASAP job.",
+        {
+          code: "EMERGENCY_PAYMENT_REQUIRED",
+          emergencyRequiresPaidUpgrade: true,
+          monthKey: emergencyMonthKey,
+        }
+      );
+    }
+
+    const shouldEnforceDirectEmergencyQuota =
+      isEmergency &&
+      isDirectRequest &&
+      !isDerivedSystemJob &&
+      !isPaidBoostHold &&
+      identity.accountType !== "admin";
+
+    const shouldEnforceLegacyFreeEmergencyQuota =
+      isEmergency &&
+      !isDirectRequest &&
+      !emergencyRequiresPaidUpgrade &&
+      !isDerivedSystemJob &&
+      !isPaidBoostHold &&
+      identity.accountType !== "admin";
+
+    let emergencyQuotaRef: any = null;
+    let currentEmergencyUsed = 0;
+    let currentDirectEmergencyUsed = 0;
+
+    if (shouldEnforceDirectEmergencyQuota || shouldEnforceLegacyFreeEmergencyQuota) {
+      emergencyQuotaRef = db
+        .collection(EMERGENCY_QUOTA_COLLECTION)
+        .doc(getEmergencyQuotaDocId(identity.uid, emergencyMonthKey));
+      const emergencyQuotaSnap: any = await transaction.get(emergencyQuotaRef);
+      const eqExists =
+        emergencyQuotaSnap &&
+        (typeof emergencyQuotaSnap.exists === "function"
+          ? emergencyQuotaSnap.exists()
+          : Boolean(emergencyQuotaSnap.exists));
+      if (eqExists) {
+        const eqData =
+          (typeof emergencyQuotaSnap.data === "function"
+            ? emergencyQuotaSnap.data()
+            : emergencyQuotaSnap.data) || {};
+        currentEmergencyUsed = Math.max(0, Number(eqData.count || 0));
+        currentDirectEmergencyUsed = Math.max(0, Number(eqData.directCount || 0));
+      }
+
+      if (shouldEnforceDirectEmergencyQuota && currentDirectEmergencyUsed >= directEmergencyMonthlyLimit) {
+        throw new ForbiddenError(
+          directEmergencyMonthlyLimit === 0
+            ? "Free direct 1-to-1 emergency requests are currently disabled. Send a free Standard ASAP direct request or use the paid Emergency Service."
+            : `You have already used your ${directEmergencyMonthlyLimit} free direct emergency request for this month across your account (all tradespeople, categories, and jobs combined). Send a free Standard ASAP direct request instead, or use the paid Emergency Service.`,
+          {
+            code: "DIRECT_EMERGENCY_QUOTA_EXCEEDED",
+            directUsed: currentDirectEmergencyUsed,
+            directLimit: directEmergencyMonthlyLimit,
+            directRemaining: 0,
+            monthKey: emergencyMonthKey,
+          }
+        );
+      }
+
+      if (shouldEnforceLegacyFreeEmergencyQuota && currentEmergencyUsed >= freeEmergencyLimit) {
+        throw new ForbiddenError(
+          `You have used all ${freeEmergencyLimit} free emergency posts for this month. Select Emergency Boost or Instant Match to post immediately, or switch to a free Standard ASAP job.`,
+          {
+            code: "EMERGENCY_QUOTA_EXCEEDED",
+            used: currentEmergencyUsed,
+            limit: freeEmergencyLimit,
+            remaining: 0,
+            monthKey: emergencyMonthKey,
+          }
         );
       }
     }
@@ -544,6 +677,34 @@ export async function executeCreateJobCommand(
           periodKey: quota.periodKey,
           periodStart: quota.periodStart,
           count: currentQuotaCount + 1,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+    }
+
+    if (shouldEnforceDirectEmergencyQuota && emergencyQuotaRef) {
+      transaction.set(
+        emergencyQuotaRef,
+        {
+          uid: identity.uid,
+          monthKey: emergencyMonthKey,
+          directCount: currentDirectEmergencyUsed + 1,
+          directLimitSnapshot: directEmergencyMonthlyLimit,
+          lastDirectJobId: jobId,
+          lastDirectTraderId: resolvedTargetTraderId || null,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+    } else if (shouldEnforceLegacyFreeEmergencyQuota && emergencyQuotaRef) {
+      transaction.set(
+        emergencyQuotaRef,
+        {
+          uid: identity.uid,
+          monthKey: emergencyMonthKey,
+          count: currentEmergencyUsed + 1,
+          limitSnapshot: freeEmergencyLimit,
           updatedAt: nowIso,
         },
         { merge: true }
@@ -572,8 +733,14 @@ export async function executeCreateJobCommand(
       !isDirect && !isEmergency && !isDerivedSystemJob
         ? computeExclusiveUntilIso(globalPlatformConfig)
         : null;
+    const {
+      holdForBoostPayment: _omitHold,
+      requestedBoostTier: _omitReqTier,
+      isInstantMatch: _omitClientInstantMatch,
+      ...sanitizedClientFields
+    } = validatedInput;
     const jobDocData: Record<string, any> = {
-      ...validatedInput,
+      ...sanitizedClientFields,
       id: jobId,
       jobNo: allocatedJob.jobNo,
       unifiedJobId: allocatedJob.unifiedJobId,
@@ -583,6 +750,19 @@ export async function executeCreateJobCommand(
       homeownerMemberId,
       createdByUid: identity.uid,
       status: initialStatus,
+      isEmergency,
+      // Server-only boost & Instant Match flags (never activated before verified Stripe payment)
+      isBoosted: false,
+      isEmergencyBoost: false,
+      isInstantMatch: false,
+      awaitingBoostPayment: isPaidBoostHold,
+      pendingBoostTier: resolvedPendingBoostTier,
+      emergencyFreeSlotConsumed: Boolean(shouldEnforceLegacyFreeEmergencyQuota),
+      emergencyFreeSlotMonthKey: shouldEnforceLegacyFreeEmergencyQuota ? emergencyMonthKey : null,
+      directEmergencySlotConsumed: Boolean(shouldEnforceDirectEmergencyQuota),
+      directEmergencySlotMonthKey: shouldEnforceDirectEmergencyQuota ? emergencyMonthKey : null,
+      freeEmergencySlotCredited: false,
+      fifteenMinUpgradeNotifiedAt: null,
       exclusiveUntil: computedExclusiveUntil,
       urgencyLabel: validatedInput.urgencyLabel || (typeof rawPayload?.urgency === "string" ? rawPayload.urgency : validatedInput.urgency),
       preferredDate: validatedInput.preferredDate || validatedInput.jobDate || null,
@@ -629,8 +809,8 @@ export async function executeCreateJobCommand(
       preparedFlashDeal.commitClaim(jobId);
     }
 
-    // F. Create Public Card Projection Atomically for Standard/Broadcast Jobs
-    if (!isDirectJob(jobDocData)) {
+    // F. Create Public Card Projection Atomically for Published Standard/Broadcast Jobs (never for unpaid drafts!)
+    if (!isDirectJob(jobDocData) && initialStatus === "open") {
       const publicCardRef = db.collection("public_job_cards").doc(jobId);
       const publicCardData = sanitizeJobToPublicCard(jobId, jobDocData);
       transaction.set(publicCardRef, publicCardData);
@@ -716,8 +896,9 @@ export async function executeUpdateJobCommand(options: {
   identity: CanonicalIdentity;
   jobId: string;
   rawPayload: Record<string, any>;
+  quota?: CreateJobQuotaConfig;
 }): Promise<{ jobId: string; job: Record<string, any>; publicCardSynced: boolean }> {
-  const { db, identity, jobId, rawPayload } = options;
+  const { db, identity, jobId, rawPayload, quota } = options;
 
   if (!db) {
     throw new InternalServerError("Database service unavailable.");
@@ -745,6 +926,20 @@ export async function executeUpdateJobCommand(options: {
   }
   if (typeof safeUpdate.postcode === "string") {
     safeUpdate.postcode = safeUpdate.postcode.trim().toUpperCase();
+    let globalPlatformConfig: Record<string, any> | null = null;
+    try {
+      const cfgSnap = await db.collection("platform_config").doc("global").get();
+      if (cfgSnap?.exists) {
+        globalPlatformConfig = cfgSnap.data() || null;
+      }
+    } catch {
+      globalPlatformConfig = null;
+    }
+    assertJobPostcodeAllowed({
+      globalConfig: globalPlatformConfig,
+      postcode: safeUpdate.postcode,
+      isAdmin: identity.accountType === "admin",
+    });
   }
   if (typeof safeUpdate.title === "string" && safeUpdate.title.trim().length < 3) {
     throw new BadRequestError("Job title must be at least 3 characters.");
@@ -769,22 +964,54 @@ export async function executeUpdateJobCommand(options: {
     safeUpdate.hasPendingBOM = Boolean(safeUpdate.hasPendingBOM);
   }
 
-  // Slice 3: Safe server-authoritative emergency expiry actions
-  if (rawPayload?.convertToStandard === true) {
+  const nowIso = new Date().toISOString();
+
+  // Slice 3 + Emergency Allowance Hardening: Safe server-authoritative emergency actions
+  const isSwitchDraftToAsap = rawPayload?.switchDraftToStandardAsap === true;
+  if (isSwitchDraftToAsap) {
+    safeUpdate.status = "open";
+    safeUpdate.urgency = "asap";
+    safeUpdate.urgencyLabel = "ASAP";
+    safeUpdate.isEmergency = false;
+    safeUpdate.awaitingBoostPayment = false;
+    safeUpdate.pendingBoostTier = null;
+    safeUpdate.emergencyBoostExpiresAt = null;
+    safeUpdate.postedDate = nowIso;
+    safeUpdate.convertedToStandardAt = nowIso;
+  } else if (rawPayload?.convertToStandard === true) {
     safeUpdate.urgency = "standard";
     safeUpdate.urgencyLabel = "Standard";
     safeUpdate.isEmergency = false;
     safeUpdate.emergencyBoostExpiresAt = null;
-    safeUpdate.convertedToStandardAt = new Date().toISOString();
+    safeUpdate.convertedToStandardAt = nowIso;
+    safeUpdate.expiryAcknowledged = true;
   } else if (rawPayload?.repostAsEmergency === true) {
+    let repostGlobalConfig: Record<string, any> | null = null;
+    try {
+      const cfgSnap = await db.collection("platform_config").doc("global").get();
+      if (cfgSnap?.exists) {
+        repostGlobalConfig =
+          (typeof cfgSnap.data === "function" ? cfgSnap.data() : cfgSnap.data) || null;
+      }
+    } catch {
+      repostGlobalConfig = null;
+    }
+    const isAdminCaller = identity.accountType === "admin" || (identity as any).isAdmin === true;
+    if (!isAdminCaller && resolveEmergencyRequiresPaidUpgrade(repostGlobalConfig)) {
+      throw new ForbiddenError(
+        "Free emergency reposting is disabled. Please purchase Emergency Boost or Instant Match to re-broadcast this job as an emergency.",
+        { code: "EMERGENCY_PAYMENT_REQUIRED" }
+      );
+    }
     safeUpdate.urgency = "emergency";
     safeUpdate.urgencyLabel = "Emergency";
     safeUpdate.isEmergency = true;
     safeUpdate.emergencyBoostExpiresAt = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
-    safeUpdate.emergencyRepostedAt = new Date().toISOString();
+    safeUpdate.emergencyRepostedAt = nowIso;
+    safeUpdate.postedDate = nowIso;
+    safeUpdate.fifteenMinUpgradeNotifiedAt = null;
   }
 
-  const nowIso = new Date().toISOString();
   safeUpdate.updatedAt = nowIso;
 
   const jobRef = db.collection("jobs").doc(jobId);
@@ -810,6 +1037,12 @@ export async function executeUpdateJobCommand(options: {
       throw new ConflictError(`Cannot edit a job in '${currentJob.status}' status.`);
     }
 
+    if (isSwitchDraftToAsap) {
+      if (String(currentJob.status || "") !== "draft" || currentJob.awaitingBoostPayment !== true) {
+        throw new ConflictError("Only an unpublished emergency draft awaiting payment can be switched to Standard ASAP.");
+      }
+    }
+
     if (
       (rawPayload?.convertToStandard === true || rawPayload?.repostAsEmergency === true) &&
       !["open", "quoted", "posted", "quoting", "in_bidding"].includes(String(currentJob.status || "open"))
@@ -817,13 +1050,65 @@ export async function executeUpdateJobCommand(options: {
       throw new ConflictError(`Cannot change emergency state while job is in '${currentJob.status}' status.`);
     }
 
+    // Close Convert-to-Standard / Draft-to-Standard-ASAP quota bypass:
+    // Converting an emergency job to a standard/ASAP job must respect standard monthly quota when enabled.
+    const wasEmergency =
+      currentJob.isEmergency === true || String(currentJob.urgency || "").toLowerCase() === "emergency";
+    const needsStandardQuotaCharge =
+      !isAdmin &&
+      (isSwitchDraftToAsap || (rawPayload?.convertToStandard === true && wasEmergency)) &&
+      quota &&
+      quota.enabled &&
+      !quota.isUnlimited;
+
+    let stdQuotaRef: any = null;
+    let currentStdCount = 0;
+    if (needsStandardQuotaCharge && quota) {
+      stdQuotaRef = db.collection("user_job_quotas").doc(`${identity.uid}_${quota.periodKey}`);
+      const stdQuotaSnap: any = await transaction.get(stdQuotaRef);
+      const qExists =
+        stdQuotaSnap &&
+        (typeof stdQuotaSnap.exists === "function" ? stdQuotaSnap.exists() : Boolean(stdQuotaSnap.exists));
+      if (qExists) {
+        const qData =
+          (typeof stdQuotaSnap.data === "function" ? stdQuotaSnap.data() : stdQuotaSnap.data) || {};
+        currentStdCount = Math.max(0, Number(qData.count || 0));
+      }
+      if (currentStdCount >= quota.limit) {
+        throw new ForbiddenError(
+          `Job posting quota exceeded. Current: ${currentStdCount}, Limit: ${quota.limit} (${quota.periodKey})`
+        );
+      }
+    }
+
+    const finalSafeUpdate: Record<string, any> = {
+      ...safeUpdate,
+      ...(rawPayload?.repostAsEmergency === true
+        ? { retryCount: Math.max(0, Number(currentJob.retryCount || 0)) + 1 }
+        : {}),
+    };
+
     const mergedJob = {
       ...currentJob,
-      ...safeUpdate,
+      ...finalSafeUpdate,
       id: jobId,
     };
 
-    transaction.update(jobRef, safeUpdate);
+    if (needsStandardQuotaCharge && quota && stdQuotaRef) {
+      transaction.set(
+        stdQuotaRef,
+        {
+          uid: identity.uid,
+          periodKey: quota.periodKey,
+          periodStart: quota.periodStart,
+          count: currentStdCount + 1,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+    }
+
+    transaction.update(jobRef, finalSafeUpdate);
 
     const isActivePublic =
       ["posted", "quoting", "in_bidding", "open", "quoted"].includes(String(mergedJob.status || "")) &&

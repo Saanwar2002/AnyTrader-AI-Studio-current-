@@ -180,7 +180,7 @@ async function loadAiBudgetSnapshot(
       return cachedBudget;
     }
     console.warn("[AI Budget Guard] Could not read platform_config/global:", err?.message || err);
-    return {
+    const fallbackSnapshot: AiBudgetSnapshot = {
       enabled: false,
       limitGbp: 0,
       currentSpendGbp: 0,
@@ -190,6 +190,8 @@ async function loadAiBudgetSnapshot(
       fairUseDailyAiCallsPerUser: 0,
       fetchedAtMs: now,
     };
+    cachedBudget = fallbackSnapshot;
+    return fallbackSnapshot;
   }
 }
 

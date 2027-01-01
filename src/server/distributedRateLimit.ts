@@ -30,6 +30,7 @@ export class FirestoreRateLimitStore implements Store {
   private getDb: () => any | null | undefined;
   private collectionName: string;
   private fallbackStore = new Map<string, { totalHits: number; resetTimeMs: number }>();
+  private firestoreAuthFailureUntilMs = 0;
 
   constructor(options: FirestoreRateLimitStoreOptions) {
     this.prefix = options.prefix;
@@ -70,7 +71,7 @@ export class FirestoreRateLimitStore implements Store {
     const bucketId = sanitizeBucketKey(this.prefix, key);
     const db = this.getDb();
 
-    if (!db || typeof db.runTransaction !== "function") {
+    if (!db || typeof db.runTransaction !== "function" || now < this.firestoreAuthFailureUntilMs) {
       return this.incrementFallback(bucketId, now);
     }
 
@@ -115,7 +116,14 @@ export class FirestoreRateLimitStore implements Store {
       };
     } catch (err: any) {
       const msg = err?.message || String(err);
-      if (!msg.includes("PERMISSION_DENIED") && !msg.includes("UNAUTHENTICATED")) {
+      if (
+        msg.includes("PERMISSION_DENIED") ||
+        msg.includes("UNAUTHENTICATED") ||
+        msg.includes("Could not load the default credentials") ||
+        err?.code === 7
+      ) {
+        this.firestoreAuthFailureUntilMs = now + 60_000;
+      } else {
         console.warn(`[DistributedRateLimit:${this.prefix}] Falling back to local bucket after Firestore error:`, msg);
       }
       return this.incrementFallback(bucketId, now);

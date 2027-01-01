@@ -375,7 +375,10 @@ export async function getGlobalAiModel(): Promise<string> {
             return cachedAiModel;
          }
       }
-   } catch(e) { }
+   } catch(e) {
+      cachedAiModel = DEFAULT_FAST_AI_MODEL;
+      lastCacheTime = Date.now();
+   }
    return DEFAULT_FAST_AI_MODEL; // Default modern fast model (gemini-4-hydrogen)
 }
 

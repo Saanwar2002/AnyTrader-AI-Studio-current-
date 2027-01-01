@@ -1,5 +1,6 @@
 import { textContainsTokenMatch, tokenize, tokenMatches, categoryMatchesSearch, getMatchingCategoriesForTrader } from "@/src/lib/fuzzyMatch";
 import { openSafeExternalUrl } from "@/src/lib/safeExternalUrl";
+import { formatDetectedUkAddress, formatMilesBadge, geocodeViaProxy, isGmpQuotaError, notifyGmpQuotaExceeded, parseUkAddressFields, searchPlacesNearestFirst } from "@/src/lib/geocodeProxy";
 import React, { useState, useRef, useCallback, useEffect } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import { 
@@ -50,6 +51,11 @@ import { TRADE_CATEGORIES, URGENCY_LEVELS } from "@/src/constants";
 import { useCategories } from "../lib/CategoryProvider";
 import { ConfidenceGauge } from "./common/ConfidenceGauge";
 import { lookupPostcode, reverseLookupPostcode } from "@/src/services/postcodeService";
+import {
+  evaluatePostcodeAgainstAllowedRules,
+  resolveLaunchPostcodePolicy,
+} from "@/src/lib/launchPostcodePolicy";
+import { LaunchWaitlistInlineCard } from "./shared/LaunchWaitlistInlineCard";
 import { getJobEstimate, analyzeJobPhoto, getClarifyingQuestions, improveJobDescription, checkSafetyAndPII, type AIEstimate } from "@/src/services/gemini";
 import { db, doc, setDoc, updateDoc, collection, serverTimestamp, handleFirestoreError, OperationType, storage, ref, uploadBytes, getDownloadURL, uploadBytesResumable, uploadString, uploadStorageFile, addDoc, sendNotification, getDoc, getDocs, query, where, onSnapshot } from "@/src/firebase";
 import { distributeJobNotifications } from "@/src/services/notificationService";
@@ -57,6 +63,11 @@ import {
   CANONICAL_EMERGENCY_BOOST_PRICE_ID,
   CANONICAL_INSTANT_MATCH_PRICE_ID,
   formatGbpPrice,
+  isEmergencyBoostEnabled,
+  isInstantMatchEnabled,
+  resolveEmergencyBoostDurationHours,
+  resolveEmergencyBoostExtraRadiusMiles,
+  resolveEmergencyBoostMaxRecipients,
   resolveEmergencyBoostPriceGbp,
   resolveInstantMatchPriceGbp,
 } from "@/src/lib/paidAddonPricing";
@@ -75,7 +86,7 @@ import {
   mapVoiceQuoteScopeToWizard,
 } from "@/src/lib/voiceDictation";
 
-import { getInstantMatchCopy } from "@/src/lib/boosts";
+import { getEmergencyBoostCopy, getInstantMatchCopy } from "@/src/lib/boosts";
 import { normalizeJobUrgency, normalizeQuoteScope } from "@/src/lib/marketplaceContracts";
 
 const iconMap: Record<string, any> = {
@@ -159,21 +170,22 @@ export default function PostJobWizard() {
   const location = useLocation();
   const navigate = useNavigate();
 
-  // Read search query params and location state for pre-filled tasks (e.g. from AI Home Health)
+  // Read search query params and location state for pre-filled tasks (e.g. from AI Home Health or Emergency -> Standard ASAP switch)
   const searchParams = new URLSearchParams(location.search);
-  const paramCategory = searchParams.get("category") || (location.state as any)?.category || "";
+  const prefillFromEmergency = (location.state as any)?.prefillFromEmergency || null;
+  const paramCategory = searchParams.get("category") || prefillFromEmergency?.category || (location.state as any)?.category || "";
   const paramSubcategory = searchParams.get("subcategory") || (location.state as any)?.subcategory || "";
-  const paramTitle = searchParams.get("title") || (location.state as any)?.title || "";
-  const paramDescription = searchParams.get("description") || (location.state as any)?.description || "";
-  const paramUrgency = searchParams.get("urgency") || (location.state as any)?.urgency || "flexible";
+  const paramTitle = searchParams.get("title") || prefillFromEmergency?.title || (location.state as any)?.title || "";
+  const paramDescription = searchParams.get("description") || prefillFromEmergency?.description || (location.state as any)?.description || "";
+  const paramUrgency = searchParams.get("urgency") || prefillFromEmergency?.urgency || (location.state as any)?.urgency || "flexible";
   const paramBudget = searchParams.get("budget") || (location.state as any)?.selectedBudget || null;
   const paramSource = searchParams.get("source") || (location.state as any)?.prefillSource || (location.state as any)?.source || "";
-  const isPrefilledByAI = searchParams.get("prefilledByAI") === "true" || (location.state as any)?.prefilledByAI || Boolean(paramCategory && (paramTitle || paramDescription));
+  const isPrefilledByAI = searchParams.get("prefilledByAI") === "true" || (location.state as any)?.prefilledByAI || Boolean(prefillFromEmergency) || Boolean(paramCategory && (paramTitle || paramDescription));
 
   const editJob = (location.state as any)?.editJob;
   const claimedDeal = (location.state as any)?.claimedDeal;
-  const targetTradespersonId = (location.state as any)?.targetTradespersonId || claimedDeal?.traderId;
-  const targetTradespersonName = (location.state as any)?.targetTradespersonName || claimedDeal?.traderName || claimedDeal?.businessName;
+  const targetTradespersonId = (location.state as any)?.targetTradespersonId || prefillFromEmergency?.targetTradespersonId || claimedDeal?.traderId;
+  const targetTradespersonName = (location.state as any)?.targetTradespersonName || prefillFromEmergency?.targetTradespersonName || claimedDeal?.traderName || claimedDeal?.businessName;
   const targetTrades = (location.state as any)?.targetTrades;
   
   // Backwards compatibility for single property
@@ -259,13 +271,13 @@ export default function PostJobWizard() {
     description: editJob?.description || paramDescription || "",
     urgency: editJob?.urgency || paramUrgency || "flexible",
     jobDate: editJob?.jobDate || "",
-    postcode: editJob?.postcode || "",
-    city: editJob?.city || "", 
-    area: editJob?.area || "",
-    fullAddress: editJob?.fullAddress || "",
+    postcode: editJob?.postcode || prefillFromEmergency?.postcode || "",
+    city: editJob?.city || prefillFromEmergency?.city || "", 
+    area: editJob?.area || prefillFromEmergency?.area || "",
+    fullAddress: editJob?.fullAddress || prefillFromEmergency?.fullAddress || "",
     houseNumber: editJob?.houseNumber || "",
     locationInstructions: editJob?.locationInstructions || "",
-    photos: editJob?.photos || [] as string[],
+    photos: editJob?.photos || prefillFromEmergency?.photos || [] as string[],
     videos: editJob?.videos || [] as string[],
     documents: editJob?.documents || [] as { name: string; url: string }[],
     paymentPreference: editJob?.paymentPreference || "negotiable",
@@ -273,7 +285,7 @@ export default function PostJobWizard() {
     estimatedCompletionTime: editJob?.estimatedCompletionTime || "",
     estimatedCompletionTimeUnit: editJob?.estimatedCompletionTimeUnit || "hours",
     selectedBudget: editJob?.selectedBudget || paramBudget || null,
-    mobileNumber: editJob?.mobileNumber || profile?.phoneNumber || "",
+    mobileNumber: editJob?.mobileNumber || prefillFromEmergency?.mobileNumber || profile?.phoneNumber || "",
     selectedAssets: [] as any[],
     isEmergencyBoost: false,
     isInstantMatch: false,
@@ -293,29 +305,22 @@ export default function PostJobWizard() {
   
   const [showBoostInfo, setShowBoostInfo] = useState<"emergency" | "instant" | null>(null);
   const [platformConfig, setPlatformConfig] = useState<any>(null);
-  const [instantMatchCopy, setInstantMatchCopy] = useState<any>(getInstantMatchCopy(formData.category || ""));
+  const [instantMatchCopy, setInstantMatchCopy] = useState<any>(() =>
+    getInstantMatchCopy(formData.category || "")
+  );
 
   React.useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, [step]);
 
   React.useEffect(() => {
-    if (step === 5 && formData.category && formData.description) {
-      import("@/src/services/gemini").then((gemini) => {
-        gemini.getDynamicInstantMatchPricing(formData.category, formData.title, formData.description)
-        .then(res => {
-           if (res) {
-             setInstantMatchCopy({
-               price: res.price,
-               title: res.title,
-               desc: res.desc,
-               bullets: res.bullets.map((b: any) => ({ ...b, icon: Star, color: "text-amber-500" })) // Star is already imported
-             });
-           }
-        });
-      });
-    }
-  }, [step, formData.category, formData.title, formData.description]);
+    const liveImPrice = resolveInstantMatchPriceGbp(platformConfig);
+    setInstantMatchCopy(
+      getInstantMatchCopy(formData.category || "", {
+        priceGbp: liveImPrice,
+      })
+    );
+  }, [formData.category, platformConfig]);
 
   React.useEffect(() => {
     const unsub = onSnapshot(doc(db, "platform_config", "global"), (doc) => {
@@ -325,12 +330,54 @@ export default function PostJobWizard() {
     });
     return () => unsub();
   }, []);
+
+  const jobLaunchPostcodeCheck = React.useMemo(() => {
+    const policy = resolveLaunchPostcodePolicy(platformConfig);
+    if (!policy.enabled || !policy.restrictJobPosting) {
+      return { blocked: false, reason: null as string | null, customMessage: undefined as string | undefined };
+    }
+    if (profile?.role === "admin" || (profile as any)?.isAdmin === true) {
+      return { blocked: false, reason: null as string | null, customMessage: undefined as string | undefined };
+    }
+    const pc = String(formData.postcode || "").trim();
+    if (!pc) {
+      return { blocked: false, reason: null as string | null, customMessage: policy.restrictedAreaMessage };
+    }
+    const evalRes = evaluatePostcodeAgainstAllowedRules(pc, policy.allowedPostcodes);
+    if (!evalRes.allowed) {
+      return {
+        blocked: true,
+        reason:
+          policy.restrictedAreaMessage ||
+          evalRes.reason ||
+          `Job posting is not open in postcode ${pc.toUpperCase()} yet.`,
+        customMessage: policy.restrictedAreaMessage,
+      };
+    }
+    return { blocked: false, reason: null as string | null, customMessage: policy.restrictedAreaMessage };
+  }, [platformConfig, formData.postcode, profile]);
   
   const [isCameraOpen, setIsCameraOpen] = useState(false);
   const [useRegisteredAddress, setUseRegisteredAddress] = useState(false);
   const [addressInput, setAddressInput] = useState(editJob?.fullAddress || "");
   const [addressSuggestions, setAddressSuggestions] = useState<any[]>([]);
   const [addressSuggestionTimeout, setAddressSuggestionTimeout] = useState<any>(null);
+  const addressSearchAbortRef = useRef<AbortController | null>(null);
+  const [searchBiasCoords, setSearchBiasCoords] = useState<{ lat: number; lng: number } | null>(null);
+
+  React.useEffect(() => {
+    const pc = (formData.postcode || profile?.postcode || "").trim();
+    if (!pc || searchBiasCoords) return;
+    let active = true;
+    lookupPostcode(pc)
+      .then((res) => {
+        if (active && res && typeof res.latitude === "number" && typeof res.longitude === "number") {
+          setSearchBiasCoords({ lat: res.latitude, lng: res.longitude });
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [formData.postcode, profile?.postcode, searchBiasCoords]);
 
   React.useEffect(() => {
     if (claimedDeal) {
@@ -1710,48 +1757,27 @@ export default function PostJobWizard() {
         async (position) => {
           try {
             const { latitude: lat, longitude: lng } = position.coords;
-            if (!window.google) {
-              toast.error("Google Maps API not loaded. Please try again in a moment.");
-              setIsLocating(false);
-              return;
+            setSearchBiasCoords({ lat, lng });
+            const geoRes = await geocodeViaProxy({ lat, lng });
+            if (geoRes.status === "OK" && geoRes.result?.formatted_address) {
+              const foundAddress = formatDetectedUkAddress(geoRes.result) || geoRes.result.formatted_address;
+              const parsed = parseUkAddressFields(foundAddress, geoRes.result.address_components);
+              setAddressInput(foundAddress);
+              setUseRegisteredAddress(false);
+              setFormData(prev => ({
+                ...prev,
+                fullAddress: foundAddress,
+                city: parsed.city || prev.city,
+                area: parsed.area || prev.area,
+                postcode: parsed.postcode || prev.postcode
+              }));
+            } else {
+              toast.error(geoRes.errorMessage || `Could not determine address from location (Status: ${geoRes.status})`);
             }
-            const geocoder = new window.google.maps.Geocoder();
-            geocoder.geocode({ location: { lat, lng } }, (results, status) => {
-              if (status === "OK" && results?.[0]) {
-                const foundAddress = results[0].formatted_address;
-                setAddressInput(foundAddress);
-                setFormData(prev => ({ ...prev, fullAddress: foundAddress }));
-                setUseRegisteredAddress(false);
-                
-                let newCity = "";
-                let newArea = "";
-                let newPostcode = "";
-
-                results[0].address_components.forEach((comp: any) => {
-                  if (comp.types.includes("postal_town") || comp.types.includes("locality")) newCity = comp.long_name;
-                  if (comp.types.includes("sublocality") || comp.types.includes("neighborhood")) newArea = comp.long_name;
-                  if (comp.types.includes("postal_code")) newPostcode = comp.long_name;
-                });
-
-                if (!newPostcode) {
-                  const pcMatch = foundAddress.match(/[A-Z]{1,2}[0-9][A-Z0-9]?\s?[0-9][A-Z]{2}/i);
-                  newPostcode = pcMatch ? pcMatch[0] : "";
-                }
-
-                setFormData(prev => ({
-                  ...prev,
-                  city: newCity,
-                  area: newArea,
-                  postcode: newPostcode
-                }));
-              } else {
-                toast.error(`Could not determine address from location (Status: ${status})`);
-              }
-              setIsLocating(false);
-            });
           } catch (err) {
             console.error("Geocoding failed:", err);
             toast.error("Error during address lookup. Please try again.");
+          } finally {
             setIsLocating(false);
           }
         },
@@ -1850,7 +1876,11 @@ export default function PostJobWizard() {
         }
 
         if (limitData.allowed === false) {
-          if (limitData.isTrial) {
+          if (limitData.isEmergency) {
+            setError(
+              `You have used your ${limitData.limit} free monthly emergency posts. Change urgency to ASAP (Free), or use the Emergency Job wizard with an Emergency Boost or Instant Match add-on.`
+            );
+          } else if (limitData.isTrial) {
             setError(`You have used your ${limitData.limit} free trial job posts. Please subscribe to a business plan to continue posting.`);
           } else {
             setError(`You have reached your limit of ${limitData.limit} job posts for your current tier. Please upgrade your plan to post more.`);
@@ -1926,6 +1956,14 @@ export default function PostJobWizard() {
         } else {
           // Authoritative server-command job creation (Task 2)
           const directTargetId = targetTradespersonId || claimedDeal?.traderId || null;
+          const hasPaidUpgrade =
+            !directTargetId &&
+            Boolean(formData.isInstantMatch || formData.isEmergencyBoost);
+          const requestedBoostTier = formData.isInstantMatch
+            ? "instant_match"
+            : formData.isEmergencyBoost
+            ? "emergency_boost"
+            : null;
           const commandPayload: Record<string, any> = {
             title: formData.title,
             description: finalDescription,
@@ -1970,7 +2008,9 @@ export default function PostJobWizard() {
             voiceNoteUrl: (formData as any).voiceNoteUrl || null,
             notes: (formData as any).notes || null,
             mobileNumber: formData.mobileNumber || null,
-            isInstantMatch: Boolean(formData.isInstantMatch),
+            isInstantMatch: false,
+            holdForBoostPayment: hasPaidUpgrade,
+            requestedBoostTier,
             metadata: {
               assetId: asset?.id || null,
               assetName: asset?.name || null,
@@ -1986,6 +2026,14 @@ export default function PostJobWizard() {
           currentJobId = commandResult.jobId;
           if (!firstJobId) {
             firstJobId = currentJobId;
+          }
+          if (commandResult.status === "draft") {
+            (commandPayload as any).__heldAsDraft = true;
+          }
+
+          // Skip premature notifications while held in draft awaiting Stripe checkout
+          if (commandResult.status === "draft" || hasPaidUpgrade) {
+            continue;
           }
         }
         
@@ -2058,15 +2106,15 @@ export default function PostJobWizard() {
           }
         }
 
-        // Trigger matching system strictly for public/standard broadcast jobs (never leak private 1-to-1 / Flash Deal jobs)
-        if (!invitedTraderId) {
+        // Trigger matching system strictly for live public/standard broadcast jobs (never leak drafts or private 1-to-1 jobs)
+        if (!invitedTraderId && !formData.isInstantMatch && !formData.isEmergencyBoost) {
           try {
             await distributeJobNotifications(
               currentJobId,
               formData.category,
               asset?.postcode || formData.postcode,
               normalizeJobUrgency(formData.urgency),
-              Boolean(formData.isEmergencyBoost || formData.isInstantMatch)
+              false
             );
           } catch (notifErr) {
             console.error("Error distributing job notifications:", notifErr);
@@ -2078,6 +2126,7 @@ export default function PostJobWizard() {
         try {
           const token = await user?.getIdToken();
           if (!token) throw new Error("Please sign in to purchase a job boost.");
+          const selectedTier = formData.isInstantMatch ? "instant_match" : "emergency_boost";
           const selectedPriceId = formData.isInstantMatch
             ? CANONICAL_INSTANT_MATCH_PRICE_ID
             : CANONICAL_EMERGENCY_BOOST_PRICE_ID;
@@ -2095,20 +2144,26 @@ export default function PostJobWizard() {
               metadata: {
                 type: "boost",
                 jobId: firstJobId,
-                tier: formData.isInstantMatch ? "instant_match" : "emergency_boost"
+                tier: selectedTier
               },
-              successUrl: `${window.location.origin}/job/${firstJobId}?boost_success=true`,
-              cancelUrl: `${window.location.origin}/job/${firstJobId}`
+              successUrl: `${window.location.origin}/job/${firstJobId}?boost_success=true&tier=${selectedTier}`,
+              cancelUrl: `${window.location.origin}/job/${firstJobId}?payment_cancelled=true`
             }),
           });
           const data = await response.json();
-          if (data.url) {
+          if (response.ok && data.url) {
             window.location.href = data.url;
             return; // Stop execution, redirecting to Stripe
           }
-        } catch (paymentErr) {
+          throw new Error(data.error || "Could not start Stripe Checkout");
+        } catch (paymentErr: any) {
           console.error("Payment init failed:", paymentErr);
-          toast.error("Failed to start checkout. Job posted without boost.");
+          toast.error(
+            paymentErr?.message ||
+              "Could not start checkout. Your job is saved as a private draft until payment is completed."
+          );
+          navigate(`/job/${firstJobId}?payment_cancelled=true`);
+          return;
         }
       }
 
@@ -3146,53 +3201,43 @@ export default function PostJobWizard() {
                        setAddressInput(val);
                        setUseRegisteredAddress(false);
                        if (addressSuggestionTimeout) clearTimeout(addressSuggestionTimeout);
-                       if (!val || val.length < 2 || !window.google) {
+                       if (addressSearchAbortRef.current) {
+                         addressSearchAbortRef.current.abort();
+                         addressSearchAbortRef.current = null;
+                       }
+                       if (!val || val.length < 2) {
                          setAddressSuggestions([]);
                          setIsSearchingAddress(false);
                          return;
                        }
                        setIsSearchingAddress(true);
                        const timeout = setTimeout(async () => {
-                         let predictions: any[] = [];
+                         const controller = new AbortController();
+                         addressSearchAbortRef.current = controller;
                          try {
-                           const { AutocompleteSuggestion } = await google.maps.importLibrary("places") as any;
-                           const request = { input: val, includedRegionCodes: ['gb'] };
-                           const res = await AutocompleteSuggestion.fetchAutocompleteSuggestions(request);
-                           predictions = res.suggestions || [];
-                         } catch (newApiError: any) {
-                           console.warn("New Places API fetch failed in PostJobWizard, trying classic AutocompleteService:", newApiError);
-                           const classicService = new google.maps.places.AutocompleteService();
-                           const request = {
+                           const searchRes = await searchPlacesNearestFirst({
                              input: val,
-                             componentRestrictions: { country: 'gb' }
-                           };
-                           predictions = await new Promise<any[]>((resolve) => {
-                             classicService.getPlacePredictions(request, (classicPredictions, status) => {
-                               if (status === google.maps.places.PlacesServiceStatus.OK && classicPredictions) {
-                                 resolve(classicPredictions.map((cp: any) => ({
-                                   placePrediction: {
-                                     text: { text: cp.description },
-                                     placeId: cp.place_id
-                                   }
-                                 })));
-                               } else {
-                                 resolve([]);
-                               }
-                             });
+                             origin: searchBiasCoords ?? undefined,
+                             radiusMeters: 15000,
+                             signal: controller.signal,
                            });
+                           if (controller.signal.aborted || searchRes.status === "ABORTED") return;
+                           const mapped =
+                             searchRes.status === "OK"
+                               ? searchRes.suggestions.map((item) => ({
+                                   label: item.label,
+                                   placeId: item.placeId,
+                                   placePrediction: item.placePrediction,
+                                   distance: formatMilesBadge(item.distanceMeters),
+                                 }))
+                               : [];
+                           setAddressSuggestions(mapped);
+                         } finally {
+                           if (!controller.signal.aborted) {
+                             setIsSearchingAddress(false);
+                           }
                          }
-
-                         if (predictions && predictions.length > 0) {
-                           setAddressSuggestions(predictions.map((p: any) => ({
-                             label: p.placePrediction.text.text,
-                             placeId: p.placePrediction.placeId,
-                             placePrediction: p.placePrediction
-                           })));
-                         } else {
-                           setAddressSuggestions([]);
-                         }
-                         setIsSearchingAddress(false);
-                       }, 500);
+                       }, 350);
                        setAddressSuggestionTimeout(timeout);
                      }}
                     onBlur={async (e) => {
@@ -3228,60 +3273,54 @@ export default function PostJobWizard() {
                                   let newCity = formData.city;
                                   let newArea = formData.area;
                                   let newPostcode = "";
-                                  let newHouseNumber = formData.houseNumber;
                                   place.addressComponents.forEach((comp: any) => {
                                     if (comp.types.includes("postal_town") || comp.types.includes("locality")) newCity = comp.longText;
                                     if (comp.types.includes("sublocality") || comp.types.includes("neighborhood")) newArea = comp.longText;
                                     if (comp.types.includes("postal_code")) newPostcode = comp.longText;
-                                    if (comp.types.includes("street_number")) newHouseNumber = comp.longText;
                                   });
                                   if (!newPostcode) {
                                     const pcMatch = suggestion.label.match(/[A-Z]{1,2}[0-9][A-Z0-9]?\s?[0-9][A-Z]{2}/i);
                                     newPostcode = pcMatch ? pcMatch[0] : "";
                                   }
-                                  if (!newHouseNumber) {
-                                    const match = suggestion.label.match(/^(\d+|[a-zA-Z\d/]+)\s+/);
-                                    if (match) newHouseNumber = match[1];
-                                  }
-                                  setFormData(prev => ({ ...prev, city: newCity || prev.city, area: newArea || prev.area, postcode: newPostcode, houseNumber: newHouseNumber || prev.houseNumber }));
+                                  setFormData(prev => ({ ...prev, city: newCity || prev.city, area: newArea || prev.area, postcode: newPostcode }));
                                 }
                               } catch (err) {
-                                console.warn("New Places fetchFields failed, trying Geocoder fallback:", err);
+                                if (isGmpQuotaError(err)) {
+                                  notifyGmpQuotaExceeded();
+                                }
+                                console.warn("New Places fetchFields failed, trying Geocoding REST proxy fallback:", err);
                                 try {
-                                  const geocoder = new google.maps.Geocoder();
-                                  const geocodeRes = await geocoder.geocode({ placeId: suggestion.placeId });
-                                  if (geocodeRes.results && geocodeRes.results.length > 0) {
-                                    const result = geocodeRes.results[0];
-                                    let newCity = formData.city;
-                                    let newArea = formData.area;
-                                    let newPostcode = "";
-                                    let newHouseNumber = formData.houseNumber;
-                                    result.address_components.forEach((comp: any) => {
-                                      if (comp.types.includes("postal_town") || comp.types.includes("locality")) newCity = comp.long_name;
-                                      if (comp.types.includes("sublocality") || comp.types.includes("neighborhood")) newArea = comp.long_name;
-                                      if (comp.types.includes("postal_code")) newPostcode = comp.long_name;
-                                      if (comp.types.includes("street_number")) newHouseNumber = comp.long_name;
-                                    });
-                                    if (!newPostcode) {
-                                      const pcMatch = suggestion.label.match(/[A-Z]{1,2}[0-9][A-Z0-9]?\s?[0-9][A-Z]{2}/i);
-                                      newPostcode = pcMatch ? pcMatch[0] : "";
-                                    }
-                                    if (!newHouseNumber) {
-                                      const match = suggestion.label.match(/^(\d+|[a-zA-Z\d/]+)\s+/);
-                                      if (match) newHouseNumber = match[1];
-                                    }
-                                    setFormData(prev => ({ ...prev, city: newCity || prev.city, area: newArea || prev.area, postcode: newPostcode, houseNumber: newHouseNumber || prev.houseNumber }));
+                                  const geoRes = await geocodeViaProxy({ placeId: suggestion.placeId });
+                                  if (geoRes.status === "OK" && geoRes.result) {
+                                    const parsed = parseUkAddressFields(
+                                      geoRes.result.formatted_address,
+                                      geoRes.result.address_components,
+                                      suggestion.label
+                                    );
+                                    setFormData(prev => ({
+                                      ...prev,
+                                      city: parsed.city || prev.city,
+                                      area: parsed.area || prev.area,
+                                      postcode: parsed.postcode
+                                    }));
                                   }
                                 } catch (geoErr) {
-                                  console.error("Geocoder fallback failed:", geoErr);
+                                  console.error("Geocoding proxy fallback failed:", geoErr);
                                 }
                               }
                             }
                           }}
-                          className="p-4 hover:bg-slate-50 cursor-pointer border-b border-slate-50 last:border-0 flex items-start gap-3 transition-colors"
+                          className="p-4 hover:bg-slate-50 cursor-pointer border-b border-slate-50 last:border-0 flex items-center justify-between gap-3 transition-colors"
                         >
-                          <MapPin className="w-5 h-5 text-slate-400 shrink-0 mt-0.5" />
-                          <span className="text-sm font-medium text-slate-700">{suggestion.label}</span>
+                          <div className="flex items-start gap-3 min-w-0">
+                            <MapPin className="w-5 h-5 text-slate-400 shrink-0 mt-0.5" />
+                            <span className="text-sm font-medium text-slate-700">{suggestion.label}</span>
+                          </div>
+                          {suggestion.distance && (
+                            <span className="text-[11px] font-bold text-slate-500 bg-slate-100 px-2 py-0.5 rounded-md shrink-0">
+                              {suggestion.distance}
+                            </span>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -3352,6 +3391,23 @@ export default function PostJobWizard() {
                     />
                   </div>
                 </div>
+
+                {jobLaunchPostcodeCheck.blocked && (
+                  <div className="pt-3 space-y-2">
+                    <div className="p-3 rounded-xl border border-black bg-red-50 text-black text-xs font-bold flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+                      <span>{jobLaunchPostcodeCheck.reason}</span>
+                    </div>
+                    <LaunchWaitlistInlineCard
+                      postcode={formData.postcode}
+                      portal="anytrader"
+                      role={profile?.role === "business" ? "business" : "homeowner"}
+                      defaultEmail={user?.email || (profile as any)?.email || ""}
+                      defaultName={profile?.name || ""}
+                      customMessage={jobLaunchPostcodeCheck.customMessage}
+                    />
+                  </div>
+                )}
               </div>
 
               {/* 2. When do you need it? */}
@@ -3854,80 +3910,97 @@ export default function PostJobWizard() {
                   )}
 
                   {platformConfig?.premiumJobUpgradesEnabled !== false && formData.urgency !== 'emergency' && !targetTradespersonId && !claimedDeal && (() => {
+                    const boostEnabled = isEmergencyBoostEnabled(platformConfig);
+                    const imEnabled = isInstantMatchEnabled(platformConfig);
+                    if (!boostEnabled && !imEnabled) return null;
                     const emergencyBoostPriceGbp = resolveEmergencyBoostPriceGbp(platformConfig);
                     const instantMatchPriceGbp = resolveInstantMatchPriceGbp(platformConfig);
+                    const boostDurationHours = resolveEmergencyBoostDurationHours(platformConfig);
+                    const boostMaxRecipients = resolveEmergencyBoostMaxRecipients(platformConfig);
+                    const boostExtraRadius = resolveEmergencyBoostExtraRadiusMiles(platformConfig);
+                    const boostCopy = getEmergencyBoostCopy({
+                      priceGbp: emergencyBoostPriceGbp,
+                      durationHours: boostDurationHours,
+                      maxRecipients: boostMaxRecipients,
+                      extraRadiusMiles: boostExtraRadius,
+                    });
                     return (
                     <div className="space-y-3 pt-6">
-                      <h3 className="text-sm font-extrabold text-slate-900 mb-2">Premium Job Upgrades (Optional)</h3>
+                      <h3 className="text-sm font-extrabold text-black mb-2">Premium Job Upgrades (Optional)</h3>
                       
-                      <div className={cn(
-                        "relative p-4 rounded-xl border-2 transition-all cursor-pointer flex items-start gap-3",
-                        formData.isEmergencyBoost ? "border-[#e11d48] bg-rose-50" : "border-[#e11d48]/50 hover:border-[#e11d48] bg-white"
-                      )}
-                      onClick={() => setFormData({
-                        ...formData,
-                        isEmergencyBoost: !formData.isEmergencyBoost,
-                        isInstantMatch: !formData.isEmergencyBoost ? false : formData.isInstantMatch,
-                      })}
-                      >
-                         <div className={cn(
-                          "w-5 h-5 rounded-full border-2 flex shrink-0 mt-0.5 transition-colors items-center justify-center",
-                          formData.isEmergencyBoost ? "border-slate-900" : "border-black"
-                        )}>
-                          {formData.isEmergencyBoost && <div className="w-2.5 h-2.5 bg-slate-900 rounded-full" />}
-                        </div>
-                        <div className="flex-1 pr-6">
-                          <div className="flex items-center gap-2 mb-1">
-                            <h4 className="text-base font-extrabold text-slate-900">Emergency Boost <span className="font-black ml-1">{formatGbpPrice(emergencyBoostPriceGbp)}</span></h4>
-                          </div>
-                          <p className="text-sm text-slate-600 leading-snug">Emergency boost to elevate your job, help with reliability, and match your choices.</p>
-                        </div>
-                        <button 
-                          onClick={(e) => { e.stopPropagation(); setShowBoostInfo('emergency'); }}
-                          className="absolute top-4 right-4 text-slate-400 hover:text-slate-600 transition-colors"
-                          type="button"
+                      {boostEnabled && (
+                        <div
+                          className={cn(
+                            "relative p-4 rounded-xl border transition-all cursor-pointer flex items-start gap-3",
+                            formData.isEmergencyBoost ? "border-black ring-2 ring-[#e11d48] bg-rose-50" : "border-black bg-white hover:bg-rose-50/40"
+                          )}
+                          onClick={() => setFormData({
+                            ...formData,
+                            isEmergencyBoost: !formData.isEmergencyBoost,
+                            isInstantMatch: !formData.isEmergencyBoost ? false : formData.isInstantMatch,
+                          })}
                         >
-                          <Info className="w-5 h-5" />
-                        </button>
-                      </div>
+                          <div className={cn(
+                            "w-5 h-5 rounded-full border-2 flex shrink-0 mt-0.5 transition-colors items-center justify-center",
+                            formData.isEmergencyBoost ? "border-black" : "border-black"
+                          )}>
+                            {formData.isEmergencyBoost && <div className="w-2.5 h-2.5 bg-red-600 rounded-full" />}
+                          </div>
+                          <div className="flex-1 pr-7">
+                            <div className="flex items-center flex-wrap gap-2 mb-1">
+                              <h4 className="text-base font-extrabold text-black">Emergency Boost <span className="font-black text-red-700 ml-1">{formatGbpPrice(emergencyBoostPriceGbp)}</span></h4>
+                            </div>
+                            <p className="text-sm text-black leading-snug">{boostCopy.shortSummary}</p>
+                          </div>
+                          <button 
+                            onClick={(e) => { e.stopPropagation(); setShowBoostInfo('emergency'); }}
+                            className="absolute top-4 right-4 text-black/60 hover:text-black transition-colors"
+                            type="button"
+                          >
+                            <Info className="w-5 h-5" />
+                          </button>
+                        </div>
+                      )}
 
-                      <div className={cn(
-                        "relative p-4 rounded-xl border-2 transition-all cursor-pointer flex items-start gap-3",
-                        formData.isInstantMatch ? "border-[#f59e0b] bg-amber-50" : "border-[#f59e0b]/50 hover:border-[#f59e0b] bg-white"
-                      )}
-                      onClick={() => setFormData({
-                        ...formData,
-                        isInstantMatch: !formData.isInstantMatch,
-                        isEmergencyBoost: !formData.isInstantMatch ? false : formData.isEmergencyBoost,
-                      })}
-                      >
-                         <div className={cn(
-                          "w-5 h-5 shrink-0 rounded-full border-2 flex mt-0.5 transition-colors items-center justify-center",
-                          formData.isInstantMatch ? "border-slate-900" : "border-black"
-                        )}>
-                          {formData.isInstantMatch && <div className="w-2.5 h-2.5 bg-slate-900 rounded-full" />}
-                        </div>
-                        <div className="flex-1 pr-6">
-                          <div className="flex items-center gap-2 mb-1">
-                            <h4 className="text-base font-extrabold text-slate-900 tracking-tight">Instant Match <span className="text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded font-black ml-1 text-[10px] uppercase">Premium Value</span> <span className="font-black ml-0.5">{formatGbpPrice(instantMatchPriceGbp)}</span></h4>
-                          </div>
-                          <p className="text-sm text-slate-600 leading-snug">
-                            Instant Match premium value gets you started and connects you to a record number of tradespeople.
-                          </p>
-                        </div>
-                        <button 
-                          onClick={(e) => { e.stopPropagation(); setShowBoostInfo('instant'); }}
-                          className="absolute top-4 right-4 text-slate-400 hover:text-slate-600 transition-colors"
-                          type="button"
+                      {imEnabled && (
+                        <div
+                          className={cn(
+                            "relative p-4 rounded-xl border transition-all cursor-pointer flex items-start gap-3",
+                            formData.isInstantMatch ? "border-black ring-2 ring-[#f59e0b] bg-amber-50" : "border-black bg-white hover:bg-amber-50/40"
+                          )}
+                          onClick={() => setFormData({
+                            ...formData,
+                            isInstantMatch: !formData.isInstantMatch,
+                            isEmergencyBoost: !formData.isInstantMatch ? false : formData.isEmergencyBoost,
+                          })}
                         >
-                          <Info className="w-5 h-5" />
-                        </button>
-                      </div>
+                          <div className="w-5 h-5 shrink-0 rounded-full border-2 border-black flex mt-0.5 transition-colors items-center justify-center">
+                            {formData.isInstantMatch && <div className="w-2.5 h-2.5 bg-amber-600 rounded-full" />}
+                          </div>
+                          <div className="flex-1 pr-7">
+                            <div className="flex items-center flex-wrap gap-1.5 mb-1">
+                              <h4 className="text-base font-extrabold text-black tracking-tight">Instant Match</h4>
+                              <span className="text-black bg-amber-200 border border-black px-1.5 py-0.5 rounded font-black text-[10px] uppercase">Dedicated Dispatch</span>
+                              <span className="font-black text-black text-base">{formatGbpPrice(instantMatchPriceGbp)}</span>
+                            </div>
+                            <p className="text-sm text-black leading-snug">
+                              {instantMatchCopy.shortSummary || instantMatchCopy.desc}
+                            </p>
+                          </div>
+                          <button 
+                            onClick={(e) => { e.stopPropagation(); setShowBoostInfo('instant'); }}
+                            className="absolute top-4 right-4 text-black/60 hover:text-black transition-colors"
+                            type="button"
+                          >
+                            <Info className="w-5 h-5" />
+                          </button>
+                        </div>
+                      )}
 
                       {(formData.isEmergencyBoost || formData.isInstantMatch) && (
-                        <div className="bg-slate-50 p-3 rounded-lg border border-black text-xs text-black flex items-start gap-2 shadow-sm font-semibold">
-                           <CheckCircle2 className="w-4 h-4 text-green-600 shrink-0 mt-0.5" />
-                           <span>You have selected {formData.isInstantMatch ? `Instant Match (${formatGbpPrice(instantMatchPriceGbp)})` : `Emergency Boost (${formatGbpPrice(emergencyBoostPriceGbp)})`}. You will be redirected to secure Stripe Checkout upon posting.</span>
+                        <div className="bg-slate-50 p-3 rounded-xl border border-black text-xs text-black flex items-start gap-2 shadow-sm font-semibold">
+                           <CheckCircle2 className="w-4 h-4 text-green-700 shrink-0 mt-0.5" />
+                           <span>You have selected {formData.isInstantMatch ? `Instant Match (${formatGbpPrice(instantMatchPriceGbp)})` : `Emergency Boost (${formatGbpPrice(emergencyBoostPriceGbp)})`}. Your job will stay in private draft until Stripe Checkout completes, then publish immediately.</span>
                         </div>
                       )}
                     </div>
@@ -4035,11 +4108,11 @@ export default function PostJobWizard() {
                     handleEstimate();
                   }
                 }} 
-                disabled={!formData.city || !formData.postcode || !!postcodeError || isUploading || isEstimating || (formData.urgency === "specific_date" && !formData.jobDate)}
+                disabled={!formData.city || !formData.postcode || !!postcodeError || jobLaunchPostcodeCheck.blocked || isUploading || isEstimating || (formData.urgency === "specific_date" && !formData.jobDate)}
                 id="wizard-next-step-4"
                 className={cn(
                   "flex-[2] p-4 rounded-2xl font-black flex items-center justify-center gap-2 transition-all",
-                  (formData.city && formData.postcode && !postcodeError && !isUploading && !isEstimating && (formData.urgency !== "specific_date" || formData.jobDate))
+                  (formData.city && formData.postcode && !postcodeError && !jobLaunchPostcodeCheck.blocked && !isUploading && !isEstimating && (formData.urgency !== "specific_date" || formData.jobDate))
                     ? "bg-[#0084a5] text-white shadow-xl shadow-cyan-500/20 active:scale-95" 
                     : "bg-slate-200 text-slate-400 cursor-not-allowed"
                 )}
@@ -4326,44 +4399,54 @@ export default function PostJobWizard() {
                  </button>
               </div>
               
-              <div className="space-y-4 flex-1">
-                <h3 className="text-2xl font-black text-slate-900 leading-tight">
-                  {showBoostInfo === 'emergency' ? "Emergency Boost" : "Instant Match"}
-                </h3>
-                <p className="text-slate-600 text-sm leading-relaxed">
-                  {showBoostInfo === 'emergency' ? 
-                   `Jump the queue! The Emergency Boost (${formatGbpPrice(resolveEmergencyBoostPriceGbp(platformConfig))}) pins your job listing to the top of all local tradespeople's feeds and sends them an immediate push notification alert, bypassing normal delays.` : 
-                   instantMatchCopy.desc
-                  }
-                </p>
-                
-                <div className="bg-slate-50 p-4 rounded-xl border border-black mt-6 space-y-2">
-                   <h4 className="font-bold text-xs uppercase tracking-widest text-slate-400">Why choose this?</h4>
-                   <ul className="space-y-2">
-                     {showBoostInfo === 'emergency' ? (
-                       <>
-                         <li className="flex items-start gap-2 text-sm text-slate-700 font-medium"><CheckCircle2 className="w-4 h-4 text-red-500 mt-0.5" /> Increases quotes by 300%</li>
-                         <li className="flex items-start gap-2 text-sm text-slate-700 font-medium"><CheckCircle2 className="w-4 h-4 text-red-500 mt-0.5" /> Highlighted in red in the feed</li>
-                         <li className="flex items-start gap-2 text-sm text-slate-700 font-medium"><CheckCircle2 className="w-4 h-4 text-red-500 mt-0.5" /> Ideal for urgent needs</li>
-                       </>
-                     ) : (
-                       instantMatchCopy.bullets.map((b: any, i: number) => {
-                         const BulletIcon = b.icon;
-                         return (
-                           <li key={i} className="flex items-start gap-2 text-sm text-slate-700 font-medium">
-                             <BulletIcon className={`w-4 h-4 mt-0.5 ${b.color}`} /> {b.text}
-                           </li>
-                         );
-                       })
-                     )}
-                   </ul>
-                </div>
-              </div>
+              {(() => {
+                const boostCopy = getEmergencyBoostCopy({
+                  priceGbp: resolveEmergencyBoostPriceGbp(platformConfig),
+                  durationHours: resolveEmergencyBoostDurationHours(platformConfig),
+                  maxRecipients: resolveEmergencyBoostMaxRecipients(platformConfig),
+                  extraRadiusMiles: resolveEmergencyBoostExtraRadiusMiles(platformConfig),
+                });
+                return (
+                  <div className="space-y-4 flex-1">
+                    <h3 className="text-2xl font-black text-black leading-tight">
+                      {showBoostInfo === 'emergency' ? boostCopy.title : instantMatchCopy.title || "Instant Match"}
+                    </h3>
+                    <p className="text-black text-sm leading-relaxed">
+                      {showBoostInfo === 'emergency' ? boostCopy.desc : instantMatchCopy.desc}
+                    </p>
+                    
+                    <div className="bg-slate-50 p-4 rounded-xl border border-black mt-6 space-y-2">
+                       <h4 className="font-bold text-xs uppercase tracking-widest text-black/70">What&apos;s Included</h4>
+                       <ul className="space-y-2">
+                         {showBoostInfo === 'emergency' ? (
+                           boostCopy.bullets.map((b, i) => {
+                             const BulletIcon = b.icon;
+                             return (
+                               <li key={i} className="flex items-start gap-2 text-sm text-black font-medium">
+                                 <BulletIcon className={`w-4 h-4 mt-0.5 shrink-0 ${b.color}`} /> {b.text}
+                               </li>
+                             );
+                           })
+                         ) : (
+                           instantMatchCopy.bullets.map((b: any, i: number) => {
+                             const BulletIcon = b.icon;
+                             return (
+                               <li key={i} className="flex items-start gap-2 text-sm text-black font-medium">
+                                 <BulletIcon className={`w-4 h-4 mt-0.5 shrink-0 ${b.color}`} /> {b.text}
+                               </li>
+                             );
+                           })
+                         )}
+                       </ul>
+                    </div>
+                  </div>
+                );
+              })()}
               <button 
                 onClick={() => setShowBoostInfo(null)}
                 className={cn(
-                  "mt-6 w-full py-4 rounded-2xl font-bold flex items-center justify-center gap-2 text-white shadow-lg",
-                  showBoostInfo === "emergency" ? "bg-red-600 shadow-red-600/20 hover:bg-red-700" : "bg-amber-500 shadow-amber-500/20 hover:bg-amber-600"
+                  "mt-6 w-full py-4 rounded-2xl font-bold flex items-center justify-center gap-2 text-white border border-black shadow-lg",
+                  showBoostInfo === "emergency" ? "bg-red-600 hover:bg-red-700" : "bg-amber-600 hover:bg-amber-700"
                 )}
               >
                 Got it

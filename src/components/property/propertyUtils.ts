@@ -107,11 +107,11 @@ export function calculatePropertyHealthScore(property: any, completedJobs: any[]
 }
 
 /**
- * Generates an 8-character uppercase cryptographic transfer claim code (e.g. TRF-8K92X4)
+ * Generates a high-entropy 10-character uppercase cryptographic transfer claim code (e.g. TRF-8K92X4M7QP)
  */
 export function generateTransferCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const randomBytes = new Uint8Array(6);
+  const randomBytes = new Uint8Array(10);
   if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
     crypto.getRandomValues(randomBytes);
   } else {

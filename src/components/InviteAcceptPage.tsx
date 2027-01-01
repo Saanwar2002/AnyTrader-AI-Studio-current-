@@ -13,7 +13,7 @@ import {
   MapPin,
 } from "lucide-react";
 import { useAuth } from "./AuthProvider";
-import { auth, sendVerificationEmail } from "../firebase";
+import { auth, logout, sendVerificationEmail } from "../firebase";
 import {
   savePendingLoginRedirect,
   clearPendingLoginRedirect,
@@ -32,7 +32,7 @@ interface AcceptedStaffSummary {
 }
 
 export default function InviteAcceptPage({ kind }: InviteAcceptPageProps) {
-  const { user, profile, isAuthReady, logout } = useAuth();
+  const { user, profile, isAuthReady } = useAuth();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
 

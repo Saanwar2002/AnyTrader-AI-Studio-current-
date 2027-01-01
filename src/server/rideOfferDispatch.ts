@@ -46,6 +46,7 @@ import {
   allocateUnifiedJobIdStandalone,
   resolveRoleContextualMemberId,
 } from "./unifiedIdEngine.ts";
+import { assertAnyRollerRidePostcodeAllowed } from "./launchPostcodeGuard.ts";
 import {
   DEFAULT_MAX_DAILY_DRIVER_HOURS as SHARED_DEFAULT_MAX_DAILY_DRIVER_HOURS,
   estimateRealisticDurationFloorMinutes,
@@ -2828,6 +2829,15 @@ export async function executeCreateRideBookingCommand(params: {
     1440,
     Math.max(clientDurationMinutes, estimateRealisticDurationFloorMinutes(distanceMiles))
   );
+
+  // Server-Authoritative Regional Launch Coverage Postcode Gate for AnyRoller Rides
+  await assertAnyRollerRidePostcodeAllowed({
+    ridesConfig,
+    pickupAddress: pickup,
+    pickupPostcode: typeof body.pickupPostcode === "string" ? body.pickupPostcode : null,
+    pickupLat,
+    pickupLng,
+  });
 
   // Server-Authoritative Surge Calculation (never trust client-supplied surgeMultiplier/surgeFixedAmount)
   const liveSurge = await computeLiveDemandZonesAndSurge({

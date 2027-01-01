@@ -85,10 +85,20 @@ import {
 import { distributeJobNotifications } from "@/src/services/notificationService";
 import {
   CANONICAL_EMERGENCY_BOOST_PRICE_ID,
+  CANONICAL_INSTANT_MATCH_PRICE_ID,
   CANONICAL_MILESTONE_FUNDING_PRICE_ID,
   formatGbpPrice,
+  isEmergencyBoostEnabled,
+  isInstantMatchEnabled,
+  resolveEmergencyBoostDurationHours,
   resolveEmergencyBoostPriceGbp,
+  resolveInstantMatchPriceGbp,
 } from "@/src/lib/paidAddonPricing";
+import { parseTimestampToMs } from "@/src/lib/unifiedJobMatching";
+import {
+  EMERGENCY_UPGRADE_PROMPT_MINUTES,
+  resolveEmergencyRequiresPaidUpgrade,
+} from "@/src/lib/emergencyAllowance";
 import {
   buildGoogleCalendarUrl,
   buildOutlookCalendarUrl,
@@ -260,7 +270,65 @@ export default function JobDetails() {
   const [isUploadingAfterPhoto, setIsUploadingAfterPhoto] = useState(false);
   const [showEmergencyBoostConfirm, setShowEmergencyBoostConfirm] = useState(false);
   const [isStartingBoost, setIsStartingBoost] = useState(false);
+  const [isSwitchingDraftToStandard, setIsSwitchingDraftToStandard] = useState(false);
+  const [emergencyNowMs, setEmergencyNowMs] = useState(() => Date.now());
   const acceptIdempotencyKeysRef = useRef<Record<string, string>>({});
+
+  useEffect(() => {
+    const isEmergencyOpen =
+      (job?.urgency === "emergency" || job?.isEmergency === true) &&
+      ["open", "posted", "quoted", "quoting"].includes(String(job?.status || "").toLowerCase()) &&
+      !job?.isBoosted &&
+      !job?.instantMatchId;
+    if (!isEmergencyOpen) return;
+    setEmergencyNowMs(Date.now());
+    const timer = setInterval(() => setEmergencyNowMs(Date.now()), 30000);
+    return () => clearInterval(timer);
+  }, [job?.urgency, job?.isEmergency, job?.status, job?.isBoosted, job?.instantMatchId]);
+
+  const handleLaunchAddonCheckout = async (tier: "emergency_boost" | "instant_match") => {
+    if (!user || !id) {
+      toast.error("Please sign in to purchase this upgrade.");
+      return;
+    }
+    setIsStartingBoost(true);
+    try {
+      const token = await user.getIdToken();
+      if (!token) throw new Error("Your sign-in session has expired. Please sign in again.");
+      const isIM = tier === "instant_match";
+      const response = await fetch("/api/create-checkout-session", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+          "Idempotency-Key": crypto.randomUUID(),
+        },
+        body: JSON.stringify({
+          userId: user.uid,
+          priceId: isIM ? CANONICAL_INSTANT_MATCH_PRICE_ID : CANONICAL_EMERGENCY_BOOST_PRICE_ID,
+          mode: "payment",
+          metadata: {
+            type: "boost",
+            tier,
+            jobId: id,
+          },
+          successUrl: `${window.location.origin}/job/${id}?boost_success=true`,
+          cancelUrl: `${window.location.origin}/job/${id}?payment_cancelled=true`,
+        }),
+      });
+      const data = await response.json();
+      if (data.url) {
+        window.location.href = data.url;
+      } else {
+        throw new Error(data.error || "Failed to initiate checkout");
+      }
+    } catch (err: any) {
+      console.error("Addon checkout init failed:", err);
+      toast.error(err?.message || "Failed to start checkout. Please try again.");
+    } finally {
+      setIsStartingBoost(false);
+    }
+  };
 
   useEffect(() => {
     let interval: ReturnType<typeof setInterval> | undefined;
@@ -332,15 +400,21 @@ const libraries: any[] = ['places', 'geometry'];
 
   useEffect(() => {
     const isOpenOrPosted = job?.status === "open" || job?.status === "posted";
-    const isImJob = job?.boostTier === "instant_match" || job?.isInstantMatch === true;
-    const isSearching = !instantMatchSession || instantMatchSession.status === "searching";
-    if (isOpenOrPosted && isImJob && isSearching) {
+    const hasConfirmedIm = Boolean(
+      job?.instantMatchId ||
+        job?.instantMatchStatus === "searching" ||
+        instantMatchSession?.status === "searching"
+    );
+    const isSearching =
+      hasConfirmedIm &&
+      instantMatchSession?.status !== "expired" &&
+      job?.instantMatchStatus !== "expired" &&
+      !job?.isInstantMatchAccepted &&
+      job?.instantMatchStatus !== "matched";
+    if (isOpenOrPosted && isSearching) {
       const resolveStartMs = () => {
         const raw = instantMatchSession?.searchingAt || instantMatchSession?.createdAt || job.createdAt;
-        if (raw?.seconds) return raw.seconds * 1000;
-        if (typeof raw?.toMillis === "function") return raw.toMillis();
-        const parsed = Date.parse(String(raw || ""));
-        return Number.isFinite(parsed) ? parsed : Date.now();
+        return parseTimestampToMs(raw) ?? Date.now();
       };
       const start = resolveStartMs();
       const updateElapsed = () => setImElapsedSeconds(Math.max(0, Math.floor((Date.now() - start) / 1000)));
@@ -348,7 +422,7 @@ const libraries: any[] = ['places', 'geometry'];
       const interval = setInterval(updateElapsed, 1000);
       return () => clearInterval(interval);
     }
-  }, [job?.status, job?.boostTier, job?.isInstantMatch, job?.createdAt, instantMatchSession?.status, instantMatchSession?.searchingAt, instantMatchSession?.createdAt]);
+  }, [job?.status, job?.instantMatchId, job?.instantMatchStatus, job?.isInstantMatchAccepted, job?.createdAt, instantMatchSession?.status, instantMatchSession?.searchingAt, instantMatchSession?.createdAt]);
 
   useEffect(() => {
     if (!id) return;
@@ -1340,7 +1414,7 @@ const libraries: any[] = ['places', 'geometry'];
     doc.text(`Job Title: ${job.title}`, 20, 55);
     doc.text(`Category: ${job.category} - ${job.subcategory}`, 20, 62);
     doc.text(`Location: ${job.city}, ${job.postcode}`, 20, 69);
-    doc.text(`Posted Date: ${new Date(job.createdAt?.seconds * 1000).toLocaleDateString()}`, 20, 76);
+    doc.text(`Posted Date: ${new Date(parseTimestampToMs(job.createdAt || job.postedDate) || Date.now()).toLocaleDateString()}`, 20, 76);
     
     // Tradesperson Details
     doc.setFontSize(14);
@@ -3081,10 +3155,167 @@ const libraries: any[] = ['places', 'geometry'];
           </div>
         )}
 
-        {/* Instant Match Live Status Banner (Searching / Expired Auto-Refund) */}
+        {/* Draft Emergency Job Awaiting Payment Banner */}
+        {isHomeowner && job.status === "draft" && job.awaitingBoostPayment === true && (() => {
+          const boostPrice = formatGbpPrice(resolveEmergencyBoostPriceGbp(livePricingConfig.globalConfig));
+          const imPrice = formatGbpPrice(resolveInstantMatchPriceGbp(livePricingConfig.globalConfig));
+          const pendingTier = job.pendingBoostTier === "instant_match" ? "instant_match" : "emergency_boost";
+          return (
+            <div className="bg-amber-50 p-5 rounded-2xl border border-black space-y-4 shadow-sm">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-400 border border-black flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5 text-black" />
+                </div>
+                <div className="space-y-1">
+                  <h3 className="text-base font-black text-black">
+                    Payment Required to Publish This Emergency Job
+                  </h3>
+                  <p className="text-xs font-medium text-black leading-relaxed">
+                    Your job is saved as a private draft and has not been sent to tradespeople yet. Complete payment for your selected priority add-on to publish immediately, or switch it to a free Standard ASAP job.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2.5">
+                <button
+                  type="button"
+                  disabled={isStartingBoost || isSwitchingDraftToStandard}
+                  onClick={() => handleLaunchAddonCheckout(pendingTier)}
+                  className="px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-black border border-black cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+                >
+                  <Zap className="w-4 h-4" />
+                  {isStartingBoost
+                    ? "Opening Stripe..."
+                    : pendingTier === "instant_match"
+                    ? `Complete Instant Match (${imPrice})`
+                    : `Complete Emergency Boost (${boostPrice})`}
+                </button>
+                <button
+                  type="button"
+                  disabled={isStartingBoost || isSwitchingDraftToStandard}
+                  onClick={() =>
+                    handleLaunchAddonCheckout(
+                      pendingTier === "instant_match" ? "emergency_boost" : "instant_match"
+                    )
+                  }
+                  className="px-4 py-2.5 rounded-xl bg-white hover:bg-slate-50 text-black text-xs font-bold border border-black cursor-pointer disabled:opacity-50"
+                >
+                  {pendingTier === "instant_match"
+                    ? `Use Emergency Boost (${boostPrice})`
+                    : `Use Instant Match (${imPrice})`}
+                </button>
+                <button
+                  type="button"
+                  disabled={isStartingBoost || isSwitchingDraftToStandard}
+                  onClick={async () => {
+                    if (!user || !id) return;
+                    setIsSwitchingDraftToStandard(true);
+                    try {
+                      const res = await updateJobViaCommand({
+                        user,
+                        jobId: id,
+                        payload: { switchDraftToStandardAsap: true },
+                      });
+                      setJob((prev: any) => ({ ...prev, ...(res.job || {}), status: "open", awaitingBoostPayment: false }));
+                      toast.success("Switched to a free Standard ASAP job and published to local tradespeople.");
+                    } catch (err: any) {
+                      toast.error(err?.message || "Could not switch job to Standard ASAP.");
+                    } finally {
+                      setIsSwitchingDraftToStandard(false);
+                    }
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-white hover:bg-slate-50 text-black text-xs font-bold border border-black cursor-pointer disabled:opacity-50"
+                >
+                  {isSwitchingDraftToStandard ? "Publishing..." : "Switch to Free Standard ASAP"}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* 15-Minute No-Match Emergency Upgrade Offer (Only shown when legacy free broadcast emergency mode is enabled) */}
+        {isHomeowner &&
+          !resolveEmergencyRequiresPaidUpgrade(livePricingConfig.globalConfig) &&
+          ["open", "posted", "quoted", "quoting"].includes(String(job.status || "").toLowerCase()) &&
+          (job.urgency === "emergency" || job.isEmergency === true) &&
+          !job.isBoosted &&
+          !job.isEmergencyBoost &&
+          !job.instantMatchId &&
+          !job.acceptedTradespersonId &&
+          !job.acceptedTraderId &&
+          (() => {
+            const createdMs = parseTimestampToMs(job.createdAt || job.postedDate);
+            if (!createdMs) return false;
+            return emergencyNowMs - createdMs >= EMERGENCY_UPGRADE_PROMPT_MINUTES * 60 * 1000;
+          })() && (() => {
+            const boostEnabled = isEmergencyBoostEnabled(livePricingConfig.globalConfig);
+            const imEnabled = isInstantMatchEnabled(livePricingConfig.globalConfig);
+            if (!boostEnabled && !imEnabled) return null;
+            const boostPrice = formatGbpPrice(resolveEmergencyBoostPriceGbp(livePricingConfig.globalConfig));
+            const imPrice = formatGbpPrice(resolveInstantMatchPriceGbp(livePricingConfig.globalConfig));
+            const boostHours = resolveEmergencyBoostDurationHours(livePricingConfig.globalConfig);
+            return (
+              <div className="bg-white p-5 rounded-2xl border border-black space-y-4 shadow-sm">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-red-600 text-white border border-black flex items-center justify-center shrink-0">
+                    <Zap className="w-5 h-5" />
+                  </div>
+                  <div className="space-y-1">
+                    <h3 className="text-base font-black text-black">
+                      No Match Yet? Boost Your Emergency Job
+                    </h3>
+                    <p className="text-xs font-medium text-black leading-relaxed">
+                      Your emergency request has been live for over {EMERGENCY_UPGRADE_PROMPT_MINUTES} minutes without an accepted tradesperson. Add a priority upgrade below to push your job to the top of local feeds and trigger fresh SMS &amp; push alerts.
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {boostEnabled && (
+                    <button
+                      type="button"
+                      disabled={isStartingBoost}
+                      onClick={() => handleLaunchAddonCheckout("emergency_boost")}
+                      className="p-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white border border-black text-left transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-black text-sm">Emergency Boost</span>
+                        <span className="font-black text-sm bg-white text-black px-2 py-0.5 rounded-lg border border-black">{boostPrice}</span>
+                      </div>
+                      <p className="text-[11px] font-medium text-red-50 mt-1">
+                        Top-pin for {boostHours} hours + priority SMS &amp; push re-alert to local pros.
+                      </p>
+                    </button>
+                  )}
+                  {imEnabled && (
+                    <button
+                      type="button"
+                      disabled={isStartingBoost}
+                      onClick={() => handleLaunchAddonCheckout("instant_match")}
+                      className="p-3.5 rounded-xl bg-amber-300 hover:bg-amber-400 text-black border border-black text-left transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-black text-sm">Instant Match</span>
+                        <span className="font-black text-sm bg-white text-black px-2 py-0.5 rounded-lg border border-black">{imPrice}</span>
+                      </div>
+                      <p className="text-[11px] font-medium text-black mt-1">
+                        Live 60s sequential SMS &amp; push dispatch to available emergency pros (auto-refunded if unmatched).
+                      </p>
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
+        {/* Instant Match Live Status Banner (Only shown when server-confirmed via Stripe fulfillment) */}
         {isHomeowner &&
           (job.status === "open" || job.status === "posted") &&
-          (job.boostTier === "instant_match" || job.isInstantMatch === true) && (
+          Boolean(
+            job.instantMatchId ||
+              job.instantMatchStatus === "searching" ||
+              job.instantMatchStatus === "expired" ||
+              instantMatchSession?.status === "searching" ||
+              instantMatchSession?.status === "expired"
+          ) && (
             instantMatchSession?.status === "expired" || job.instantMatchStatus === "expired" ? (
               <div className="bg-amber-50 p-6 rounded-2xl border border-black space-y-3 shadow-sm">
                 <div className="flex items-start gap-3">
@@ -3093,11 +3324,11 @@ const libraries: any[] = ['places', 'geometry'];
                   </div>
                   <div className="space-y-1">
                     <h3 className="text-base font-black text-black">
-                      Instant Match Window Completed — Automatic Refund Initiated
+                      Instant Match Window Completed — Automatic Refund &amp; Local Quote Fallback Active
                     </h3>
                     <p className="text-xs font-medium text-black leading-relaxed">
-                      No emergency specialist was immediately free to accept within the live dispatch window. Your Instant Match dispatch fee is being automatically refunded
-                      {instantMatchSession?.refundStatus === "succeeded" ? " (Refund completed)" : ""}, and your job remains live below so local verified tradespeople can send you quotes.
+                      No emergency specialist was immediately free to accept within the live 1-to-1 dispatch window. Your Instant Match fee is being automatically refunded
+                      {instantMatchSession?.refundStatus === "succeeded" ? " (Refund completed)" : ""}, and we have automatically sent your job to local verified tradespeople so you can start receiving quotes without reposting.
                     </p>
                   </div>
                 </div>
@@ -3795,20 +4026,36 @@ const libraries: any[] = ['places', 'geometry'];
           {job.urgency === 'emergency' && 
            !job.expiryAcknowledged && 
            user?.uid === job.homeownerId && 
-           (job.isBoosted ? new Date().getTime() > new Date(job.boostExpiresAt).getTime() : new Date().getTime() > (job.createdAt?.seconds * 1000 + 2 * 60 * 60 * 1000)) && (
+           (() => {
+             const nowMs = Date.now();
+             if (job.isBoosted) {
+               const boostExpMs = parseTimestampToMs(job.boostExpiresAt);
+               return boostExpMs !== null && nowMs > boostExpMs;
+             }
+             const createdMs = parseTimestampToMs(job.createdAt || job.postedDate);
+             return createdMs !== null && nowMs > createdMs + 2 * 60 * 60 * 1000;
+           })() && (
             <div className="bg-red-50 border border-red-200 rounded-2xl p-4 mb-6">
               <h3 className="text-red-800 font-bold text-lg mb-2">Still Seeking Quotes</h3>
               <p className="text-red-600 text-sm mb-4">No traders responded to your emergency request in time. What would you like to do?</p>
               <div className="flex flex-wrap gap-2">
-                {(!job.isBoosted && (job.retryCount || 0) >= 2) ? (
+                {(resolveEmergencyRequiresPaidUpgrade(livePricingConfig.globalConfig) || (!job.isBoosted && (job.retryCount || 0) >= 2)) ? (
                   <button
                     type="button"
-                    onClick={() => setShowEmergencyBoostConfirm(true)}
-                    className="bg-red-600 text-white px-4 py-2 rounded-xl text-sm font-bold flex items-center gap-2 cursor-pointer"
+                    disabled={isStartingBoost}
+                    onClick={() =>
+                      resolveEmergencyRequiresPaidUpgrade(livePricingConfig.globalConfig)
+                        ? handleLaunchAddonCheckout("emergency_boost")
+                        : setShowEmergencyBoostConfirm(true)
+                    }
+                    className="bg-red-600 text-white px-4 py-2 rounded-xl text-sm font-bold border border-black flex items-center gap-2 cursor-pointer disabled:opacity-50"
                   >
-                    <Zap className="w-4 h-4" /> Boost for {formatGbpPrice(
-                      resolveEmergencyBoostPriceGbp(livePricingConfig.globalConfig)
-                    )}
+                    <Zap className="w-4 h-4" />{" "}
+                    {isStartingBoost
+                      ? "Opening Stripe..."
+                      : `Re-Boost Emergency (${formatGbpPrice(
+                          resolveEmergencyBoostPriceGbp(livePricingConfig.globalConfig)
+                        )})`}
                   </button>
                 ) : (
                   <button
@@ -3832,7 +4079,7 @@ const libraries: any[] = ['places', 'geometry'];
                         toast.error(err?.message || "Failed to re-post emergency job.");
                       }
                     }}
-                    className="bg-red-600 text-white px-4 py-2 rounded-xl text-sm font-bold"
+                    className="bg-red-600 text-white px-4 py-2 rounded-xl text-sm font-bold border border-black"
                   >
                     Re-post as Emergency
                   </button>
@@ -3943,7 +4190,7 @@ const libraries: any[] = ['places', 'geometry'];
             <div className="flex items-center gap-2 text-slate-500">
               <Calendar className="w-4 h-4" />
               <span className="text-sm font-bold">
-                {new Date(job.createdAt?.seconds * 1000 || Date.now()).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })}
+                {new Date(parseTimestampToMs(job.createdAt || job.postedDate) || Date.now()).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })}
               </span>
             </div>
           </div>

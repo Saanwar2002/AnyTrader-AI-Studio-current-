@@ -287,5 +287,28 @@ describe("Speak-to-Text Hardening (Normal & Emergency Job Wizards)", () => {
       expect(mapVoiceQuoteScopeToWizard("materials_only")).toBe("materials_only");
       expect(mapVoiceQuoteScopeToWizard(undefined)).toBe("complete_package");
     });
+
+    it("applies quick-fill pills immediately without blocking on remote AI round-trips or stuck spinners", () => {
+      const voiceAssistantSrc = fs.readFileSync(
+        path.resolve("src/components/voice/VoiceJobAssistant.tsx"),
+        "utf-8"
+      );
+      const geminiClientSrc = fs.readFileSync(
+        path.resolve("src/services/gemini.ts"),
+        "utf-8"
+      );
+
+      const quickHandlerMatch = voiceAssistantSrc.match(
+        /const handleQuickPromptClick =[\s\S]*?^\s*};/m
+      );
+      expect(quickHandlerMatch).toBeTruthy();
+      expect(quickHandlerMatch?.[0]).toContain("buildQuickJobFallback");
+      expect(quickHandlerMatch?.[0]).toContain("onApplyVoiceJob");
+      expect(quickHandlerMatch?.[0]).not.toContain("processVoiceTranscript");
+      expect(voiceAssistantSrc).not.toContain("Filling...");
+
+      expect(geminiClientSrc).toContain("AbortController");
+      expect(geminiClientSrc).toContain("signal: controller.signal");
+    });
   });
 });
